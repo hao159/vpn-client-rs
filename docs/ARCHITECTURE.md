@@ -92,4 +92,4 @@ Worked example, OpenVPN (not started; see ADR 0004 and `docs/research/protocol-l
 - No session-level reconnect after a tunnel drop; after `ConnectionExpired`, persistent keepalive stops until the next outbound packet (differs from kernel WireGuard).
 - smoltcp: no path-MTU discovery; it sends SACK options but ignores received SACK, so multi-segment loss recovers by retransmission timeout (minimum RTO 200 ms via the pinned git revision). Unverified beyond the tests named above.
 - IPv6 inner traffic is implemented but unverified live.
-- Only Linux has been built and tested; macOS and Windows are unverified.
+- Live interop has run on Linux only. macOS and Windows build and pass the offline tests in CI; live behaviour there is unverified.

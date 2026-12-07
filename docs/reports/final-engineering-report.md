@@ -80,7 +80,7 @@ Lab path conditions: 0.6–2.8 % ambient loss each way (unverified for the inter
 - TCP listen in the `vpn_client` façade (exists in `vpn-netstack` only).
 - Multiple peers per WireGuard session.
 - Session-level reconnect or rebinding after a tunnel drop.
-- macOS and Windows (never built or run).
+- Live interop on macOS and Windows (CI builds and runs the offline tests there; nothing live).
 - CLI `connect` / `status` / `disconnect` commands (master prompt §10); the CLI has `profiles list` and `proxy` only.
 
 ## Security concerns
@@ -100,8 +100,7 @@ M1, multi-session hardening ([roadmap](../ROADMAP.md)): overlapping CIDRs verifi
 
 ## Verification gaps
 
-- The CI workflow never ran (no remote).
-- macOS and Windows were never built.
+- CI first ran after publishing (GitHub Actions run 47867374734, 2026-12-07): fmt, clippy, tests and the mock-only build on `ubuntu-latest`, `macos-latest` and `windows-latest`, plus `cargo deny`, all green. The live suite does not run in CI.
 - Interop covered only Linux kernel WireGuard 5.15.
 - Windows key-file permissions are not checked.
 - CI YAML was not machine-validated locally (no YAML parser on the host).

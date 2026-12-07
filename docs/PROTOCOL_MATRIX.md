@@ -32,4 +32,4 @@ WireGuard interop has been checked against one peer implementation only (Linux k
 | Backpressure with a stalled reader | verified | `live_stalled_reader`: a stalled stream did not block 30 echo round trips on a second stream |
 | Proxy CLI | verified | `cli-proxy` step: loopback-only listener, `nc` round trip, SIGINT exit 0; offline `cli_rejects_non_loopback_listen` |
 | Host network untouched | verified | `host-unchanged` step: routes, addresses, links, `/etc/resolv.conf` and tun devices identical before and after; client non-root |
-| macOS / Windows | unverified | never built |
+| macOS / Windows | partial | CI (`macos-latest`, `windows-latest`): build, clippy and offline tests pass; live interop unverified |
