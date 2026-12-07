@@ -1,0 +1,26 @@
+[package]
+name = "vpn-core"
+description = "Core traits and types for vpn-client-rs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+mock = []
+
+[dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+ipnet.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

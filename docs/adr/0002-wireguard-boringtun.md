@@ -20,6 +20,7 @@ The WireGuard engine must use an existing, maintained implementation of the Nois
 - boringtun reads its own clock, so rekey and expiry timing cannot be faked with `tokio::time::pause()`; timer behaviour is verified with real-time tests against a live peer.
 - boringtun pulls `ring` (a C build), so every build host needs a C compiler.
 - boringtun's release cadence is slow (0.7.1 in 2026-05); the switch trigger above bounds the exposure.
+- RUSTSEC-2026-0620 (curve25519-dalek AVX-512 backend, via x25519-dalek 2.0.1) is ignored in `deny.toml` because the affected backend needs a nightly compiler and boringtun only uses x25519; it does not meet the switch trigger, and the ignore is removed once boringtun depends on curve25519-dalek >= 5.1.0.
 
 ## Alternatives considered
 

@@ -1,0 +1,26 @@
+[package]
+name = "vpn-netstack"
+description = "Userspace TCP/IP stack for vpn-client-rs built on smoltcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+vpn-core.workspace = true
+bytes.workspace = true
+getrandom.workspace = true
+smoltcp.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+ipnet.workspace = true
+
+[dev-dependencies]
+vpn-core = { workspace = true, features = ["mock"] }
+tokio.workspace = true

@@ -16,7 +16,7 @@ Direct dependencies planned for the workspace (phase 2 pins them). Versions, lic
 | tracing-subscriber | 0.3.23 | MIT | 2026-03-13 | Log output for the CLI and examples | adopt |
 | secrecy | 0.10.3 | Apache-2.0 OR MIT | 2024-10-09 | `SecretBox` wrappers with redacted `Debug` for key material | adopt |
 | zeroize | 1.9.2 | Apache-2.0 OR MIT | 2026-11-17 | Wiping key buffers in the configuration layer | adopt |
-| base64 | 0.23.1 | MIT OR Apache-2.0 | 2026-08-04 | Decoding WireGuard keys | adopt |
+| base64 | 0.22.1 (latest 0.23.1) | MIT OR Apache-2.0 | 2026-08-04 | Decoding WireGuard keys; pinned to 0.22 to share boringtun 0.7.1's copy | adopt |
 | clap | 4.6.10 | MIT OR Apache-2.0 | 2026-11-24 | CLI argument parsing (`vpn-client`) | adopt |
 | serde | 1.0.229 | MIT OR Apache-2.0 | 2026-07-18 | Profile deserialization | adopt |
 | toml | 1.2.3+spec-1.1.0 | MIT OR Apache-2.0 | 2026-11-25 | TOML profile files | adopt |

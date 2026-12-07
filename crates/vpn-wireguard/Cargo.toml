@@ -1,0 +1,30 @@
+[package]
+name = "vpn-wireguard"
+description = "WireGuard tunnel backend for vpn-client-rs built on boringtun"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+vpn-core.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+boringtun.workspace = true
+bytes.workspace = true
+getrandom.workspace = true
+ipnet.workspace = true
+secrecy.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+vpn-netstack.workspace = true
+tokio.workspace = true
