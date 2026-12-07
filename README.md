@@ -90,7 +90,7 @@ Offline (no network or VM needed):
 cargo test --workspace --all-features
 ```
 
-Live tests (`crates/vpn-client/tests/live_wireguard.rs`) are `#[ignore]` and need your own WireGuard peer. The scripts in `scripts/interop/` start a kernel WireGuard peer in Docker on a test host (`up.sh`, `down.sh`, `netem.sh`, `host-snapshot.sh`) and run the full matrix (`run-matrix.sh`); their settings are in `scripts/interop/env.sh` (`VPNRS_VM`, `VPNRS_VM_KEY`, `VPNRS_WG_PORT`, `VPNRS_MTU`). The tests read:
+Live tests (`crates/vpn-client/tests/live_wireguard.rs`) are `#[ignore]` and need your own WireGuard peer. The scripts in `scripts/interop/` start a kernel WireGuard peer in Docker on a test host (`up.sh`, `down.sh`, `netem.sh`, `host-snapshot.sh`) and run the full matrix (`run-matrix.sh`); their settings are in `scripts/interop/env.sh`: `VPNRS_VM` (required, `user@host` of a Linux host with Docker and the `wireguard` kernel module, reachable over ssh), `VPNRS_VM_KEY` (ssh key, default `~/.ssh/vpn_testvm`), `VPNRS_WG_PORT`, `VPNRS_MTU`. The tests read:
 
 - `VPNRS_LIVE_PROFILE_DIR`, `VPNRS_LIVE_PROFILE`: profile to connect with (required);
 - `VPNRS_LIVE_IDLE_PROFILE`: profile for the idle test;
