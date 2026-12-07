@@ -41,3 +41,8 @@ missing_docs = "warn"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+# smoltcp 0.14.0 fixes the minimum retransmission timeout at 1 s; `set_min_rto` exists
+# only on main (commit 51c662c2). Remove when a release contains it.
+[patch.crates-io]
+smoltcp = { git = "https://github.com/smoltcp-rs/smoltcp", rev = "7de37764f793ad70c44096d746f9f8715496709b" }

@@ -28,6 +28,11 @@ const KEEP_ALIVE: SmolDuration = SmolDuration::from_secs(25);
 const STREAM_TIMEOUT: SmolDuration = SmolDuration::from_secs(130);
 /// Timeout of a pooled listening socket, so a half-open handshake frees its slot.
 const HANDSHAKE_TIMEOUT: SmolDuration = SmolDuration::from_secs(10);
+/// Lower bound of the retransmission timeout. smoltcp defaults to 1 s, so on a path
+/// with a round trip of a few milliseconds every loss that fast retransmit cannot
+/// repair stalls the stream for a full second. 200 ms is the Linux value and is not
+/// below a Linux peer's delayed-ACK timer.
+const MIN_RTO: SmolDuration = SmolDuration::from_millis(200);
 
 /// Creates a socket with the configured buffers, Nagle disabled and keep-alive on.
 fn new_socket(config: &NetStackConfig, timeout: SmolDuration) -> tcp::Socket<'static> {
@@ -36,6 +41,7 @@ fn new_socket(config: &NetStackConfig, timeout: SmolDuration) -> tcp::Socket<'st
         tcp::SocketBuffer::new(vec![0; config.tcp_tx_buffer]),
     );
     socket.set_nagle_enabled(false);
+    socket.set_min_rto(MIN_RTO);
     socket.set_keep_alive(Some(KEEP_ALIVE));
     socket.set_timeout(Some(timeout));
     socket
