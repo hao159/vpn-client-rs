@@ -1,0 +1,246 @@
+//! Profile loading, key file checks and redaction of key material.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use tempfile::TempDir;
+use vpn_client::{ConnectConfig, Error, PrivateKey, Profile};
+
+fn chmod(path: &Path, mode: u32) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("chmod");
+    }
+    #[cfg(not(unix))]
+    let _ = (path, mode);
+}
+
+fn write(path: &Path, contents: &str, mode: u32) {
+    fs::write(path, contents).expect("write file");
+    chmod(path, mode);
+}
+
+/// A fresh random 32-byte value in standard base64; any 32 bytes form a valid key.
+fn key_text() -> String {
+    PrivateKey::generate().public_key().to_base64()
+}
+
+fn profile_toml(protocol: &str, extra_wireguard: &str) -> String {
+    let peer = key_text();
+    format!(
+        r#"protocol = "{protocol}"
+
+[wireguard]
+private_key_file = "company.key"
+addresses = ["10.99.0.2/32"]
+dns = []
+mtu = 1420
+{extra_wireguard}
+
+[wireguard.peer]
+public_key = "{peer}"
+preshared_key_file = "company.psk"
+endpoint = "203.0.113.10:51820"
+allowed_ips = ["10.99.0.0/24"]
+persistent_keepalive = 25
+"#
+    )
+}
+
+/// Profile `company` in a 0755 directory with 0600 private key and PSK files.
+struct Fixture {
+    dir: TempDir,
+    key: String,
+    psk: String,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        chmod(dir.path(), 0o755);
+        let fixture = Fixture {
+            dir,
+            key: key_text(),
+            psk: key_text(),
+        };
+        write(
+            &fixture.path("company.key"),
+            &format!("{}\n", fixture.key),
+            0o600,
+        );
+        write(
+            &fixture.path("company.psk"),
+            &format!("{}\n", fixture.psk),
+            0o600,
+        );
+        fixture.write_profile(&profile_toml("wireguard", ""));
+        fixture
+    }
+
+    fn path(&self, file: &str) -> PathBuf {
+        self.dir.path().join(file)
+    }
+
+    fn write_profile(&self, text: &str) {
+        write(&self.path("company.toml"), text, 0o644);
+    }
+
+    fn load(&self) -> Result<Profile, Error> {
+        Profile::load(self.dir.path(), "company")
+    }
+
+    fn load_err(&self) -> Error {
+        match self.load() {
+            Ok(_) => panic!("profile loaded"),
+            Err(e) => e,
+        }
+    }
+
+    fn convert(&self) -> Result<ConnectConfig, Error> {
+        self.load()?.into_connect_config()
+    }
+
+    /// Moves the private key to `real.key` and makes `company.key` a symlink to it.
+    #[cfg(unix)]
+    fn symlink_key(&self) {
+        fs::rename(self.path("company.key"), self.path("real.key")).expect("rename key");
+        std::os::unix::fs::symlink(self.path("real.key"), self.path("company.key"))
+            .expect("symlink key");
+    }
+}
+
+#[test]
+fn profile_loads_and_converts() {
+    let f = Fixture::new();
+    let profile = f.load().expect("load");
+    assert_eq!(profile.name, "company");
+    assert_eq!(profile.protocol, "wireguard");
+    profile.into_connect_config().expect("convert");
+}
+
+#[test]
+fn profile_list_sorted_ignores_non_toml() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for name in ["b.toml", "a.toml", "notes.txt"] {
+        write(&dir.path().join(name), "", 0o644);
+    }
+    assert_eq!(Profile::list(dir.path()).expect("list"), ["a", "b"]);
+}
+
+#[test]
+fn profile_rejects_inline_key() {
+    let f = Fixture::new();
+    f.write_profile(&profile_toml(
+        "wireguard",
+        &format!("private_key = \"{}\"", key_text()),
+    ));
+    assert!(f.load().is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn profile_rejects_world_readable_key() {
+    let f = Fixture::new();
+    chmod(&f.path("company.key"), 0o644);
+    let err = f.convert().expect_err("world-readable key accepted");
+    assert!(err.to_string().contains("chmod 600"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn profile_rejects_world_readable_psk() {
+    let f = Fixture::new();
+    chmod(&f.path("company.psk"), 0o644);
+    let err = f.convert().expect_err("world-readable psk accepted");
+    assert!(err.to_string().contains("chmod 600"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn profile_rejects_symlinked_key() {
+    let f = Fixture::new();
+    f.symlink_key();
+    let err = f.convert().expect_err("symlinked key accepted");
+    assert!(err.to_string().contains("symlink"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn profile_rejects_group_writable_dir() {
+    let f = Fixture::new();
+    chmod(f.dir.path(), 0o775);
+    let err = f.load_err();
+    assert!(err.to_string().contains("chmod go-w"), "{err}");
+}
+
+#[test]
+fn profile_rejects_bad_name() {
+    let f = Fixture::new();
+    assert!(Profile::load(f.dir.path(), "../etc").is_err());
+}
+
+#[test]
+fn profile_rejects_unsupported_protocol() {
+    let f = Fixture::new();
+    f.write_profile(&profile_toml("openvpn", ""));
+    let err = f.load_err();
+    assert!(err.to_string().contains("unsupported protocol"), "{err}");
+}
+
+#[test]
+fn profile_parse_error_does_not_echo_source() {
+    let f = Fixture::new();
+    f.write_profile(
+        "protocol = \"wireguard\"\n\n[wireguard.peer]\npublic_key = \"SECRETMARKERxyz\"\nmtu = = 1\n",
+    );
+    let err = f.load_err();
+    for text in [err.to_string(), format!("{err:?}")] {
+        assert!(text.contains("parse error at byte"), "{text}");
+        assert!(!text.contains("SECRETMARKERxyz"), "{text}");
+    }
+}
+
+#[test]
+fn connect_config_debug_redacts() {
+    let f = Fixture::new();
+    let config = f.convert().expect("convert");
+    let debug = format!("{config:?}");
+    assert!(debug.contains("<redacted>"), "{debug}");
+    assert!(!debug.contains(&f.key), "{debug}");
+    assert!(!debug.contains(&f.psk), "{debug}");
+}
+
+#[cfg(unix)]
+#[test]
+fn errors_never_contain_key_material() {
+    let world_readable = Fixture::new();
+    chmod(&world_readable.path("company.key"), 0o644);
+    let world_readable_key = world_readable.key.clone();
+
+    let symlinked = Fixture::new();
+    symlinked.symlink_key();
+    let symlinked_key = symlinked.key.clone();
+
+    let psk_garbage = Fixture::new();
+    let psk_text = format!("{}garbage", psk_garbage.psk);
+    write(&psk_garbage.path("company.psk"), &psk_text, 0o600);
+
+    let truncated = Fixture::new();
+    let key_text = truncated.key[..truncated.key.len() - 4].to_owned();
+    write(&truncated.path("company.key"), &key_text, 0o600);
+
+    let cases = [
+        (world_readable, world_readable_key),
+        (symlinked, symlinked_key),
+        (psk_garbage, psk_text),
+        (truncated, key_text),
+    ];
+    for (fixture, on_disk) in &cases {
+        let err = fixture.convert().expect_err("bad key file accepted");
+        for text in [err.to_string(), format!("{err:?}")] {
+            assert!(!text.contains(on_disk.as_str()), "{text}");
+            assert!(!text.contains(&on_disk[..20]), "{text}");
+        }
+    }
+}

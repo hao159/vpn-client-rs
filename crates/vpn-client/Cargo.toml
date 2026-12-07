@@ -15,7 +15,7 @@ name = "vpn_client"
 
 [features]
 default = ["wireguard"]
-wireguard = ["dep:vpn-wireguard"]
+wireguard = ["dep:vpn-wireguard", "dep:zeroize"]
 mock = ["vpn-core/mock"]
 
 [dependencies]
@@ -29,9 +29,33 @@ tokio.workspace = true
 tokio-util.workspace = true
 toml.workspace = true
 tracing.workspace = true
-zeroize.workspace = true
+zeroize = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true
 tokio.workspace = true
 vpn-core = { workspace = true, features = ["mock"] }
+
+[[test]]
+name = "registry"
+required-features = ["wireguard", "mock"]
+
+[[test]]
+name = "profile"
+required-features = ["wireguard"]
+
+[[test]]
+name = "multi_session"
+required-features = ["mock"]
+
+[[example]]
+name = "wireguard_tcp"
+required-features = ["wireguard"]
+
+[[example]]
+name = "tcp_proxy"
+required-features = ["wireguard"]
+
+[[example]]
+name = "multi_session"
+required-features = ["mock"]

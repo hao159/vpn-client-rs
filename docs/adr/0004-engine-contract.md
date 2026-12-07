@@ -14,7 +14,7 @@ The master prompt (§6) asks for more than a `connect`/`disconnect`/`status` tra
   - a `TunnelConfig` (assigned addresses, MTU, DNS servers, routes the peer allows; protocol-specific fields stay optional);
   - a bounded, bidirectional channel of IP packets as `Bytes`, which transfers packet ownership between the engine and the netstack;
   - the engine's driver task, which owns the protocol state, the transport socket and the timers.
-- Events (state changes, handshakes, warnings, drops) go to the session through a bounded mpsc channel with `try_send`; a full event queue drops events and counts them, never blocking the data path.
+- Events (state changes, handshakes, warnings, drops) go to the session through a bounded mpsc channel with `try_send`; a full event queue drops events (logged at debug), never blocking the data path.
 - Cancellation uses `tokio_util::sync::CancellationToken` from `EngineContext`; cancelling stops the driver and closes the packet channel.
 - Session-level retry with exponential backoff covers connect failures only. Mid-session re-establishment is engine-internal (WireGuard re-handshakes on its own timers); session-level rebinding of a live session to a new tunnel is not supported yet.
 

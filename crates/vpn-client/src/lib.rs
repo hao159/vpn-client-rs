@@ -1,3 +1,61 @@
-//! Public API of vpn-client-rs: isolated VPN sessions that open TCP/UDP connections through an in-process tunnel.
+//! Public API of vpn-client-rs: isolated VPN sessions that open TCP connections through
+//! an in-process tunnel (UDP is deferred).
 //!
-//! Status: under construction, see docs/ROADMAP.md
+//! A [`VpnClient`] creates [`Session`]s. Each session owns one tunnel and one userspace
+//! network stack, so sessions with identical tunnel addresses never share routes,
+//! sockets or ports. Nothing touches the host's interfaces, routes or DNS.
+//!
+//! ```no_run
+//! use std::path::Path;
+//!
+//! use tokio::io::{AsyncReadExt, AsyncWriteExt};
+//! use vpn_client::{ConnectOptions, Profile, VpnClient};
+//!
+//! #[tokio::main]
+//! async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//!     let profile = Profile::load(Path::new("/etc/vpn-client/profiles"), "company")?;
+//!     let client = VpnClient::new();
+//!     let session = client
+//!         .connect(profile.into_connect_config()?, ConnectOptions::default())
+//!         .await?;
+//!     let mut stream = session.tcp_connect("10.99.0.1:7".parse()?).await?;
+//!     stream.write_all(b"hello\n").await?;
+//!     let mut buf = [0u8; 1024];
+//!     let n = stream.read(&mut buf).await?;
+//!     println!("received {n} bytes: {}", String::from_utf8_lossy(&buf[..n]));
+//!     drop(stream);
+//!     session.disconnect().await?;
+//!     Ok(())
+//! }
+//! ```
+
+mod client;
+mod error;
+mod profile;
+pub mod proxy;
+mod session;
+
+pub use client::{ConnectConfig, ConnectOptions, VpnClient};
+pub use error::Error;
+pub use profile::Profile;
+pub use session::Session;
+#[cfg(feature = "mock")]
+pub use vpn_core::mock::{MockBehavior, MockEngine, MockPeers};
+pub use vpn_core::{
+    Capabilities, OperatingMode, ProtocolKind, ReconnectPolicy, SessionEvent, SessionId,
+    SessionState, TunnelConfig,
+};
+pub use vpn_netstack::TcpStream;
+#[cfg(feature = "wireguard")]
+pub use vpn_wireguard::{PeerConfig, PresharedKey, PrivateKey, PublicKey, WireGuardConfig};
+
+/// Capabilities of every compiled-in protocol, in this order: WireGuard (feature
+/// `wireguard`), then Mock (feature `mock`).
+pub fn protocols() -> Vec<Capabilities> {
+    Vec::from([
+        #[cfg(feature = "wireguard")]
+        vpn_wireguard::WireGuardEngine::static_capabilities(),
+        #[cfg(feature = "mock")]
+        vpn_core::mock::MockEngine::static_capabilities(),
+    ])
+}

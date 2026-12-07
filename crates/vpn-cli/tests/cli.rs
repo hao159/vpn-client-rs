@@ -1,0 +1,51 @@
+//! End-to-end checks of the `vpn-client` binary.
+
+use std::process::Command;
+
+fn vpn_client() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_vpn-client"))
+}
+
+#[test]
+fn cli_rejects_non_loopback_listen() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let out = vpn_client()
+        .arg("proxy")
+        .arg("--profiles-dir")
+        .arg(dir.path())
+        .args(["--profile", "x"])
+        .args(["--listen", "0.0.0.0:15432"])
+        .args(["--remote", "10.0.0.1:1"])
+        .output()
+        .expect("run vpn-client");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("loopback"), "{stderr}");
+}
+
+#[test]
+fn cli_profiles_list_sorted() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for name in ["b.toml", "a.toml", "notes.txt"] {
+        std::fs::write(dir.path().join(name), "").expect("write file");
+    }
+    let out = vpn_client()
+        .arg("--profiles-dir")
+        .arg(dir.path())
+        .args(["profiles", "list"])
+        .output()
+        .expect("run vpn-client");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "a\nb\n");
+}
+
+#[test]
+fn cli_help_lists_proxy() {
+    let out = vpn_client().arg("--help").output().expect("run vpn-client");
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("proxy"));
+}

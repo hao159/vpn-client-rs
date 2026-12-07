@@ -1,5 +1,100 @@
 //! Command-line client for vpn-client-rs.
 //!
-//! Status: under construction, see docs/ROADMAP.md
+//! Exit codes: 0 success, 1 runtime error, 2 usage or validation error.
 
-fn main() {}
+mod profiles;
+mod proxy;
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{ArgAction, Parser, Subcommand};
+use tracing_subscriber::EnvFilter;
+use tracing_subscriber::filter::LevelFilter;
+use vpn_client::{Error, Profile};
+
+/// Exit code for usage and validation errors.
+const EXIT_USAGE: u8 = 2;
+/// Exit code for runtime errors.
+const EXIT_RUNTIME: u8 = 1;
+
+/// In-process VPN client: sessions never touch host interfaces, routes or DNS.
+#[derive(Parser)]
+#[command(name = "vpn-client", version)]
+struct Cli {
+    /// Directory of `<name>.toml` profiles [default: <config dir>/vpn-client/profiles]
+    #[arg(long, global = true, value_name = "PATH")]
+    profiles_dir: Option<PathBuf>,
+    /// Log more on stderr (-v info, -vv debug)
+    #[arg(short, long, global = true, action = ArgAction::Count)]
+    verbose: u8,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Inspect connection profiles
+    Profiles {
+        #[command(subcommand)]
+        command: ProfilesCommand,
+    },
+    /// Relay local loopback TCP connections to one remote address through a session
+    Proxy(proxy::ProxyArgs),
+}
+
+#[derive(Subcommand)]
+enum ProfilesCommand {
+    /// Print one profile name per line
+    List,
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let cli = Cli::parse();
+    init_logging(cli.verbose);
+    match cli.command {
+        Command::Profiles {
+            command: ProfilesCommand::List,
+        } => match profiles_dir(cli.profiles_dir) {
+            Ok(dir) => profiles::list(&dir),
+            Err(code) => code,
+        },
+        Command::Proxy(args) => proxy::run(cli.profiles_dir, args).await,
+    }
+}
+
+fn init_logging(verbose: u8) {
+    let level = match verbose {
+        0 => LevelFilter::WARN,
+        1 => LevelFilter::INFO,
+        _ => LevelFilter::DEBUG,
+    };
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::builder()
+                .with_default_directive(level.into())
+                .from_env_lossy(),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+}
+
+/// `--profiles-dir`, else the platform default; prints the error and returns exit 2 when neither exists.
+fn profiles_dir(dir: Option<PathBuf>) -> Result<PathBuf, ExitCode> {
+    dir.or_else(Profile::default_dir).ok_or_else(|| {
+        eprintln!(
+            "error: no default profiles directory (HOME, XDG_CONFIG_HOME or APPDATA unset); pass --profiles-dir"
+        );
+        ExitCode::from(EXIT_USAGE)
+    })
+}
+
+/// Prints `e` and maps it to an exit code: profile errors are validation errors.
+fn failure(e: &Error) -> ExitCode {
+    eprintln!("error: {e}");
+    match e {
+        Error::Profile(_) => ExitCode::from(EXIT_USAGE),
+        _ => ExitCode::from(EXIT_RUNTIME),
+    }
+}
