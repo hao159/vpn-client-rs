@@ -59,3 +59,7 @@ required-features = ["wireguard"]
 [[example]]
 name = "multi_session"
 required-features = ["mock"]
+
+[[test]]
+name = "live_wireguard"
+required-features = ["wireguard"]
