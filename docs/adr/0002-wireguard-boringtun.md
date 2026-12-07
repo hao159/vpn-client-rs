@@ -25,6 +25,6 @@ The WireGuard engine must use an existing, maintained implementation of the Nois
 ## Alternatives considered
 
 - gotatun: active, but MPL-2.0 is banned by the license policy (`docs/research/dependencies.md`) and its API differs from boringtun's.
-- defguard_boringtun: maintained fork; kept as the fallback rather than the default because boringtun is the upstream used by Omnitun and onetun.
+- defguard_boringtun: maintained fork; kept as the fallback rather than the default because boringtun is the upstream used by Omnitun and onetun. Its 0.7.2 release depends on x25519-dalek ^3.0 (curve25519-dalek 5.x), so switching would also clear RUSTSEC-2026-0620, at the cost of a new key-type generation (crates.io, checked 2026-12-07).
 - tokio-wireguard: no release since 2024-08; looks unmaintained.
 - Implementing the Noise protocol ourselves: rejected; no custom cryptography.

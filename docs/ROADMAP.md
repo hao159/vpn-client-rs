@@ -1,0 +1,39 @@
+# Roadmap
+
+Current state: one experimental protocol (WireGuard, Mode A, TCP only), verified offline on Linux and live against Linux kernel WireGuard 5.15. See [PROTOCOL_MATRIX.md](PROTOCOL_MATRIX.md).
+
+Milestones are ordered; each starts only after the previous one meets its exit criteria. None has a date.
+
+## M1 — Multi-session hardening (master prompt Phase 3)
+
+- **Goal:** many concurrent sessions that behave like independent networks, with the socket types applications need.
+- **Scope:**
+  - Overlapping CIDRs verified live: two sessions to two WireGuard peers on the VM that use the same tunnel subnet.
+  - UDP sockets through the session netstack.
+  - Tunnel DNS: resolve names through the tunnel's DNS servers with hickory-proto 0.26 over the session's UDP/TCP sockets.
+  - Session rebinding after a tunnel drop (re-establish the tunnel without invalidating the `Session`).
+- **Exit criteria:** live tests for two overlapping-CIDR sessions, a UDP echo, a DNS lookup through the tunnel with the host snapshot unchanged, and a session that survives a peer restart; offline gate green.
+
+## M2 — OpenVPN feasibility
+
+- **Goal:** decide whether and how to support OpenVPN.
+- **Scope:** compare a Rust-native implementation with FFI to an existing library; prove packet I/O without a TUN device (decrypted IP packets into the packet channel); license review.
+- **Exit criteria:** an ADR with the decision and a prototype that completes a handshake and one TCP echo against an OpenVPN server in Docker, or a documented reason to stop.
+
+## M3 — IKEv2/IPsec
+
+- **Goal:** a userspace IKEv2 engine with ESP in UDP encapsulation.
+- **Scope:** library selection or implementation plan (no custom crypto), NAT-T, EAP options, packet I/O without kernel XFRM.
+- **Exit criteria:** ADR, then a live echo against strongSwan in Docker with the host snapshot unchanged.
+
+## M4 — Fortinet
+
+- **Goal:** reach FortiGate gateways.
+- **Scope:** IPsec vendor deltas on top of M3; SSL VPN (PPP over TLS); SAML and MFA flows (`Capabilities::interactive_auth`).
+- **Exit criteria:** documented protocol notes and a live test against an available FortiGate, or a recorded reason the milestone is blocked (no test gateway).
+
+## M5 — Hardening and releases
+
+- **Goal:** a first published release.
+- **Scope:** cross-platform CI green on Linux, macOS and Windows; fuzzing of the packet parsers and profile loader; traffic-leak tests; benchmarks with a release build; Windows key-file permission checks; independent security review of the items in [SECURITY_MODEL.md](SECURITY_MODEL.md); release process and versioning.
+- **Exit criteria:** CI green on all three OSes, fuzz targets running in CI, review findings addressed, `0.1.0` published.

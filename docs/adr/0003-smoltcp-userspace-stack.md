@@ -20,7 +20,8 @@ Mode A gives applications TCP connections over the tunnel without a tun device, 
 - Each session is isolated by construction: its sockets live in its own `SocketSet`.
 - A blocking mutex keeps the stack simple and fast, at the cost of a strict rule (no lock across `.await`) that code review must enforce.
 - smoltcp has no listen backlog: one listening socket accepts one connection, so listeners keep a pool of listening sockets.
-- Path-MTU discovery and SACK retransmit are not known to be supported `[UNVERIFIED]`; MTU comes from the tunnel configuration.
+- No path-MTU discovery: MTU comes from the tunnel configuration. smoltcp sends SACK blocks but ignores received ones, and fast retransmit resends one segment, so multi-segment loss recovers by retransmission timeout.
+- smoltcp 0.14.0 hard-codes a 1 s minimum RTO. On the interop path (7 ms RTT, 0.6–2.8 % ambient loss each way) that stalled bulk transfers for 1 s per loss episode, about 93 % of the elapsed time. The workspace therefore pins smoltcp to main rev `7de3776`, which adds `set_min_rto`, and sets 200 ms (the Linux value) on every socket. An 8 MiB echo at MTU 1420 went from 93 s to 6.7 s. The pin is removed once a smoltcp release contains `set_min_rto`.
 
 ## Alternatives considered
 

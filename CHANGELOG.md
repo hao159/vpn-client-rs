@@ -1,0 +1,16 @@
+# Changelog
+
+All notable changes to this project are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+
+- `vpn-core`: `VpnEngine` contract (`EngineContext`, `EstablishedTunnel`), `Capabilities` and `OperatingMode`, `TunnelSession` lifecycle with retry/backoff for the initial connect, parent cancellation and shutdown timeout, `SessionState` and `SessionEvent`, bounded IP packet channel, and a `MockEngine` behind the `mock` feature.
+- `vpn-netstack`: userspace TCP/IP stack on smoltcp driven by a Tokio task; `TcpStream` with `AsyncRead`/`AsyncWrite`, `TcpListener` with a backlog of 16, randomized ISN seed and ephemeral port start, socket limit and drop counters.
+- `vpn-wireguard`: userspace WireGuard engine on boringtun 0.7.1 (static keys, optional preshared key, persistent keepalive, IPv4 and IPv6 inner traffic), allowed-IPs filtering in both directions, transient handling of ICMP-driven UDP errors, key types with redacted `Debug`.
+- `vpn-client-rs` (`vpn_client`): `VpnClient` and `Session` façade, `ConnectConfig` with redacted `Debug`, TOML profiles with keys in separate permission-checked files, `protocols()` registry of compiled-in engines, examples `wireguard_tcp`, `tcp_proxy` and `multi_session`.
+- `vpn-cli`: `vpn-client` binary with `profiles list` and a loopback-only `proxy` subcommand.
+- Research notes, ADRs 0001–0005, architecture, protocol matrix, security model, roadmap, live interop and final engineering reports, CI workflow and `cargo deny` configuration.
