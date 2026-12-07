@@ -27,25 +27,43 @@ const UNDERLOAD_WARN_INTERVAL: Duration = Duration::from_secs(5);
 /// Size of the encapsulation and decapsulation buffers.
 pub(crate) const BUF_SIZE: usize = MAX_IP_PACKET + 32;
 
-/// Maps a UDP I/O result: refused, reset and would-block errors are transient and
-/// counted (`Ok(None)`); any other error ends the caller.
+/// Maps a UDP I/O result: errors that ICMP or a local condition can cause (refused,
+/// reset, host/network unreachable, would-block, message too long) are transient and
+/// counted (`Ok(None)`), as unauthenticated input must not tear down the tunnel; any
+/// other error ends the caller.
 pub(crate) fn check_io<T>(r: io::Result<T>, transient_io: &mut u64) -> vpn_core::Result<Option<T>> {
     match r {
         Ok(v) => Ok(Some(v)),
-        Err(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::ConnectionRefused
-                    | io::ErrorKind::ConnectionReset
-                    | io::ErrorKind::WouldBlock
-            ) =>
-        {
+        Err(e) if is_transient(&e) => {
             tracing::debug!(?e, "transient udp error");
             *transient_io += 1;
             Ok(None)
         }
         Err(e) => Err(VpnError::Io(e)),
     }
+}
+
+fn is_transient(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::WouldBlock
+    ) || is_message_too_long(e)
+}
+
+/// ICMP "fragmentation needed" reported on the connected socket; the kernel lowers its
+/// path MTU estimate and fragments later datagrams locally.
+#[cfg(unix)]
+fn is_message_too_long(e: &io::Error) -> bool {
+    e.raw_os_error() == Some(libc::EMSGSIZE)
+}
+
+#[cfg(not(unix))]
+fn is_message_too_long(_: &io::Error) -> bool {
+    false
 }
 
 /// Sends one datagram, applying the transient error rule.
@@ -162,6 +180,9 @@ async fn drive(
                 // Flush everything already queued (typically the RSTs the netstack emits on
                 // shutdown, possibly behind leftover data); the channel capacity bounds it.
                 while let Ok(p) = from_netstack.try_recv() {
+                    if !outbound_allowed(state, &p) {
+                        continue;
+                    }
                     if let TunnResult::WriteToNetwork(b) = state.tunn.encapsulate(&p, &mut state.out) {
                         let _ = socket.try_send(b);
                     }
@@ -240,7 +261,7 @@ async fn handle_outbound(
     socket: &UdpSocket,
     packet: &[u8],
 ) -> vpn_core::Result<()> {
-    if !filter::inner_dst(packet).is_some_and(|dst| filter::allowed(&state.allowed_ips, dst)) {
+    if !outbound_allowed(state, packet) {
         state.dropped_out += 1;
         return Ok(());
     }
@@ -252,6 +273,13 @@ async fn handle_outbound(
         }
         _ => Ok(()),
     }
+}
+
+/// An outbound packet must be a plausible IP packet within the MTU (boringtun panics on
+/// oversized buffers) and its destination must be routed to the peer.
+fn outbound_allowed(state: &DriverState, packet: &[u8]) -> bool {
+    vpn_core::is_plausible_ip_packet(packet, state.mtu)
+        && filter::inner_dst(packet).is_some_and(|dst| filter::allowed(&state.allowed_ips, dst))
 }
 
 /// boringtun timer processing, handshake and expiry events, and drop reports.
@@ -295,4 +323,26 @@ async fn run_timers(
     }
     state.last_timer = Instant::now();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn message_too_long_is_transient() {
+        let mut count = 0;
+        let r: io::Result<()> = Err(io::Error::from_raw_os_error(libc::EMSGSIZE));
+        assert!(matches!(check_io(r, &mut count), Ok(None)));
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn other_io_errors_end_the_driver() {
+        let mut count = 0;
+        let r: io::Result<()> = Err(io::ErrorKind::PermissionDenied.into());
+        assert!(matches!(check_io(r, &mut count), Err(VpnError::Io(_))));
+        assert_eq!(count, 0);
+    }
 }

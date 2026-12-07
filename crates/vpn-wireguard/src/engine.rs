@@ -112,6 +112,11 @@ impl VpnEngine for WireGuardEngine {
                 _ = ctx.cancel.cancelled() => return Err(VpnError::Cancelled),
                 r = socket.recv(&mut inb) => {
                     let Some(n) = check_io(r, &mut transient_io)? else { continue };
+                    // Advance boringtun's clock first: the session-established time it
+                    // records (and so the 120 s rekey) is relative to its last timer update.
+                    if let TunnResult::WriteToNetwork(b) = tunn.update_timers(&mut out) {
+                        send(&socket, b, &mut transient_io).await?;
+                    }
                     match tunn.decapsulate(peer_ip, &inb[..n], &mut out) {
                         TunnResult::WriteToNetwork(b) => {
                             send(&socket, b, &mut transient_io).await?;
