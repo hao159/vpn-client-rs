@@ -1,0 +1,113 @@
+//! smoltcp device over the bounded packet channel.
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use bytes::{Bytes, BytesMut};
+use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
+use smoltcp::time::Instant;
+use tokio::sync::mpsc;
+
+/// Packets dropped inside the netstack; shared by the device and the stack handle.
+#[derive(Default)]
+pub(crate) struct DropCounters {
+    /// Inbound packets rejected as malformed or larger than the MTU.
+    pub dropped_in: AtomicU64,
+    /// Outbound packets lost because the channel was full or closed.
+    pub dropped_out: AtomicU64,
+}
+
+/// Medium-IP device: inbound packets come from a queue filled by the stack task,
+/// outbound packets go to the engine channel without blocking.
+pub(crate) struct ChannelDevice {
+    rx_queue: VecDeque<Bytes>,
+    tx: mpsc::Sender<Bytes>,
+    mtu: usize,
+    counters: Arc<DropCounters>,
+    /// Set when `transmit` found the outbound channel full since the last reset.
+    pub(crate) tx_blocked: bool,
+}
+
+impl ChannelDevice {
+    pub(crate) fn new(tx: mpsc::Sender<Bytes>, mtu: usize, counters: Arc<DropCounters>) -> Self {
+        Self {
+            rx_queue: VecDeque::new(),
+            tx,
+            mtu,
+            counters,
+            tx_blocked: false,
+        }
+    }
+
+    /// Queues an inbound packet for the next poll, or counts it as dropped when it is
+    /// not a plausible IP packet of at most `mtu` bytes.
+    pub(crate) fn push_inbound(&mut self, packet: Bytes) {
+        if vpn_core::is_plausible_ip_packet(&packet, self.mtu) {
+            self.rx_queue.push_back(packet);
+        } else {
+            self.counters.dropped_in.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Receive token holding one inbound packet.
+pub(crate) struct RxTok(Bytes);
+
+/// Transmit token writing one packet into the outbound channel.
+pub(crate) struct TxTok<'a>(&'a mpsc::Sender<Bytes>, &'a AtomicU64);
+
+impl RxToken for RxTok {
+    fn consume<R, F>(self, f: F) -> R
+    where
+        F: FnOnce(&[u8]) -> R,
+    {
+        f(&self.0)
+    }
+}
+
+impl TxToken for TxTok<'_> {
+    fn consume<R, F>(self, len: usize, f: F) -> R
+    where
+        F: FnOnce(&mut [u8]) -> R,
+    {
+        let mut buf = BytesMut::zeroed(len);
+        let r = f(&mut buf);
+        if self.0.try_send(buf.freeze()).is_err() {
+            self.1.fetch_add(1, Ordering::Relaxed);
+        }
+        r
+    }
+}
+
+impl Device for ChannelDevice {
+    type RxToken<'a>
+        = RxTok
+    where
+        Self: 'a;
+    type TxToken<'a>
+        = TxTok<'a>
+    where
+        Self: 'a;
+
+    fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        let packet = self.rx_queue.pop_front()?;
+        Some((RxTok(packet), TxTok(&self.tx, &self.counters.dropped_out)))
+    }
+
+    fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
+        if self.tx.capacity() == 0 {
+            self.tx_blocked = true;
+            return None;
+        }
+        Some(TxTok(&self.tx, &self.counters.dropped_out))
+    }
+
+    fn capabilities(&self) -> DeviceCapabilities {
+        let mut caps = DeviceCapabilities::default();
+        caps.medium = Medium::Ip;
+        caps.max_transmission_unit = self.mtu;
+        caps.max_burst_size = None;
+        caps
+    }
+}
