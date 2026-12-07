@@ -14,7 +14,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::config::NetStackConfig;
 use crate::error::NetStackError;
-use crate::stack::{NetStack, Shared};
+use crate::stack::{Inner, NetStack, Shared};
 
 /// Listening sockets pooled per [`TcpListener`]; smoltcp has no listen backlog, so
 /// each pending handshake occupies one pooled socket.
@@ -22,8 +22,10 @@ pub const LISTEN_BACKLOG: usize = 16;
 
 /// Keep-alive interval for every socket.
 const KEEP_ALIVE: SmolDuration = SmolDuration::from_secs(25);
-/// Inactivity timeout of a connected stream.
-const STREAM_TIMEOUT: SmolDuration = SmolDuration::from_secs(60);
+/// Inactivity timeout of a connected stream. It must exceed smoltcp's 60 s maximum
+/// retransmit/zero-window-probe back-off by a full interval, or a stream whose peer
+/// stops reading for a long time is aborted although the peer still answers probes.
+const STREAM_TIMEOUT: SmolDuration = SmolDuration::from_secs(130);
 /// Timeout of a pooled listening socket, so a half-open handshake frees its slot.
 const HANDSHAKE_TIMEOUT: SmolDuration = SmolDuration::from_secs(10);
 
@@ -199,12 +201,13 @@ impl AsyncRead for TcpStream {
         }
         if !socket.may_recv() {
             return Poll::Ready(match socket.state() {
-                // Closed without our own orderly close: the peer reset the connection.
-                State::Closed if !inner.shutdown_called.contains(&this.handle) => {
+                // Closed without a FIN from the peer: reset or timeout, even after our
+                // own close (a half-closed stream must not report truncated data as EOF).
+                State::Closed if !inner.peer_fin.contains(&this.handle) => {
                     Err(io::ErrorKind::ConnectionReset.into())
                 }
-                // CloseWait, LastAck, Closing, TimeWait (peer sent FIN), Closed after
-                // our own close, and any other state: end of stream.
+                // CloseWait, LastAck, Closing, TimeWait (peer sent FIN), Closed after the
+                // peer's FIN, and any other state: end of stream.
                 _ => Ok(()),
             });
         }
@@ -242,8 +245,8 @@ impl AsyncWrite for TcpStream {
     fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         let mut guard = this.shared.lock();
-        guard.sockets.get_mut::<tcp::Socket>(this.handle).close();
-        guard.shutdown_called.insert(this.handle);
+        let inner = &mut *guard;
+        close_stream(inner, this.handle);
         drop(guard);
         this.shared.notify.notify_one();
         Poll::Ready(Ok(()))
@@ -258,13 +261,26 @@ impl Drop for TcpStream {
         let inner = &mut *guard;
         let socket = inner.sockets.get_mut::<tcp::Socket>(self.handle);
         if socket.state() != State::Closed {
-            socket.close();
-            inner.shutdown_called.insert(self.handle);
+            // An orphan must not be kept alive by keep-alives; the stream timeout then
+            // aborts it once the peer has been silent.
+            socket.set_keep_alive(None);
+            close_stream(inner, self.handle);
         }
         inner.closing.push(self.handle);
         drop(guard);
         self.shared.notify.notify_one();
     }
+}
+
+/// Closes the transmit half and records whether the peer had already sent FIN, which
+/// `record_peer_fin` cannot observe once the socket leaves `CloseWait`/`LastAck`.
+fn close_stream(inner: &mut Inner, handle: SocketHandle) {
+    let socket = inner.sockets.get_mut::<tcp::Socket>(handle);
+    if matches!(socket.state(), State::CloseWait | State::LastAck) {
+        inner.peer_fin.insert(handle);
+    }
+    socket.close();
+    inner.shutdown_called.insert(handle);
 }
 
 /// Accepts TCP connections on one port of a [`NetStack`].

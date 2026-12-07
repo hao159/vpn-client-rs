@@ -316,3 +316,32 @@ async fn backpressure_times_out() {
     .await
     .expect("test timed out");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn half_closed_stream_reports_peer_reset() {
+    timeout(LIMIT, async {
+        let (a, b) = default_pair().await;
+        let mut listener = b.tcp_listen(9).await.expect("listen");
+        let held = tokio::spawn(async move { listener.accept().await.expect("accept") });
+        let mut stream = a
+            .tcp_connect(SocketAddr::V4(SocketAddrV4::new(B_ADDR, 9)))
+            .await
+            .expect("connect");
+        let _held = held.await.unwrap();
+        stream.shutdown().await.expect("shutdown");
+        // Stopping B aborts its sockets: the peer resets instead of sending FIN.
+        timeout(Duration::from_secs(1), b.shutdown())
+            .await
+            .expect("shutdown hung");
+        let mut buf = [0u8; 16];
+        let read = timeout(Duration::from_secs(2), stream.read(&mut buf))
+            .await
+            .expect("read hung");
+        assert!(
+            matches!(&read, Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset),
+            "{read:?}"
+        );
+    })
+    .await
+    .expect("test timed out");
+}

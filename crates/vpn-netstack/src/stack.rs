@@ -63,6 +63,9 @@ pub(crate) struct Inner {
     pub(crate) closing: Vec<SocketHandle>,
     /// Sockets whose owner closed the transmit half.
     pub(crate) shutdown_called: HashSet<SocketHandle>,
+    /// Sockets whose peer sent FIN (observed in `CloseWait`, `LastAck`, `Closing` or
+    /// `TimeWait`); a later `Closed` is then an orderly end, not a reset.
+    pub(crate) peer_fin: HashSet<SocketHandle>,
     /// Ephemeral port of each outbound socket; smoltcp forgets the endpoint once a socket closes.
     pub(crate) local_ports: HashMap<SocketHandle, u16>,
     /// Listening socket pools by port, re-armed when a pooled socket closes.
@@ -133,6 +136,7 @@ impl NetStack {
                 ports: PortAllocator::new(),
                 closing: Vec::new(),
                 shutdown_called: HashSet::new(),
+                peer_fin: HashSet::new(),
                 local_ports: HashMap::new(),
                 listeners: HashMap::new(),
                 closed: false,
@@ -211,6 +215,7 @@ async fn run(
                 } = &mut *inner;
                 iface.poll(now, device, sockets);
             }
+            record_peer_fin(inner);
             reap_closing(inner);
             refill_listeners(inner);
             let delay = inner.iface.poll_delay(now, &inner.sockets);
@@ -269,6 +274,7 @@ fn reap_closing(inner: &mut Inner) {
         closing,
         shutdown_called,
         local_ports,
+        peer_fin,
         ..
     } = inner;
     closing.retain(|&handle| {
@@ -278,11 +284,31 @@ fn reap_closing(inner: &mut Inner) {
         }
         sockets.remove(handle);
         shutdown_called.remove(&handle);
+        peer_fin.remove(&handle);
         if let Some(port) = local_ports.remove(&handle) {
             ports.release(port);
         }
         false
     });
+}
+
+/// Records sockets that the owner closed and whose peer then sent FIN. Called after
+/// every poll; `TimeWait` lasts long enough that no transition is missed.
+fn record_peer_fin(inner: &mut Inner) {
+    let Inner {
+        sockets,
+        shutdown_called,
+        peer_fin,
+        ..
+    } = inner;
+    for &handle in shutdown_called.iter() {
+        if matches!(
+            sockets.get::<tcp::Socket>(handle).state(),
+            tcp::State::Closing | tcp::State::TimeWait
+        ) {
+            peer_fin.insert(handle);
+        }
+    }
 }
 
 /// Re-arms pooled listening sockets that closed (half-open timeout or reset) in place,
