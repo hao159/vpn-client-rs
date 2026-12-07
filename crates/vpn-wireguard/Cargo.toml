@@ -19,6 +19,7 @@ bytes.workspace = true
 getrandom.workspace = true
 ipnet.workspace = true
 secrecy.workspace = true
+socket2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
@@ -26,5 +27,8 @@ tracing.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
+getrandom.workspace = true
+socket2.workspace = true
 vpn-netstack.workspace = true
 tokio.workspace = true

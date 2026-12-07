@@ -1,0 +1,354 @@
+//! WireGuard engine against an in-process boringtun peer over loopback UDP.
+
+mod support;
+
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UdpSocket;
+use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
+use vpn_core::{
+    Direction, ReconnectPolicy, SessionEvent, SessionOptions, SessionState, TunnelSession, VpnError,
+};
+use vpn_netstack::{NetStack, NetStackConfig, TcpStream};
+use vpn_wireguard::{PeerConfig, PrivateKey, PublicKey, WireGuardConfig, WireGuardEngine};
+
+use support::{PEER_ADDR, PeerOptions, TCP_BUFFER, TestPeer};
+
+/// Upper bound for every test unless it states otherwise.
+const LIMIT: Duration = Duration::from_secs(20);
+const ECHO: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(PEER_ADDR), 7);
+
+type Events = Arc<Mutex<Vec<(Instant, SessionEvent)>>>;
+
+async fn within<F: Future>(limit: Duration, f: F) -> F::Output {
+    timeout(limit, f).await.expect("test timed out")
+}
+
+fn client_config(
+    private_key: PrivateKey,
+    peer_public: PublicKey,
+    endpoint: SocketAddr,
+    persistent_keepalive: Option<u16>,
+) -> WireGuardConfig {
+    WireGuardConfig {
+        private_key,
+        addresses: vec!["10.99.0.2/32".parse().unwrap()],
+        dns: Vec::new(),
+        mtu: 1420,
+        peer: PeerConfig {
+            public_key: peer_public,
+            preshared_key: None,
+            endpoint: endpoint.to_string(),
+            allowed_ips: vec!["10.99.0.0/24".parse().unwrap()],
+            persistent_keepalive,
+        },
+    }
+}
+
+async fn connect(
+    config: WireGuardConfig,
+    connect_timeout: Duration,
+    cancel: CancellationToken,
+) -> vpn_core::Result<TunnelSession> {
+    let engine = Arc::new(WireGuardEngine::new(config).expect("valid config"));
+    TunnelSession::connect(
+        engine,
+        SessionOptions {
+            connect_timeout,
+            reconnect: ReconnectPolicy {
+                max_attempts: 1,
+                ..ReconnectPolicy::default()
+            },
+            cancel,
+            ..SessionOptions::default()
+        },
+    )
+    .await
+}
+
+/// Drains the session's events into a shared vector until the channel closes.
+fn collect_events(session: &mut TunnelSession) -> Events {
+    let events: Events = Arc::default();
+    let mut rx = session.take_events().unwrap();
+    let sink = Arc::clone(&events);
+    tokio::spawn(async move {
+        while let Some(event) = rx.recv().await {
+            sink.lock().unwrap().push((Instant::now(), event));
+        }
+    });
+    events
+}
+
+/// Starts a default peer, connects a client to it and spawns the client netstack.
+async fn connected(
+    persistent_keepalive: Option<u16>,
+) -> (TestPeer, PublicKey, TunnelSession, Events, NetStack) {
+    let private_key = PrivateKey::generate();
+    let client_public = private_key.public_key();
+    let peer = TestPeer::start(client_public).await;
+    let config = client_config(
+        private_key,
+        peer.public_key,
+        peer.addr,
+        persistent_keepalive,
+    );
+    let mut session = connect(config, Duration::from_secs(5), CancellationToken::new())
+        .await
+        .expect("connect");
+    let events = collect_events(&mut session);
+    let mut netstack_config = NetStackConfig::from_tunnel(session.tunnel_config());
+    netstack_config.tcp_rx_buffer = TCP_BUFFER;
+    netstack_config.tcp_tx_buffer = TCP_BUFFER;
+    let netstack =
+        NetStack::spawn(netstack_config, session.take_packets().unwrap()).expect("spawn netstack");
+    (peer, client_public, session, events, netstack)
+}
+
+async fn echo(stream: &mut TcpStream, msg: &[u8]) {
+    stream.write_all(msg).await.expect("write");
+    let mut buf = vec![0u8; msg.len()];
+    stream.read_exact(&mut buf).await.expect("read");
+    assert_eq!(buf, msg);
+}
+
+/// Deterministic xorshift64 bytes.
+fn pattern(seed: u64, len: usize) -> Vec<u8> {
+    let mut state = seed ^ 0x9E37_79B9_7F4A_7C15;
+    let mut out = Vec::with_capacity(len);
+    while out.len() < len {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let take = (len - out.len()).min(8);
+        out.extend_from_slice(&state.to_le_bytes()[..take]);
+    }
+    out
+}
+
+fn count(events: &Events, pred: impl Fn(&SessionEvent) -> bool) -> usize {
+    events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, e)| pred(e))
+        .count()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handshake_completes() {
+    within(LIMIT, async {
+        let private_key = PrivateKey::generate();
+        let peer = TestPeer::start(private_key.public_key()).await;
+        let config = client_config(private_key, peer.public_key, peer.addr, None);
+        let started = Instant::now();
+        let mut session = connect(config, Duration::from_secs(5), CancellationToken::new())
+            .await
+            .expect("connect");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let events = collect_events(&mut session);
+        let _netstack = NetStack::spawn(
+            NetStackConfig::from_tunnel(session.tunnel_config()),
+            session.take_packets().unwrap(),
+        )
+        .expect("spawn netstack");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(
+            count(&events, |e| *e == SessionEvent::HandshakeCompleted),
+            1
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tcp_echo_through_tunnel() {
+    within(LIMIT, async {
+        let (_peer, _, _session, _events, netstack) = connected(None).await;
+        let mut stream = netstack.tcp_connect(ECHO).await.expect("tcp connect");
+        echo(&mut stream, b"ping").await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bulk_4mib_through_tunnel() {
+    within(LIMIT, async {
+        let (_peer, _, _session, _events, netstack) = connected(None).await;
+        let stream = netstack.tcp_connect(ECHO).await.expect("tcp connect");
+        let data = pattern(42, 4 * 1024 * 1024);
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        let sent = data.clone();
+        let writer_task = tokio::spawn(async move {
+            writer.write_all(&sent).await.expect("write");
+            writer
+        });
+        let mut received = vec![0u8; data.len()];
+        reader.read_exact(&mut received).await.expect("read");
+        let _writer = writer_task.await.unwrap();
+        assert!(received == data, "echoed data differs");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wrong_peer_key_fails() {
+    within(LIMIT, async {
+        let private_key = PrivateKey::generate();
+        let peer = TestPeer::start(private_key.public_key()).await;
+        let wrong = PrivateKey::generate().public_key();
+        let config = client_config(private_key, wrong, peer.addr, None);
+        let result = connect(config, Duration::from_secs(1), CancellationToken::new()).await;
+        assert!(
+            matches!(result, Err(VpnError::Timeout { .. })),
+            "expected timeout, got {:?}",
+            result.err()
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_during_handshake() {
+    within(LIMIT, async {
+        let silent = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let config = client_config(
+            PrivateKey::generate(),
+            PrivateKey::generate().public_key(),
+            silent.local_addr().unwrap(),
+            None,
+        );
+        let parent = CancellationToken::new();
+        let canceller = parent.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            canceller.cancel();
+        });
+        let started = Instant::now();
+        let result = connect(config, Duration::from_secs(5), parent).await;
+        assert!(
+            matches!(result, Err(VpnError::Cancelled)),
+            "expected cancel, got {:?}",
+            result.err()
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disconnect_is_clean() {
+    within(LIMIT, async {
+        let (_peer, _, session, _events, netstack) = connected(None).await;
+        let mut stream = netstack.tcp_connect(ECHO).await.expect("tcp connect");
+        echo(&mut stream, b"bye").await;
+        timeout(Duration::from_secs(2), session.disconnect())
+            .await
+            .expect("disconnect within 2 s")
+            .expect("disconnect ok");
+        timeout(Duration::from_secs(1), netstack.shutdown())
+            .await
+            .expect("netstack shutdown within 1 s");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn timers_survive_inbound_flood() {
+    within(LIMIT, async {
+        let private_key = PrivateKey::generate();
+        let client_public = private_key.public_key();
+        let peer = TestPeer::start_with(
+            client_public,
+            PeerOptions {
+                flood: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        let config = client_config(private_key, peer.public_key, peer.addr, Some(1));
+        let mut session = connect(config, Duration::from_secs(5), CancellationToken::new())
+            .await
+            .expect("connect");
+        let connected_at = Instant::now();
+        let events = collect_events(&mut session);
+        let _held = session.take_packets().unwrap();
+
+        let before = peer.keepalives_received.load(Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(3500)).await;
+        let after = peer.keepalives_received.load(Ordering::Relaxed);
+        assert!(
+            after - before >= 2,
+            "only {} keepalives during the flood",
+            after - before
+        );
+
+        let first_drop = events
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(_, e)| {
+                matches!(
+                    e,
+                    SessionEvent::PacketsDropped {
+                        direction: Direction::Inbound,
+                        ..
+                    }
+                )
+            })
+            .map(|(at, _)| *at)
+            .expect("an inbound PacketsDropped event");
+        let delay = first_drop.saturating_duration_since(connected_at);
+        assert!(
+            delay < Duration::from_millis(2500),
+            "first inbound drop report after {delay:?}"
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn peer_restart_recovers() {
+    within(Duration::from_secs(45), async {
+        let (peer, client_public, session, _events, netstack) = connected(Some(1)).await;
+        let mut stream = netstack.tcp_connect(ECHO).await.expect("tcp connect");
+        echo(&mut stream, b"one").await;
+        drop(stream);
+
+        let (secret, port) = peer.stop().await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let _peer = TestPeer::start_with(
+            client_public,
+            PeerOptions {
+                port,
+                secret: Some(secret),
+                flood: false,
+            },
+        )
+        .await;
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let attempt = timeout(Duration::from_secs(3), async {
+                let mut stream = netstack.tcp_connect(ECHO).await.ok()?;
+                echo(&mut stream, b"two").await;
+                Some(())
+            })
+            .await;
+            if matches!(attempt, Ok(Some(()))) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "echo did not recover within 30 s"
+            );
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        assert_eq!(session.state(), SessionState::Connected);
+    })
+    .await;
+}

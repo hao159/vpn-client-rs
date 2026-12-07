@@ -1223,6 +1223,7 @@ dependencies = [
  "getrandom 0.4.4",
  "ipnet",
  "secrecy",
+ "socket2",
  "thiserror",
  "tokio",
  "tokio-util",
