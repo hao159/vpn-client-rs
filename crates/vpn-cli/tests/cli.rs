@@ -24,6 +24,23 @@ fn cli_rejects_non_loopback_listen() {
 }
 
 #[test]
+fn cli_rejects_out_of_range_max_connections() {
+    for value in ["0", "18446744073709551615"] {
+        let out = vpn_client()
+            .arg("proxy")
+            .args(["--profile", "x"])
+            .args(["--listen", "127.0.0.1:15432"])
+            .args(["--remote", "10.0.0.1:1"])
+            .args(["--max-connections", value])
+            .output()
+            .expect("run vpn-client");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{value}: {stderr}");
+        assert!(stderr.contains("--max-connections"), "{stderr}");
+    }
+}
+
+#[test]
 fn cli_profiles_list_sorted() {
     let dir = tempfile::tempdir().expect("tempdir");
     for name in ["b.toml", "a.toml", "notes.txt"] {

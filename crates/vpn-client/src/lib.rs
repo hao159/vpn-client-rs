@@ -29,6 +29,9 @@
 //! }
 //! ```
 
+#[cfg(not(any(feature = "wireguard", feature = "mock")))]
+compile_error!("enable at least one of the `wireguard` or `mock` features");
+
 mod client;
 mod error;
 mod profile;
@@ -42,7 +45,7 @@ pub use session::Session;
 #[cfg(feature = "mock")]
 pub use vpn_core::mock::{MockBehavior, MockEngine, MockPeers};
 pub use vpn_core::{
-    Capabilities, OperatingMode, ProtocolKind, ReconnectPolicy, SessionEvent, SessionId,
+    Capabilities, Direction, OperatingMode, ProtocolKind, ReconnectPolicy, SessionEvent, SessionId,
     SessionState, TunnelConfig,
 };
 pub use vpn_netstack::TcpStream;

@@ -1,10 +1,11 @@
 //! `proxy` subcommand: a loopback TCP listener relayed through one session.
 
 use std::net::SocketAddr;
-use std::num::NonZeroUsize;
+use std::num::NonZeroU16;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use clap::Args;
 use tokio::net::TcpListener;
@@ -28,7 +29,7 @@ pub(crate) struct ProxyArgs {
     remote: SocketAddr,
     /// Maximum number of concurrent relayed connections
     #[arg(long, value_name = "N", default_value = "64")]
-    max_connections: NonZeroUsize,
+    max_connections: NonZeroU16,
 }
 
 /// Runs the proxy until Ctrl-C, then disconnects the session.
@@ -60,6 +61,22 @@ pub(crate) async fn run(dir: Option<PathBuf>, args: ProxyArgs) -> ExitCode {
             return ExitCode::from(EXIT_RUNTIME);
         }
     };
+    // Install the SIGINT handler before announcing readiness: `ctrl_c` registers it on
+    // first poll.
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(ctrl_c);
+    tokio::select! {
+        biased;
+        _ = &mut ctrl_c => {
+            drop(listener);
+            return if disconnect(session).await {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(EXIT_RUNTIME)
+            };
+        }
+        () = std::future::ready(()) => {}
+    }
     match listener.local_addr() {
         Ok(addr) => eprintln!("listening on {addr}"),
         Err(e) => {
@@ -70,7 +87,14 @@ pub(crate) async fn run(dir: Option<PathBuf>, args: ProxyArgs) -> ExitCode {
     }
 
     let session = Arc::new(session);
-    serve(&listener, &session, args.remote, args.max_connections).await;
+    serve(
+        &listener,
+        &session,
+        args.remote,
+        args.max_connections,
+        ctrl_c,
+    )
+    .await;
     drop(listener);
     let Ok(session) = Arc::try_unwrap(session) else {
         unreachable!("every relay task has stopped");
@@ -87,12 +111,11 @@ async fn serve(
     listener: &TcpListener,
     session: &Arc<Session>,
     remote: SocketAddr,
-    max_connections: NonZeroUsize,
+    max_connections: NonZeroU16,
+    mut ctrl_c: std::pin::Pin<&mut impl Future<Output = std::io::Result<()>>>,
 ) {
-    let permits = Arc::new(Semaphore::new(max_connections.get()));
+    let permits = Arc::new(Semaphore::new(usize::from(max_connections.get())));
     let mut relays = JoinSet::new();
-    let ctrl_c = tokio::signal::ctrl_c();
-    tokio::pin!(ctrl_c);
     loop {
         let permit = tokio::select! {
             _ = &mut ctrl_c => break,
@@ -107,6 +130,8 @@ async fn serve(
                 Ok(accepted) => accepted,
                 Err(e) => {
                     tracing::info!(error = %e, "accept failed");
+                    // Persistent errors such as EMFILE would otherwise spin.
+                    tokio::time::sleep(Duration::from_millis(100)).await;
                     continue;
                 }
             },

@@ -74,8 +74,9 @@ impl Profile {
     /// Names of the `*.toml` files in `dir`, sorted.
     pub fn list(dir: &Path) -> Result<Vec<String>, Error> {
         let mut names = Vec::new();
-        for entry in std::fs::read_dir(dir)? {
-            let path = entry?.path();
+        let context = |e| io_context(e, &dir.display());
+        for entry in std::fs::read_dir(dir).map_err(context)? {
+            let path = entry.map_err(context)?.path();
             if path.extension().is_some_and(|ext| ext == "toml")
                 && path.is_file()
                 && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
@@ -97,7 +98,7 @@ impl Profile {
         let path = dir.join(format!("{name}.toml"));
         check_not_writable_by_others(dir)?;
         check_not_writable_by_others(&path)?;
-        let text = std::fs::read_to_string(&path)?;
+        let text = std::fs::read_to_string(&path).map_err(|e| io_context(e, &path.display()))?;
         let file: ProfileFile = toml::from_str(&text).map_err(|e| {
             let span = e.span().unwrap_or(0..0);
             Error::Profile(format!(
@@ -130,13 +131,13 @@ impl Profile {
 
         let wg = self.wireguard;
         let key_path = self.dir.join(&wg.private_key_file);
-        let private_key = PrivateKey::from_base64(&read_key_file(&key_path)?)
+        let private_key = PrivateKey::from_base64(&read_key_file(&key_path, "private_key_file")?)
             .map_err(|_| invalid_key(&key_path))?;
         let preshared_key = match &wg.peer.preshared_key_file {
             Some(file) => {
                 let path = self.dir.join(file);
                 Some(
-                    PresharedKey::from_base64(&read_key_file(&path)?)
+                    PresharedKey::from_base64(&read_key_file(&path, "preshared_key_file")?)
                         .map_err(|_| invalid_key(&path))?,
                 )
             }
@@ -148,7 +149,7 @@ impl Profile {
                 self.name
             ))
         })?;
-        Ok(ConnectConfig::WireGuard(WireGuardConfig {
+        let config = WireGuardConfig {
             private_key,
             addresses: wg.addresses,
             dns: wg.dns,
@@ -160,7 +161,11 @@ impl Profile {
                 allowed_ips: wg.peer.allowed_ips,
                 persistent_keepalive: wg.peer.persistent_keepalive,
             },
-        }))
+        };
+        config
+            .validate()
+            .map_err(|e| Error::Profile(format!("invalid profile {}: {e}", self.name)))?;
+        Ok(ConnectConfig::WireGuard(config))
     }
 }
 
@@ -198,7 +203,8 @@ fn config_base() -> Option<PathBuf> {
 fn check_not_writable_by_others(path: &Path) -> Result<(), Error> {
     use std::os::unix::fs::PermissionsExt;
 
-    if std::fs::metadata(path)?.permissions().mode() & 0o022 != 0 {
+    let meta = std::fs::metadata(path).map_err(|e| io_context(e, &path.display()))?;
+    if meta.permissions().mode() & 0o022 != 0 {
         return Err(Error::Profile(format!(
             "{} must not be writable by group/others (chmod go-w)",
             path.display()
@@ -212,6 +218,11 @@ fn check_not_writable_by_others(_path: &Path) -> Result<(), Error> {
     Ok(())
 }
 
+/// Prefixes an I/O error with `what` (a path or field name), keeping its kind.
+fn io_context(e: std::io::Error, what: &dyn std::fmt::Display) -> Error {
+    Error::Io(std::io::Error::new(e.kind(), format!("{what}: {e}")))
+}
+
 #[cfg(feature = "wireguard")]
 fn invalid_key(path: &Path) -> Error {
     Error::Profile(format!(
@@ -220,30 +231,45 @@ fn invalid_key(path: &Path) -> Error {
     ))
 }
 
-/// Reads one trimmed key line from a regular, non-symlink, owner-only file.
+/// Reads one trimmed key line from a regular, non-symlink, owner-only file. I/O errors
+/// name `field`, never the path.
 #[cfg(feature = "wireguard")]
-fn read_key_file(path: &Path) -> Result<zeroize::Zeroizing<String>, Error> {
+fn read_key_file(path: &Path, field: &str) -> Result<zeroize::Zeroizing<String>, Error> {
     use std::io::Read;
 
     use zeroize::Zeroizing;
 
-    if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+    let context = |e| io_context(e, &field);
+    let not_regular = || {
+        Error::Profile(format!(
+            "key file {} must be a regular file",
+            path.display()
+        ))
+    };
+    let link = std::fs::symlink_metadata(path).map_err(context)?;
+    if link.file_type().is_symlink() {
         return Err(Error::Profile(format!(
             "key file {} must not be a symlink",
             path.display()
         )));
     }
-    let mut file = std::fs::File::open(path)?;
-    let meta = file.metadata()?;
+    // Checked before opening: opening a FIFO blocks until a writer appears.
+    if !link.is_file() {
+        return Err(not_regular());
+    }
+    let mut file = std::fs::File::open(path).map_err(context)?;
+    let meta = file.metadata().map_err(context)?;
     if !meta.is_file() {
-        return Err(Error::Profile(format!(
-            "key file {} must be a regular file",
-            path.display()
-        )));
+        return Err(not_regular());
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        // The opened file must be the one inspected above, not a swapped-in replacement.
+        if (link.dev(), link.ino()) != (meta.dev(), meta.ino()) {
+            return Err(not_regular());
+        }
 
         if meta.permissions().mode() & 0o077 != 0 {
             return Err(Error::Profile(format!(
@@ -255,6 +281,6 @@ fn read_key_file(path: &Path) -> Result<zeroize::Zeroizing<String>, Error> {
     // One base64 key line is 44 bytes; reserving room avoids reallocations that would
     // leave unwiped copies behind.
     let mut raw = Zeroizing::new(String::with_capacity(128));
-    file.read_to_string(&mut raw)?;
+    file.read_to_string(&mut raw).map_err(context)?;
     Ok(Zeroizing::new(raw.trim().to_owned()))
 }

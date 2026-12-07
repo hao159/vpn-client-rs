@@ -167,6 +167,21 @@ fn profile_rejects_symlinked_key() {
 
 #[cfg(unix)]
 #[test]
+fn profile_rejects_fifo_key() {
+    let f = Fixture::new();
+    fs::remove_file(f.path("company.key")).expect("remove key");
+    let status = std::process::Command::new("mkfifo")
+        .args(["-m", "600"])
+        .arg(f.path("company.key"))
+        .status()
+        .expect("run mkfifo");
+    assert!(status.success());
+    let err = f.convert().expect_err("fifo key accepted");
+    assert!(err.to_string().contains("regular file"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
 fn profile_rejects_group_writable_dir() {
     let f = Fixture::new();
     chmod(f.dir.path(), 0o775);
