@@ -33,6 +33,7 @@ cargo fmt --all --check                                                       ->
 cargo clippy --workspace --all-targets --all-features -- -D warnings          -> Finished `dev` profile ..., rc=0
 cargo test --workspace --all-features                                         -> every "test result: ok", 0 failed, rc=0
 cargo deny check                                                              -> advisories ok, bans ok, licenses ok, sources ok
+cargo build -p vpn-client-rs --no-default-features --features mock           -> Finished `dev` profile ..., rc=0
 ```
 
 Offline test counts per crate (`cargo test --workspace --all-features`):
@@ -80,6 +81,7 @@ Lab path conditions: 0.6–2.8 % ambient loss each way (unverified for the inter
 - Multiple peers per WireGuard session.
 - Session-level reconnect or rebinding after a tunnel drop.
 - macOS and Windows (never built or run).
+- CLI `connect` / `status` / `disconnect` commands (master prompt §10); the CLI has `profiles list` and `proxy` only.
 
 ## Security concerns
 
@@ -108,3 +110,4 @@ M1, multi-session hardening ([roadmap](../ROADMAP.md)): overlapping CIDRs verifi
 - Whether Docker-published ports bypass the VM's ufw rules was not investigated.
 - The loopback proxy has no authentication.
 - Ambient path loss figures were measured during diagnosis, not re-measured in the interop run.
+- No test checks that `SessionEvent`s carry no key material; it holds by construction (the only `Warning` texts are a fixed string in the WireGuard driver and the driver's error text in `vpn-core`'s session monitor).

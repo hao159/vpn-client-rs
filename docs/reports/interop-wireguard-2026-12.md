@@ -7,7 +7,7 @@ Live interop of the vpn-client-rs WireGuard slice (boringtun + smoltcp, fully in
 | Item | Value |
 | --- | --- |
 | Date | 2026-12-07 |
-| Commit | `bb8901a` plus the uncommitted interop scripts and `crates/vpn-client/tests/live_wireguard.rs` |
+| Commit | Library code at `bb8901a`; interop scripts and `crates/vpn-client/tests/live_wireguard.rs` as committed in `c5d4d4b` |
 | Client | dev host, non-root, debug build (`cargo test` default profile), no tun device |
 | Peer | Docker container `vpnrs-wg-peer` (`alpine:3`, Alpine 3.25.0, `--cap-add NET_ADMIN`) on the test VM |
 | VM kernel | `5.15.0-202-generic` (in-kernel WireGuard) |
@@ -94,7 +94,7 @@ The `RcvbufErrors` delta is the host-wide `/proc/net/snmp` Udp counter read befo
 
 - `diff target/interop/before.txt target/interop/after.txt` printed nothing: IPv4/IPv6 routes, addresses, links, `/etc/resolv.conf` and tun devices were unchanged on the dev host. `[VERIFIED]`
 - The client ran as a non-root user; `host-snapshot.sh` refuses to run as root. `[VERIFIED]`
-- VM module list (`lsmod` names) before bring-up and after teardown are identical; no `vpnrs-*` container or network remained after the run. `[VERIFIED]`
+- VM module list (`lsmod` names) at the last bring-up and after teardown are identical (`up.sh` rewrites `lsmod-before.txt` on every bring-up, so the baseline is the last bring-up, not the state before this phase); no `vpnrs-*` container or network remained after the run. `[VERIFIED]` `sch_netem` is in both lists: it was not preloaded and was auto-loaded on 2026-12-07 by a `--cap-add NET_ADMIN` container's `tc qdisc add … netem` during environment preparation, before this run. The pulled `alpine:3` image stays in the VM's Docker image cache.
 
 ## Scope
 
