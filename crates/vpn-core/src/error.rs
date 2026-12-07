@@ -1,0 +1,51 @@
+//! Error type shared by every crate in the workspace.
+
+use std::time::Duration;
+
+use crate::state::SessionState;
+
+/// Errors produced by engines, sessions and configuration handling.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum VpnError {
+    /// The configuration is invalid.
+    #[error("invalid configuration: {0}")]
+    Config(String),
+    /// An operation did not finish in time.
+    #[error("{operation} timed out after {after:?}")]
+    Timeout {
+        /// Name of the operation that timed out.
+        operation: &'static str,
+        /// Time limit that was exceeded.
+        after: Duration,
+    },
+    /// The operation was cancelled.
+    #[error("operation cancelled")]
+    Cancelled,
+    /// The protocol handshake failed.
+    #[error("handshake failed: {0}")]
+    Handshake(String),
+    /// The engine failed.
+    #[error("engine failure: {0}")]
+    Engine(String),
+    /// A session state transition outside the allowed table was requested.
+    #[error("invalid session state transition {from:?} -> {to:?}")]
+    InvalidTransition {
+        /// State before the transition.
+        from: SessionState,
+        /// Requested state.
+        to: SessionState,
+    },
+    /// The session is already closed.
+    #[error("session is closed")]
+    SessionClosed,
+    /// The requested feature is not supported.
+    #[error("unsupported: {0}")]
+    Unsupported(&'static str),
+    /// An I/O error.
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+/// Result alias defaulting to [`VpnError`].
+pub type Result<T, E = VpnError> = std::result::Result<T, E>;

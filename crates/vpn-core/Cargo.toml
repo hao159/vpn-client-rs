@@ -24,3 +24,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true
+
+[[test]]
+name = "session_lifecycle"
+required-features = ["mock"]

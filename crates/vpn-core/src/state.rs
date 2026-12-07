@@ -1,0 +1,128 @@
+//! Session state machine and events.
+
+/// Lifecycle state of a tunnel session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionState {
+    /// An engine connect attempt is running.
+    Connecting,
+    /// Waiting before the next connect attempt.
+    Reconnecting {
+        /// Number of the attempt that failed.
+        attempt: u32,
+    },
+    /// The tunnel is established.
+    Connected,
+    /// The tunnel is being torn down.
+    Disconnecting,
+    /// The session ended cleanly.
+    Disconnected,
+    /// The session ended with an error.
+    Failed,
+}
+
+impl SessionState {
+    /// Returns true when the transition `self -> next` is allowed.
+    pub fn can_transition_to(self, next: SessionState) -> bool {
+        use SessionState::*;
+        match (self, next) {
+            (Connecting, Connected)
+            | (Connecting, Reconnecting { .. })
+            | (Connecting, Disconnecting)
+            | (Connecting, Failed)
+            | (Connecting, Disconnected) => true,
+            (Reconnecting { .. }, Connecting)
+            | (Reconnecting { .. }, Disconnecting)
+            | (Reconnecting { .. }, Failed)
+            | (Reconnecting { .. }, Disconnected) => true,
+            (Connected, Disconnecting) | (Connected, Failed) => true,
+            (Disconnecting, Disconnected) | (Disconnecting, Failed) => true,
+            (Failed, Disconnected) => true,
+            (Connecting, _)
+            | (Reconnecting { .. }, _)
+            | (Connected, _)
+            | (Disconnecting, _)
+            | (Disconnected, _)
+            | (Failed, _) => false,
+        }
+    }
+}
+
+/// Direction of a packet relative to the local host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    /// From the tunnel towards the local host.
+    Inbound,
+    /// From the local host into the tunnel.
+    Outbound,
+}
+
+/// Event emitted by a session or its engine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SessionEvent {
+    /// The session entered a new state.
+    StateChanged(SessionState),
+    /// A protocol handshake completed.
+    HandshakeCompleted,
+    /// The server-side connection expired.
+    ConnectionExpired,
+    /// Packets were dropped because a channel was full.
+    PacketsDropped {
+        /// Direction of the dropped packets.
+        direction: Direction,
+        /// Number of packets dropped.
+        count: u64,
+    },
+    /// A non-fatal warning.
+    Warning(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SessionState::{self, *};
+
+    const ALL: [SessionState; 6] = [
+        Connecting,
+        Reconnecting { attempt: 1 },
+        Connected,
+        Disconnecting,
+        Disconnected,
+        Failed,
+    ];
+
+    fn expected(from: SessionState, to: SessionState) -> bool {
+        let allowed: &[SessionState] = match from {
+            Connecting => &[
+                Connected,
+                Reconnecting { attempt: 1 },
+                Disconnecting,
+                Failed,
+                Disconnected,
+            ],
+            Reconnecting { .. } => &[Connecting, Disconnecting, Failed, Disconnected],
+            Connected => &[Disconnecting, Failed],
+            Disconnecting => &[Disconnected, Failed],
+            Disconnected => &[],
+            Failed => &[Disconnected],
+        };
+        allowed.contains(&to)
+    }
+
+    #[test]
+    fn state_transition_table() {
+        for from in ALL {
+            for to in ALL {
+                assert_eq!(
+                    from.can_transition_to(to),
+                    expected(from, to),
+                    "{from:?} -> {to:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn state_disconnected_is_terminal() {
+        assert!(ALL.iter().all(|s| !Disconnected.can_transition_to(*s)));
+    }
+}

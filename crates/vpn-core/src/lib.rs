@@ -1,3 +1,28 @@
 //! Core traits and types shared by vpn-client-rs protocol and network stack crates.
 //!
-//! Status: under construction, see docs/ROADMAP.md
+//! The crate defines the protocol-agnostic engine contract ([`VpnEngine`]), the
+//! session lifecycle ([`TunnelSession`]) and the packet channel between an engine
+//! and a network stack.
+
+pub mod capabilities;
+pub mod engine;
+pub mod error;
+#[cfg(feature = "mock")]
+pub mod mock;
+pub mod packet;
+pub mod session;
+pub mod state;
+pub mod tunnel;
+
+pub use capabilities::{Capabilities, OperatingMode, ProtocolKind};
+pub use engine::{EngineContext, EstablishedTunnel, VpnEngine};
+pub use error::{Result, VpnError};
+#[cfg(feature = "mock")]
+pub use mock::{MockBehavior, MockEngine, MockPeers};
+pub use packet::{
+    DEFAULT_PACKET_CAPACITY, EnginePackets, MAX_IP_PACKET, NetstackPackets, is_plausible_ip_packet,
+    packet_channel,
+};
+pub use session::{ReconnectPolicy, SessionId, SessionOptions, TunnelSession};
+pub use state::{Direction, SessionEvent, SessionState};
+pub use tunnel::TunnelConfig;

@@ -1,0 +1,99 @@
+//! In-process mock engine for tests.
+
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+
+use tokio::sync::mpsc;
+
+use crate::capabilities::{Capabilities, OperatingMode, ProtocolKind};
+use crate::engine::{EngineContext, EstablishedTunnel, VpnEngine};
+use crate::error::{Result, VpnError};
+use crate::packet::{EnginePackets, packet_channel};
+use crate::tunnel::TunnelConfig;
+
+/// Behaviour of a [`MockEngine`].
+#[derive(Debug, Clone)]
+pub struct MockBehavior {
+    /// Number of initial connect attempts that fail with a handshake error.
+    pub fail_first: u32,
+    /// Delay before each connect attempt completes.
+    pub connect_delay: Duration,
+    /// Tunnel configuration returned on success.
+    pub tunnel: TunnelConfig,
+}
+
+/// Engine that hands the far end of each tunnel to the test through [`MockPeers`].
+pub struct MockEngine {
+    behavior: MockBehavior,
+    attempts: AtomicU32,
+    peers: mpsc::Sender<EnginePackets>,
+}
+
+/// Receives the engine side of every tunnel a [`MockEngine`] establishes.
+pub struct MockPeers {
+    /// Engine-side packet channels, one per established tunnel.
+    pub rx: mpsc::Receiver<EnginePackets>,
+}
+
+impl MockEngine {
+    /// Creates an engine and the receiver of its tunnel peers.
+    pub fn new(behavior: MockBehavior) -> (MockEngine, MockPeers) {
+        let (peers, rx) = mpsc::channel(8);
+        (
+            MockEngine {
+                behavior,
+                attempts: AtomicU32::new(0),
+                peers,
+            },
+            MockPeers { rx },
+        )
+    }
+
+    /// Number of connect attempts so far.
+    pub fn attempts(&self) -> u32 {
+        self.attempts.load(Ordering::SeqCst)
+    }
+
+    /// Capabilities of every mock engine.
+    pub fn static_capabilities() -> Capabilities {
+        Capabilities {
+            protocol: ProtocolKind::Mock,
+            modes: vec![OperatingMode::Userspace],
+            ipv4: true,
+            ipv6: true,
+            interactive_auth: false,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl VpnEngine for MockEngine {
+    fn capabilities(&self) -> Capabilities {
+        Self::static_capabilities()
+    }
+
+    async fn connect(&self, ctx: EngineContext) -> Result<EstablishedTunnel> {
+        let attempts = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
+        tokio::select! {
+            _ = ctx.cancel.cancelled() => return Err(VpnError::Cancelled),
+            _ = tokio::time::sleep(self.behavior.connect_delay) => {}
+        }
+        if attempts <= self.behavior.fail_first {
+            return Err(VpnError::Handshake("mock failure".into()));
+        }
+        let (netstack, engine) = packet_channel(ctx.packet_capacity);
+        if self.peers.try_send(engine).is_err() {
+            return Err(VpnError::Engine("mock peer receiver dropped".into()));
+        }
+        let cancel = ctx.cancel;
+        let driver = tokio::spawn(async move {
+            cancel.cancelled().await;
+            Ok(())
+        });
+        Ok(EstablishedTunnel {
+            config: self.behavior.tunnel.clone(),
+            packets: netstack,
+            driver,
+        })
+    }
+}
