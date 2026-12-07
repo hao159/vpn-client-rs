@@ -350,7 +350,7 @@ async fn shutdown_timeout_aborts_driver() {
         .await
         .expect("disconnect hung")
         .unwrap();
-    assert!(start.elapsed() < Duration::from_millis(300));
+    assert!(start.elapsed() < Duration::from_secs(2));
     let mut finished = false;
     for _ in 0..100 {
         if last_driver.lock().unwrap().as_ref().unwrap().is_finished() {

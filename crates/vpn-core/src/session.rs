@@ -143,6 +143,11 @@ impl TunnelSession {
         engine: Arc<dyn VpnEngine>,
         opts: SessionOptions,
     ) -> Result<TunnelSession> {
+        if opts.event_capacity == 0 || opts.packet_capacity == 0 {
+            return Err(VpnError::Config(
+                "event_capacity and packet_capacity must be at least 1".into(),
+            ));
+        }
         let (state_tx, _) = watch::channel(SessionState::Connecting);
         let (events_tx, events_rx) = mpsc::channel(opts.event_capacity);
         let session_cancel = opts.cancel.child_token();
@@ -264,7 +269,9 @@ impl TunnelSession {
 
     /// Stops the tunnel, waiting up to the shutdown timeout before aborting the driver.
     pub async fn disconnect(mut self) -> Result<()> {
-        set_state(&self.state_tx, &self.events_tx, SessionState::Disconnecting);
+        if self.state() != SessionState::Failed {
+            set_state(&self.state_tx, &self.events_tx, SessionState::Disconnecting);
+        }
         self.session_cancel.cancel();
         if let Some(mut monitor) = self.monitor.take() {
             let driver_abort = self.driver_abort.take();
