@@ -15,7 +15,8 @@ WireGuard (via boringtun) is the only real protocol. A mock engine (`MockEngine`
 | `vpn-core` | Engine contract (`VpnEngine`, `EngineContext`, `EstablishedTunnel`), `Capabilities`, `TunnelSession` lifecycle with retry/backoff and cancellation, `SessionState`/`SessionEvent`, bounded `packet_channel`, packet plausibility check, `MockEngine` (feature `mock`) | tokio, tokio-util, bytes, ipnet, async-trait, thiserror, tracing |
 | `vpn-netstack` | `NetStack`: smoltcp interface driven by a Tokio task over the packet channel; `TcpStream` (`AsyncRead`/`AsyncWrite`), `TcpListener` with `LISTEN_BACKLOG`, ephemeral port allocator, drop counters | vpn-core, smoltcp (git rev 7de3776), getrandom, tokio, bytes |
 | `vpn-wireguard` | `WireGuardEngine`: UDP socket, boringtun `Tunn`, driver task (encapsulate/decapsulate, timers, allowed-IPs filter); key wrappers `PrivateKey`, `PublicKey`, `PresharedKey`; `WireGuardConfig`, `PeerConfig` | vpn-core, boringtun 0.7.1, secrecy, zeroize, base64, socket2, libc (unix) |
-| `vpn-client-rs` (lib `vpn_client`) | Public façade: `VpnClient`, `Session`, `ConnectConfig`, `ConnectOptions`, TOML `Profile` loading, `proxy::ensure_loopback`, `protocols()` registry; features `wireguard` (default) and `mock` | vpn-core, vpn-netstack, vpn-wireguard (optional), serde, toml |
+| `vpn-openvpn` | Experimental `OpenVpnEngine` (UDP, certificate auth): sans-I/O control channel (`wire`, `reliable`, rustls TLS with a custom server certificate verifier, key method 2, push parsing), AES-256-GCM `DATA_V2` data channel with replay window, driver task (control, data, ping/ping-restart, route filters); `OpenVpnConfig`, `ClientKey` | vpn-core, rustls 0.23 (ring provider, no aws-lc), rustls-webpki, ring, secrecy, zeroize, socket2 |
+| `vpn-client-rs` (lib `vpn_client`) | Public façade: `VpnClient`, `Session`, `ConnectConfig`, `ConnectOptions`, TOML `Profile` loading, `proxy::ensure_loopback`, `protocols()` registry; features `wireguard` (default), `openvpn` (experimental, not default) and `mock` | vpn-core, vpn-netstack, vpn-wireguard (optional), vpn-openvpn (optional), serde, toml |
 | `vpn-cli` (binary `vpn-client`) | `vpn-client profiles list` and `vpn-client proxy --profile --listen --remote [--max-connections]` | vpn-client-rs, clap, tracing-subscriber |
 
 ## Data path
@@ -31,6 +32,7 @@ flowchart LR
 
 - Outbound: smoltcp emits IP packets through `ChannelDevice` into the packet channel; the driver checks the inner destination against the peer's allowed IPs, encapsulates with boringtun and sends the datagram on the connected UDP socket.
 - Inbound: the driver decapsulates, accepts the packet only when its inner source is inside the allowed IPs and `vpn_core::is_plausible_ip_packet` passes (length 20..=MTU, version 4/6), then `try_send`s it to the stack. Verified offline by `tcp_echo_through_tunnel` and `bulk_4mib_through_tunnel` (`crates/vpn-wireguard/tests/loopback_peer.rs`) and `filter.rs` unit tests (`allowed_checks_membership`, `v4_src_dst`, `v6_src_dst`, `truncated_packet_is_none`).
+- OpenVPN uses the same path with the `vpn-openvpn` driver in place of boringtun: outbound packets must be routed (pushed routes plus the tunnel subnet) and are sealed as AES-256-GCM `DATA_V2`; inbound packets are accepted only after AEAD verification and the replay window, with a source inside the routes and the pushed address as destination. Verified live by `live_openvpn_echo` against OpenVPN 2.6.23 ([OpenVPN M2 interop](reports/interop-openvpn-m2-2026-12.md)).
 - Live path against Linux kernel WireGuard 5.15 (Docker peer on the test VM), verified in [the interop report](reports/interop-wireguard-2026-12.md): 100 MiB echoed and compared at MTU 1420 (34.01 s), MTU 1280 (29.68 s) and MTU 1280 with 1 % added loss (54.03 s), debug build (`live_bulk_verified`); 0 `PacketsDropped` and 0 netstack drops in a 20 MiB echo (`live_dropped_packets_low`).
 
 ## Control path
@@ -80,10 +82,10 @@ stateDiagram-v2
 ## Adding a protocol
 
 1. Implement `VpnEngine` in a new crate: `capabilities()`, plus an associated `static_capabilities()` so the registry can describe the engine without constructing it, and `connect(EngineContext) -> Result<EstablishedTunnel>`. The engine returns its `TunnelConfig`, the `NetstackPackets` side of a `packet_channel`, and a driver `JoinHandle` that stops when `ctx.cancel` is cancelled.
-2. Add a `ProtocolKind` variant, a `ConnectConfig` variant and a cargo feature in `vpn-client-rs`, and add the engine's `static_capabilities()` to `vpn_client::protocols() -> Vec<Capabilities>` (verified: `protocols_lists_compiled_engines`).
+2. Add a `ProtocolKind` variant, a `ConnectConfig` variant and a cargo feature in `vpn-client-rs`, and add the engine's `static_capabilities()` to `vpn_client::protocols() -> Vec<Capabilities>` (verified: `protocols_lists_compiled_engines_in_order`).
 3. There is no dynamic plugin registry; engines are compiled in behind features.
 
-Worked example, OpenVPN (not started; see ADR 0004 and `docs/research/protocol-landscape.md`): a hypothetical OpenVPN engine crate would run the TLS control channel and the data channel in its driver, push decrypted IP packets into the packet channel, and fill `TunnelConfig` from the server's pushed options (addresses, routes, DNS). A new cargo feature would add a matching `ConnectConfig` variant. The netstack and session layers would stay unchanged. This is a design statement, unverified.
+Worked example, OpenVPN ([ADR 0006](adr/0006-openvpn-rust-native.md)): `vpn-openvpn` runs the TLS control channel and the data channel in its driver, pushes decrypted IP packets into the packet channel and fills `TunnelConfig` from the pushed `ifconfig`, `route`, `dhcp-option DNS` and `tun-mtu`. The feature `openvpn` adds `ConnectConfig::OpenVpn` and `ProtocolKind::OpenVpn`; `protocols()` lists WireGuard, OpenVPN, then Mock. The only shared change was the terminal `VpnError::Rejected`, which sessions never retry (`rejected_connect_is_not_retried`). The netstack and session layers were unchanged; verified live by `live_openvpn_echo` ([OpenVPN M2 interop](reports/interop-openvpn-m2-2026-12.md)).
 
 ## Known limitations
 
@@ -93,3 +95,4 @@ Worked example, OpenVPN (not started; see ADR 0004 and `docs/research/protocol-l
 - smoltcp: no path-MTU discovery; it sends SACK options but ignores received SACK, so multi-segment loss recovers by retransmission timeout (minimum RTO 200 ms via the pinned git revision). Unverified beyond the tests named above.
 - IPv6 inner traffic is implemented but unverified live.
 - Live interop has run on Linux only. macOS and Windows builds and offline tests pass in CI.
+- OpenVPN is a prototype: UDP only, no renegotiation (the tunnel ends at the server's `reneg-sec`), no tls-auth/tls-crypt, IPv4 inner traffic only, no profiles, CLI or session rebinding ([ADR 0006](adr/0006-openvpn-rust-native.md)).

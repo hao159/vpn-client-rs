@@ -4,7 +4,7 @@ Scope: the code in this repository at version 0.1.0 (unreleased). Every mitigati
 
 ## Assets
 
-- **Keys:** the WireGuard private key and optional preshared key, read from key files referenced by a profile; boringtun's derived session keys.
+- **Keys:** the WireGuard private key and optional preshared key, read from key files referenced by a profile; boringtun's derived session keys. OpenVPN (experimental feature `openvpn`): the client private key passed in `OpenVpnConfig`, the TLS session and the 256-byte TLS-EKM data-channel key block.
 - **Tunnel traffic:** plaintext inner IP packets inside the process, including session TCP, UDP and DNS data.
 - **Profiles:** TOML files that hold the peer endpoint, public key, allowed IPs and paths to key files (never keys inline).
 
@@ -13,7 +13,7 @@ Scope: the code in this repository at version 0.1.0 (unreleased). Every mitigati
 | Boundary | Trusted side | Untrusted / less trusted side | Notes |
 | --- | --- | --- | --- |
 | Application ↔ library | Application code | — | The library runs in the application's address space; anything that can read process memory can read keys and plaintext. |
-| Library ↔ OS UDP | Library | Network between host and peer | Only WireGuard-encrypted datagrams cross this boundary; the endpoint name is resolved by the OS resolver. |
+| Library ↔ OS UDP | Library | Network between host and peer | Only WireGuard-encrypted datagrams cross this boundary; the endpoint name is resolved by the OS resolver. OpenVPN control packets are not authenticated before TLS (no tls-auth/tls-crypt); see the threats below. |
 | Tunnel ↔ peer | Library | Peer and anything routed behind it | Decrypted inbound packets are parsed by the allowed-IPs filter and smoltcp; a hostile authenticated peer can send arbitrary inner packets. |
 | Loopback proxy ↔ local users | `vpn-client proxy` process | Every local process and browser page on the host | The proxy listener has no authentication. |
 
@@ -33,12 +33,18 @@ Scope: the code in this repository at version 0.1.0 (unreleased). Every mitigati
 | Secrets in arguments, logs and errors | Keys only from files (inline keys rejected); `PrivateKey`/`PresharedKey` and `ConnectConfig` have redacted `Debug`; TOML parse errors report a span, not the source text; errors never contain key material | `profile_rejects_inline_key`, `private_key_debug_redacted`, `connect_config_debug_redacts`, `profile_parse_error_does_not_echo_source`, `errors_never_contain_key_material` |
 | Key file tampering or disclosure | Unix: key and PSK files must be regular files (opened, then `fstat`ed), not symlinks, with no group/other bits (0600); profile directory must not be group/other writable. Windows: permissions are not checked | `profile_rejects_world_readable_key`, `profile_rejects_world_readable_psk`, `profile_rejects_symlinked_key`, `profile_rejects_fifo_key`, `profile_rejects_group_writable_dir`; Windows: unverified |
 | Peer unreachable or ICMP errors kill the session | ICMP-driven UDP errors are transient; the driver keeps running and WireGuard's own expiry decides. Side effect: a dead network leaves the session `Connected` until expiry | `message_too_long_is_transient`, `other_io_errors_end_the_driver`, `peer_restart_recovers` |
-| Custom cryptography bugs | No custom crypto: the Noise handshake and transport crypto come from boringtun 0.7.1 (ring, x25519-dalek) | unverified (dependency choice, ADR 0002) |
+| OpenVPN server impersonation | Hand-written server certificate verifier: chain to the configured CA only (never the system store), EKU serverAuth required, CA-flagged leaves rejected, optional exact common name, handshake signatures checked with ring; TLS 1.2 requires Extended Master Secret; no session resumption | `valid_server_is_accepted`, `client_certificate_as_server_is_rejected`, `certificate_without_eku_is_rejected`, `ca_flagged_leaf_is_rejected`, `other_ca_is_rejected`, `expired_certificate_is_rejected`, `common_name_mismatch_is_rejected`, `handshake_signed_by_another_key_is_rejected`, `tls12_server_without_ems_is_rejected`, `server_from_other_ca_is_rejected` |
+| OpenVPN compression (VORACLE) and weakened keys | Any pushed `comp-lzo` or `compress`, a cipher other than AES-256-GCM, or a push without TLS-EKM fails the connect with `VpnError::Rejected`, never retried | `captured_compression_reply_is_refused`, `pushed_compression_is_rejected`, `refusals_and_invalid_values`, `rejected_connect_is_not_retried` |
+| Spoofed OpenVPN control packets | Partly mitigated: the server session id is pinned only from a reset that is message 0 and acknowledges our own reset (so a blind spoofer, who cannot know our random session id, cannot win the pin); packets from other sessions or acknowledging another session are dropped and counted. Without tls-auth/tls-crypt, an on-path or spoofing attacker who learns the session id can still end the tunnel (for example with `SOFT_RESET_V1`). Known limit | `foreign_sessions_are_dropped_silently`, `soft_reset_on_pinned_session_names_the_renegotiation_limit` |
+| Replayed or forged OpenVPN data packets | Key id, peer id and packet id checked first; the 64-packet / 15 s replay window advances only after AEAD verification; packet ids never wrap | `forged_high_id_does_not_advance_the_window`, `replay_and_too_old_are_rejected`, `header_checks`, `packet_id_exhaustion_fails_before_wrap` |
+| OpenVPN secrets or hostile text in logs and errors | Pushed option values are never logged (names only); server reasons are reduced to printable ASCII, at most 128 bytes; control messages over 4 KiB fail closed; `ClientKey` and `ConnectConfig::OpenVpn` have redacted `Debug` | `auth_token_value_never_logged`, `auth_failed_is_terminal_and_sanitized`, `oversized_control_message_fails_closed`, `key_debug_is_redacted` |
+| Custom cryptography bugs | No custom crypto: the Noise handshake and transport crypto come from boringtun 0.7.1 (ring, x25519-dalek); OpenVPN uses rustls (ring provider) for TLS and EKM and ring for AES-256-GCM; only the OpenVPN packet framing is written here | unverified (dependency choices, ADR 0002 and ADR 0006); OpenVPN framing verified live ([OpenVPN M2 interop](reports/interop-openvpn-m2-2026-12.md)) |
 
 ## Zeroization
 
 - **Wiped:** configuration-layer keys are held in `secrecy`/`Zeroizing` wrappers until they are handed to boringtun, and their `Debug` output is redacted.
 - **Not wiped:** the boringtun preshared key (a `Copy` array), boringtun session keys, copies made by the compiler, swap and core dumps.
+- **OpenVPN:** the client key PEM (`ClientKey`), the key method 2 randoms and the exported EKM block are zeroized on drop; copies inside rustls and ring (the parsed private key, TLS secrets, AES key schedules) are not.
 - **Out of scope:** an attacker who can read process memory.
 
 ## Needs independent review before production
@@ -47,6 +53,7 @@ Scope: the code in this repository at version 0.1.0 (unreleased). Every mitigati
 - smoltcp exposure to hostile peers: an authenticated peer can send arbitrary TCP/IP packets to the in-process stack.
 - Profile parsing: TOML parsing, path resolution relative to the profile directory, and the file permission checks.
 - The loopback proxy: no authentication, concurrency limit only.
+- OpenVPN: the hand-written server certificate verifier (`crates/vpn-openvpn/src/tls.rs`), the wire, push and key method parsers (not fuzzed), and the unauthenticated control channel.
 
 ## Reporting
 
