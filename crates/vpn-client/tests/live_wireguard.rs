@@ -4,14 +4,16 @@
 //! `VPNRS_LIVE_PROFILE` pointing at the profiles written by `scripts/interop/up.sh`.
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::{Barrier, Notify};
 use tokio::time::{sleep, sleep_until, timeout};
 use vpn_client::{
-    ConnectOptions, Direction, Profile, Session, SessionEvent, SessionState, TcpStream, VpnClient,
+    ConnectConfig, ConnectOptions, Direction, DnsError, Error, Profile, ReconnectPolicy, Session,
+    SessionEvent, SessionState, TcpStream, VpnClient,
 };
 
 /// Echo service inside the tunnel.
@@ -46,18 +48,68 @@ fn env_u64(name: &str, default: u64) -> u64 {
     }
 }
 
+/// Loads one profile from `dir` into a `ConnectConfig`.
+fn load_live_config(dir: &Path, name: &str) -> ConnectConfig {
+    Profile::load(dir, name)
+        .and_then(Profile::into_connect_config)
+        .unwrap_or_else(|e| panic!("load live profile {name:?} from {}: {e}", dir.display()))
+}
+
+/// Profile directory from `VPNRS_LIVE_PROFILE_DIR`.
+fn live_profile_dir() -> PathBuf {
+    std::env::var_os("VPNRS_LIVE_PROFILE_DIR")
+        .map(PathBuf::from)
+        .expect("set VPNRS_LIVE_PROFILE_DIR; see scripts/interop/up.sh or m1-fixture.sh")
+}
+
 /// Connects the named profile from the live profile directory.
 async fn connect(name: &str) -> (VpnClient, Session) {
     let (dir, _) = live_profile();
-    let config = Profile::load(&dir, name)
-        .and_then(Profile::into_connect_config)
-        .expect("load live profile");
+    let config = load_live_config(&dir, name);
     let client = VpnClient::new();
     let session = client
         .connect(config, ConnectOptions::default())
         .await
         .expect("connect to the live peer");
     (client, session)
+}
+
+/// Sends one newline-terminated payload and reads one newline-terminated reply within 10 s.
+async fn exchange_marked_line(stream: &mut TcpStream, payload: &str) -> String {
+    assert!(
+        !payload.contains('\n') && !payload.contains('\r'),
+        "line payload must not contain CR/LF"
+    );
+    timeout(Duration::from_secs(10), async {
+        let mut wire = Vec::with_capacity(payload.len() + 1);
+        wire.extend_from_slice(payload.as_bytes());
+        wire.push(b'\n');
+        stream.write_all(&wire).await.expect("write line payload");
+
+        let mut line = Vec::with_capacity(payload.len() + 64);
+        let mut byte = [0u8; 1];
+        loop {
+            let n = stream.read(&mut byte).await.expect("read line byte");
+            assert!(n > 0, "unexpected EOF waiting for marked echo line");
+            if byte[0] == b'\n' {
+                break;
+            }
+            if byte[0] != b'\r' {
+                line.push(byte[0]);
+            }
+            assert!(line.len() <= 4096, "marked echo line exceeded 4096 bytes");
+        }
+        String::from_utf8(line).expect("marked echo reply must be UTF-8")
+    })
+    .await
+    .expect("marked line exchange timed out")
+}
+
+/// Asserts that `stream` echoes `payload` prefixed with `expected_marker|`.
+async fn assert_marked_echo(stream: &mut TcpStream, expected_marker: &str, payload: &str) {
+    let reply = exchange_marked_line(stream, payload).await;
+    let expected = format!("{expected_marker}|{payload}");
+    assert_eq!(reply, expected, "unexpected peer marker or echo payload");
 }
 
 /// Drains the session's events into a timestamped list.
@@ -391,4 +443,650 @@ async fn live_stalled_reader() {
     })
     .await
     .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the M1 interop VM fixture"]
+async fn live_overlapping_cidrs() {
+    let dir = live_profile_dir();
+    let run_id = std::env::var("VPNRS_M1_RUN_ID").expect("set VPNRS_M1_RUN_ID");
+    let marker_a = format!("PEER-A:{run_id}");
+    let marker_b = format!("PEER-B:{run_id}");
+
+    timeout(Duration::from_secs(120), async {
+        let client = VpnClient::new();
+        let session_a = client
+            .connect(load_live_config(&dir, "peer-a"), ConnectOptions::default())
+            .await
+            .expect("connect peer-a");
+        let session_b = client
+            .connect(load_live_config(&dir, "peer-b"), ConnectOptions::default())
+            .await
+            .expect("connect peer-b");
+
+        let id_a = session_a.id();
+        let id_b = session_b.id();
+        assert_ne!(id_a, id_b, "overlapping sessions must have distinct IDs");
+        assert!(
+            !session_a.tunnel_config().addresses.is_empty(),
+            "tunnel addresses must be populated"
+        );
+        assert!(
+            !session_a.tunnel_config().routes.is_empty(),
+            "tunnel routes must be populated"
+        );
+        assert_eq!(
+            session_a.tunnel_config().addresses,
+            session_b.tunnel_config().addresses,
+            "both sessions must share the same inner address"
+        );
+        assert_eq!(
+            session_a.tunnel_config().routes,
+            session_b.tunnel_config().routes,
+            "both sessions must share the same inner route"
+        );
+        let mut expected_ids = vec![id_a, id_b];
+        expected_ids.sort();
+        assert_eq!(client.sessions(), expected_ids);
+
+        let sent_a: Arc<Mutex<Vec<String>>> = Arc::default();
+        let sent_b: Arc<Mutex<Vec<String>>> = Arc::default();
+
+        // Synchronize two concurrent streams per session against the exact same inner endpoint.
+        async fn open_and_exchange(
+            session: &Session,
+            marker: &str,
+            run_id: &str,
+            tag: &str,
+            sink: Arc<Mutex<Vec<String>>>,
+            barrier: Arc<Barrier>,
+        ) -> TcpStream {
+            let payload_0 = format!("m1-{run_id}-{tag}-r0");
+            let payload_1 = format!("m1-{run_id}-{tag}-r1");
+            let mut stream = session
+                .tcp_connect(remote())
+                .await
+                .expect("tcp connect overlapping endpoint");
+            barrier.wait().await;
+            for payload in [payload_0, payload_1] {
+                assert_marked_echo(&mut stream, marker, &payload).await;
+                sink.lock().expect("sink lock").push(payload);
+            }
+            stream
+        }
+
+        let barrier = Arc::new(Barrier::new(4));
+        let (stream_a0, stream_a1, mut stream_b0, mut stream_b1) = tokio::join!(
+            open_and_exchange(
+                &session_a,
+                &marker_a,
+                &run_id,
+                "a-s0",
+                Arc::clone(&sent_a),
+                Arc::clone(&barrier)
+            ),
+            open_and_exchange(
+                &session_a,
+                &marker_a,
+                &run_id,
+                "a-s1",
+                Arc::clone(&sent_a),
+                Arc::clone(&barrier)
+            ),
+            open_and_exchange(
+                &session_b,
+                &marker_b,
+                &run_id,
+                "b-s0",
+                Arc::clone(&sent_b),
+                Arc::clone(&barrier)
+            ),
+            open_and_exchange(
+                &session_b,
+                &marker_b,
+                &run_id,
+                "b-s1",
+                Arc::clone(&sent_b),
+                Arc::clone(&barrier)
+            ),
+        );
+
+        // Disconnect A while B actively carries traffic on stream_b0 and keeps stream_b1 open.
+        let traffic_started = Arc::new(Notify::new());
+        let traffic_started_tx = Arc::clone(&traffic_started);
+        let marker_b_task = marker_b.clone();
+        let run_id_task = run_id.clone();
+        let sent_b_task = Arc::clone(&sent_b);
+        let b_traffic = tokio::spawn(async move {
+            for i in 0..8u32 {
+                let payload = format!("m1-{run_id_task}-b-during-a-disconnect-{i}");
+                assert_marked_echo(&mut stream_b0, &marker_b_task, &payload).await;
+                sent_b_task.lock().expect("sink lock").push(payload);
+                if i == 1 {
+                    traffic_started_tx.notify_one();
+                }
+                sleep(Duration::from_millis(25)).await;
+            }
+            stream_b0
+        });
+
+        traffic_started.notified().await;
+        drop(stream_a0);
+        drop(stream_a1);
+        session_a.disconnect().await.expect("disconnect peer-a");
+        assert_eq!(
+            client.sessions(),
+            vec![id_b],
+            "registry must contain only B after A disconnects"
+        );
+
+        let stream_b0 = b_traffic.await.expect("B traffic task panicked");
+
+        // Verify B's surviving stream (opened before A disconnected).
+        let surviving_payload = format!("m1-{run_id}-b-surviving");
+        assert_marked_echo(&mut stream_b1, &marker_b, &surviving_payload).await;
+        sent_b.lock().expect("sink lock").push(surviving_payload);
+
+        // Verify a fresh connection on B after A disconnected.
+        let mut stream_b_fresh = session_b
+            .tcp_connect(remote())
+            .await
+            .expect("fresh tcp connect on B after A disconnect");
+        let fresh_payload = format!("m1-{run_id}-b-fresh");
+        assert_marked_echo(&mut stream_b_fresh, &marker_b, &fresh_payload).await;
+        sent_b.lock().expect("sink lock").push(fresh_payload);
+
+        drop(stream_b0);
+        drop(stream_b1);
+        drop(stream_b_fresh);
+        session_b.disconnect().await.expect("disconnect peer-b");
+        assert!(
+            client.sessions().is_empty(),
+            "registry must be empty after B disconnects"
+        );
+
+        let a_list = sent_a.lock().expect("sink lock").clone();
+        let b_list = sent_b.lock().expect("sink lock").clone();
+        if let Ok(path) = std::env::var("VPNRS_M1_EXPECTED_A_FILE") {
+            std::fs::write(&path, format!("{}\n", a_list.join("\n")))
+                .expect("write expected A payloads");
+        }
+        if let Ok(path) = std::env::var("VPNRS_M1_EXPECTED_B_FILE") {
+            std::fs::write(&path, format!("{}\n", b_list.join("\n")))
+                .expect("write expected B payloads");
+        }
+        println!(
+            "peer_a_marker={marker_a} peer_b_marker={marker_b} a_payloads={} b_payloads={} independent_teardown=ok",
+            a_list.len(),
+            b_list.len()
+        );
+    })
+    .await
+    .expect("live_overlapping_cidrs timed out");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the M1 interop VM fixture"]
+async fn live_udp_echo() {
+    let dir = live_profile_dir();
+    let run_id = std::env::var("VPNRS_M1_RUN_ID").expect("set VPNRS_M1_RUN_ID");
+    let udp_remote: SocketAddr = "10.99.0.1:7007".parse().expect("valid udp remote");
+
+    timeout(Duration::from_secs(60), async {
+        let client = VpnClient::new();
+        let session = client
+            .connect(load_live_config(&dir, "peer-a"), ConnectOptions::default())
+            .await
+            .expect("connect peer-a");
+
+        let sock = session
+            .udp_bind("0.0.0.0:0".parse().expect("valid wildcard"))
+            .expect("udp bind");
+        assert_eq!(
+            sock.local_addr().ip(),
+            "10.99.0.2".parse::<std::net::IpAddr>().unwrap(),
+            "wildcard bind must resolve to concrete tunnel IP"
+        );
+        assert_ne!(sock.local_addr().port(), 0);
+
+        let tagged = format!("m1-udp-{run_id}-hello").into_bytes();
+        let binary: Vec<u8> = (0..=255u8).cycle().take(512).collect();
+        let cases: &[(&str, &[u8])] = &[("tagged", &tagged), ("empty", b""), ("binary", &binary)];
+
+        let mut rx_buf = vec![0u8; 2048];
+        for (label, payload) in cases {
+            let mut echoed = false;
+            for _attempt in 0..5 {
+                let sent = sock
+                    .send_to(payload, udp_remote)
+                    .await
+                    .expect("udp send_to");
+                assert_eq!(sent, payload.len());
+                if let Ok(res) = timeout(Duration::from_secs(2), sock.recv_from(&mut rx_buf)).await
+                {
+                    let (n, src) = res.expect("udp recv_from");
+                    assert_eq!(src, udp_remote, "source endpoint mismatch for {label}");
+                    assert_eq!(&rx_buf[..n], *payload, "payload mismatch for {label}");
+                    echoed = true;
+                    break;
+                }
+            }
+            assert!(
+                echoed,
+                "udp echo did not reply within 5 attempts for {label}"
+            );
+        }
+
+        let local = sock.local_addr();
+        drop(sock);
+        session.disconnect().await.expect("disconnect");
+        println!(
+            "udp_local={local} udp_remote={udp_remote} cases={} status=ok",
+            cases.len()
+        );
+    })
+    .await
+    .expect("live_udp_echo timed out");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the M1 interop VM fixture"]
+async fn live_tunnel_dns() {
+    let dir = live_profile_dir();
+    let _run_id = std::env::var("VPNRS_M1_RUN_ID").expect("set VPNRS_M1_RUN_ID");
+
+    timeout(Duration::from_secs(60), async {
+        let client = VpnClient::new();
+        let session_a = client
+            .connect(load_live_config(&dir, "peer-a"), ConnectOptions::default())
+            .await
+            .expect("connect peer-a");
+        let session_b = client
+            .connect(load_live_config(&dir, "peer-b"), ConnectOptions::default())
+            .await
+            .expect("connect peer-b");
+
+        // Distinct per-peer answers for the exact same `.test` name over UDP.
+        let svc_a = session_a
+            .resolve("service.m1.test")
+            .await
+            .expect("resolve service.m1.test on peer-a");
+        let svc_b = session_b
+            .resolve("service.m1.test")
+            .await
+            .expect("resolve service.m1.test on peer-b");
+        assert_eq!(
+            svc_a,
+            vec![
+                "10.99.0.11".parse::<std::net::IpAddr>().unwrap(),
+                "fd99::11".parse::<std::net::IpAddr>().unwrap(),
+            ]
+        );
+        assert_eq!(
+            svc_b,
+            vec![
+                "10.99.0.12".parse::<std::net::IpAddr>().unwrap(),
+                "fd99::12".parse::<std::net::IpAddr>().unwrap(),
+            ]
+        );
+
+        // Forced UDP TC=1 -> TCP fallback on both overlapping peers.
+        let tcp_a = session_a
+            .resolve("tcp.m1.test")
+            .await
+            .expect("resolve tcp.m1.test via TCP fallback on peer-a");
+        let tcp_b = session_b
+            .resolve("tcp.m1.test")
+            .await
+            .expect("resolve tcp.m1.test via TCP fallback on peer-b");
+        assert_eq!(
+            tcp_a,
+            vec![
+                "10.99.0.21".parse::<std::net::IpAddr>().unwrap(),
+                "fd99::21".parse::<std::net::IpAddr>().unwrap(),
+            ]
+        );
+        assert_eq!(
+            tcp_b,
+            vec![
+                "10.99.0.22".parse::<std::net::IpAddr>().unwrap(),
+                "fd99::22".parse::<std::net::IpAddr>().unwrap(),
+            ]
+        );
+
+        // Bounded no-reply timeout (single configured server -> ~1 s exchange cap).
+        let started = Instant::now();
+        let err = session_a
+            .resolve("noreply.m1.test")
+            .await
+            .expect_err("noreply.m1.test must time out");
+        let noreply_elapsed = started.elapsed();
+        assert!(
+            matches!(err, Error::Dns(DnsError::Timeout)),
+            "expected DnsError::Timeout, got {err:?}"
+        );
+        assert!(
+            noreply_elapsed < Duration::from_secs(4),
+            "no-reply took too long: {noreply_elapsed:?}"
+        );
+
+        session_a.disconnect().await.expect("disconnect peer-a");
+        session_b.disconnect().await.expect("disconnect peer-b");
+        println!(
+            "svc_a={svc_a:?} svc_b={svc_b:?} tcp_a={tcp_a:?} tcp_b={tcp_b:?} noreply_s={:.2}",
+            noreply_elapsed.as_secs_f64()
+        );
+    })
+    .await
+    .expect("live_tunnel_dns timed out");
+}
+
+#[derive(Clone, Default)]
+struct LogCapture(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogCapture {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("log lock").extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
+    type Writer = Self;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+async fn wait_for_file(path: &Path, limit: Duration) {
+    let deadline = Instant::now() + limit;
+    while !path.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for barrier file {}",
+            path.display()
+        );
+        sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the M1 interop VM fixture"]
+async fn live_session_rebind() {
+    let dir = live_profile_dir();
+    let run_id = std::env::var("VPNRS_M1_RUN_ID").expect("set VPNRS_M1_RUN_ID");
+    let barrier_dir = PathBuf::from(
+        std::env::var("VPNRS_M1_REBIND_BARRIER_DIR").expect("set VPNRS_M1_REBIND_BARRIER_DIR"),
+    );
+    let marker_a = format!("PEER-A:{run_id}");
+    let marker_b = format!("PEER-B:{run_id}");
+    let udp_remote: SocketAddr = "10.99.0.1:7007".parse().unwrap();
+
+    // Capture boringtun tracing output to verify the exact failed-rekey expiry branch.
+    let log_capture = LogCapture::default();
+    let _ = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_ansi(false)
+        .with_writer(log_capture.clone())
+        .try_init();
+
+    timeout(Duration::from_secs(300), async {
+        let client = VpnClient::new();
+
+        // Budget retries to cover the latch handoff + bounded VM wg0 restore.
+        let mut rebind_opts = ConnectOptions::default();
+        rebind_opts.session.connect_timeout = Duration::from_secs(10);
+        rebind_opts.session.reconnect = ReconnectPolicy {
+            max_attempts: 12,
+            initial_backoff: Duration::from_millis(500),
+            max_backoff: Duration::from_secs(3),
+        };
+
+        let session_a = client
+            .connect_rebinding(load_live_config(&dir, "peer-a"), rebind_opts)
+            .await
+            .expect("connect_rebinding peer-a");
+        let session_b = client
+            .connect(load_live_config(&dir, "peer-b"), ConnectOptions::default())
+            .await
+            .expect("connect peer-b");
+
+        let id_a = session_a.id();
+        let id_b = session_b.id();
+        assert_ne!(id_a, id_b);
+        let mut expected_ids = vec![id_a, id_b];
+        expected_ids.sort();
+        assert_eq!(client.sessions(), expected_ids);
+
+        let mut watch_a = session_a.watch_state();
+
+        // Establish initial TCP, UDP, and DNS traffic on A (Gen 1) and TCP on B.
+        let mut old_tcp_a = session_a
+            .tcp_connect(remote())
+            .await
+            .expect("gen1 tcp connect A");
+        assert_marked_echo(&mut old_tcp_a, &marker_a, &format!("m1-{run_id}-gen1-tcp")).await;
+
+        let old_udp_a = session_a
+            .udp_bind("0.0.0.0:0".parse().unwrap())
+            .expect("gen1 udp bind A");
+        let mut rbuf = [0u8; 256];
+        let mut gen1_udp_ok = false;
+        for _ in 0..5 {
+            old_udp_a
+                .send_to(b"gen1-udp", udp_remote)
+                .await
+                .expect("gen1 udp send");
+            if let Ok(Ok((n, src))) =
+                timeout(Duration::from_secs(2), old_udp_a.recv_from(&mut rbuf)).await
+            {
+                assert_eq!(src, udp_remote);
+                assert_eq!(&rbuf[..n], b"gen1-udp");
+                gen1_udp_ok = true;
+                break;
+            }
+        }
+        assert!(gen1_udp_ok, "gen1 UDP echo failed");
+
+        let dns_gen1 = session_a
+            .resolve("service.m1.test")
+            .await
+            .expect("gen1 DNS resolve A");
+        assert_eq!(
+            dns_gen1,
+            vec![
+                "10.99.0.11".parse::<std::net::IpAddr>().unwrap(),
+                "fd99::11".parse::<std::net::IpAddr>().unwrap(),
+            ]
+        );
+
+        let mut stream_b = session_b
+            .tcp_connect(remote())
+            .await
+            .expect("tcp connect B");
+        assert_marked_echo(&mut stream_b, &marker_b, &format!("m1-{run_id}-b-init")).await;
+
+        // Keep B carrying continuous traffic across the entire outage, latch, restore, and recovery.
+        let stop_b = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_b_bg = Arc::clone(&stop_b);
+        let marker_b_bg = marker_b.clone();
+        let run_id_bg = run_id.clone();
+        let b_task = tokio::spawn(async move {
+            let mut count = 0u32;
+            while !stop_b_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                let payload = format!("m1-{run_id_bg}-b-cont-{count}");
+                assert_marked_echo(&mut stream_b, &marker_b_bg, &payload).await;
+                count += 1;
+                sleep(Duration::from_millis(500)).await;
+            }
+            (stream_b, count)
+        });
+
+        // Signal fixture controller that both peers have live traffic; wait for A's wg0 deletion.
+        std::fs::write(barrier_dir.join("ready"), "ready\n").expect("write ready barrier");
+        wait_for_file(&barrier_dir.join("down"), Duration::from_secs(30)).await;
+        let outage_started = Instant::now();
+
+        // Drive outbound traffic on A while peer A's wg0 is deleted to induce boringtun's
+        // failed-rekey timeout branch (~15 s keepalive+rekey trigger + 90 s REKEY_ATTEMPT_TIME).
+        let expiry_deadline = Instant::now() + Duration::from_secs(180);
+        let mut probe_tick = tokio::time::interval(Duration::from_secs(2));
+        let observed_post_loss_state = loop {
+            assert!(
+                Instant::now() < expiry_deadline,
+                "failed-rekey expiry did not happen within 180 s (well below 540 s idle)"
+            );
+            tokio::select! {
+                biased;
+                changed = watch_a.changed() => {
+                    changed.expect("state watch closed unexpectedly");
+                    let st = *watch_a.borrow_and_update();
+                    if matches!(st, SessionState::Reconnecting { .. } | SessionState::Connecting) {
+                        break st;
+                    }
+                    assert_ne!(st, SessionState::Failed, "session failed before latch");
+                }
+                _ = probe_tick.tick() => {
+                    let _ = old_udp_a.send_to(b"probe-outage", udp_remote).await;
+                }
+            }
+        };
+        let expiry_elapsed = outage_started.elapsed();
+        assert!(
+            expiry_elapsed < Duration::from_secs(180),
+            "expiry elapsed {expiry_elapsed:?} exceeded 180 s bound"
+        );
+
+        // Verify boringtun took the failed-rekey timeout branch (not idle REJECT_AFTER_TIME * 3).
+        let logs = String::from_utf8_lossy(&log_capture.0.lock().expect("log lock")).into_owned();
+        assert!(
+            logs.contains("CONNECTION_EXPIRED(REKEY_ATTEMPT_TIME)"),
+            "expected boringtun failed-rekey branch CONNECTION_EXPIRED(REKEY_ATTEMPT_TIME) in logs; saw:\n{logs}"
+        );
+
+        // While peer A is STILL down, verify admissions are fenced AND old Gen 1 handles fail closed.
+        let fenced_err = session_a
+            .udp_bind("0.0.0.0:0".parse().unwrap())
+            .err()
+            .expect("admissions must be fenced while peer A is down");
+        assert!(
+            matches!(fenced_err, Error::Net(_)),
+            "expected closed netstack error during outage, got {fenced_err:?}"
+        );
+        assert!(
+            old_udp_a.send_to(b"stale-udp", udp_remote).await.is_err(),
+            "old Gen 1 UDP socket must fail closed"
+        );
+        assert!(
+            old_tcp_a.write_all(b"stale-tcp\n").await.is_err(),
+            "old Gen 1 TCP stream must fail closed"
+        );
+        drop(old_tcp_a);
+        drop(old_udp_a);
+
+        // Latch observed post-loss state + fenced admission -> release VM peer A wg0 restore!
+        std::fs::write(
+            barrier_dir.join("latched"),
+            format!("state={observed_post_loss_state:?}\n"),
+        )
+        .expect("write latched barrier");
+        wait_for_file(&barrier_dir.join("restored"), Duration::from_secs(30)).await;
+        let restore_started = Instant::now();
+
+        // Wait for recovery back to SessionState::Connected within bounded restore deadline.
+        timeout(
+            Duration::from_secs(60),
+            watch_a.wait_for(|s| *s == SessionState::Connected),
+        )
+        .await
+        .expect("rebind did not return to Connected within 60 s after restore")
+        .expect("watch closed");
+        let recovery_elapsed = restore_started.elapsed();
+
+        // Verify same SessionId & unchanged registry entry.
+        assert_eq!(session_a.id(), id_a);
+        assert_eq!(client.sessions(), expected_ids);
+
+        // Fresh TCP, UDP, and DNS on the SAME Session A after recovery!
+        let mut fresh_tcp_a = session_a
+            .tcp_connect(remote())
+            .await
+            .expect("post-rebind tcp connect A");
+        assert_marked_echo(
+            &mut fresh_tcp_a,
+            &marker_a,
+            &format!("m1-{run_id}-gen2-tcp"),
+        )
+        .await;
+        drop(fresh_tcp_a);
+
+        let fresh_udp_a = session_a
+            .udp_bind("0.0.0.0:0".parse().unwrap())
+            .expect("post-rebind udp bind A");
+        let mut gen2_udp_ok = false;
+        for _ in 0..5 {
+            fresh_udp_a
+                .send_to(b"gen2-udp-ok", udp_remote)
+                .await
+                .expect("post-rebind udp send");
+            if let Ok(Ok((n, src))) =
+                timeout(Duration::from_secs(2), fresh_udp_a.recv_from(&mut rbuf)).await
+            {
+                assert_eq!(src, udp_remote);
+                assert_eq!(&rbuf[..n], b"gen2-udp-ok");
+                gen2_udp_ok = true;
+                break;
+            }
+        }
+        assert!(gen2_udp_ok, "post-rebind UDP echo failed");
+        drop(fresh_udp_a);
+
+        let dns_gen2_udp = session_a
+            .resolve("service.m1.test")
+            .await
+            .expect("post-rebind UDP DNS A");
+        assert_eq!(
+            dns_gen2_udp,
+            vec![
+                "10.99.0.11".parse::<std::net::IpAddr>().unwrap(),
+                "fd99::11".parse::<std::net::IpAddr>().unwrap(),
+            ]
+        );
+        let dns_gen2_tcp = session_a
+            .resolve("tcp.m1.test")
+            .await
+            .expect("post-rebind TCP fallback DNS A");
+        assert_eq!(
+            dns_gen2_tcp,
+            vec![
+                "10.99.0.21".parse::<std::net::IpAddr>().unwrap(),
+                "fd99::21".parse::<std::net::IpAddr>().unwrap(),
+            ]
+        );
+
+        // Stop continuous B traffic and verify B completed uninterrupted with zero errors.
+        stop_b.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (stream_b, b_round_trips) = b_task.await.expect("B background traffic panicked");
+        assert!(
+            b_round_trips >= 20,
+            "expected continuous B traffic across outage, got only {b_round_trips} round trips"
+        );
+        drop(stream_b);
+
+        session_a.disconnect().await.expect("disconnect A");
+        assert_eq!(client.sessions(), vec![id_b]);
+        session_b.disconnect().await.expect("disconnect B");
+        assert!(client.sessions().is_empty());
+
+        println!(
+            "rebind_branch=CONNECTION_EXPIRED(REKEY_ATTEMPT_TIME) latched_state={observed_post_loss_state:?} expiry_s={:.1} recovery_s={:.1} b_round_trips={b_round_trips} status=ok",
+            expiry_elapsed.as_secs_f64(),
+            recovery_elapsed.as_secs_f64(),
+        );
+    })
+    .await
+    .expect("live_session_rebind timed out");
 }

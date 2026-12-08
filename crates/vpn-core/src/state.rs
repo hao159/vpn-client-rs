@@ -34,7 +34,9 @@ impl SessionState {
             | (Reconnecting { .. }, Disconnecting)
             | (Reconnecting { .. }, Failed)
             | (Reconnecting { .. }, Disconnected) => true,
-            (Connected, Disconnecting) | (Connected, Failed) => true,
+            (Connected, Reconnecting { .. }) | (Connected, Disconnecting) | (Connected, Failed) => {
+                true
+            }
             (Disconnecting, Disconnected) | (Disconnecting, Failed) => true,
             (Failed, Disconnected) => true,
             (Connecting, _)
@@ -100,7 +102,7 @@ mod tests {
                 Disconnected,
             ],
             Reconnecting { .. } => &[Connecting, Disconnecting, Failed, Disconnected],
-            Connected => &[Disconnecting, Failed],
+            Connected => &[Reconnecting { attempt: 1 }, Disconnecting, Failed],
             Disconnecting => &[Disconnected, Failed],
             Disconnected => &[],
             Failed => &[Disconnected],

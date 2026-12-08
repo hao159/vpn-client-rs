@@ -7,14 +7,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use smoltcp::wire::{Ipv4Packet, TcpPacket};
+use smoltcp::wire::{IpProtocol, Ipv4Packet, TcpPacket, UdpPacket};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 use vpn_core::{DEFAULT_PACKET_CAPACITY, NetstackPackets, TunnelConfig};
 use vpn_netstack::{LISTEN_BACKLOG, NetStack, NetStackConfig, NetStackError, TcpStream};
 
-use support::{echo_server, pattern, pipe, raw_syn};
+use support::{assert_pending, bridged_pipe, echo_server, pattern, pipe, raw_syn, raw_syn_ack};
 
 /// Upper bound for every test.
 const LIMIT: Duration = Duration::from_secs(20);
@@ -222,6 +222,88 @@ async fn shutdown_closes() {
     .expect("test timed out");
 }
 
+#[tokio::test]
+async fn cancelled_stop_can_be_joined_by_the_next_caller() {
+    timeout(LIMIT, async {
+        let (packets, mut raw) = pipe(1);
+        let stack = NetStack::spawn(config("10.0.0.2/24"), packets).expect("spawn");
+        // The stack task has not run yet. Cancel the first caller after it requests stop
+        // and starts awaiting the stack task, but before the stack can exit.
+        {
+            let mut first = std::pin::pin!(stack.stop());
+            assert_pending(first.as_mut());
+        }
+        stack.stop().await;
+        assert!(matches!(
+            raw.rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+        ));
+    })
+    .await
+    .expect("stop did not join the stack task");
+}
+
+#[tokio::test]
+async fn one_shot_drop_resets_without_flushing_udp_and_releases_slot() {
+    timeout(LIMIT, async {
+        let (packets, mut raw) = pipe(4);
+        let a_addr = Ipv4Addr::new(10, 0, 0, 2);
+        let mut cfg = config("10.0.0.2/24");
+        cfg.max_sockets = 2;
+        let stack = NetStack::spawn(cfg, packets).expect("spawn");
+        let udp = stack.udp_bind(SocketAddr::from((a_addr, 0))).expect("bind");
+        let (stream, client_port) = tokio::join!(stack.tcp_connect_oneshot(ECHO), async {
+            let packet = raw.rx.recv().await.expect("SYN");
+            let ip = Ipv4Packet::new_checked(packet.as_ref()).expect("IPv4 SYN");
+            let syn = TcpPacket::new_checked(ip.payload()).expect("TCP SYN");
+            assert!(syn.syn() && !syn.ack());
+            raw.tx
+                .send(raw_syn_ack(B_ADDR, a_addr, &syn))
+                .await
+                .expect("inject SYN-ACK");
+            let ack = raw.rx.recv().await.expect("handshake ACK");
+            let ip = Ipv4Packet::new_checked(ack.as_ref()).expect("IPv4 ACK");
+            let ack = TcpPacket::new_checked(ip.payload()).expect("TCP ACK");
+            assert!(ack.ack() && !ack.syn() && !ack.rst());
+            syn.src_port()
+        });
+        let stream = stream.expect("connect");
+        assert!(matches!(
+            stack.udp_bind(SocketAddr::from((a_addr, 0))),
+            Err(NetStackError::TooManySockets(2))
+        ));
+
+        let udp_payload = b"only the normal poll may emit this";
+        udp.send_to(udp_payload, SocketAddr::from((B_ADDR, 8)))
+            .await
+            .expect("queue UDP");
+        drop(stream);
+        // No task can run between enqueue, drop and these observations.
+        let _reuse = stack
+            .udp_bind(SocketAddr::from((a_addr, 0)))
+            .expect("one-shot slot must already be free");
+        let packet = raw.rx.try_recv().expect("one-shot drop emitted no reset");
+        let ip = Ipv4Packet::new_checked(packet.as_ref()).expect("IPv4 RST");
+        assert_eq!(ip.next_header(), IpProtocol::Tcp);
+        let rst = TcpPacket::new_checked(ip.payload()).expect("TCP RST");
+        assert!(rst.rst());
+        assert_eq!(rst.src_port(), client_port);
+        assert_eq!(rst.dst_port(), ECHO.port());
+        assert!(matches!(
+            raw.rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+
+        let packet = raw.rx.recv().await.expect("normal poll emits queued UDP");
+        let ip = Ipv4Packet::new_checked(packet.as_ref()).expect("IPv4 UDP");
+        assert_eq!(ip.next_header(), IpProtocol::Udp);
+        let udp = UdpPacket::new_checked(ip.payload()).expect("UDP packet");
+        assert_eq!(udp.payload(), udp_payload);
+    })
+    .await
+    .expect("one-shot handshake or ordinary UDP dispatch timed out");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn half_open_syn_does_not_block_listener() {
     timeout(LIMIT, async {
@@ -320,7 +402,12 @@ async fn backpressure_times_out() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn half_closed_stream_reports_peer_reset() {
     timeout(LIMIT, async {
-        let (a, b) = default_pair().await;
+        let (a, b) = start(
+            config("10.0.0.2/24"),
+            config("10.0.0.1/24"),
+            bridged_pipe(DEFAULT_PACKET_CAPACITY),
+        )
+        .await;
         let mut listener = b.tcp_listen(9).await.expect("listen");
         let held = tokio::spawn(async move { listener.accept().await.expect("accept") });
         let mut stream = a
@@ -341,6 +428,129 @@ async fn half_closed_stream_reports_peer_reset() {
             matches!(&read, Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset),
             "{read:?}"
         );
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn listener_pool_enforces_mixed_tcp_udp_socket_cap_and_wakes() {
+    timeout(LIMIT, async {
+        // B has room for LISTEN_BACKLOG listening sockets plus 1 extra slot.
+        let mut b_cfg = config("10.0.0.1/24");
+        b_cfg.max_sockets = LISTEN_BACKLOG + 1;
+        let (a_packets, b_packets) = bridged_pipe(DEFAULT_PACKET_CAPACITY);
+        let a = NetStack::spawn(config("10.0.0.2/24"), a_packets).expect("spawn A");
+        let b = NetStack::spawn(b_cfg, b_packets).expect("spawn B");
+
+        let mut listener = b.tcp_listen(7).await.expect("listen");
+        // UDP takes the single remaining slot (17/17 total sockets on B).
+        let udp_holder = b
+            .udp_bind("0.0.0.0:0".parse().expect("valid addr"))
+            .expect("udp claims last slot");
+        assert!(matches!(
+            b.udp_bind("0.0.0.0:0".parse().expect("valid addr")),
+            Err(NetStackError::TooManySockets(n)) if n == LISTEN_BACKLOG + 1
+        ));
+
+        // Drain all LISTEN_BACKLOG listening sockets into accepted streams without exceeding cap.
+        let mut client_streams = Vec::with_capacity(LISTEN_BACKLOG);
+        let mut server_streams = Vec::with_capacity(LISTEN_BACKLOG);
+        for _ in 0..LISTEN_BACKLOG {
+            let (c, s) = tokio::join!(a.tcp_connect(ECHO), listener.accept());
+            client_streams.push(c.expect("client connect"));
+            server_streams.push(s.expect("server accept").0);
+        }
+        // Pool is now empty and B is still at 17/17 sockets (16 TCP + 1 UDP).
+        assert!(matches!(
+            b.udp_bind("0.0.0.0:0".parse().expect("valid addr")),
+            Err(NetStackError::TooManySockets(n)) if n == LISTEN_BACKLOG + 1
+        ));
+
+        // Park accept() on the cap-exhausted empty pool.
+        let accept_task = tokio::spawn(async move {
+            let (mut s, peer) = listener.accept().await.expect("accept after slot release");
+            let mut buf = [0u8; 5];
+            s.read_exact(&mut buf).await.expect("server read");
+            s.write_all(&buf).await.expect("server write");
+            (listener, peer)
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !accept_task.is_finished(),
+            "accept must wait while cap full"
+        );
+
+        // Releasing the UDP socket frees 1 slot and wakes the listener to replenish.
+        drop(udp_holder);
+        // Yield briefly so the woken accept task replenishes a listening socket.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let mut extra_client = a
+            .tcp_connect(ECHO)
+            .await
+            .expect("connect after UDP slot released");
+        echo_hello(&mut extra_client).await;
+        let (mut listener, _) = accept_task.await.expect("accept task");
+
+        // Pool is empty again (17/17 TCP sockets); now release one TCP stream to wake replenishment.
+        let accept_after_tcp = tokio::spawn(async move {
+            let (mut s, _) = listener
+                .accept()
+                .await
+                .expect("accept after TCP slot release");
+            let mut buf = [0u8; 5];
+            s.read_exact(&mut buf).await.expect("server read");
+            s.write_all(&buf).await.expect("server write");
+            listener
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!accept_after_tcp.is_finished());
+
+        drop(client_streams.pop());
+        drop(server_streams.pop());
+        // Wait for the dropped TCP stream to finish closing and wake the listener.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let mut extra_client2 = a
+            .tcp_connect(ECHO)
+            .await
+            .expect("connect after TCP slot released");
+        echo_hello(&mut extra_client2).await;
+        let _listener = accept_after_tcp.await.expect("accept task 2");
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_pool_listener_wakes_with_closed_on_shutdown() {
+    timeout(LIMIT, async {
+        let mut b_cfg = config("10.0.0.1/24");
+        b_cfg.max_sockets = LISTEN_BACKLOG;
+        let (a_packets, b_packets) = bridged_pipe(DEFAULT_PACKET_CAPACITY);
+        let a = NetStack::spawn(config("10.0.0.2/24"), a_packets).expect("spawn A");
+        let b = NetStack::spawn(b_cfg, b_packets).expect("spawn B");
+
+        let mut listener = b.tcp_listen(7).await.expect("listen");
+        let mut _clients = Vec::with_capacity(LISTEN_BACKLOG);
+        let mut _servers = Vec::with_capacity(LISTEN_BACKLOG);
+        for _ in 0..LISTEN_BACKLOG {
+            let (c, s) = tokio::join!(a.tcp_connect(ECHO), listener.accept());
+            _clients.push(c.expect("connect"));
+            _servers.push(s.expect("accept").0);
+        }
+
+        let accept_task = tokio::spawn(async move { listener.accept().await.map(|(_, p)| p) });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!accept_task.is_finished());
+
+        b.shutdown().await;
+        let res = timeout(Duration::from_secs(1), accept_task)
+            .await
+            .expect("accept hung on shutdown")
+            .expect("accept task panicked");
+        assert!(matches!(res, Err(NetStackError::Closed)), "{res:?}");
     })
     .await
     .expect("test timed out");

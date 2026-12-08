@@ -22,6 +22,9 @@ mock = ["vpn-core/mock"]
 vpn-core.workspace = true
 vpn-netstack.workspace = true
 vpn-wireguard = { workspace = true, optional = true }
+async-trait.workspace = true
+getrandom.workspace = true
+hickory-proto.workspace = true
 ipnet.workspace = true
 serde.workspace = true
 thiserror.workspace = true
@@ -34,6 +37,7 @@ zeroize = { workspace = true, optional = true }
 [dev-dependencies]
 tempfile.workspace = true
 tokio.workspace = true
+tracing-subscriber.workspace = true
 vpn-core = { workspace = true, features = ["mock"] }
 
 [[test]]
@@ -46,6 +50,10 @@ required-features = ["wireguard"]
 
 [[test]]
 name = "multi_session"
+required-features = ["mock"]
+
+[[test]]
+name = "tunnel_dns"
 required-features = ["mock"]
 
 [[example]]

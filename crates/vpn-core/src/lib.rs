@@ -23,6 +23,6 @@ pub use packet::{
     DEFAULT_PACKET_CAPACITY, EnginePackets, MAX_IP_PACKET, NetstackPackets, is_plausible_ip_packet,
     packet_channel,
 };
-pub use session::{ReconnectPolicy, SessionId, SessionOptions, TunnelSession};
+pub use session::{GenerationHandler, ReconnectPolicy, SessionId, SessionOptions, TunnelSession};
 pub use state::{Direction, SessionEvent, SessionState};
 pub use tunnel::TunnelConfig;

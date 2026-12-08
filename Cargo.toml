@@ -20,11 +20,12 @@ boringtun = { version = "0.7.1", default-features = false }
 bytes = "1.12"
 clap = { version = "4.6", features = ["derive"] }
 getrandom = "0.4"
+hickory-proto = { version = "0.26.4", default-features = false, features = ["std"] }
 ipnet = { version = "2.12", features = ["serde"] }
 libc = "0.2"
 secrecy = "0.10.3"
 serde = { version = "1", features = ["derive"] }
-smoltcp = { version = "0.14.0", default-features = false, features = ["std", "async", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-tcp-cubic"] }
+smoltcp = { version = "0.14.0", default-features = false, features = ["std", "async", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-tcp-cubic", "socket-udp"] }
 socket2 = "0.6"
 tempfile = "3.27"
 thiserror = "2"

@@ -22,7 +22,7 @@ pub(crate) struct DropCounters {
 /// outbound packets go to the engine channel without blocking.
 pub(crate) struct ChannelDevice {
     rx_queue: VecDeque<Bytes>,
-    tx: mpsc::Sender<Bytes>,
+    tx: Option<mpsc::Sender<Bytes>>,
     mtu: usize,
     counters: Arc<DropCounters>,
     /// Set when `transmit` found the outbound channel full since the last reset.
@@ -33,11 +33,18 @@ impl ChannelDevice {
     pub(crate) fn new(tx: mpsc::Sender<Bytes>, mtu: usize, counters: Arc<DropCounters>) -> Self {
         Self {
             rx_queue: VecDeque::new(),
-            tx,
+            tx: Some(tx),
             mtu,
             counters,
             tx_blocked: false,
         }
+    }
+
+    /// Drops the outbound sender and buffered inbound packets once the stack shuts down,
+    /// so surviving socket handles cannot keep the engine's packet channel open.
+    pub(crate) fn close(&mut self) {
+        self.tx = None;
+        self.rx_queue.clear();
     }
 
     /// Queues an inbound packet for the next poll, or counts it as dropped when it is
@@ -55,7 +62,7 @@ impl ChannelDevice {
 pub(crate) struct RxTok(Bytes);
 
 /// Transmit token writing one packet into the outbound channel.
-pub(crate) struct TxTok<'a>(&'a mpsc::Sender<Bytes>, &'a AtomicU64);
+pub(crate) struct TxTok<'a>(Option<&'a mpsc::Sender<Bytes>>, &'a AtomicU64);
 
 impl RxToken for RxTok {
     fn consume<R, F>(self, f: F) -> R
@@ -73,8 +80,11 @@ impl TxToken for TxTok<'_> {
     {
         let mut buf = BytesMut::zeroed(len);
         let r = f(&mut buf);
-        if self.0.try_send(buf.freeze()).is_err() {
-            self.1.fetch_add(1, Ordering::Relaxed);
+        match self.0 {
+            Some(tx) if tx.try_send(buf.freeze()).is_ok() => {}
+            _ => {
+                self.1.fetch_add(1, Ordering::Relaxed);
+            }
         }
         r
     }
@@ -92,15 +102,19 @@ impl Device for ChannelDevice {
 
     fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
         let packet = self.rx_queue.pop_front()?;
-        Some((RxTok(packet), TxTok(&self.tx, &self.counters.dropped_out)))
+        Some((
+            RxTok(packet),
+            TxTok(self.tx.as_ref(), &self.counters.dropped_out),
+        ))
     }
 
     fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
-        if self.tx.capacity() == 0 {
+        let tx = self.tx.as_ref()?;
+        if tx.capacity() == 0 {
             self.tx_blocked = true;
             return None;
         }
-        Some(TxTok(&self.tx, &self.counters.dropped_out))
+        Some(TxTok(Some(tx), &self.counters.dropped_out))
     }
 
     fn capabilities(&self) -> DeviceCapabilities {

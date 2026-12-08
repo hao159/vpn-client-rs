@@ -4,7 +4,7 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::pin;
 use std::time::Duration;
 
-use boringtun::noise::{Tunn, TunnResult};
+use boringtun::noise::{Packet, Tunn, TunnResult};
 use tokio::net::UdpSocket;
 use vpn_core::{
     Capabilities, EngineContext, EstablishedTunnel, OperatingMode, ProtocolKind, SessionEvent,
@@ -25,13 +25,31 @@ const UDP_RECV_BUFFER: usize = 4 * 1024 * 1024;
 /// Userspace WireGuard engine for a single peer.
 pub struct WireGuardEngine {
     config: WireGuardConfig,
+    rebinding: bool,
 }
 
 impl WireGuardEngine {
-    /// Validates `config` and creates the engine.
+    /// Validates `config` and creates the engine with default expiry behavior (driver stays
+    /// alive after `ConnectionExpired` and re-handshakes on the next outbound packet).
     pub fn new(config: WireGuardConfig) -> Result<Self, VpnError> {
         config.validate()?;
-        Ok(Self { config })
+        Ok(Self {
+            config,
+            rebinding: false,
+        })
+    }
+
+    /// Validates `config` and creates an engine for opt-in managed session rebinding.
+    ///
+    /// Connection attempts require a fresh, verified response to their own initiation.
+    /// On WireGuard `ConnectionExpired`, the driver exits with [`VpnError::TunnelLost`]
+    /// so the session supervisor retires the old generation and establishes a fresh one.
+    pub fn new_rebinding(config: WireGuardConfig) -> Result<Self, VpnError> {
+        config.validate()?;
+        Ok(Self {
+            config,
+            rebinding: true,
+        })
     }
 
     /// Capabilities of every WireGuard engine; needs no instance.
@@ -106,12 +124,20 @@ impl VpnEngine for WireGuardEngine {
             send(&socket, b, &mut transient_io).await?;
         }
         let mut resend = pin!(tokio::time::sleep(HANDSHAKE_RESEND));
-        while tunn.time_since_last_handshake().is_none() {
+        let rebinding = self.rebinding;
+        // Default connects accept either side of an authenticated handshake. Rebinding
+        // requires a response verified against this attempt's own initiation.
+        let mut confirmed_response = false;
+        while !confirmed_response && (rebinding || tunn.time_since_last_handshake().is_none()) {
             tokio::select! {
                 biased;
                 _ = ctx.cancel.cancelled() => return Err(VpnError::Cancelled),
                 r = socket.recv(&mut inb) => {
                     let Some(n) = check_io(r, &mut transient_io)? else { continue };
+                    let is_handshake_response = rebinding && matches!(
+                        Tunn::parse_incoming_packet(&inb[..n]),
+                        Ok(Packet::HandshakeResponse(_))
+                    );
                     // Advance boringtun's clock first: the session-established time it
                     // records (and so the 120 s rekey) is relative to its last timer update.
                     if let TunnResult::WriteToNetwork(b) = tunn.update_timers(&mut out) {
@@ -119,11 +145,20 @@ impl VpnEngine for WireGuardEngine {
                     }
                     match tunn.decapsulate(peer_ip, &inb[..n], &mut out) {
                         TunnResult::WriteToNetwork(b) => {
+                            let emitted_data = is_handshake_response && matches!(
+                                Tunn::parse_incoming_packet(b),
+                                Ok(Packet::PacketData(_))
+                            );
                             send(&socket, b, &mut transient_io).await?;
                             while let TunnResult::WriteToNetwork(b) =
                                 tunn.decapsulate(peer_ip, &[], &mut out)
                             {
                                 send(&socket, b, &mut transient_io).await?;
+                            }
+                            // A verified response emits an encrypted keepalive;
+                            // a responder slot or inbound transport does not qualify.
+                            if emitted_data && tunn.time_since_last_handshake().is_some() {
+                                confirmed_response = true;
                             }
                         }
                         TunnResult::Err(e) => tracing::debug!(?e, "handshake datagram rejected"),
@@ -155,6 +190,7 @@ impl VpnEngine for WireGuardEngine {
             initial,
             events: ctx.events.clone(),
             cancel: ctx.cancel.clone(),
+            exit_on_expiry: rebinding,
         }));
         Ok(EstablishedTunnel {
             config: TunnelConfig {

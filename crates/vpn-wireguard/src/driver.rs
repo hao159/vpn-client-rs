@@ -95,6 +95,8 @@ pub(crate) struct DriverParams {
     pub(crate) events: mpsc::Sender<SessionEvent>,
     /// Stops the driver.
     pub(crate) cancel: CancellationToken,
+    /// When true, `ConnectionExpired` exits the driver with `VpnError::TunnelLost`.
+    pub(crate) exit_on_expiry: bool,
 }
 
 /// Mutable state shared by the loop arms and the timer body.
@@ -113,6 +115,7 @@ struct DriverState {
     to_netstack: mpsc::Sender<Bytes>,
     allowed_ips: Vec<IpNet>,
     mtu: usize,
+    exit_on_expiry: bool,
 }
 
 /// Runs the tunnel until cancellation, the netstack closing its channel, or a
@@ -128,6 +131,7 @@ pub(crate) async fn run(params: DriverParams) -> vpn_core::Result<()> {
         initial,
         events,
         cancel,
+        exit_on_expiry,
     } = params;
     let EnginePackets {
         to_netstack,
@@ -148,6 +152,7 @@ pub(crate) async fn run(params: DriverParams) -> vpn_core::Result<()> {
         to_netstack,
         allowed_ips,
         mtu,
+        exit_on_expiry,
     };
     let result = drive(&mut state, &socket, &mut from_netstack, &events, &cancel).await;
     tracing::debug!(
@@ -294,6 +299,9 @@ async fn run_timers(
             if !state.expired {
                 state.expired = true;
                 let _ = events.try_send(SessionEvent::ConnectionExpired);
+            }
+            if state.exit_on_expiry {
+                return Err(VpnError::TunnelLost("wireguard connection expired".into()));
             }
         }
         TunnResult::Err(e) => tracing::debug!(?e, "update_timers failed"),

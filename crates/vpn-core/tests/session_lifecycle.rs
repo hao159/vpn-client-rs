@@ -5,14 +5,14 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use tokio::sync::mpsc::error::{TryRecvError, TrySendError};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::AbortHandle;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use vpn_core::{
-    Capabilities, EngineContext, EstablishedTunnel, MockBehavior, MockEngine, ReconnectPolicy,
-    Result, SessionEvent, SessionOptions, SessionState, TunnelConfig, TunnelSession, VpnEngine,
-    VpnError, packet_channel,
+    Capabilities, EngineContext, EstablishedTunnel, GenerationHandler, MockBehavior, MockEngine,
+    NetstackPackets, ReconnectPolicy, Result, SessionEvent, SessionOptions, SessionState,
+    TunnelConfig, TunnelSession, VpnEngine, VpnError, packet_channel,
 };
 
 const LIMIT: Duration = Duration::from_secs(5);
@@ -52,6 +52,7 @@ enum ProbeMode {
 struct ProbeEngine {
     mode: ProbeMode,
     last_driver: Arc<Mutex<Option<AbortHandle>>>,
+    last_cancel: Mutex<Option<CancellationToken>>,
 }
 
 impl ProbeEngine {
@@ -59,7 +60,18 @@ impl ProbeEngine {
         Self {
             mode,
             last_driver: Arc::new(Mutex::new(None)),
+            last_cancel: Mutex::new(None),
         }
+    }
+
+    fn driver_cancelled(&self) -> bool {
+        let cancel = self.last_cancel.lock().unwrap();
+        cancel.as_ref().unwrap().is_cancelled()
+    }
+
+    fn driver_finished(&self) -> bool {
+        let driver = self.last_driver.lock().unwrap();
+        driver.as_ref().unwrap().is_finished()
     }
 }
 
@@ -72,6 +84,7 @@ impl VpnEngine for ProbeEngine {
     async fn connect(&self, ctx: EngineContext) -> Result<EstablishedTunnel> {
         let (netstack, engine_side) = packet_channel(ctx.packet_capacity);
         let cancel = ctx.cancel;
+        *self.last_cancel.lock().unwrap() = Some(cancel.clone());
         let handle = match &self.mode {
             ProbeMode::FailAfter(d) => {
                 let d = *d;
@@ -361,4 +374,103 @@ async fn shutdown_timeout_aborts_driver() {
     }
     assert!(finished, "driver still running");
     assert_eq!(*rx.borrow(), SessionState::Disconnected);
+}
+
+struct InstallProbe {
+    engine: Arc<ProbeEngine>,
+    staged_packets: Mutex<Option<NetstackPackets>>,
+    install_gate: Mutex<Option<oneshot::Receiver<()>>>,
+    install_started: Notify,
+}
+
+impl InstallProbe {
+    fn new(engine: Arc<ProbeEngine>, install_gate: Option<oneshot::Receiver<()>>) -> Self {
+        Self {
+            engine,
+            staged_packets: Mutex::new(None),
+            install_gate: Mutex::new(install_gate),
+            install_started: Notify::new(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl GenerationHandler for InstallProbe {
+    async fn install(&self, _config: &TunnelConfig, packets: NetstackPackets) -> Result<()> {
+        *self.staged_packets.lock().unwrap() = Some(packets);
+        let gate = self.install_gate.lock().unwrap().take();
+        self.install_started.notify_one();
+        if let Some(gate) = gate {
+            gate.await.expect("install gate sender dropped");
+        }
+        Ok(())
+    }
+
+    async fn retire(&self) {
+        assert!(
+            !self.engine.driver_cancelled(),
+            "retire() must run before signalling driver cancellation so final TCP RSTs can flush"
+        );
+        drop(self.staged_packets.lock().unwrap().take());
+    }
+}
+
+#[tokio::test]
+async fn managed_disconnect_retires_stack_before_stopping_driver() {
+    let driver_exited = Arc::new(Notify::new());
+    let engine = Arc::new(ProbeEngine::new(ProbeMode::UntilCancelled(
+        driver_exited.clone(),
+    )));
+    let handler = Arc::new(InstallProbe::new(engine.clone(), None));
+    let session = timeout(
+        LIMIT,
+        TunnelSession::connect_managed(engine.clone(), SessionOptions::default(), handler.clone()),
+    )
+    .await
+    .expect("connect_managed hung")
+    .expect("connect_managed ok");
+
+    timeout(LIMIT, session.disconnect())
+        .await
+        .expect("disconnect hung")
+        .expect("disconnect ok");
+    assert!(handler.staged_packets.lock().unwrap().is_none());
+    assert!(engine.driver_finished());
+    timeout(LIMIT, driver_exited.notified())
+        .await
+        .expect("driver did not exit on cancellation");
+}
+
+#[tokio::test]
+async fn managed_shutdown_cancels_pending_install_and_retires_candidate() {
+    let engine = Arc::new(ProbeEngine::new(ProbeMode::UntilCancelled(Arc::new(
+        Notify::new(),
+    ))));
+    let (release_install, install_gate) = oneshot::channel();
+    let handler = Arc::new(InstallProbe::new(engine.clone(), Some(install_gate)));
+    let cancel = CancellationToken::new();
+    let opts = SessionOptions {
+        cancel: cancel.clone(),
+        ..SessionOptions::default()
+    };
+    let (result, ()) = timeout(LIMIT, async {
+        tokio::join!(
+            TunnelSession::connect_managed(engine.clone(), opts, handler.clone()),
+            async {
+                handler.install_started.notified().await;
+                cancel.cancel();
+            },
+        )
+    })
+    .await
+    .expect("shutdown did not interrupt pending install");
+
+    assert!(matches!(result, Err(VpnError::Cancelled)));
+    assert!(
+        release_install.is_closed(),
+        "install future was not dropped"
+    );
+    assert!(handler.staged_packets.lock().unwrap().is_none());
+    assert!(engine.driver_cancelled());
+    assert!(engine.driver_finished());
 }

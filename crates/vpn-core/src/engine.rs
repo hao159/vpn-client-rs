@@ -34,7 +34,13 @@ pub struct EstablishedTunnel {
     pub driver: JoinHandle<Result<()>>,
 }
 
-/// Engine contract scope: retry/backoff in `TunnelSession::connect` applies to the initial connect only. Once `Connected`, a driver exit ends the session (`Failed`); mid-session rebind/re-establishment is unsupported.
+/// Protocol engine contract for establishing one tunnel generation.
+///
+/// Raw [`TunnelSession::connect`](crate::TunnelSession::connect) applies retry/backoff to
+/// the initial connect only. Managed rebinding sessions
+/// ([`TunnelSession::connect_managed`](crate::TunnelSession::connect_managed)) invoke
+/// `connect` again after a typed [`VpnError::TunnelLost`](crate::VpnError::TunnelLost)
+/// exit to establish a fresh generation.
 #[async_trait::async_trait]
 pub trait VpnEngine: Send + Sync + 'static {
     /// Returns the engine's static capabilities.

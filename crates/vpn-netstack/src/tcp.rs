@@ -61,6 +61,23 @@ impl NetStack {
     ///
     /// Dropping the returned future releases the half-open socket.
     pub async fn tcp_connect(&self, remote: SocketAddr) -> Result<TcpStream, NetStackError> {
+        self.tcp_connect_inner(remote, false).await
+    }
+
+    /// Opens a short-lived TCP connection whose socket is aborted and removed immediately
+    /// on drop (including if cancelled mid-handshake), with a best-effort reset to the peer.
+    pub async fn tcp_connect_oneshot(
+        &self,
+        remote: SocketAddr,
+    ) -> Result<TcpStream, NetStackError> {
+        self.tcp_connect_inner(remote, true).await
+    }
+
+    async fn tcp_connect_inner(
+        &self,
+        remote: SocketAddr,
+        abort_on_drop: bool,
+    ) -> Result<TcpStream, NetStackError> {
         let shared = &self.shared;
         let config = &shared.config;
         if !config
@@ -74,7 +91,7 @@ impl NetStack {
         let stream = {
             let mut guard = shared.lock();
             let inner = &mut *guard;
-            if inner.closed {
+            if inner.admissions_closed() {
                 return Err(NetStackError::Closed);
             }
             if inner.sockets.iter().count() >= config.max_sockets {
@@ -97,6 +114,7 @@ impl NetStack {
                 shared: Arc::clone(shared),
                 handle,
                 peer: remote,
+                abort_on_drop,
             }
         };
         shared.notify.notify_one();
@@ -111,7 +129,9 @@ impl NetStack {
             Ok(Err(error)) => error,
             Err(_) => NetStackError::ConnectTimeout,
         };
-        stream.socket_abort();
+        if !abort_on_drop {
+            stream.socket_abort();
+        }
         Err(error)
     }
 
@@ -123,12 +143,14 @@ impl NetStack {
         let config = &self.shared.config;
         let mut guard = self.shared.lock();
         let inner = &mut *guard;
-        if inner.closed {
+        if inner.admissions_closed() {
             return Err(NetStackError::Closed);
         }
         if inner.sockets.iter().count() + LISTEN_BACKLOG > config.max_sockets {
             return Err(NetStackError::TooManySockets(config.max_sockets));
         }
+        let id = inner.next_listener_id;
+        inner.next_listener_id = inner.next_listener_id.wrapping_add(1);
         let pool: Vec<SocketHandle> = (0..LISTEN_BACKLOG)
             .map(|_| inner.sockets.add(new_listen_socket(config, port)))
             .collect();
@@ -136,6 +158,7 @@ impl NetStack {
         drop(guard);
         Ok(TcpListener {
             shared: Arc::clone(&self.shared),
+            id,
             port,
             pool,
         })
@@ -148,6 +171,8 @@ pub struct TcpStream {
     handle: SocketHandle,
     /// Kept here because smoltcp clears the endpoint once the connection closes.
     peer: SocketAddr,
+    /// When true, `Drop` aborts and removes the socket immediately instead of waiting for FIN.
+    abort_on_drop: bool,
 }
 
 impl TcpStream {
@@ -175,11 +200,11 @@ impl TcpStream {
     }
 
     fn socket_abort(&self) {
-        self.shared
-            .lock()
-            .sockets
-            .get_mut::<tcp::Socket>(self.handle)
-            .abort();
+        let mut guard = self.shared.lock();
+        if guard.closed {
+            return;
+        }
+        guard.sockets.get_mut::<tcp::Socket>(self.handle).abort();
     }
 }
 
@@ -230,6 +255,9 @@ impl AsyncWrite for TcpStream {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         let mut guard = this.shared.lock();
+        if guard.closed {
+            return Poll::Ready(Err(io::ErrorKind::NotConnected.into()));
+        }
         let socket = guard.sockets.get_mut::<tcp::Socket>(this.handle);
         if socket.can_send() {
             let n = socket.send_slice(data).map_err(io::Error::other)?;
@@ -252,6 +280,9 @@ impl AsyncWrite for TcpStream {
         let this = self.get_mut();
         let mut guard = this.shared.lock();
         let inner = &mut *guard;
+        if inner.closed {
+            return Poll::Ready(Ok(()));
+        }
         close_stream(inner, this.handle);
         drop(guard);
         this.shared.notify.notify_one();
@@ -265,6 +296,21 @@ impl Drop for TcpStream {
             return;
         };
         let inner = &mut *guard;
+        if inner.closed {
+            return;
+        }
+        if self.abort_on_drop {
+            inner.abort_tcp_and_remove(self.handle);
+            inner.shutdown_called.remove(&self.handle);
+            inner.peer_fin.remove(&self.handle);
+            if let Some(port) = inner.local_ports.remove(&self.handle) {
+                inner.ports.release(port);
+            }
+            inner.wake_listener_waiters();
+            drop(guard);
+            self.shared.notify.notify_one();
+            return;
+        }
         let socket = inner.sockets.get_mut::<tcp::Socket>(self.handle);
         if socket.state() != State::Closed {
             // An orphan must not be kept alive by keep-alives; the stream timeout then
@@ -292,9 +338,31 @@ fn close_stream(inner: &mut Inner, handle: SocketHandle) {
 /// Accepts TCP connections on one port of a [`NetStack`].
 pub struct TcpListener {
     shared: Arc<Shared>,
+    id: u64,
     port: u16,
-    /// [`LISTEN_BACKLOG`] listening sockets.
+    /// Up to [`LISTEN_BACKLOG`] listening sockets; shrinks temporarily when `max_sockets` is full.
     pool: Vec<SocketHandle>,
+}
+
+/// Refills `pool` up to [`LISTEN_BACKLOG`] without exceeding `config.max_sockets`.
+/// Returns `true` if at least one new listening socket was added.
+fn replenish_listener_pool(
+    inner: &mut Inner,
+    config: &NetStackConfig,
+    port: u16,
+    pool: &mut Vec<SocketHandle>,
+) -> bool {
+    let mut added = false;
+    while !inner.admissions_closed()
+        && pool.len() < LISTEN_BACKLOG
+        && inner.sockets.iter().count() < config.max_sockets
+    {
+        let replacement = inner.sockets.add(new_listen_socket(config, port));
+        pool.push(replacement);
+        inner.listeners.entry(port).or_default().push(replacement);
+        added = true;
+    }
+    added
 }
 
 impl TcpListener {
@@ -310,9 +378,11 @@ impl TcpListener {
     ) -> Poll<Result<(TcpStream, SocketAddr), NetStackError>> {
         let mut guard = self.shared.lock();
         let inner = &mut *guard;
-        if inner.closed {
+        if inner.closed || (inner.admissions_closed() && self.pool.is_empty()) {
             return Poll::Ready(Err(NetStackError::Closed));
         }
+        let replenished =
+            replenish_listener_pool(inner, &self.shared.config, self.port, &mut self.pool);
         let ready = self.pool.iter().position(|&handle| {
             matches!(
                 inner.sockets.get::<tcp::Socket>(handle).state(),
@@ -326,10 +396,22 @@ impl TcpListener {
                     .get_mut::<tcp::Socket>(handle)
                     .register_recv_waker(cx.waker());
             }
+            if self.pool.len() < LISTEN_BACKLOG {
+                inner.listener_waiters.insert(self.id, cx.waker().clone());
+            } else {
+                inner.listener_waiters.remove(&self.id);
+            }
+            drop(guard);
+            if replenished {
+                self.shared.notify.notify_one();
+            }
             return Poll::Pending;
         };
 
         let handle = self.pool.remove(index);
+        if let Some(listening) = inner.listeners.get_mut(&self.port) {
+            listening.retain(|&h| h != handle);
+        }
         let socket = inner.sockets.get_mut::<tcp::Socket>(handle);
         // The handshake timeout only covers half-open connections.
         socket.set_timeout(Some(STREAM_TIMEOUT));
@@ -338,13 +420,9 @@ impl TcpListener {
                 .remote_endpoint()
                 .expect("synchronized socket has a remote endpoint"),
         );
-        let replacement = inner
-            .sockets
-            .add(new_listen_socket(&self.shared.config, self.port));
-        self.pool.push(replacement);
-        if let Some(listening) = inner.listeners.get_mut(&self.port) {
-            listening.retain(|&h| h != handle);
-            listening.push(replacement);
+        replenish_listener_pool(inner, &self.shared.config, self.port, &mut self.pool);
+        if self.pool.len() == LISTEN_BACKLOG {
+            inner.listener_waiters.remove(&self.id);
         }
         drop(guard);
         self.shared.notify.notify_one();
@@ -352,6 +430,7 @@ impl TcpListener {
             shared: Arc::clone(&self.shared),
             handle,
             peer,
+            abort_on_drop: false,
         };
         Poll::Ready(Ok((stream, peer)))
     }
@@ -363,6 +442,10 @@ impl Drop for TcpListener {
             return;
         };
         let inner = &mut *guard;
+        inner.listener_waiters.remove(&self.id);
+        if inner.closed {
+            return;
+        }
         for &handle in &self.pool {
             inner.sockets.get_mut::<tcp::Socket>(handle).abort();
             inner.closing.push(handle);

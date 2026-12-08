@@ -352,3 +352,104 @@ async fn peer_restart_recovers() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn peer_initiated_exchange_confirms_only_default_connect() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use boringtun::noise::{Packet, Tunn, TunnResult};
+
+    within(LIMIT, async {
+        for rebinding in [false, true] {
+            let client_key = PrivateKey::generate();
+            let client_pub_bytes: [u8; 32] = STANDARD
+                .decode(client_key.public_key().to_base64())
+                .unwrap()
+                .try_into()
+                .unwrap();
+            let peer_secret = boringtun::x25519::StaticSecret::from([0x42u8; 32]);
+            let peer_pub_x = boringtun::x25519::PublicKey::from(&peer_secret);
+            let peer_pub = PublicKey::from_base64(&STANDARD.encode(peer_pub_x.as_bytes())).unwrap();
+            let peer_sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let cfg = client_config(client_key, peer_pub, peer_sock.local_addr().unwrap(), None);
+            let engine = if rebinding {
+                WireGuardEngine::new_rebinding(cfg)
+            } else {
+                WireGuardEngine::new(cfg)
+            }
+            .expect("valid config");
+            let cancel = CancellationToken::new();
+            let opts = SessionOptions {
+                cancel: cancel.clone(),
+                ..SessionOptions::default()
+            };
+            let peer_exchange = async {
+                let mut peer_tunn = Tunn::new(
+                    peer_secret,
+                    boringtun::x25519::PublicKey::from(client_pub_bytes),
+                    None,
+                    None,
+                    7,
+                    None,
+                );
+                let mut inb = [0u8; 2048];
+                let mut out = [0u8; 2048];
+                // Learn the client's source port, but never answer its initiation.
+                let (n, client_addr) = peer_sock.recv_from(&mut inb).await.unwrap();
+                assert!(matches!(
+                    Tunn::parse_incoming_packet(&inb[..n]),
+                    Ok(Packet::HandshakeInit(_))
+                ));
+                let TunnResult::WriteToNetwork(init) =
+                    peer_tunn.format_handshake_initiation(&mut out, false)
+                else {
+                    panic!("peer did not produce a handshake initiation");
+                };
+                peer_sock.send_to(init, client_addr).await.unwrap();
+                let (n, _) = peer_sock.recv_from(&mut inb).await.unwrap();
+                let TunnResult::WriteToNetwork(transport) =
+                    peer_tunn.decapsulate(Some(client_addr.ip()), &inb[..n], &mut out)
+                else {
+                    panic!("client did not produce a verified handshake response");
+                };
+                assert!(matches!(
+                    Tunn::parse_incoming_packet(transport),
+                    Ok(Packet::PacketData(_))
+                ));
+                peer_sock.send_to(transport, client_addr).await.unwrap();
+
+                if rebinding {
+                    // Acknowledge a second initiation after the first exchange's
+                    // authenticated transport, so cancellation cannot race its receipt.
+                    let TunnResult::WriteToNetwork(init) =
+                        peer_tunn.format_handshake_initiation(&mut out, false)
+                    else {
+                        panic!("peer did not produce a follow-up initiation");
+                    };
+                    peer_sock.send_to(init, client_addr).await.unwrap();
+                    let (n, _) = peer_sock.recv_from(&mut inb).await.unwrap();
+                    assert!(matches!(
+                        Tunn::parse_incoming_packet(&inb[..n]),
+                        Ok(Packet::HandshakeResponse(_))
+                    ));
+                    cancel.cancel();
+                }
+            };
+            let (result, ()) = tokio::join!(
+                TunnelSession::connect(Arc::new(engine), opts),
+                peer_exchange,
+            );
+            if rebinding {
+                assert!(
+                    matches!(result, Err(VpnError::Cancelled)),
+                    "authenticated responder exchange must not complete an opt-in connect"
+                );
+            } else {
+                let session = result.expect("default connect should accept the responder exchange");
+                assert_eq!(session.state(), SessionState::Connected);
+                session.disconnect().await.unwrap();
+            }
+        }
+    })
+    .await;
+}

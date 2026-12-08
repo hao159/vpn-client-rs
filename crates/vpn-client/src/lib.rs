@@ -1,5 +1,5 @@
-//! Public API of vpn-client-rs: isolated VPN sessions that open TCP connections through
-//! an in-process tunnel (UDP is deferred).
+//! Public API of vpn-client-rs: isolated VPN sessions that open TCP and UDP sockets
+//! through an in-process tunnel.
 //!
 //! A [`VpnClient`] creates [`Session`]s. Each session owns one tunnel and one userspace
 //! network stack, so sessions with identical tunnel addresses never share routes,
@@ -33,13 +33,14 @@
 compile_error!("enable at least one of the `wireguard` or `mock` features");
 
 mod client;
+mod dns;
 mod error;
 mod profile;
 pub mod proxy;
 mod session;
 
 pub use client::{ConnectConfig, ConnectOptions, VpnClient};
-pub use error::Error;
+pub use error::{DnsError, Error};
 pub use profile::Profile;
 pub use session::Session;
 #[cfg(feature = "mock")]
@@ -48,7 +49,7 @@ pub use vpn_core::{
     Capabilities, Direction, OperatingMode, ProtocolKind, ReconnectPolicy, SessionEvent, SessionId,
     SessionState, TunnelConfig,
 };
-pub use vpn_netstack::TcpStream;
+pub use vpn_netstack::{TcpStream, UdpSocket};
 #[cfg(feature = "wireguard")]
 pub use vpn_wireguard::{PeerConfig, PresharedKey, PrivateKey, PublicKey, WireGuardConfig};
 

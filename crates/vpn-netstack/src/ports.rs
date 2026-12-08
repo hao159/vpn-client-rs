@@ -1,4 +1,4 @@
-//! Ephemeral local port allocation for outbound TCP connections.
+//! Ephemeral and bound local port tracking for TCP and UDP sockets.
 
 use std::collections::HashSet;
 
@@ -18,11 +18,8 @@ pub(crate) struct PortAllocator {
 impl PortAllocator {
     /// Creates an allocator whose first candidate is drawn from the OS RNG.
     pub(crate) fn new() -> Self {
-        let mut b = [0u8; 2];
-        getrandom::fill(&mut b).expect("OS RNG unavailable");
-        let next = FIRST + (u16::from_le_bytes(b) % COUNT);
         Self {
-            next,
+            next: random_ephemeral_port(),
             in_use: HashSet::new(),
         }
     }
@@ -54,6 +51,53 @@ impl PortAllocator {
     pub(crate) fn release(&mut self, port: u16) {
         self.in_use.remove(&port);
     }
+}
+
+/// Family- and stack-scoped UDP port reservations.
+///
+/// Separate from TCP [`PortAllocator`]. Ephemeral allocations draw a fresh OS-random
+/// starting port on each call and probe linearly across the dynamic range without
+/// unbounded retries.
+#[derive(Default)]
+pub(crate) struct UdpPortTable {
+    in_use: HashSet<u16>,
+}
+
+impl UdpPortTable {
+    /// Reserves an explicit non-zero port; returns `false` if zero or already reserved.
+    pub(crate) fn reserve_specific(&mut self, port: u16) -> bool {
+        port != 0 && self.in_use.insert(port)
+    }
+
+    /// Allocates an ephemeral port from `49152..=65535`, drawing a fresh OS-random
+    /// starting point on every call.
+    pub(crate) fn allocate_ephemeral(&mut self) -> Option<u16> {
+        self.allocate_from(random_ephemeral_port())
+    }
+
+    /// Linearly probes at most `COUNT` ports starting at `start` within `FIRST..=LAST`.
+    fn allocate_from(&mut self, start: u16) -> Option<u16> {
+        let mut port = start;
+        for _ in 0..COUNT {
+            if self.in_use.insert(port) {
+                return Some(port);
+            }
+            port = following(port);
+        }
+        None
+    }
+
+    /// Releases a previously reserved UDP port.
+    pub(crate) fn release(&mut self, port: u16) {
+        self.in_use.remove(&port);
+    }
+}
+
+/// Draws a uniformly distributed port in `FIRST..=LAST` from the OS RNG.
+fn random_ephemeral_port() -> u16 {
+    let mut b = [0u8; 2];
+    getrandom::fill(&mut b).expect("OS RNG unavailable");
+    FIRST + (u16::from_le_bytes(b) % COUNT)
 }
 
 /// The port after `port`, wrapping from 65535 back to 49152.
@@ -98,5 +142,23 @@ mod tests {
     fn random_start_in_range() {
         let ports = PortAllocator::new();
         assert!((FIRST..=LAST).contains(&ports.next));
+    }
+
+    #[test]
+    fn udp_table_specific_and_ephemeral() {
+        let mut table = UdpPortTable::default();
+        assert!(!table.reserve_specific(0));
+        assert!(table.reserve_specific(5353));
+        assert!(!table.reserve_specific(5353));
+        table.release(5353);
+        assert!(table.reserve_specific(5353));
+
+        for _ in 0..16384 {
+            let p = table.allocate_ephemeral().expect("ephemeral port");
+            assert!((FIRST..=LAST).contains(&p));
+        }
+        assert_eq!(table.allocate_ephemeral(), None);
+        table.release(60001);
+        assert_eq!(table.allocate_ephemeral(), Some(60001));
     }
 }

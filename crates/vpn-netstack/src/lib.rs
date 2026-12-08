@@ -1,7 +1,7 @@
 //! Userspace TCP/IP stack for vpn-client-rs, built on smoltcp.
 //!
 //! A [`NetStack`] runs one smoltcp interface over a [`vpn_core::NetstackPackets`]
-//! channel and exposes TCP through [`TcpStream`] and [`TcpListener`].
+//! channel and exposes TCP ([`TcpStream`], [`TcpListener`]) and UDP ([`UdpSocket`]).
 
 mod config;
 mod device;
@@ -9,8 +9,10 @@ mod error;
 mod ports;
 mod stack;
 mod tcp;
+mod udp;
 
 pub use config::NetStackConfig;
 pub use error::NetStackError;
 pub use stack::NetStack;
 pub use tcp::{LISTEN_BACKLOG, TcpListener, TcpStream};
+pub use udp::UdpSocket;
