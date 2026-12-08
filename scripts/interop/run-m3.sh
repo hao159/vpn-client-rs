@@ -5,7 +5,7 @@
 # teardown and snapshot errors separately. The fixture compares the VM's IPsec kernel
 # modules before up, after charon starts, and after down.
 #
-# usage: run-m3.sh <oracle|probe|kat|rollback <step>|smoke|retry|data|echo|all|check-exact-filter <name>>
+# usage: run-m3.sh <oracle|probe|kat|rollback <step>|smoke|retry|data|echo|all|all-lab|check-exact-filter <name>>
 #   oracle           stock strongSwan client through the published VM port, TCP echo,
 #                    userspace-ESP proof, then the probe
 #   probe            runner-side IKE_SA_INIT reachability probe only
@@ -15,7 +15,8 @@
 #   rollback <step>  fixture up with an injected failure after pki|network|gateway|secrets;
 #                    passes when up fails and nothing the run owns remains
 #   smoke|retry|data|echo  probe, then one exact Cargo test (see CARGO_CASES)
-#   all              oracle, probe, smoke, data, echo
+#   all              all-lab, then retry on a second (retry-variant) fixture
+#   all-lab          oracle, probe, smoke, data, echo on one lab fixture
 # For manual Cargo runs, use m3-fixture.sh up / down instead.
 set -euo pipefail
 
@@ -33,7 +34,7 @@ declare -A CARGO_CASES=(
     [smoke]="vpn-ipsec|--test live_ipsec_steps|live_ipsec_handshake|proto"
     [retry]="vpn-ipsec|--test live_ipsec_steps|live_ipsec_retry|retry"
     [data]="vpn-ipsec|--test live_ipsec_steps|live_ipsec_data|proto"
-    [echo]=""
+    [echo]="vpn-client-rs|--features ipsec --test live_ipsec|live_ipsec_echo|proto"
 )
 
 fx_refuse_root
@@ -80,12 +81,21 @@ case "$case_cmd" in
         ;;
     smoke|data|echo) cargo_cases=("$case_cmd") ;;
     retry) variant="retry"; run_prefix="m3rt"; cargo_cases=(retry) ;;
-    all) cargo_cases=(smoke data echo) ;;
+    all) ;;
+    all-lab) cargo_cases=(smoke data echo) ;;
     *)
         echo "run-m3: unsupported case '$case_cmd'" >&2
         exit 2
         ;;
 esac
+
+# `all` needs two fixtures: the retry case needs the retry variant's gateway.
+if [ "$case_cmd" = "all" ]; then
+    "$0" all-lab || exit $?
+    "$0" retry || exit $?
+    echo "run-m3: case 'all' passed (lab fixture: oracle, probe, smoke, data, echo; retry fixture: retry)"
+    exit 0
+fi
 
 for c in "${cargo_cases[@]}"; do
     if ! cargo_case_parts "$c"; then
@@ -267,6 +277,9 @@ check_gateway_log() {
         fx_die "gateway log shows ESP errors for case $c"
     fi
     echo "$c-gateway-log: PASS (${#patterns[@]} expected lines)" | tee -a "$SUMMARY"
+    # Evidence for the report: what the gateway negotiated, from its sanitized log.
+    grep -E 'selected proposal|EAP method [A-Z_0-9]+ succeeded|authentication of .+ successful|NAT|UDP encap|CHILD_SA net\{[0-9]+\} established' "$log" \
+        | sed -E 's/^[^]]*\] //' | sort -u | sed "s/^/$c-gateway: /" | tee -a "$SUMMARY" || true
 }
 
 case "$case_cmd" in
@@ -291,7 +304,7 @@ case "$case_cmd" in
         run_probe
         run_cargo_case "$case_cmd"
         ;;
-    all)
+    all-lab)
         run_oracle
         run_probe
         for c in "${cargo_cases[@]}"; do

@@ -81,3 +81,7 @@ required-features = ["wireguard"]
 [[test]]
 name = "live_openvpn"
 required-features = ["openvpn"]
+
+[[test]]
+name = "live_ipsec"
+required-features = ["ipsec"]
