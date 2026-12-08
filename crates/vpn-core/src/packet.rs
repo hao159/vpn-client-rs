@@ -155,6 +155,45 @@ pub fn outbound_allowed(packet: &[u8], mtu: usize, routes: &[IpNet]) -> bool {
         && ipv4_destination(packet).is_some_and(|dst| routes.iter().any(|n| n.contains(&dst)))
 }
 
+/// Whether a UDP socket error is one that ICMP or a passing local condition can cause. A
+/// tunnel driver counts and ignores these instead of ending: an ICMP error is
+/// unauthenticated, so anyone who can guess the 4-tuple can produce one, and liveness
+/// checks catch a peer that is really gone.
+///
+/// Linux reports some ICMP destination-unreachable codes on a connected socket's receive
+/// with errnos that have no portable `ErrorKind` (protocol unreachable `ENOPROTOOPT`, host
+/// down `EHOSTDOWN`, `ENONET`); they are matched by number.
+pub fn is_transient_udp_error(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    if matches!(
+        e.kind(),
+        ErrorKind::ConnectionRefused
+            | ErrorKind::ConnectionReset
+            | ErrorKind::HostUnreachable
+            | ErrorKind::NetworkUnreachable
+            | ErrorKind::NetworkDown
+            | ErrorKind::WouldBlock
+            | ErrorKind::Interrupted
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        let mut icmp = vec![
+            libc::ENOPROTOOPT,
+            libc::EHOSTDOWN,
+            libc::EPROTO,
+            libc::EMSGSIZE,
+        ];
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        icmp.push(libc::ENONET);
+        if e.raw_os_error().is_some_and(|code| icmp.contains(&code)) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Server-supplied text (reasons, notification data, EAP messages) made safe for errors
 /// and logs: printable ASCII only, at most `max` bytes.
 pub fn sanitize_text(text: &[u8], max: usize) -> String {
@@ -280,5 +319,40 @@ mod tests {
         );
         p.swap(15, 19);
         assert!(outbound_allowed(&p, 1400, &routes));
+    }
+
+    #[test]
+    fn icmp_caused_udp_errors_are_transient() {
+        use std::io::{Error, ErrorKind};
+        for kind in [
+            ErrorKind::ConnectionRefused,
+            ErrorKind::HostUnreachable,
+            ErrorKind::WouldBlock,
+        ] {
+            assert!(is_transient_udp_error(&Error::from(kind)), "{kind:?}");
+        }
+        #[cfg(unix)]
+        for code in [
+            libc::ENOPROTOOPT,
+            libc::EHOSTDOWN,
+            libc::EPROTO,
+            libc::EMSGSIZE,
+        ] {
+            assert!(
+                is_transient_udp_error(&Error::from_raw_os_error(code)),
+                "errno {code}"
+            );
+        }
+        #[cfg(target_os = "linux")]
+        assert!(is_transient_udp_error(&Error::from_raw_os_error(
+            libc::ENONET
+        )));
+        assert!(!is_transient_udp_error(&Error::from(
+            ErrorKind::PermissionDenied
+        )));
+        #[cfg(unix)]
+        assert!(!is_transient_udp_error(&Error::from_raw_os_error(
+            libc::EBADF
+        )));
     }
 }

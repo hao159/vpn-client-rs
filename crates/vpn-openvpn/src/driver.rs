@@ -32,16 +32,7 @@ pub(crate) const BUF_SIZE: usize = vpn_core::MAX_IP_PACKET + 64;
 pub(crate) fn check_io<T>(r: io::Result<T>, transient: &mut u64) -> vpn_core::Result<Option<T>> {
     match r {
         Ok(v) => Ok(Some(v)),
-        Err(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::ConnectionRefused
-                    | io::ErrorKind::ConnectionReset
-                    | io::ErrorKind::HostUnreachable
-                    | io::ErrorKind::NetworkUnreachable
-                    | io::ErrorKind::WouldBlock
-            ) =>
-        {
+        Err(e) if vpn_core::is_transient_udp_error(&e) => {
             *transient += 1;
             Ok(None)
         }
@@ -337,6 +328,13 @@ mod tests {
         let mut n = 0;
         let r: io::Result<()> = Err(io::ErrorKind::ConnectionRefused.into());
         assert!(matches!(check_io(r, &mut n), Ok(None)));
+        #[cfg(unix)]
+        {
+            // Protocol unreachable: an ICMP error with no portable ErrorKind.
+            let r: io::Result<()> = Err(io::Error::from_raw_os_error(libc::ENOPROTOOPT));
+            assert!(matches!(check_io(r, &mut n), Ok(None)));
+            n -= 1;
+        }
         let r: io::Result<()> = Err(io::ErrorKind::PermissionDenied.into());
         assert!(matches!(check_io(r, &mut n), Err(VpnError::Io(_))));
         assert_eq!(n, 1);
