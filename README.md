@@ -1,15 +1,15 @@
 # vpn-client-rs
 
-vpn-client-rs is a Rust library for opening isolated VPN sessions inside an application process. Each session has its own tunnel and its own userspace TCP/IP stack (smoltcp), so applications open TCP connections through the tunnel without a TUN device and without changing the host's interfaces, routes or DNS.
+vpn-client-rs is a Rust library for opening isolated VPN sessions inside an application process. Each session has its own tunnel and userspace TCP/IP stack (smoltcp): applications use TCP, UDP and tunnel DNS without a TUN device or changes to the host's interfaces, routes or DNS settings.
 
 ## Status
 
 Experimental. Nothing is released (version 0.1.0, `publish = false`).
 
 - Linux: built and tested (offline test suite; live interop against Linux kernel WireGuard 5.15 in Docker: all 11 steps of `scripts/interop/run-matrix.sh` passed on 2026-12-07, see [the interop report](docs/reports/interop-wireguard-2026-12.md)).
-- macOS and Windows: build, clippy and the offline test suite pass in CI (GitHub Actions `macos-latest` / `windows-latest`, first run 2026-12-07); live interop is unverified there, and Windows key-file permissions are not checked.
+- macOS and Windows: build, Clippy and offline tests pass in CI. Live interop is unverified there, and Windows key-file permissions are not checked.
 - Protocols: WireGuard only, experimental. OpenVPN, IPsec/IKEv2, Fortinet, SSTP, L2TP/IPsec and AnyConnect are not started.
-- TCP only. UDP sockets and tunnel DNS are not implemented.
+- Overlapping sessions, UDP, tunnel DNS and opt-in WireGuard rebinding pass [M1 Linux live interop](docs/reports/interop-wireguard-m1-2026-12.md).
 
 ## What works
 
@@ -28,6 +28,7 @@ protocol = "wireguard"
 [wireguard]
 private_key_file = "company.key"      # base64 private key, mode 0600
 addresses = ["10.99.0.2/32"]
+dns = ["10.99.0.1"]                  # optional, only for Session::resolve
 mtu = 1420
 
 [wireguard.peer]
@@ -73,6 +74,8 @@ session.disconnect().await?;
 
 Run it: `cargo run -p vpn-client-rs --example wireguard_tcp -- <profiles-dir> <profile> <remote-addr>`. Other examples: `tcp_proxy` (feature `wireguard`) and `multi_session` (feature `mock`, no network needed).
 
+See [`Session`](crates/vpn-client/src/session.rs) for `udp_bind` and `resolve`. To reopen sockets after a WireGuard tunnel drop on the same session, opt in with [`VpnClient::connect_rebinding`](crates/vpn-client/src/client.rs); old sockets and in-flight lookups are not transferred.
+
 ## Building
 
 Requires Rust 1.100 or newer (install with [rustup](https://rustup.rs)) and a C compiler, because boringtun depends on `ring`. On Debian/Ubuntu:
@@ -99,6 +102,8 @@ Live tests (`crates/vpn-client/tests/live_wireguard.rs`) are `#[ignore]` and nee
 ```sh
 cargo test -p vpn-client-rs --test live_wireguard -- --ignored
 ```
+
+Use the [M1 runner](scripts/interop/run-m1.sh) with `all` for the overlapping peer, UDP, DNS, rebind and baseline cases. It uses run-owned lab resources and requires `strace` on the client for DNS.
 
 ## License
 

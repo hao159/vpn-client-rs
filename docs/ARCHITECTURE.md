@@ -1,10 +1,10 @@
 # Architecture
 
-Status of every statement: **verified** means a named test or file proves it; **unverified** means it is a design statement not covered by a test. Live interop evidence is recorded in `docs/reports/interop-wireguard-2026-12.md` (phase 7).
+Status of every statement: **verified** means a named test or file proves it; **unverified** means it is a design statement not covered by a test. Live evidence: [initial WireGuard interop](reports/interop-wireguard-2026-12.md), [M1 interop](reports/interop-wireguard-m1-2026-12.md).
 
 ## Overview
 
-vpn-client-rs runs VPN tunnels inside the application process. A `VpnClient` creates `Session`s; each session owns one protocol engine (`VpnEngine`), one bounded packet channel and one userspace TCP/IP stack (`NetStack`, built on smoltcp). Applications open TCP connections with `Session::tcp_connect`; those connections exist only inside the session's stack and leave the process as encrypted UDP datagrams to the VPN peer. Nothing touches host interfaces, routes or DNS, and no TUN device is created (Mode A, userspace).
+vpn-client-rs runs VPN tunnels inside the application process. A `VpnClient` creates `Session`s, each with its own bounded packet channel and userspace TCP/IP stack (`NetStack`, built on smoltcp). TCP, UDP and tunnel DNS use that stack; the outer transport sends encrypted UDP datagrams to the VPN peer. There is no TUN device and no host interface, route or DNS configuration change (Mode A, userspace).
 
 WireGuard (via boringtun) is the only real protocol. A mock engine (`MockEngine`, feature `mock`) exists for tests.
 
@@ -22,8 +22,8 @@ WireGuard (via boringtun) is the only real protocol. A mock engine (`MockEngine`
 
 ```mermaid
 flowchart LR
-    App["Application"] --> TC["Session::tcp_connect"]
-    TC --> NS["vpn-netstack NetStack (smoltcp)"]
+    App["Application"] --> S["Session: TCP / UDP / DNS"]
+    S --> NS["vpn-netstack NetStack (smoltcp)"]
     NS -->|"bounded packet channel (Bytes)"| DRV["vpn-wireguard driver (boringtun Tunn)"]
     DRV --> UDP["tokio UdpSocket (connected)"]
     UDP --> Peer["WireGuard peer"]
@@ -49,6 +49,7 @@ stateDiagram-v2
     Reconnecting --> Disconnecting
     Reconnecting --> Failed
     Reconnecting --> Disconnected
+    Connected --> Reconnecting
     Connected --> Disconnecting
     Connected --> Failed
     Disconnecting --> Disconnected
@@ -57,8 +58,8 @@ stateDiagram-v2
     Disconnected --> [*]
 ```
 
-- Retry with exponential backoff (`ReconnectPolicy`, default 3 attempts, 500 ms doubling to 8 s) applies to the initial connect only (verified: `retries_then_succeeds`, `retries_exhausted`, `connect_timeout_applies`).
-- Once `Connected`, a driver exit moves the session to `Failed` (verified: `driver_exit_marks_failed`). There is no session-level re-establishment after a tunnel drop.
+- The default `connect` path retries only initial connection; a driver exit after `Connected` ends the session as `Failed` (`driver_exit_marks_failed`).
+- Opt-in [`connect_rebinding`](../crates/vpn-client/src/client.rs) keeps session identity while replacing the expired WireGuard tunnel and stack as one generation. A freshly authenticated peer and matching tunnel config are required. Existing sockets and DNS lookups belong to the retired generation and cannot use the replacement ([M1 interop](reports/interop-wireguard-m1-2026-12.md)).
 - Cancellation: `disconnect`, the parent `CancellationToken` and dropping the session all end in `Disconnected` (verified: `connect_then_disconnect`, `cancel_during_connect`, `parent_cancel_marks_disconnected`, `drop_marks_disconnected`, `drop_cancels_driver`). A driver that does not stop within `shutdown_timeout` (default 5 s) is aborted (verified: `shutdown_timeout_aborts_driver`).
 - WireGuard rekeying is handled inside boringtun's timers; it is not a `SessionState` transition. Live rekey evidence (`live_rekey_soak_200s`, [interop report](reports/interop-wireguard-2026-12.md)): client `HandshakeCompleted` at 0.0 s and 120.3 s over a 200 s soak with 2001 verified round trips, and the VM's `latest-handshakes` advanced during the soak. Idle expiry (`live_idle_545s`): one `ConnectionExpired` at 540.0 s, session still `Connected` at 560 s, and the next outbound packet started a fresh handshake.
 
@@ -86,10 +87,9 @@ Worked example, OpenVPN (not started; see ADR 0004 and `docs/research/protocol-l
 
 ## Known limitations
 
-- TCP only; UDP sockets and tunnel DNS are not implemented. Destinations are IP addresses.
 - `tcp_listen` exists in `vpn-netstack` (used by tests) but is not exposed by the `vpn_client` façade.
 - One peer per WireGuard session; at most one IPv4 and one IPv6 tunnel address.
-- No session-level reconnect after a tunnel drop; after `ConnectionExpired`, persistent keepalive stops until the next outbound packet (differs from kernel WireGuard).
+- On the default connect path, after `ConnectionExpired`, persistent keepalive stops until the next outbound packet (differs from kernel WireGuard).
 - smoltcp: no path-MTU discovery; it sends SACK options but ignores received SACK, so multi-segment loss recovers by retransmission timeout (minimum RTO 200 ms via the pinned git revision). Unverified beyond the tests named above.
 - IPv6 inner traffic is implemented but unverified live.
-- Live interop has run on Linux only. macOS and Windows build and pass the offline tests in CI; live behaviour there is unverified.
+- Live interop has run on Linux only. macOS and Windows builds and offline tests pass in CI.

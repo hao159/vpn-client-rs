@@ -1,6 +1,6 @@
 # Roadmap
 
-Current state: one experimental protocol (WireGuard, Mode A, TCP only), verified offline on Linux and live against Linux kernel WireGuard 5.15. See [PROTOCOL_MATRIX.md](PROTOCOL_MATRIX.md).
+Current state: experimental WireGuard, Mode A. See [PROTOCOL_MATRIX.md](PROTOCOL_MATRIX.md) for feature verification and platform limits.
 
 Milestones are ordered; each starts only after the previous one meets its exit criteria. None has a date.
 
@@ -12,7 +12,8 @@ Milestones are ordered; each starts only after the previous one meets its exit c
   - UDP sockets through the session netstack.
   - Tunnel DNS: resolve names through the tunnel's DNS servers with hickory-proto 0.26 over the session's UDP/TCP sockets.
   - Session rebinding after a tunnel drop (re-establish the tunnel without invalidating the `Session`).
-- **Exit criteria:** live tests for two overlapping-CIDR sessions, a UDP echo, a DNS lookup through the tunnel with the host snapshot unchanged, and a session that survives a peer restart; offline gate green.
+- **Exit criteria:** overlapping sessions, UDP, tunnel DNS and peer restart recovery verified live, host snapshot unchanged, offline checks and cross-platform CI green.
+- **Status:** completed. [M1 interop and CI evidence](reports/interop-wireguard-m1-2026-12.md).
 
 ## M2 — OpenVPN feasibility
 
