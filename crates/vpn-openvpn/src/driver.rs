@@ -49,6 +49,15 @@ pub(crate) fn check_io<T>(r: io::Result<T>, transient: &mut u64) -> vpn_core::Re
     }
 }
 
+/// Sends one datagram without waiting, for the best-effort sends on the way out. A direct
+/// non-blocking syscall: tokio's `try_send` refuses without one whenever its cached
+/// readiness says not writable, which would silently drop the exit notification.
+fn send_now(socket: &UdpSocket, datagram: &[u8]) {
+    if let Err(e) = socket2::SockRef::from(socket).send(datagram) {
+        tracing::debug!(error = %e, "best-effort send on exit failed");
+    }
+}
+
 /// Sends every datagram the control channel has ready.
 pub(crate) async fn flush_control(
     control: &mut ControlChannel,
@@ -217,7 +226,7 @@ impl State {
         let mut exit = OCC_MAGIC.to_vec();
         exit.push(OCC_EXIT);
         if self.data.seal(&exit, &mut self.out).is_ok() {
-            let _ = socket.try_send(&self.out);
+            send_now(socket, &self.out);
         }
     }
 
@@ -282,7 +291,7 @@ pub(crate) async fn run(params: DriverParams) -> vpn_core::Result<()> {
                 // Flush what the netstack already queued (typically RSTs).
                 while let Ok(p) = from_netstack.try_recv() {
                     if st.outbound_allowed(&p) && st.data.seal(&p, &mut st.out).is_ok() {
-                        let _ = socket.try_send(&st.out);
+                        send_now(&socket, &st.out);
                     }
                 }
                 st.notify_exit(&socket);
