@@ -573,17 +573,19 @@ pub(crate) async fn serve(
             tokio::select! {
                 _ = &mut stop => return gw,
                 r = socket.recv_from(&mut buf) => {
-                    let (n, from) = r.unwrap();
+                    // Windows reports an ICMP port unreachable for an earlier datagram (to a
+                    // client socket that has since closed) as a receive error.
+                    let Ok((n, from)) = r else { continue };
                     if n < 4 || buf[..4] != [0; 4] {
                         if let Some(echo) = gw.esp_echo(&buf[..n]) {
-                            socket.send_to(&echo, from).await.unwrap();
+                            let _ = socket.send_to(&echo, from).await;
                         }
                         continue;
                     }
                     for resp in gw.handle(&buf[4..n]) {
                         let mut d = vec![0u8; 4];
                         d.extend_from_slice(&resp);
-                        socket.send_to(&d, from).await.unwrap();
+                        let _ = socket.send_to(&d, from).await;
                     }
                 }
             }
@@ -790,11 +792,10 @@ async fn one_loss_on_each_exchange_still_connects() {
             o.result.err()
         );
         assert!(o.gateway.dropped, "exchange {n} was not reached");
-        assert!(
-            o.elapsed < Duration::from_secs(3),
-            "exchange {n} took {:?}",
-            o.elapsed
-        );
+        // Recovered by a retransmit, not a restart. (Elapsed time is not asserted: paused
+        // time auto-advances while real socket I/O is in flight, which on slow runners
+        // adds retransmit rounds.)
+        assert_eq!(o.result.unwrap().stats.attempts, 1, "exchange {n}");
     }
 }
 
