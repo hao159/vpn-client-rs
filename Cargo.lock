@@ -1811,6 +1811,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "vpn-ipsec"
+version = "0.1.0"
+dependencies = [
+ "ring",
+ "thiserror",
+ "zeroize",
+]
+
+[[package]]
 name = "vpn-netstack"
 version = "0.1.0"
 dependencies = [
