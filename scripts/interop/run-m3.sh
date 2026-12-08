@@ -1,0 +1,267 @@
+#!/usr/bin/env bash
+# Runs M3 IKEv2/IPsec interop cases against a run-owned stock strongSwan 6.0.1 gateway
+# on the test VM. Always tears down run-owned VM resources and compares the runner host
+# snapshot, even on failure, preserving the original failing status and reporting
+# teardown and snapshot errors separately. The fixture compares the VM's IPsec kernel
+# modules before up, after charon starts, and after down.
+#
+# usage: run-m3.sh <oracle|probe|kat|rollback <step>|smoke|retry|data|echo|all|check-exact-filter <name>>
+#   oracle           stock strongSwan client through the published VM port, TCP echo,
+#                    userspace-ESP proof, then the probe
+#   probe            runner-side IKE_SA_INIT reachability probe only
+#   kat              oracle pinned to aes256gcm16-prfsha256-ecp256 with a level-4 gateway log;
+#                    writes kat.txt to the run directory (VPNRS_M3_WRITE_FIXTURE=1 also copies it
+#                    to crates/vpn-ipsec/tests/fixtures/kat-strongswan-6.0.1.txt)
+#   rollback <step>  fixture up with an injected failure after pki|network|gateway|secrets;
+#                    passes when up fails and nothing the run owns remains
+#   smoke|retry|data|echo  probe, then one exact Cargo test (see CARGO_CASES)
+#   all              oracle, probe, smoke, data, echo
+# For manual Cargo runs, use m3-fixture.sh up / down instead.
+set -euo pipefail
+
+here="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+CARGO_BIN="${CARGO:-$(command -v cargo 2>/dev/null || echo "$HOME/.cargo/bin/cargo")}"
+FX_TAG="run-m3"
+source "$here/lib-fixture.sh"
+KAT_FIXTURE="$REPO_ROOT/crates/vpn-ipsec/tests/fixtures/kat-strongswan-6.0.1.txt"
+
+# Cargo case table: case -> "<package>|<extra cargo test args>|<exact test name>|<eap user>".
+# An empty entry means the case is not wired yet and the runner exits 2 before
+# creating any VM resource.
+declare -A CARGO_CASES=(
+    [smoke]=""
+    [retry]=""
+    [data]=""
+    [echo]=""
+)
+
+fx_refuse_root
+
+cargo_case_parts() {
+    local spec="${CARGO_CASES[$1]:-}"
+    [ -n "$spec" ] || return 1
+    IFS='|' read -r case_pkg case_args case_name case_user <<< "$spec"
+    [ -n "$case_pkg" ] && [ -n "$case_name" ] && [ -n "$case_user" ] \
+        || fx_die "malformed CARGO_CASES entry for '$1': '$spec'"
+}
+
+case_cmd="${1:-}"
+if [ -z "$case_cmd" ]; then
+    echo "usage: run-m3.sh <oracle|probe|kat|rollback <step>|smoke|retry|data|echo|all|check-exact-filter <test-name>>" >&2
+    exit 2
+fi
+
+# Standalone negative-check helper: a nonexistent exact filter must fail the log check.
+if [ "$case_cmd" = "check-exact-filter" ]; then
+    filter_name="${2:?usage: run-m3.sh check-exact-filter <test-name>}"
+    cargo_case_parts smoke || { echo "run-m3: smoke case not wired yet" >&2; exit 2; }
+    tmp_log="$(mktemp)"
+    trap 'rm -f "$tmp_log"' EXIT
+    cd "$REPO_ROOT"
+    run_exact_live_test "$tmp_log" "$case_pkg" "$case_args" "$filter_name"
+    exit 0
+fi
+
+variant="lab"
+run_prefix="m3"
+cargo_cases=()
+fail_step=""
+case "$case_cmd" in
+    oracle|probe) ;;
+    kat) variant="kat"; run_prefix="m3kat" ;;
+    rollback)
+        fail_step="${2:-}"
+        case "$fail_step" in
+            pki|network|gateway|secrets) ;;
+            *) echo "run-m3: rollback needs a step: pki, network, gateway or secrets" >&2; exit 2 ;;
+        esac
+        run_prefix="m3rb"
+        ;;
+    smoke|data|echo) cargo_cases=("$case_cmd") ;;
+    retry) variant="retry"; run_prefix="m3rt"; cargo_cases=(retry) ;;
+    all) cargo_cases=(smoke data echo) ;;
+    *)
+        echo "run-m3: unsupported case '$case_cmd'" >&2
+        exit 2
+        ;;
+esac
+
+for c in "${cargo_cases[@]}"; do
+    if ! cargo_case_parts "$c"; then
+        echo "run-m3: Cargo case '$c' not wired yet (fill CARGO_CASES in $0)" >&2
+        exit 2
+    fi
+done
+
+[ -n "${VPNRS_VM:-}" ] || fx_die "set VPNRS_VM (user@host of the Docker test VM)"
+source "$here/env.sh"
+
+BASE_DIR="$REPO_ROOT/target/interop-m3"
+RUN_ID="${run_prefix}-$(date -u +%Y%m%d%H%M%S)-$$-$(fx_rand_hex 4)"
+mkdir -p "$BASE_DIR"
+chmod 700 "$BASE_DIR"
+RUN_DIR="$BASE_DIR/$RUN_ID"
+[ ! -e "$RUN_DIR" ] || fx_die "run directory $RUN_DIR already exists; refusing to reuse previous run artifacts"
+mkdir -p "$RUN_DIR"
+chmod 700 "$RUN_DIR"
+
+export VPNRS_M3_RUN_ID="$RUN_ID"
+export VPNRS_M3_RUN_DIR="$RUN_DIR"
+export VPNRS_M3_VARIANT="$variant"
+
+SUMMARY="$RUN_DIR/summary.txt"
+: > "$SUMMARY"
+fixture_armed=0
+before_taken=0
+
+cleanup_and_snapshot() {
+    local main_rc=$?
+    trap - EXIT INT TERM HUP
+    set +e
+
+    local teardown_rc=0 snapshot_rc=0
+    if [ "$fixture_armed" -eq 1 ]; then
+        VPNRS_M3_FAIL_AFTER_STEP="" "$here/m3-fixture.sh" down
+        teardown_rc=$?
+        if [ "$teardown_rc" -eq 0 ]; then
+            echo "teardown: PASS" | tee -a "$SUMMARY"
+        else
+            echo "teardown: FAILED (exit $teardown_rc)" | tee -a "$SUMMARY" >&2
+        fi
+    fi
+
+    if [ "$before_taken" -eq 1 ]; then
+        "$here/host-snapshot.sh" "$RUN_DIR/after.txt"
+        local snap_cmd_rc=$?
+        if [ "$snap_cmd_rc" -ne 0 ]; then
+            snapshot_rc="$snap_cmd_rc"
+            echo "host-snapshot: FAILED (after snapshot exit $snap_cmd_rc)" | tee -a "$SUMMARY" >&2
+        elif ! diff -u "$RUN_DIR/before.txt" "$RUN_DIR/after.txt" > "$RUN_DIR/snapshot.diff"; then
+            snapshot_rc=1
+            echo "host-snapshot: FAILED (host network changed; see $RUN_DIR/snapshot.diff)" | tee -a "$SUMMARY" >&2
+        else
+            echo "host-snapshot: PASS" | tee -a "$SUMMARY"
+        fi
+    fi
+
+    if [ -f "$RUN_DIR/modules-before-after-down.diff" ]; then
+        if [ -s "$RUN_DIR/modules-before-after-down.diff" ]; then
+            echo "vm-modules: FAILED (see $RUN_DIR/modules-before-after-down.diff)" | tee -a "$SUMMARY" >&2
+        else
+            echo "vm-modules: PASS (unchanged at before, after-start and after-down: $(tr '\n' ' ' < "$RUN_DIR/modules-before.txt"))" | tee -a "$SUMMARY"
+        fi
+    fi
+
+    if [ "$main_rc" -ne 0 ]; then
+        echo "run-m3: case failed with exit $main_rc (teardown_rc=$teardown_rc snapshot_rc=$snapshot_rc; logs: $RUN_DIR)" >&2
+        exit "$main_rc"
+    fi
+    [ "$teardown_rc" -eq 0 ] || exit "$teardown_rc"
+    [ "$snapshot_rc" -eq 0 ] || exit "$snapshot_rc"
+    echo "run-m3: case '$case_cmd' passed (run $RUN_ID; logs: $RUN_DIR)"
+    exit 0
+}
+
+# Install EXIT/signal traps BEFORE creating any VM resources.
+trap cleanup_and_snapshot EXIT
+trap 'exit 130' INT TERM HUP
+
+cd "$REPO_ROOT"
+
+# Build Cargo test binaries before touching VM state.
+for c in "${cargo_cases[@]}"; do
+    cargo_case_parts "$c"
+    extra=()
+    [ -n "$case_args" ] && read -r -a extra <<< "$case_args"
+    "$CARGO_BIN" test -p "$case_pkg" "${extra[@]}" --no-run
+done
+
+"$here/host-snapshot.sh" "$RUN_DIR/before.txt"
+before_taken=1
+echo "host-snapshot-before: PASS" | tee -a "$SUMMARY"
+
+if [ "$case_cmd" = "rollback" ]; then
+    # Armed first: if the fixture's own rollback fails, the EXIT trap still runs down.
+    fixture_armed=1
+    rc=0
+    VPNRS_M3_FAIL_AFTER_STEP="$fail_step" "$here/m3-fixture.sh" up > "$RUN_DIR/fixture-up.log" 2>&1 || rc=$?
+    [ "$rc" -ne 0 ] || fx_die "fixture up succeeded despite the injected failure after '$fail_step'"
+    grep -q "injected failure after step '$fail_step'" "$RUN_DIR/fixture-up.log" \
+        || { tail -n 20 "$RUN_DIR/fixture-up.log" >&2; fx_die "fixture up failed before reaching step '$fail_step'"; }
+    left_c="$(vm "docker ps -a -q --filter 'label=vpnrs.m3.run=${RUN_ID}'")"
+    left_n="$(vm "docker network ls -q --filter 'label=vpnrs.m3.run=${RUN_ID}'")"
+    [ -z "$left_c$left_n" ] || fx_die "rollback left labelled resources (containers='${left_c}', networks='${left_n}')"
+    left_l="$(find "$RUN_DIR" \( -name '*.key' -o -name '*.pass' -o -name '*secrets*' -o -name 'secret-values.txt' -o -name 'server-raw.log' \) -print)"
+    [ -z "$left_l" ] || fx_die "rollback left local secrets: ${left_l}"
+    echo "rollback-$fail_step: PASS (up failed as injected; no container, network, key or password left)" | tee -a "$SUMMARY"
+    exit 0
+fi
+
+fixture_armed=1
+"$here/m3-fixture.sh" up | tee -a "$RUN_DIR/fixture-up.log" | { grep -v '^export ' || true; }
+up_rc=${PIPESTATUS[0]}
+[ "$up_rc" -eq 0 ] || fx_die "fixture bring-up failed (exit $up_rc)"
+[ -f "$RUN_DIR/ipsec-exports.sh" ] || fx_die "fixture bring-up wrote no exports"
+# shellcheck disable=SC1091,SC2154 # values come from the run's state file
+echo "fixture-up: PASS ($(source "$RUN_DIR/fixture-state.sh"; printf 'strongSwan %s, %s' "$strongswan_version" "$image"))" | tee -a "$SUMMARY"
+# shellcheck disable=SC1091,SC2154 # values come from the run's state file
+echo "gateway-plugins: $(source "$RUN_DIR/fixture-state.sh"; printf '%s' "$gateway_plugins")" | tee -a "$SUMMARY"
+# shellcheck disable=SC1091
+source "$RUN_DIR/ipsec-exports.sh"
+
+run_oracle() {
+    "$here/m3-fixture.sh" oracle | tee -a "$SUMMARY"
+    echo "oracle: PASS" | tee -a "$SUMMARY"
+}
+
+run_probe() {
+    "$here/m3-fixture.sh" probe | tee -a "$SUMMARY"
+    echo "probe: PASS" | tee -a "$SUMMARY"
+}
+
+run_cargo_case() {
+    cargo_case_parts "$1"
+    local id="vpnrs-${case_user}@vpnrs-m3.test" leftover
+    leftover="$("$here/m3-fixture.sh" sas "$id")"
+    [ "$leftover" = "0" ] || fx_die "LAB DEFECT: gateway still holds ${leftover} IKE SA(s) for ${id} before case $1"
+    run_exact_live_test "$RUN_DIR/$1.log" "$case_pkg" "$case_args" "$case_name"
+    echo "$1-test: PASS ($case_name)" | tee -a "$SUMMARY"
+    grep -E '^(established in|handshake [0-9]+ ms|icmp echo|tcp echo)' "$RUN_DIR/$1.log" \
+        | sed "s/^/$1-evidence: /" | tee -a "$SUMMARY" || true
+    "$here/m3-fixture.sh" server-log >/dev/null
+}
+
+case "$case_cmd" in
+    oracle)
+        run_oracle
+        run_probe
+        ;;
+    probe)
+        run_probe
+        ;;
+    kat)
+        run_oracle
+        python3 -I "$here/m3-kat-check.py" check "$RUN_DIR/kat.txt" | tee -a "$SUMMARY"
+        if [ "${VPNRS_M3_WRITE_FIXTURE:-0}" = "1" ]; then
+            mkdir -p "$(dirname "$KAT_FIXTURE")"
+            cp "$RUN_DIR/kat.txt" "$KAT_FIXTURE"
+            chmod 644 "$KAT_FIXTURE"
+            echo "fixture-file: ${KAT_FIXTURE#"$REPO_ROOT"/} updated" | tee -a "$SUMMARY"
+        fi
+        ;;
+    smoke|data|echo|retry)
+        run_probe
+        run_cargo_case "$case_cmd"
+        ;;
+    all)
+        run_oracle
+        run_probe
+        for c in "${cargo_cases[@]}"; do
+            run_cargo_case "$c"
+        done
+        ;;
+esac
+
+# Run secrets are checked against the tree by m3-fixture.sh before every deletion,
+# including the teardown that the EXIT trap runs next.

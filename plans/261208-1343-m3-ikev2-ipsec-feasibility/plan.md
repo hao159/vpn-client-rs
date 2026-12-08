@@ -52,8 +52,8 @@ flowchart LR
 
 | # | Phase | Status |
 |---|-------|--------|
-| 1 | [ADR and license review](./phase-01-adr-and-license-review.md) | Pending |
-| 2 | [strongSwan lab fixture](./phase-02-lab-fixture.md) | Pending |
+| 1 | [ADR and license review](./phase-01-adr-and-license-review.md) | Completed |
+| 2 | [strongSwan lab fixture](./phase-02-lab-fixture.md) | Completed |
 | 3 | [IKE wire format and keys](./phase-03-ike-wire-and-keys.md) | Pending |
 | 4 | [Handshake and authentication](./phase-04-handshake-and-auth.md) | Pending |
 | 5 | [ESP, driver and engine](./phase-05-esp-driver-and-engine.md) | Pending |
@@ -167,6 +167,7 @@ Stop and record the reason in ADR 0007, which the roadmap accepts as a documente
 
 #### Unverified
 1. `libcharon-extauth-plugins` carries `eap-mschapv2` on Debian trixie. Phase 2's plugin-file check settles it before any oracle step.
+   - Settled in phase 2: the plugin file is present and charon loads `eap-mschapv2` from `libcharon-extauth-plugins` 6.0.1-6+deb13u8.
 
 #### Questions & Answers
 
