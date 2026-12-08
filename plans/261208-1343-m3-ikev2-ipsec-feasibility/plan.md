@@ -56,7 +56,7 @@ flowchart LR
 | 2 | [strongSwan lab fixture](./phase-02-lab-fixture.md) | Completed |
 | 3 | [IKE wire format and keys](./phase-03-ike-wire-and-keys.md) | Completed |
 | 4 | [Handshake and authentication](./phase-04-handshake-and-auth.md) | Completed |
-| 5 | [ESP, driver and engine](./phase-05-esp-driver-and-engine.md) | Pending |
+| 5 | [ESP, driver and engine](./phase-05-esp-driver-and-engine.md) | Completed |
 | 6 | [Live interop and docs](./phase-06-live-interop-and-docs.md) | Pending |
 
 Execution order: 1 → 2 → 3 → 4 → 5 → 6. Phase 3 needs phase 2's known-answer capture. Phase 4's mandatory live smoke and phase 5's live data step need the lab.

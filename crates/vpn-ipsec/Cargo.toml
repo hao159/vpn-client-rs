@@ -11,15 +11,20 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+async-trait.workspace = true
+bytes.workspace = true
 des = { workspace = true, features = ["zeroize"] }
 getrandom.workspace = true
+ipnet.workspace = true
 md4 = { workspace = true, features = ["zeroize"] }
 ring.workspace = true
 rustls-pki-types.workspace = true
 rustls-webpki.workspace = true
 secrecy.workspace = true
+socket2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 tracing.workspace = true
 vpn-core.workspace = true
 zeroize.workspace = true
@@ -28,3 +33,6 @@ zeroize.workspace = true
 rcgen.workspace = true
 time.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+libc.workspace = true

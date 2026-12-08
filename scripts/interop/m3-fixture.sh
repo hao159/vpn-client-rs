@@ -6,13 +6,14 @@
 # containers and networks labelled with this run's vpnrs.m3.run label; refuses to start
 # on any name or label conflict. Never changes the runner's network state.
 #
-# usage: m3-fixture.sh <up|oracle|probe|server-log|sas <eap-id>|env|down> [run-id]
+# usage: m3-fixture.sh <up|oracle|probe|server-log|sas <eap-id>|ipsec0|env|down> [run-id]
 #   up [run-id]     throwaway PKI, EAP passwords and gateway; prints VPNRS_IPSEC_* exports
 #   oracle          stock strongSwan client through the published VM port, TCP echo,
 #                   userspace-ESP proof; in the kat variant also writes kat.txt
 #   probe           runner-side IKE_SA_INIT reachability probe
 #   server-log      writes the sanitized gateway log to $RUN_DIR/server.log
 #   sas <eap-id>    prints the number of gateway IKE SAs for that remote identity
+#   ipsec0          prints the gateway's ipsec0 rx+tx packet count (userspace ESP)
 #   env             prints the VPNRS_IPSEC_* exports for a running fixture
 #   down [run-id]   leak check, then removes everything labelled with the run and deletes
 #                   local keys, passwords and raw logs
@@ -624,6 +625,11 @@ sas_count() {
         done"
 }
 
+cmd_ipsec0() {
+    load_state
+    ipsec0_packets "$GATEWAY" || fx_die "cannot read the gateway's ipsec0 counters"
+}
+
 cmd_sas() {
     load_state
     [ -n "${2:-}" ] || fx_die "usage: m3-fixture.sh sas <eap-id>"
@@ -716,6 +722,7 @@ case "$cmd" in
     probe) cmd_probe ;;
     server-log) cmd_server_log ;;
     sas) cmd_sas "$@" ;;
+    ipsec0) cmd_ipsec0 ;;
     env) cmd_env ;;
     down) cmd_down ;;
     *)

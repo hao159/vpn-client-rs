@@ -118,6 +118,7 @@ Deviations and decisions:
   - Refusals in IKE_SA_INIT (notifies, a COOKIE or KE loop) and timeouts stay retryable `Handshake` errors, as red-team item 11 requires.
   - A certificate or AUTH failure that persists through all three attempts is `Rejected`, as the gateway verification and credential firewall tasks require.
   - Every failure after the gateway has authenticated is `Rejected`, except local failures (for example the random generator), which are `Engine`.
+  - The user confirmed this classification on 2026-12-08.
 - **DELETE after an authenticated failure.** When the handshake fails after the gateway has authenticated, the client sends a best-effort INFORMATIONAL DELETE, waiting at most 2 s, so the gateway does not keep the IKE SA, CHILD SA and lease (RFC 7296 §1.2).
 - **MSK half order.**
   - The RFC 3079 §3.5.3 vector confirms the second MSK half, which is the server's send key (Magic3). The first half (Magic2) has no published vector.

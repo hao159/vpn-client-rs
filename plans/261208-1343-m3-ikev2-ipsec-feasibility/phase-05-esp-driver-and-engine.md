@@ -1,7 +1,7 @@
 ---
 phase: 5
 title: "ESP, driver and engine"
-status: pending
+status: completed
 priority: P1
 effort: 27h
 dependencies: [4]
@@ -41,15 +41,15 @@ Add the UDP-encapsulated ESP data plane, the tunnel driver and an `IpsecEngine` 
 
 <!-- Red team: client DPD liveness, DELETE on both shutdown paths, IkeSaCrypto reuse, shared helpers, contract gaps and ipsec-only build -->
 
-- [ ] UDP demux on the one socket, which accepts datagrams only from the configured gateway address and port:
+- [x] UDP demux on the one socket, which accepts datagrams only from the configured gateway address and port:
   - 4 zero bytes, then IKE;
   - a single `0xFF`, which is a NAT keepalive and is ignored;
   - a non-zero SPI equal to our inbound SPI, which is ESP;
   - anything else is dropped and counted.
 
   The first verified inbound ESP-in-UDP packet confirms encapsulation; it is logged once and recorded for the evidence report.
-- [ ] ESP outbound: tunnel mode; SPI ‖ Seq ‖ IV(8) ‖ AES-GCM{inner IP ‖ pad to 4-byte alignment ‖ pad_len ‖ next_header 4} ‖ ICV(16); AAD = SPI ‖ Seq; nonce = salt ‖ IV. Seq starts at 1, and the IV is the sequence number. The tunnel fails with `TunnelLost` (naming the missing rekey support) before Seq would wrap.
-- [ ] ESP inbound, in this order:
+- [x] ESP outbound: tunnel mode; SPI ‖ Seq ‖ IV(8) ‖ AES-GCM{inner IP ‖ pad to 4-byte alignment ‖ pad_len ‖ next_header 4} ‖ ICV(16); AAD = SPI ‖ Seq; nonce = salt ‖ IV. Seq starts at 1, and the IV is the sequence number. The tunnel fails with `TunnelLost` (naming the missing rekey support) before Seq would wrap.
+- [x] ESP inbound, in this order:
   1. Check the SPI.
   2. Check the shared `ReplayWindow` without committing.
   3. Open the AEAD.
@@ -57,10 +57,10 @@ Add the UDP-encapsulated ESP data plane, the tunnel driver and an `IpsecEngine` 
   5. Commit the sequence number.
 
   `next_header` 59 (dummy) is dropped silently, and any value other than 4 is dropped and counted.
-- [ ] Filters through the shared helpers:
+- [x] Filters through the shared helpers:
   - Inbound must pass `is_plausible_ip_packet`, have a source inside TSr and a destination equal to the assigned address.
   - Outbound must pass `is_plausible_ip_packet(mtu)` and have a destination inside TSr; otherwise it is counted as a drop and never encrypted.
-- [ ] Driver: one `select!` with a single deadline `min(ike_retransmit, keepalive_due, dpd_due)` and the elapsed pre-check, so a busy packet arm cannot starve timers. All IKE traffic goes through phase 4's `exchange.rs` and the moved `IkeSaCrypto`, never a rebuilt one.
+- [x] Driver: one `select!` with a single deadline `min(ike_retransmit, keepalive_due, dpd_due)` and the elapsed pre-check, so a busy packet arm cannot starve timers. All IKE traffic goes through phase 4's `exchange.rs` and the moved `IkeSaCrypto`, never a rebuilt one.
   - NAT keepalive `0xFF` after 20 s without outbound traffic.
   - Liveness (DPD): after `IpsecConfig.dpd_interval` (default 30 s) without authenticated inbound traffic, <!-- Updated: Validation Session 1 - configurable liveness interval --> the driver sends an empty INFORMATIONAL request. It declares `TunnelLost` only when that request runs out of retransmits. Only AEAD-verified ESP or authenticated IKE messages count as inbound traffic.
   - The driver answers every gateway INFORMATIONAL request (DPD included) under the peer's message id, caching the last response for retransmits.
@@ -68,10 +68,10 @@ Add the UDP-encapsulated ESP data plane, the tunnel driver and an `IpsecEngine` 
   - A gateway `CREATE_CHILD_SA` (rekey) is answered with `NO_ADDITIONAL_SAS` and ends the tunnel with a `TunnelLost` naming the rekey limit.
   - Exit notification: one synchronous `notify_exit` sends the sealed SK{D(IKE)} once, fire-and-forget, and does not wait for the response. It runs on both the cancel path and the packet-channel-closed path, mirroring M2.
   - Emit `HandshakeCompleted` and `PacketsDropped`.
-- [ ] `TunnelConfig`: the address from CP as a `/32`, routes from TSr, DNS from CP, and the MTU from `IpsecConfig.mtu` (default 1400, documented with the ESP-in-UDP overhead). Call `validate()`.
-- [ ] Engine: `connect` runs the phase 4 handshake through `exchange.rs` on a tokio `UdpSocket` connected to the gateway. Dropping the future releases the socket. Capabilities: `ProtocolKind::Ipsec`, Mode A, IPv4 only, `interactive_auth: false`; the password comes from config.
-- [ ] Façade, as listed under Files. No profile, CLI or rebinding support. The default build does not pull `vpn-ipsec`, `md4` or `des`.
-- [ ] Deterministic driver tests with an injected clock and the in-test responder:
+- [x] `TunnelConfig`: the address from CP as a `/32`, routes from TSr, DNS from CP, and the MTU from `IpsecConfig.mtu` (default 1400, documented with the ESP-in-UDP overhead). Call `validate()`.
+- [x] Engine: `connect` runs the phase 4 handshake through `exchange.rs` on a tokio `UdpSocket` connected to the gateway. Dropping the future releases the socket. Capabilities: `ProtocolKind::Ipsec`, Mode A, IPv4 only, `interactive_auth: false`; the password comes from config.
+- [x] Façade, as listed under Files. No profile, CLI or rebinding support. The default build does not pull `vpn-ipsec`, `md4` or `des`.
+- [x] Deterministic driver tests with an injected clock and the in-test responder:
   - one IP packet echoed through `IpsecEngine::connect` and the packet channel;
   - a replayed ESP packet; a forged high-sequence packet with a bad ICV that does not advance the window;
   - a packet to a non-TSr destination is never encrypted;
@@ -83,7 +83,7 @@ Add the UDP-encapsulated ESP data plane, the tunnel driver and an `IpsecEngine` 
   - keepalives with the outbound idle; a busy outbound channel with timers still firing;
   - closing the netstack channel emits exactly one DELETE, and so does cancelling;
   - no (key, IV) pair repeats across the handshake and the driver's IKE messages.
-- [ ] Mandatory live step (ignored test `live_ipsec_data` in `crates/vpn-ipsec/tests/live_ipsec_steps.rs`, case `run-m3.sh data`): after connect, one ICMP echo request to `10.209.0.1` gets its reply through ESP. The gateway log shows no ESP authentication or replay errors, and the `ipsec0` counters on the gateway grow.
+- [x] Mandatory live step (ignored test `live_ipsec_data` in `crates/vpn-ipsec/tests/live_ipsec_steps.rs`, case `run-m3.sh data`): after connect, one ICMP echo request to `10.209.0.1` gets its reply through ESP. The gateway log shows no ESP authentication or replay errors, and the `ipsec0` counters on the gateway grow.
 
 ## Verification
 
@@ -98,3 +98,29 @@ Add the UDP-encapsulated ESP data plane, the tunnel driver and an `IpsecEngine` 
 ## Risk
 
 If assigned-address or MTU handling disagrees with the netstack, fix it in `vpn-ipsec`, not `vpn-netstack`; a needed netstack change is a finding for the ADR. Moving the helpers into `vpn-core` must not change OpenVPN behaviour: the existing `vpn-openvpn` tests and the M2 live cases are the regression gate. <!-- Updated: Validation Session 1 - migrate OpenVPN onto the shared helpers in M3 -->
+
+## Implementation notes (2026-12-08)
+
+`cargo test --workspace --all-features` passes 333 tests. Workspace clippy (`--all-features -D warnings`), fmt, `cargo deny check`, the mock-only build and the new ipsec-only build are all clean, and the default build's dependency tree has no `vpn-ipsec`, `md4` or `des`.
+
+Live results:
+
+- **`run-m3.sh data`:** the client connected in about 30 ms. An ICMP echo to `10.209.0.1` came back through ESP in 4–5 ms, and the gateway's `ipsec0` packet count grew from 2 to 4. The gateway log shows no ESP errors, and no SA is left after the exit DELETE.
+- **`run-m3.sh smoke` and `retry`** still pass.
+- **`run-m2.sh all`** (OpenVPN) passes after the helper migration.
+
+Deviations and decisions:
+
+- **IKE traffic in the driver.** IKE requests go out as non-blocking pending state inside the driver's single `select!`, using the `Exchanger`'s socket and the moved `IkeSaCrypto`. They do not go through `round_trip`, which would block the ESP path.
+- **Liveness retransmits.** The liveness request is retransmitted after 1, 2, 4 and 8 s. The gateway is declared lost when the last 16 s wait ends unanswered, which is 31 s after the first send.
+- **DELETE on exit.** The best-effort DELETE goes out on cancel, when the channel closes, and on every error exit except two: the gateway deleted the IKE SA, or the liveness check failed. It also goes out when the engine fails after a successful handshake.
+- **Exit sends use a direct syscall.** Exit datagrams go through `socket2`'s `send`. tokio's `try_send` returns `WouldBlock` without a syscall until the socket has been polled writable, which silently dropped the DELETE. The OpenVPN driver had the same bug and is fixed too.
+- **Receive errors caused by ICMP are transient.** `vpn_core::is_transient_udp_error` now covers the Linux ICMP errnos that have no portable `ErrorKind`: `ENOPROTOOPT`, `EHOSTDOWN`, `ENONET`, `EPROTO` and `EMSGSIZE`. Before, a single spoofed ICMP packet could end either driver.
+- **Handshake timeouts** return the typed `VpnError::Timeout`. The gateway's last refusal goes to the debug log.
+- **The inbound ESP SPI** is drawn again until it is above 255, so it never collides with the non-ESP marker or the reserved range.
+- **Routes.** TSr ranges become the fewest CIDRs that cover them, and only IPv4 is used. Protocol and port limits in the selectors are ignored. This fails closed, because the gateway drops non-matching traffic.
+- **Known limits.**
+  - If a liveness request is still unanswered at exit, the DELETE takes the next message id. A gateway that missed that request drops it.
+  - The driver's biased `select!` polls the socket before the outbound channel, so an inbound flood delays outbound traffic. Timers are not affected, and a test shows the liveness check still fires on time under a replayed-ESP flood.
+- **WireGuard is not migrated.** `crates/vpn-wireguard/src/filter.rs` still has its own filter; phase 6 records this as debt in ADR 0007.
+

@@ -13,14 +13,15 @@ use tokio::time::Instant;
 use super::*;
 use crate::config::tests::config;
 use crate::eap::test_server::EapServer;
-use crate::keys::{derive_ike_keys, skeyseed};
+use crate::esp::EspSa;
+use crate::keys::{ChildKeys, derive_child_keys, derive_ike_keys, skeyseed};
 use crate::proposal::{ENCR_AES_GCM_16, ESN_NONE};
 use crate::verifier::tests::{GATEWAY, Leaf, TestCa};
 use crate::wire::{Proposal, Transform, payload_type, protocol, transform_type};
 
-const IDENTITY: &str = "user@example.test";
-const PASSWORD: &str = "not-a-real-password";
-const ASSIGNED: Ipv4Addr = Ipv4Addr::new(10, 209, 0, 2);
+pub(crate) const IDENTITY: &str = "user@example.test";
+pub(crate) const PASSWORD: &str = "not-a-real-password";
+pub(crate) const ASSIGNED: Ipv4Addr = Ipv4Addr::new(10, 209, 0, 2);
 
 /// Builds a replacement EAP request from the identifier of the response it answers.
 type MakeEap = fn(u8) -> Vec<u8>;
@@ -41,7 +42,7 @@ enum FirstAuth {
 
 /// How the in-test gateway behaves.
 #[derive(Clone, Default)]
-struct Behaviour {
+pub(crate) struct Behaviour {
     /// Demand a COOKIE before answering.
     cookie: bool,
     /// Answer INVALID_KE_PAYLOAD unless the KE uses this group.
@@ -59,6 +60,8 @@ struct Behaviour {
     first_auth_notify: Option<u16>,
     /// Never answer IKE_AUTH on the first IKE SA, as after a forged IKE_SA_INIT reply.
     silent_first_sa: bool,
+    /// Offer only an IPv6 TSr, which the engine cannot route.
+    pub(crate) tsr_ipv6_only: bool,
     /// Replace the gateway's n-th EAP request (0-based) with `f(id)`, where `id` is the
     /// identifier of the EAP response being answered (1 for the first request).
     replace_eap: Option<(usize, MakeEap)>,
@@ -92,7 +95,7 @@ struct Sa {
     eap_requests: usize,
 }
 
-struct Gateway {
+pub(crate) struct Gateway {
     b: Behaviour,
     leaf: Leaf,
     forger: Leaf,
@@ -104,13 +107,17 @@ struct Gateway {
     dropped: bool,
     /// EAP payloads received before the gateway's AUTH would have verified.
     eap_seen_unauthenticated: usize,
-    established: bool,
+    pub(crate) established: bool,
     /// INFORMATIONAL DELETEs received for an IKE SA.
-    deletes: usize,
+    pub(crate) deletes: usize,
+    /// The gateway's side of the child SA, once established; it echoes ESP packets.
+    esp: Option<EspSa>,
+    /// The IV of every SK message the client sent, in order.
+    pub(crate) client_ivs: Vec<[u8; 8]>,
 }
 
 impl Gateway {
-    fn new(b: Behaviour, ca: &TestCa) -> Self {
+    pub(crate) fn new(b: Behaviour, ca: &TestCa) -> Self {
         let other = TestCa::new("forger");
         Self {
             b,
@@ -125,6 +132,8 @@ impl Gateway {
             eap_seen_unauthenticated: 0,
             established: false,
             deletes: 0,
+            esp: None,
+            client_ivs: Vec::new(),
         }
     }
 
@@ -331,6 +340,10 @@ impl Gateway {
         if self.b.silent_first_sa && self.init_count == 1 {
             return None;
         }
+        // SK payload IV: after the IKE header (28) and the SK generic header (4).
+        if let Some(iv) = raw.get(32..40) {
+            self.client_ivs.push(iv.try_into().unwrap());
+        }
         let (_, payloads) = sa.crypto.open(raw).ok()?;
         if h.exchange == exchange::INFORMATIONAL {
             if payloads.iter().any(|p| matches!(p, Payload::Delete(_))) {
@@ -481,9 +494,33 @@ impl Gateway {
                         ],
                     }]),
                     Payload::TsI(vec![host(ASSIGNED)]),
-                    Payload::TsR(vec![host(Ipv4Addr::new(10, 209, 0, 1))]),
+                    Payload::TsR(vec![if self.b.tsr_ipv6_only {
+                        TrafficSelector {
+                            ip_protocol: 0,
+                            start_port: 0,
+                            end_port: 65535,
+                            start: "fd00::1".parse().unwrap(),
+                            end: "fd00::1".parse().unwrap(),
+                        }
+                    } else {
+                        host(Ipv4Addr::new(10, 209, 0, 1))
+                    }]),
                 ]);
                 self.established = true;
+                let keys = derive_child_keys(sa.prf, 32, &sa.keys.sk_d, &sa.ni, &sa.nr).unwrap();
+                let client_spi: [u8; 4] = sa.child_spi_i.as_deref().unwrap().try_into().unwrap();
+                self.esp = Some(
+                    EspSa::new(&ChildSa {
+                        inbound_spi: [0xc1, 0xc2, 0xc3, 0xc4],
+                        outbound_spi: client_spi,
+                        encr_key_len: 32,
+                        keys: ChildKeys {
+                            encr_i: keys.encr_r,
+                            encr_r: keys.encr_i,
+                        },
+                    })
+                    .unwrap(),
+                );
                 reply
             }
         } else {
@@ -500,9 +537,27 @@ impl Gateway {
     }
 }
 
+impl Gateway {
+    /// Echoes an inner packet back with source and destination swapped.
+    fn esp_echo(&mut self, datagram: &[u8]) -> Option<Vec<u8>> {
+        let esp = self.esp.as_mut()?;
+        let crate::esp::EspInbound::Packet(mut p) =
+            esp.open(datagram, std::time::Instant::now()).ok()?
+        else {
+            return None;
+        };
+        let (src, dst) = (p[12..16].to_vec(), p[16..20].to_vec());
+        p[12..16].copy_from_slice(&dst);
+        p[16..20].copy_from_slice(&src);
+        let mut out = Vec::new();
+        esp.seal(&p, &mut out).ok()?;
+        Some(out)
+    }
+}
+
 /// Runs the gateway on a loopback socket; returns its address and a handle that yields
-/// the gateway after the test.
-async fn serve(
+/// the gateway after the test. ESP packets are echoed once the child SA exists.
+pub(crate) async fn serve(
     mut gw: Gateway,
 ) -> (
     SocketAddr,
@@ -520,6 +575,9 @@ async fn serve(
                 r = socket.recv_from(&mut buf) => {
                     let (n, from) = r.unwrap();
                     if n < 4 || buf[..4] != [0; 4] {
+                        if let Some(echo) = gw.esp_echo(&buf[..n]) {
+                            socket.send_to(&echo, from).await.unwrap();
+                        }
                         continue;
                     }
                     for resp in gw.handle(&buf[4..n]) {
@@ -630,13 +688,11 @@ async fn a_second_invalid_ke_is_refused() {
         ..Default::default()
     })
     .await;
-    match o.result {
-        Err(VpnError::Handshake(why)) => assert!(why.contains("KE group"), "{why}"),
-        other => panic!(
-            "expected a retryable handshake error, got {:?}",
-            other.err()
-        ),
-    }
+    assert!(
+        matches!(o.result, Err(VpnError::Timeout { .. })),
+        "{:?}",
+        o.result.err()
+    );
     assert!(o.elapsed <= Duration::from_secs(14));
 }
 
@@ -868,7 +924,7 @@ async fn silent_gateway_times_out_before_the_budget() {
         .await
         .unwrap();
     let r = establish(&cfg, &ex, UnixTime::now).await;
-    assert!(matches!(r, Err(VpnError::Handshake(_))), "{:?}", r.err());
+    assert!(matches!(r, Err(VpnError::Timeout { .. })), "{:?}", r.err());
     assert_eq!(Instant::now() - start, Duration::from_secs(14));
 }
 

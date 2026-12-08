@@ -18,6 +18,8 @@ pub enum ProtocolKind {
     WireGuard,
     /// OpenVPN (experimental).
     OpenVpn,
+    /// IKEv2/IPsec with EAP-MSCHAPv2 (experimental).
+    Ipsec,
     /// In-process mock engine for tests.
     #[cfg(feature = "mock")]
     Mock,

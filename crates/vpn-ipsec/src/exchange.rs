@@ -85,6 +85,31 @@ impl Exchanger {
         self.socket.send(&datagram).await.map(|_| ())
     }
 
+    /// Sends a raw datagram (ESP or a NAT keepalive).
+    pub(crate) async fn send_raw(&self, datagram: &[u8]) -> io::Result<()> {
+        self.socket.send(datagram).await.map(|_| ())
+    }
+
+    /// Sends an IKE message without waiting for socket space; for a last message on the
+    /// way out, which is best effort.
+    pub(crate) fn try_send(&self, msg: &[u8]) -> io::Result<()> {
+        self.try_send_raw(&[&NON_ESP_MARKER[..], msg].concat())
+    }
+
+    /// Sends a raw datagram without waiting for socket space; best effort.
+    pub(crate) fn try_send_raw(&self, datagram: &[u8]) -> io::Result<()> {
+        // A direct non-blocking send: tokio's `try_send` refuses without a syscall until the
+        // socket has once been polled writable, which a quiet tunnel may never have been.
+        socket2::SockRef::from(&self.socket)
+            .send(datagram)
+            .map(|_| ())
+    }
+
+    /// Receives one raw datagram of any kind.
+    pub(crate) async fn recv_raw(&self, buf: &mut [u8]) -> io::Result<usize> {
+        self.socket.recv(buf).await
+    }
+
     /// Receives the next IKE message (marker stripped) before `until`; datagrams without
     /// the marker (ESP, keepalives) are skipped. `None` when `until` passes.
     pub(crate) async fn recv_until(&self, until: Instant) -> io::Result<Option<Vec<u8>>> {
@@ -92,7 +117,7 @@ impl Exchanger {
         loop {
             let n = match tokio::time::timeout_at(until, self.socket.recv(&mut buf)).await {
                 Err(_) => return Ok(None),
-                Ok(Err(e)) if is_transient(&e) => continue,
+                Ok(Err(e)) if vpn_core::is_transient_udp_error(&e) => continue,
                 Ok(r) => r?,
             };
             if n > NON_ESP_MARKER.len() && buf[..NON_ESP_MARKER.len()] == NON_ESP_MARKER {
@@ -129,7 +154,7 @@ impl Exchanger {
             // An ICMP error from an earlier datagram can surface on this send; like on
             // receive, it does not end the exchange.
             match self.send(request).await {
-                Err(e) if !is_transient(&e) => return Err(e.into()),
+                Err(e) if !vpn_core::is_transient_udp_error(&e) => return Err(e.into()),
                 _ => {}
             }
             let resend_at = (now + wait).min(until);
@@ -187,15 +212,6 @@ pub(crate) async fn informational(
         _ => Verdict::Ignore,
     })
     .await
-}
-
-/// ICMP errors surface on a connected UDP socket as a failed `recv`; the gateway may still
-/// answer a retransmission, so they do not end the exchange.
-fn is_transient(e: &io::Error) -> bool {
-    matches!(
-        e.kind(),
-        io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset
-    )
 }
 
 #[cfg(test)]

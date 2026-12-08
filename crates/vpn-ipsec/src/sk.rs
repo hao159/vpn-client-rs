@@ -16,9 +16,9 @@ use crate::keys::GCM_SALT_LEN;
 use crate::wire::{self, GENERIC_HEADER_LEN, HEADER_LEN, Header, Payload, WireError, payload_type};
 
 /// Size of the explicit IV in each SK payload.
-const IV_LEN: usize = 8;
+pub(crate) const IV_LEN: usize = 8;
 /// Size of the AES-GCM-16 ICV.
-const ICV_LEN: usize = 16;
+pub(crate) const ICV_LEN: usize = 16;
 
 /// Why an SK payload could not be produced or opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -60,7 +60,7 @@ impl fmt::Debug for IkeSaCrypto {
     }
 }
 
-fn split_key(key_and_salt: &[u8]) -> Result<(LessSafeKey, [u8; GCM_SALT_LEN]), SkError> {
+pub(crate) fn split_key(key_and_salt: &[u8]) -> Result<(LessSafeKey, [u8; GCM_SALT_LEN]), SkError> {
     let alg = match key_and_salt.len() {
         36 => &aead::AES_256_GCM,
         20 => &aead::AES_128_GCM,
@@ -73,7 +73,7 @@ fn split_key(key_and_salt: &[u8]) -> Result<(LessSafeKey, [u8; GCM_SALT_LEN]), S
     Ok((LessSafeKey::new(key), s))
 }
 
-fn nonce(salt: &[u8; GCM_SALT_LEN], iv: &[u8; IV_LEN]) -> Nonce {
+pub(crate) fn nonce(salt: &[u8; GCM_SALT_LEN], iv: &[u8; IV_LEN]) -> Nonce {
     let mut n = [0u8; aead::NONCE_LEN];
     n[..GCM_SALT_LEN].copy_from_slice(salt);
     n[GCM_SALT_LEN..].copy_from_slice(iv);

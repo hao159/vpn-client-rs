@@ -32,7 +32,7 @@ KAT_FIXTURE="$REPO_ROOT/crates/vpn-ipsec/tests/fixtures/kat-strongswan-6.0.1.txt
 declare -A CARGO_CASES=(
     [smoke]="vpn-ipsec|--test live_ipsec_steps|live_ipsec_handshake|proto"
     [retry]="vpn-ipsec|--test live_ipsec_steps|live_ipsec_retry|retry"
-    [data]=""
+    [data]="vpn-ipsec|--test live_ipsec_steps|live_ipsec_data|proto"
     [echo]=""
 )
 
@@ -225,13 +225,21 @@ run_cargo_case() {
     local id="vpnrs-${case_user}@vpnrs-m3.test" leftover
     leftover="$("$here/m3-fixture.sh" sas "$id")"
     [ "$leftover" = "0" ] || fx_die "LAB DEFECT: gateway still holds ${leftover} IKE SA(s) for ${id} before case $1"
+    local esp_before esp_after
+    esp_before="$("$here/m3-fixture.sh" ipsec0)"
     run_exact_live_test "$RUN_DIR/$1.log" "$case_pkg" "$case_args" "$case_name"
+    esp_after="$("$here/m3-fixture.sh" ipsec0)"
     echo "$1-test: PASS ($case_name)" | tee -a "$SUMMARY"
     # libtest prints a test's output after "test <name> ... " on the same line.
     grep -oE '(established in|handshake [0-9]+ ms|icmp echo|tcp echo).*' "$RUN_DIR/$1.log" \
         | sed "s/^/$1-evidence: /" | tee -a "$SUMMARY" || true
     "$here/m3-fixture.sh" server-log >/dev/null
     check_gateway_log "$1" "$id"
+    if [ "$1" = "data" ] || [ "$1" = "echo" ]; then
+        [ "$esp_after" -gt "$esp_before" ] \
+            || fx_die "gateway ipsec0 counters did not grow across case $1 (${esp_before} -> ${esp_after})"
+        echo "$1-userspace-esp: PASS (gateway ipsec0 packets ${esp_before} -> ${esp_after})" | tee -a "$SUMMARY"
+    fi
     leftover="$("$here/m3-fixture.sh" sas "$id")"
     [ "$leftover" = "0" ] || fx_die "gateway still holds ${leftover} IKE SA(s) for ${id} after case $1"
     echo "$1-sas-after: PASS (none left for ${id})" | tee -a "$SUMMARY"
@@ -254,6 +262,10 @@ check_gateway_log() {
     for pattern in "${patterns[@]}"; do
         grep -qE "$pattern" "$log" || fx_die "gateway log lacks /${pattern}/ for case $c"
     done
+    # libipsec reports ESP failures (ICV, decryption, replay) on its ESP lines.
+    if grep -iE 'esp.*(fail|replay|invalid)' "$log" >&2; then
+        fx_die "gateway log shows ESP errors for case $c"
+    fi
     echo "$c-gateway-log: PASS (${#patterns[@]} expected lines)" | tee -a "$SUMMARY"
 }
 

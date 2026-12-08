@@ -1,13 +1,18 @@
-//! Live handshake steps against the lab's strongSwan gateway, run by
-//! `scripts/interop/run-m3.sh smoke|retry`. Ignored by default; they read the
+//! Live steps against the lab's strongSwan gateway, run by
+//! `scripts/interop/run-m3.sh smoke|retry|data`. Ignored by default; they read the
 //! `VPNRS_IPSEC_*` variables the fixture exports (`VPNRS_IPSEC_PASSWORD_FILE` is a path,
 //! and the password itself is never printed).
 
 use std::net::Ipv4Addr;
 use std::time::Duration;
 
+use std::time::Instant;
+
+use bytes::Bytes;
+use tokio_util::sync::CancellationToken;
+use vpn_core::{EngineContext, SessionEvent, VpnEngine};
 use vpn_ipsec::live::{HandshakeReport, handshake_then_delete};
-use vpn_ipsec::{DEFAULT_DPD_INTERVAL, DEFAULT_MTU, EapPassword, IpsecConfig};
+use vpn_ipsec::{DEFAULT_DPD_INTERVAL, DEFAULT_MTU, EapPassword, IpsecConfig, IpsecEngine};
 
 /// ECP_384, the group the retry variant's gateway insists on.
 const ECP_384: u16 = 20;
@@ -80,4 +85,113 @@ async fn live_ipsec_retry() {
     let report = handshake().await;
     assert!(report.cookies >= 1, "no COOKIE was demanded");
     assert_eq!(report.ke_retry_group, Some(ECP_384));
+}
+
+/// The gateway's inner address (`10.209.0.1` on its loopback).
+const GATEWAY_INNER: Ipv4Addr = Ipv4Addr::new(10, 209, 0, 1);
+
+/// RFC 1071 Internet checksum.
+fn checksum(data: &[u8]) -> u16 {
+    let mut sum: u32 = data
+        .chunks(2)
+        .map(|c| u32::from(u16::from_be_bytes([c[0], *c.get(1).unwrap_or(&0)])))
+        .sum();
+    while sum > 0xffff {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+/// An ICMP echo request from `src` to `dst`.
+fn echo_request(src: Ipv4Addr, dst: Ipv4Addr, id: u16, seq: u16, payload: &[u8]) -> Vec<u8> {
+    let mut icmp = vec![8, 0, 0, 0];
+    icmp.extend_from_slice(&id.to_be_bytes());
+    icmp.extend_from_slice(&seq.to_be_bytes());
+    icmp.extend_from_slice(payload);
+    let c = checksum(&icmp);
+    icmp[2..4].copy_from_slice(&c.to_be_bytes());
+    let total = u16::try_from(20 + icmp.len()).unwrap();
+    let mut ip = vec![0x45, 0];
+    ip.extend_from_slice(&total.to_be_bytes());
+    ip.extend_from_slice(&[0x12, 0x34, 0, 0, 64, 1, 0, 0]);
+    ip.extend_from_slice(&src.octets());
+    ip.extend_from_slice(&dst.octets());
+    let c = checksum(&ip);
+    ip[10..12].copy_from_slice(&c.to_be_bytes());
+    ip.extend_from_slice(&icmp);
+    ip
+}
+
+/// Connects through the engine, then one ICMP echo request to the gateway's inner address
+/// gets its reply through ESP.
+#[tokio::test]
+#[ignore = "needs the lab strongSwan gateway (scripts/interop/run-m3.sh data)"]
+async fn live_ipsec_data() {
+    let engine = IpsecEngine::new(config()).expect("valid config");
+    let cancel = CancellationToken::new();
+    let (events, mut events_rx) = tokio::sync::mpsc::channel(64);
+    let started = Instant::now();
+    let mut tunnel = engine
+        .connect(EngineContext {
+            cancel: cancel.clone(),
+            events,
+            packet_capacity: 64,
+            connect_timeout: Duration::from_secs(15),
+        })
+        .await
+        .expect("connect to the lab gateway");
+    println!(
+        "established in {} ms: config {:?}",
+        started.elapsed().as_millis(),
+        tunnel.config
+    );
+    assert_eq!(
+        events_rx.recv().await,
+        Some(SessionEvent::HandshakeCompleted)
+    );
+    let local = expected_address();
+    let marker = env("VPNRS_IPSEC_MARKER");
+    let (id, mut reply) = (0x7a7a, None);
+    for seq in 1..=3u16 {
+        let sent = Instant::now();
+        let request = echo_request(local, GATEWAY_INNER, id, seq, marker.as_bytes());
+        tunnel
+            .packets
+            .tx
+            .send(Bytes::from(request))
+            .await
+            .expect("tunnel accepts the packet");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while let Ok(Some(p)) = tokio::time::timeout_at(deadline, tunnel.packets.rx.recv()).await {
+            let is_reply = p.len() >= 28
+                && p[9] == 1
+                && p[12..16] == GATEWAY_INNER.octets()
+                && p[16..20] == local.octets()
+                && p[20] == 0
+                && p[24..26] == id.to_be_bytes()
+                && p[26..28] == seq.to_be_bytes();
+            if is_reply {
+                assert_eq!(&p[28..], marker.as_bytes(), "echo payload");
+                reply = Some((seq, sent.elapsed()));
+                break;
+            }
+        }
+        if reply.is_some() {
+            break;
+        }
+    }
+    let (seq, rtt) = reply.expect("no ICMP echo reply through the tunnel");
+    println!(
+        "icmp echo reply from {GATEWAY_INNER} (seq {seq}) in {} ms",
+        rtt.as_millis()
+    );
+    cancel.cancel();
+    tunnel
+        .driver
+        .await
+        .expect("driver task")
+        .expect("driver stopped cleanly");
+    // The DELETE on exit is fire-and-forget; give the gateway a moment before the runner
+    // checks that no SA is left.
+    tokio::time::sleep(Duration::from_millis(500)).await;
 }

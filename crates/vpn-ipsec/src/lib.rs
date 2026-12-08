@@ -14,7 +14,10 @@
 
 mod auth;
 mod config;
+mod driver;
 mod eap;
+mod engine;
+mod esp;
 mod exchange;
 mod handshake;
 mod keys;
@@ -27,10 +30,7 @@ mod wire;
 mod testing;
 
 pub use config::{DEFAULT_DPD_INTERVAL, DEFAULT_MTU, EapPassword, IpsecConfig};
-
-/// Time kept back from the connect budget so the handshake reports its own timeout before
-/// the session's limit fires.
-const CONNECT_MARGIN: std::time::Duration = std::time::Duration::from_secs(1);
+pub use engine::IpsecEngine;
 
 /// Entry points for the ignored live tests against the lab gateway. Not a stable API.
 #[doc(hidden)]
@@ -40,10 +40,11 @@ pub mod live {
 
     use vpn_core::VpnError;
 
+    use crate::IpsecConfig;
+    use crate::engine::CONNECT_MARGIN;
     use crate::exchange::{Exchanger, SaContext, informational};
     use crate::handshake::establish;
     use crate::wire::{Delete, Payload, protocol};
-    use crate::{CONNECT_MARGIN, IpsecConfig};
 
     /// What a live handshake produced.
     #[derive(Debug)]

@@ -154,6 +154,17 @@ fn random<const N: usize>(rng: &dyn SecureRandom) -> Result<[u8; N], VpnError> {
     Ok(out)
 }
 
+/// A random inbound ESP SPI outside 0..=255: 0 would read as the non-ESP marker on port
+/// 4500 and 1..=255 are reserved (RFC 4303 §2.1).
+fn inbound_spi(rng: &dyn SecureRandom) -> Result<[u8; 4], VpnError> {
+    loop {
+        let spi = random::<4>(rng)?;
+        if u32::from_be_bytes(spi) > 255 {
+            return Ok(spi);
+        }
+    }
+}
+
 /// `NAT_DETECTION_DESTINATION_IP` data: SHA-1(SPIi | SPIr | IP | port) (RFC 7296 §2.23).
 fn nat_hash(spi_i: &[u8; 8], spi_r: &[u8; 8], addr: SocketAddr) -> Vec<u8> {
     let mut ctx = digest::Context::new(&digest::SHA1_FOR_LEGACY_USE_ONLY);
@@ -486,7 +497,7 @@ impl AuthSession {
             trust,
             now,
             eap: EapPeer::new(config.eap_identity.clone(), config.eap_password.secret()),
-            inbound_spi: random(rng)?,
+            inbound_spi: inbound_spi(rng)?,
             phase: Phase::GatewayAuth,
             idr: None,
             msk: None,
@@ -855,6 +866,7 @@ pub(crate) async fn establish(
         GatewayTrust::from_pem(&config.ca_pem).map_err(|e| VpnError::Config(format!("ca: {e}")))?;
     let gateway_id = GatewayId::parse(&config.gateway_id)
         .map_err(|e| VpnError::Config(format!("gateway_id: {e}")))?;
+    let budget = ex.deadline().saturating_duration_since(Instant::now());
     let mut last: Option<VpnError> = None;
     for attempt in 1..=MAX_ATTEMPTS {
         let mut init = InitExchange::new(config.gateway, &rng)?;
@@ -882,6 +894,7 @@ pub(crate) async fn establish(
                     return Err(exchange_failure(
                         e,
                         note.or_else(|| last.as_ref().map(ToString::to_string)),
+                        budget,
                     ));
                 }
             }
@@ -938,12 +951,10 @@ pub(crate) async fn establish(
                     ));
                     break;
                 }
-                Err(ExchangeError::Timeout) => {
-                    return Err(VpnError::Handshake(
-                        "gateway stopped answering during IKE_AUTH".into(),
-                    ));
+                Err(e) => {
+                    let note = Some("gateway stopped answering during IKE_AUTH".to_owned());
+                    return Err(exchange_failure(e, note, budget));
                 }
-                Err(e) => return Err(exchange_failure(e, None)),
             }
         }
     }
@@ -967,19 +978,22 @@ async fn delete_after_failure(ex: &Exchanger, session: &mut AuthSession) {
     }
 }
 
-fn exchange_failure(e: ExchangeError, note: Option<String>) -> VpnError {
-    match (e, note) {
-        (ExchangeError::Io(e), _) => VpnError::Engine(format!("ike socket: {e}")),
-        (ExchangeError::Sk(e), _) => VpnError::Engine(format!("ike protection: {e}")),
-        (ExchangeError::Timeout, Some(n)) => VpnError::Handshake(format!(
-            "no usable gateway response; last: {}",
-            sanitize_text(n.as_bytes(), MAX_TEXT)
-        )),
-        (ExchangeError::Timeout, None) => {
-            VpnError::Handshake("gateway did not answer the IKEv2 handshake".into())
+fn exchange_failure(e: ExchangeError, note: Option<String>, budget: Duration) -> VpnError {
+    match e {
+        ExchangeError::Io(e) => VpnError::Engine(format!("ike socket: {e}")),
+        ExchangeError::Sk(e) => VpnError::Engine(format!("ike protection: {e}")),
+        ExchangeError::Timeout => {
+            if let Some(n) = note {
+                let last = sanitize_text(n.as_bytes(), MAX_TEXT);
+                tracing::debug!(last = %last, "IKEv2 handshake timed out");
+            }
+            VpnError::Timeout {
+                operation: "ikev2 handshake",
+                after: budget,
+            }
         }
     }
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

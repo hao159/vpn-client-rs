@@ -14,6 +14,7 @@ vpn-core = { path = "crates/vpn-core", version = "0.1.0" }
 vpn-netstack = { path = "crates/vpn-netstack", version = "0.1.0" }
 vpn-wireguard = { path = "crates/vpn-wireguard", version = "0.1.0" }
 vpn-openvpn = { path = "crates/vpn-openvpn", version = "0.1.0" }
+vpn-ipsec = { path = "crates/vpn-ipsec", version = "0.1.0" }
 vpn-client-rs = { path = "crates/vpn-client", version = "0.1.0" }
 async-trait = "0.1.92"
 base64 = "0.22"
