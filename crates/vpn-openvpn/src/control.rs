@@ -122,12 +122,7 @@ fn tls_error(e: rustls::Error, handshaking: bool) -> VpnError {
 
 /// Printable ASCII only, at most [`MAX_REASON`] bytes.
 pub(crate) fn sanitize(reason: &str) -> String {
-    reason
-        .bytes()
-        .filter(|b| (0x20..=0x7e).contains(b))
-        .take(MAX_REASON)
-        .map(char::from)
-        .collect()
+    vpn_core::sanitize_text(reason.as_bytes(), MAX_REASON)
 }
 
 fn peer_info() -> String {

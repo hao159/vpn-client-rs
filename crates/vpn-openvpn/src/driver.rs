@@ -203,15 +203,12 @@ impl State {
 
     /// Plausible, from a routed source, addressed to us.
     fn inbound_allowed(&self, p: &[u8]) -> bool {
-        vpn_core::is_plausible_ip_packet(p, self.mtu)
-            && inner_addr(p, 12).is_some_and(|src| self.routes.iter().any(|n| n.contains(&src)))
-            && inner_addr(p, 16) == Some(self.local)
+        vpn_core::inbound_allowed(p, self.mtu, &self.routes, self.local)
     }
 
     /// Plausible and routed into the tunnel; anything else is never encrypted.
     fn outbound_allowed(&self, p: &[u8]) -> bool {
-        vpn_core::is_plausible_ip_packet(p, self.mtu)
-            && inner_addr(p, 16).is_some_and(|dst| self.routes.iter().any(|n| n.contains(&dst)))
+        vpn_core::outbound_allowed(p, self.mtu, &self.routes)
     }
 
     /// Best-effort OCC exit notification so the server frees the client slot at once
@@ -231,16 +228,6 @@ impl State {
         }
         self.send_data(socket, p).await
     }
-}
-
-/// IPv4 source (`at = 12`) or destination (`at = 16`) address. IPv6 inner traffic is
-/// not supported by this prototype.
-fn inner_addr(p: &[u8], at: usize) -> Option<IpAddr> {
-    if p.first()? >> 4 != 4 || p.len() < 20 {
-        return None;
-    }
-    let b: [u8; 4] = p[at..at + 4].try_into().ok()?;
-    Some(IpAddr::from(b))
 }
 
 /// Runs the tunnel until cancellation, the netstack closing its channel, a fatal
@@ -335,25 +322,6 @@ pub(crate) async fn run(params: DriverParams) -> vpn_core::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn v4(src: [u8; 4], dst: [u8; 4]) -> Vec<u8> {
-        let mut p = vec![0u8; 20];
-        p[0] = 0x45;
-        p[12..16].copy_from_slice(&src);
-        p[16..20].copy_from_slice(&dst);
-        p
-    }
-
-    #[test]
-    fn inner_addresses() {
-        let p = v4([10, 208, 0, 1], [10, 208, 0, 2]);
-        assert_eq!(inner_addr(&p, 12), Some(IpAddr::from([10, 208, 0, 1])));
-        assert_eq!(inner_addr(&p, 16), Some(IpAddr::from([10, 208, 0, 2])));
-        assert_eq!(inner_addr(&p[..19], 16), None);
-        let mut v6 = vec![0u8; 40];
-        v6[0] = 0x60;
-        assert_eq!(inner_addr(&v6, 16), None);
-    }
 
     #[test]
     fn transient_errors_are_counted() {
