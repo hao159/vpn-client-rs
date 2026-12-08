@@ -3,9 +3,12 @@
 use vpn_core::ProtocolKind;
 
 #[test]
-fn protocols_lists_compiled_engines() {
-    let p = vpn_client::protocols();
-    assert_eq!(p.len(), 2);
-    assert!(matches!(p[0].protocol, ProtocolKind::WireGuard));
-    assert!(matches!(p[1].protocol, ProtocolKind::Mock));
+fn protocols_lists_compiled_engines_in_order() {
+    let kinds: Vec<ProtocolKind> = vpn_client::protocols().iter().map(|c| c.protocol).collect();
+    let mut expected = vec![ProtocolKind::WireGuard];
+    if cfg!(feature = "openvpn") {
+        expected.push(ProtocolKind::OpenVpn);
+    }
+    expected.push(ProtocolKind::Mock);
+    assert_eq!(kinds, expected);
 }

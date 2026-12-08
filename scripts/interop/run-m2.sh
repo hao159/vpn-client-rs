@@ -1,0 +1,359 @@
+#!/usr/bin/env bash
+# Runs M2 OpenVPN interop cases against a run-owned stock OpenVPN 2.6 server on the
+# test VM. Always tears down run-owned VM resources and compares the runner host
+# snapshot, even on failure, preserving the original failing status and reporting
+# teardown and snapshot errors separately.
+#
+# usage: run-m2.sh <oracle|probe|smoke|data|echo|all|tls12|capture-compress|capture-kat|check-exact-filter <name>>
+#   oracle            stock openvpn client through the published VM port + TCP echo, then the probe
+#                     (VPNRS_M2_WRITE_FIXTURE=1 also refreshes tests/fixtures/push-reply-lab.txt)
+#   probe             runner-side HARD_RESET_CLIENT_V2 reachability probe only
+#   smoke|data|echo   probe, then one exact Cargo test (see CARGO_CASES)
+#   all               oracle, probe, smoke, data, echo
+#   tls12             smoke and data against a server limited to TLS 1.2 (EKM over TLS 1.2 with EMS)
+#   capture-compress  one-time PUSH_REPLY capture from a server pushing "compress stub-v2"
+#   capture-kat       oracle run at verb 7 with tls-version-max 1.2 (artifacts stay in the run dir)
+# For manual Cargo runs, use m2-fixture.sh up / down instead.
+set -euo pipefail
+
+here="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+CARGO_BIN="${CARGO:-$(command -v cargo 2>/dev/null || echo "$HOME/.cargo/bin/cargo")}"
+FIXTURES_DIR="$REPO_ROOT/crates/vpn-openvpn/tests/fixtures"
+
+# Cargo case table: case -> "<package>|<extra cargo test args>|<exact test name>".
+# An empty entry means the case is not wired yet and the runner exits 2 before
+# creating any VM resource.
+declare -A CARGO_CASES=(
+    [smoke]="vpn-openvpn|--test live_openvpn_steps|live_smoke"
+    [data]="vpn-openvpn|--test live_openvpn_steps|live_data"
+    [echo]="vpn-client-rs|--features openvpn --test live_openvpn|live_openvpn_echo"
+)
+
+die() {
+    echo "run-m2: $*" >&2
+    exit 1
+}
+
+if [ "$(id -u)" -eq 0 ]; then
+    die "refusing to run as root"
+fi
+
+# Verify that a cargo test log executed and passed exactly one test under its exact name.
+verify_exact_test_log() {
+    local log_file="$1" expected_name="$2"
+    [ -f "$log_file" ] || { echo "run-m2: missing test log $log_file" >&2; return 1; }
+    python3 -I -c '
+import re, sys
+
+log_path, expected = sys.argv[1], sys.argv[2]
+with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+    lines = [line.rstrip("\r\n") for line in f]
+
+if lines.count("running 1 test") != 1:
+    sys.exit(f"run-m2: expected exactly one \"running 1 test\" line in {log_path}")
+
+prefix = f"test {expected} ... "
+test_lines = [line for line in lines if re.match(r"^test \S+ \.\.\. ", line)]
+if len(test_lines) != 1 or not test_lines[0].startswith(prefix):
+    sys.exit(f"run-m2: expected single test line for {expected!r} in {log_path}, saw {test_lines!r}")
+
+summaries = [line for line in lines if re.match(r"^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured;", line)]
+if len(summaries) != 1:
+    sys.exit(f"run-m2: expected exact passing summary (1 passed; 0 failed; 0 ignored) in {log_path}")
+' "$log_file" "$expected_name"
+}
+
+# Splits a CARGO_CASES entry into package, extra args and exact test name.
+cargo_case_parts() {
+    local spec="${CARGO_CASES[$1]:-}"
+    [ -n "$spec" ] || return 1
+    IFS='|' read -r case_pkg case_args case_name <<< "$spec"
+    [ -n "$case_pkg" ] && [ -n "$case_name" ] || die "malformed CARGO_CASES entry for '$1': '$spec'"
+}
+
+# Runs one exact ignored Cargo test with the fixture exports; extra env assignments follow the log args.
+run_exact_live_test() {
+    local log_file="$1" pkg="$2" args="$3" expected_name="$4"
+    local extra=()
+    [ -n "$args" ] && read -r -a extra <<< "$args"
+    local rc=0
+    "$CARGO_BIN" test -p "$pkg" "${extra[@]}" \
+        -- --ignored --exact --nocapture --test-threads=1 "$expected_name" \
+        2>&1 | tee "$log_file" || rc=${PIPESTATUS[0]}
+    if [ "$rc" -ne 0 ]; then
+        echo "run-m2: cargo test exited with $rc for $expected_name" >&2
+        return "$rc"
+    fi
+    verify_exact_test_log "$log_file" "$expected_name"
+}
+
+case_cmd="${1:-}"
+if [ -z "$case_cmd" ]; then
+    echo "usage: run-m2.sh <oracle|probe|smoke|data|echo|all|capture-compress|capture-kat|check-exact-filter <test-name>>" >&2
+    exit 2
+fi
+
+# Standalone negative-check helper: a nonexistent exact filter must fail the log check.
+if [ "$case_cmd" = "check-exact-filter" ]; then
+    filter_name="${2:?usage: run-m2.sh check-exact-filter <test-name>}"
+    cargo_case_parts smoke || { echo "run-m2: smoke case not wired yet" >&2; exit 2; }
+    tmp_log="$(mktemp)"
+    trap 'rm -f "$tmp_log"' EXIT
+    cd "$REPO_ROOT"
+    run_exact_live_test "$tmp_log" "$case_pkg" "$case_args" "$filter_name"
+    exit 0
+fi
+
+variant="lab"
+run_prefix="m2"
+cargo_cases=()
+case "$case_cmd" in
+    oracle|probe) ;;
+    smoke|data|echo) cargo_cases=("$case_cmd") ;;
+    all) cargo_cases=(smoke data echo) ;;
+    tls12) variant="tls12"; run_prefix="m2t12"; cargo_cases=(smoke data) ;;
+    capture-compress) variant="compress-stub-v2"; run_prefix="m2cmp" ;;
+    capture-kat) variant="kat"; run_prefix="m2kat" ;;
+    *)
+        echo "run-m2: unsupported case '$case_cmd'" >&2
+        exit 2
+        ;;
+esac
+
+for c in "${cargo_cases[@]}"; do
+    if ! cargo_case_parts "$c"; then
+        echo "run-m2: Cargo case '$c' not wired yet (fill CARGO_CASES in $0)" >&2
+        exit 2
+    fi
+done
+
+source "$here/env.sh"
+
+BASE_DIR="$REPO_ROOT/target/interop-m2"
+rand_hex="$(head -c 4 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+RUN_ID="${run_prefix}-$(date -u +%Y%m%d%H%M%S)-$$-${rand_hex}"
+mkdir -p "$BASE_DIR"
+chmod 700 "$BASE_DIR"
+RUN_DIR="$BASE_DIR/$RUN_ID"
+[ ! -e "$RUN_DIR" ] || die "run directory $RUN_DIR already exists; refusing to reuse previous run artifacts"
+mkdir -p "$RUN_DIR"
+chmod 700 "$RUN_DIR"
+
+export VPNRS_M2_RUN_ID="$RUN_ID"
+export VPNRS_M2_RUN_DIR="$RUN_DIR"
+export VPNRS_M2_VARIANT="$variant"
+
+SUMMARY="$RUN_DIR/summary.txt"
+: > "$SUMMARY"
+fixture_armed=0
+before_taken=0
+
+cleanup_and_snapshot() {
+    local main_rc=$?
+    trap - EXIT INT TERM HUP
+    set +e
+
+    local teardown_rc=0 snapshot_rc=0
+    if [ "$fixture_armed" -eq 1 ]; then
+        "$here/m2-fixture.sh" down
+        teardown_rc=$?
+        if [ "$teardown_rc" -eq 0 ]; then
+            echo "teardown: PASS" | tee -a "$SUMMARY"
+        else
+            echo "teardown: FAILED (exit $teardown_rc)" | tee -a "$SUMMARY" >&2
+        fi
+    fi
+
+    if [ "$before_taken" -eq 1 ]; then
+        "$here/host-snapshot.sh" "$RUN_DIR/after.txt"
+        local snap_cmd_rc=$?
+        if [ "$snap_cmd_rc" -ne 0 ]; then
+            snapshot_rc="$snap_cmd_rc"
+            echo "host-snapshot: FAILED (after snapshot exit $snap_cmd_rc)" | tee -a "$SUMMARY" >&2
+        elif ! diff -u "$RUN_DIR/before.txt" "$RUN_DIR/after.txt" > "$RUN_DIR/snapshot.diff"; then
+            snapshot_rc=1
+            echo "host-snapshot: FAILED (host network changed; see $RUN_DIR/snapshot.diff)" | tee -a "$SUMMARY" >&2
+        else
+            echo "host-snapshot: PASS" | tee -a "$SUMMARY"
+        fi
+    fi
+
+    if [ "$main_rc" -ne 0 ]; then
+        echo "run-m2: case failed with exit $main_rc (teardown_rc=$teardown_rc snapshot_rc=$snapshot_rc; logs: $RUN_DIR)" >&2
+        exit "$main_rc"
+    fi
+    [ "$teardown_rc" -eq 0 ] || exit "$teardown_rc"
+    [ "$snapshot_rc" -eq 0 ] || exit "$snapshot_rc"
+    echo "run-m2: case '$case_cmd' passed (run $RUN_ID; logs: $RUN_DIR)"
+    exit 0
+}
+
+# Install EXIT/signal traps BEFORE creating any VM resources.
+trap cleanup_and_snapshot EXIT
+trap 'exit 130' INT TERM HUP
+
+cd "$REPO_ROOT"
+
+# Build Cargo test binaries before touching VM state.
+for c in "${cargo_cases[@]}"; do
+    cargo_case_parts "$c"
+    extra=()
+    [ -n "$case_args" ] && read -r -a extra <<< "$case_args"
+    "$CARGO_BIN" test -p "$case_pkg" "${extra[@]}" --no-run
+done
+
+"$here/host-snapshot.sh" "$RUN_DIR/before.txt"
+before_taken=1
+echo "host-snapshot-before: PASS" | tee -a "$SUMMARY"
+
+fixture_armed=1
+"$here/m2-fixture.sh" up | tee -a "$RUN_DIR/fixture-up.log" | grep -v '^export ' || true
+[ -f "$RUN_DIR/ovpn-exports.sh" ] || die "fixture bring-up failed"
+echo "fixture-up: PASS ($(source "$RUN_DIR/fixture-state.sh"; printf '%s, %s' "$image" "${openvpn_version% x86_64*}"))" | tee -a "$SUMMARY"
+# shellcheck disable=SC1091
+source "$RUN_DIR/ovpn-exports.sh"
+
+run_oracle() {
+    "$here/m2-fixture.sh" oracle strict | tee -a "$SUMMARY"
+    echo "oracle: PASS" | tee -a "$SUMMARY"
+}
+
+run_probe() {
+    "$here/m2-fixture.sh" probe | tee -a "$SUMMARY"
+    echo "probe: PASS" | tee -a "$SUMMARY"
+}
+
+# Counts lines of the sanitized server log matching an extended regex.
+server_log_count() {
+    "$here/m2-fixture.sh" server-log >/dev/null
+    grep -cE "$1" "$RUN_DIR/server.log" || true
+}
+
+# Server-side evidence for each Cargo case, read from the stock server's own log.
+#   smoke: the prototype's session got a push with TLS-EKM key derivation
+#   data:  no data-channel authentication, decryption or replay errors
+#   echo:  the server received the client's exit notification on disconnect
+check_server_log() {
+    local c="$1" exits_before="$2"
+    case "$c" in
+        smoke)
+            [ "$(server_log_count 'SENT CONTROL \[vpnrs-proto\]: .PUSH_REPLY.*(key-derivation tls-ekm|protocol-flags[^,]*tls-ekm)')" -ge 1 ] \
+                || die "server log shows no TLS-EKM push to vpnrs-proto"
+            [ "$(server_log_count 'peer-id [0-9]+')" -ge 1 ] || die "server log shows no peer-id"
+            ;;
+        data)
+            [ "$(server_log_count 'Authenticate/Decrypt packet error|AEAD Decrypt error|bad packet ID|replay')" -eq 0 ] \
+                || die "server log shows data-channel errors"
+            ;;
+        echo)
+            [ "$(server_log_count 'OCC exit message received')" -gt "$exits_before" ] \
+                || die "server log shows no exit notification from the echo client"
+            ;;
+    esac
+    if [ "$variant" = "tls12" ]; then
+        [ "$(server_log_count 'Control Channel: TLSv1\.2')" -ge 1 ] || die "server did not use TLS 1.2"
+    fi
+    echo "$c-server-log: PASS" | tee -a "$SUMMARY"
+}
+
+run_cargo_case() {
+    cargo_case_parts "$1"
+    local exits_before
+    exits_before="$(server_log_count 'OCC exit message received')"
+    run_exact_live_test "$RUN_DIR/$1.log" "$case_pkg" "$case_args" "$case_name"
+    echo "$1-test: PASS ($case_name)" | tee -a "$SUMMARY"
+    grep -E '^(established in|handshake [0-9]+ ms|icmp echo|tcp echo)' "$RUN_DIR/$1.log" \
+        | sed "s/^/$1-evidence: /" | tee -a "$SUMMARY" || true
+    grep -oE 'openvpn handshake completed.*' "$RUN_DIR/$1.log" \
+        | sed "s/^/$1-handshake: /" | tee -a "$SUMMARY" || true
+    check_server_log "$1" "$exits_before"
+}
+
+write_fixture() {
+    local src="$1" dst="$2"
+    mkdir -p "$FIXTURES_DIR"
+    cp "$src" "$FIXTURES_DIR/$dst"
+    chmod 644 "$FIXTURES_DIR/$dst"
+    echo "fixture-file: crates/vpn-openvpn/tests/fixtures/$dst updated" | tee -a "$SUMMARY"
+}
+
+# Prints which key-related lines a verb-7 log contains, with every value redacted.
+summarize_kat_log() {
+    python3 -I -c '
+import re, sys
+path, label = sys.argv[1], sys.argv[2]
+pat = re.compile(r"key|ekm|exporter|keying|master|secret|Data Channel|TLS-|TLSv|cipher|PUSH_REPLY", re.I)
+seen = {}
+def hexlen(m):
+    return "<hex %dB>" % len(re.findall(r"[0-9a-fA-F]{2}", m.group(0)))
+with open(path, encoding="utf-8", errors="replace") as f:
+    for line in f:
+        line = re.sub(r"^\d{4}-\d{2}-\d{2} [\d:]{8} ", "", line.rstrip("\n"))
+        if not pat.search(line):
+            continue
+        shape = re.sub(r"(?:[0-9a-fA-F]{2}[ :]?){8,}", hexlen, line)
+        shape = re.sub(r"\b[0-9a-fA-F]{16,}\b", lambda m: f"<hex {len(m.group(0)) // 2}B>", shape)
+        shape = re.sub(r"\d+\.\d+\.\d+\.\d+(:\d+)?", "<addr>", shape)
+        shape = re.sub(r"\[\d+\]", "[n]", shape)
+        key = re.sub(r"\d+", "N", shape)
+        if key not in seen:
+            seen[key] = (shape, 0)
+        seen[key] = (seen[key][0], seen[key][1] + 1)
+print(f"kat {label}: {len(seen)} distinct key-related line shapes")
+for shape, count in seen.values():
+    print(f"kat {label} x{count}: {shape[:200]}")
+' "$1" "$2"
+}
+
+case "$case_cmd" in
+    oracle)
+        run_oracle
+        run_probe
+        if [ "${VPNRS_M2_WRITE_FIXTURE:-0}" = "1" ]; then
+            write_fixture "$RUN_DIR/push-reply.txt" push-reply-lab.txt
+        fi
+        ;;
+    probe)
+        run_probe
+        ;;
+    smoke|data|echo)
+        run_probe
+        run_cargo_case "$case_cmd"
+        ;;
+    all)
+        run_oracle
+        run_probe
+        for c in "${cargo_cases[@]}"; do
+            run_cargo_case "$c"
+        done
+        ;;
+    tls12)
+        run_probe
+        for c in "${cargo_cases[@]}"; do
+            run_cargo_case "$c"
+        done
+        ;;
+    capture-compress)
+        rc=0
+        "$here/m2-fixture.sh" oracle capture | tee -a "$SUMMARY" || rc=${PIPESTATUS[0]}
+        [ "$rc" -eq 0 ] || die "compression PUSH_REPLY capture failed"
+        grep -q 'compress stub-v2' "$RUN_DIR/push-reply.txt" \
+            || die "captured PUSH_REPLY does not carry 'compress stub-v2'"
+        grep -iE 'compress|comp-|AUTH_FAILED|ERROR|Options error' "$RUN_DIR/oracle.log" \
+            | sed -E 's/^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9:]{8} //' | sort -u | head -n 10 \
+            | sed 's/^/oracle-compress-log: /' || true
+        write_fixture "$RUN_DIR/push-reply.txt" push-reply-compress-stub-v2.txt
+        ;;
+    capture-kat)
+        run_oracle
+        "$here/m2-fixture.sh" server-log >/dev/null
+        chmod 600 "$RUN_DIR"/kat-*
+        summarize_kat_log "$RUN_DIR/kat-server-verb7.log" server
+        summarize_kat_log "$RUN_DIR/kat-oracle-verb7.log" oracle
+        echo "kat-pcap: $(wc -c < "$RUN_DIR/kat-server.pcap") bytes recorded in the run directory" | tee -a "$SUMMARY"
+        ;;
+esac
+
+# Run key material is checked against the tree by m2-fixture.sh before every key
+# deletion, including the teardown that the EXIT trap runs next.

@@ -1,6 +1,6 @@
 # Roadmap
 
-Current state: experimental WireGuard, Mode A. See [PROTOCOL_MATRIX.md](PROTOCOL_MATRIX.md) for feature verification and platform limits.
+Current state: experimental WireGuard and an experimental OpenVPN prototype (non-default feature), Mode A. See [PROTOCOL_MATRIX.md](PROTOCOL_MATRIX.md) for feature verification and platform limits.
 
 Milestones are ordered; each starts only after the previous one meets its exit criteria. None has a date.
 
@@ -20,6 +20,7 @@ Milestones are ordered; each starts only after the previous one meets its exit c
 - **Goal:** decide whether and how to support OpenVPN.
 - **Scope:** compare a Rust-native implementation with FFI to an existing library; prove packet I/O without a TUN device (decrypted IP packets into the packet channel); license review.
 - **Exit criteria:** an ADR with the decision and a prototype that completes a handshake and one TCP echo against an OpenVPN server in Docker, or a documented reason to stop.
+- **Status:** completed. Decision: [ADR 0006](adr/0006-openvpn-rust-native.md) (Rust-native on rustls and ring). [OpenVPN M2 interop evidence](reports/interop-openvpn-m2-2026-12.md).
 
 ## M3 — IKEv2/IPsec
 

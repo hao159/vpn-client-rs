@@ -29,6 +29,9 @@ pub enum ConnectConfig {
     /// A userspace WireGuard tunnel.
     #[cfg(feature = "wireguard")]
     WireGuard(vpn_wireguard::WireGuardConfig),
+    /// An experimental userspace OpenVPN tunnel (UDP, certificate authentication).
+    #[cfg(feature = "openvpn")]
+    OpenVpn(vpn_openvpn::OpenVpnConfig),
     /// An in-process mock tunnel for tests.
     #[cfg(feature = "mock")]
     Mock(vpn_core::mock::MockEngine),
@@ -45,6 +48,14 @@ impl fmt::Debug for ConnectConfig {
                 .field("mtu", &c.mtu)
                 .field("private_key", &"<redacted>")
                 .field("preshared_key", &"<redacted>")
+                .finish(),
+            #[cfg(feature = "openvpn")]
+            ConnectConfig::OpenVpn(c) => f
+                .debug_struct("ConnectConfig::OpenVpn")
+                .field("remote", &c.remote)
+                .field("verify_x509_name", &c.verify_x509_name)
+                .field("mtu", &c.mtu)
+                .field("client_key", &"<redacted>")
                 .finish(),
             #[cfg(feature = "mock")]
             ConnectConfig::Mock(_) => f.write_str("ConnectConfig::Mock"),
@@ -84,6 +95,8 @@ impl VpnClient {
         let engine: Arc<dyn VpnEngine> = match config {
             #[cfg(feature = "wireguard")]
             ConnectConfig::WireGuard(c) => Arc::new(vpn_wireguard::WireGuardEngine::new(c)?),
+            #[cfg(feature = "openvpn")]
+            ConnectConfig::OpenVpn(c) => Arc::new(vpn_openvpn::OpenVpnEngine::new(c)?),
             #[cfg(feature = "mock")]
             ConnectConfig::Mock(engine) => Arc::new(engine),
         };
@@ -130,6 +143,13 @@ impl VpnClient {
                 let engine: Arc<dyn VpnEngine> =
                     Arc::new(vpn_wireguard::WireGuardEngine::new_rebinding(c)?);
                 self.connect_managed_engine(engine, options).await
+            }
+            #[cfg(feature = "openvpn")]
+            ConnectConfig::OpenVpn(_) => {
+                let _ = options;
+                Err(Error::Vpn(vpn_core::VpnError::Unsupported(
+                    "session rebinding is only supported for WireGuard",
+                )))
             }
             #[cfg(feature = "mock")]
             ConnectConfig::Mock(_) => {

@@ -7,3 +7,4 @@
 | [0003 smoltcp userspace stack](0003-smoltcp-userspace-stack.md) | smoltcp 0.14, one stack task per session, shared state behind a mutex never held across `.await`. |
 | [0004 Engine contract](0004-engine-contract.md) | `connect` returns tunnel config, a bounded IP-packet channel and a driver task; registry = `ConnectConfig` + features + `protocols()`. |
 | [0005 Profiles and credentials](0005-profiles-and-credentials.md) | Public TOML profiles; keys only in separate `0600` files, never in CLI args or env vars. |
+| [0006 OpenVPN as a Rust-native engine](0006-openvpn-rust-native.md) | Accepted (prototype verified live against OpenVPN 2.6.23): `vpn-openvpn` on rustls 0.23 (ring provider) + ring behind the non-default `openvpn` feature; UDP, cert auth, TLS-EKM and AES-256-GCM only; FFI and subprocess routes rejected; no new license exception. |

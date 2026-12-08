@@ -25,6 +25,10 @@ pub enum VpnError {
     /// The protocol handshake failed.
     #[error("handshake failed: {0}")]
     Handshake(String),
+    /// The server or a client policy refused the connection (for example
+    /// `AUTH_FAILED`, a rejected certificate or a refused pushed option). Never retried.
+    #[error("connection rejected: {0}")]
+    Rejected(String),
     /// The engine failed.
     #[error("engine failure: {0}")]
     Engine(String),

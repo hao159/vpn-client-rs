@@ -1,0 +1,420 @@
+//! `PUSH_REPLY` parsing. Fails closed on anything that would change the data-channel
+//! framing (compression), weaken key derivation (no TLS-EKM) or leave the tunnel
+//! ambiguous (duplicate or missing address, cipher or peer id).
+//!
+//! Unknown options are logged by name only: pushed values such as `auth-token` are
+//! secrets and never reach logs or errors.
+
+use std::net::{IpAddr, Ipv4Addr};
+
+use ipnet::Ipv4Net;
+use vpn_core::VpnError;
+
+/// The only data-channel cipher this client offers.
+pub(crate) const CIPHER: &str = "AES-256-GCM";
+/// Largest valid peer id plus one (24-bit field).
+const PEER_ID_LIMIT: u32 = 1 << 24;
+
+/// Validated options from one `PUSH_REPLY`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PushOptions {
+    /// Local tunnel address and its subnet (`ifconfig` under `topology subnet`).
+    pub(crate) address: Ipv4Net,
+    /// Pushed routes (`route`), excluding routes via `net_gateway`.
+    pub(crate) routes: Vec<Ipv4Net>,
+    /// `route-gateway`, if pushed.
+    pub(crate) route_gateway: Option<Ipv4Addr>,
+    /// `dhcp-option DNS` servers.
+    pub(crate) dns: Vec<IpAddr>,
+    /// Data-channel peer id.
+    pub(crate) peer_id: u32,
+    /// `ping` interval in seconds.
+    pub(crate) ping: Option<u32>,
+    /// `ping-restart` timeout in seconds.
+    pub(crate) ping_restart: Option<u32>,
+    /// `tun-mtu`, if pushed.
+    pub(crate) tun_mtu: Option<u16>,
+}
+
+/// Why a push was refused.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum PushError {
+    /// Policy refusal (compression, no EKM, cipher not offered): terminal.
+    #[error("{0}")]
+    Refused(String),
+    /// Malformed or inconsistent options.
+    #[error("invalid push: {0}")]
+    Invalid(String),
+}
+
+impl From<PushError> for VpnError {
+    fn from(e: PushError) -> Self {
+        match e {
+            PushError::Refused(m) => VpnError::Rejected(m),
+            PushError::Invalid(m) => VpnError::Handshake(m),
+        }
+    }
+}
+
+fn invalid(msg: impl Into<String>) -> PushError {
+    PushError::Invalid(msg.into())
+}
+
+fn refused(msg: impl Into<String>) -> PushError {
+    PushError::Refused(msg.into())
+}
+
+fn ipv4(s: Option<&str>, what: &str) -> Result<Ipv4Addr, PushError> {
+    s.and_then(|s| s.parse().ok())
+        .ok_or_else(|| invalid(format!("{what}: bad IPv4 address")))
+}
+
+/// Prefix length of a contiguous netmask.
+fn prefix(mask: Ipv4Addr, what: &str) -> Result<u8, PushError> {
+    let m = u32::from(mask);
+    let len = m.leading_ones();
+    if m.checked_shl(len).unwrap_or(0) != 0 {
+        return Err(invalid(format!("{what}: non-contiguous netmask")));
+    }
+    Ok(len as u8)
+}
+
+fn number(s: Option<&str>, what: &str) -> Result<u32, PushError> {
+    s.and_then(|s| s.parse().ok())
+        .ok_or_else(|| invalid(format!("{what}: bad number")))
+}
+
+fn set_once<T>(slot: &mut Option<T>, value: T, what: &str) -> Result<(), PushError> {
+    if slot.replace(value).is_some() {
+        return Err(invalid(format!("duplicate {what}")));
+    }
+    Ok(())
+}
+
+/// Parses the text of a `PUSH_REPLY,...` control message (without the NUL).
+pub(crate) fn parse(message: &str) -> Result<PushOptions, PushError> {
+    let body = message
+        .strip_prefix("PUSH_REPLY")
+        .ok_or_else(|| invalid("not a PUSH_REPLY"))?;
+    let mut ifconfig: Option<(Ipv4Addr, Ipv4Addr)> = None;
+    let mut topology: Option<String> = None;
+    let mut peer_id: Option<u32> = None;
+    let mut cipher: Option<String> = None;
+    let mut ping: Option<u32> = None;
+    let mut ping_restart: Option<u32> = None;
+    let mut tun_mtu: Option<u16> = None;
+    let mut route_gateway: Option<Ipv4Addr> = None;
+    let mut ekm = false;
+    let mut routes = Vec::new();
+    let mut dns = Vec::new();
+
+    for option in body.split(',').map(str::trim).filter(|o| !o.is_empty()) {
+        let mut words = option.split_ascii_whitespace();
+        let Some(name) = words.next() else { continue };
+        match name {
+            "redirect-gateway" => {
+                // Only the pushed routes reach the tunnel; ignoring this would drop
+                // all other traffic without any error.
+                return Err(refused(
+                    "server pushed `redirect-gateway`; full-tunnel routing is not supported",
+                ));
+            }
+            "comp-lzo" | "compress" => {
+                return Err(refused(format!(
+                    "server pushed `{name}`; compression is refused"
+                )));
+            }
+            "push-continuation" => {
+                if words.next() != Some("1") {
+                    return Err(refused("multi-part push replies are not supported"));
+                }
+            }
+            "ifconfig" => {
+                let local = ipv4(words.next(), "ifconfig")?;
+                let mask = ipv4(words.next(), "ifconfig")?;
+                set_once(&mut ifconfig, (local, mask), "ifconfig")?;
+            }
+            "topology" => {
+                let t = words.next().unwrap_or_default().to_owned();
+                set_once(&mut topology, t, "topology")?;
+            }
+            "route" => {
+                let net = ipv4(words.next(), "route")?;
+                let mask = match words.next() {
+                    Some(m) => ipv4(Some(m), "route")?,
+                    None => Ipv4Addr::BROADCAST,
+                };
+                let via_net_gateway = words.next() == Some("net_gateway");
+                let len = prefix(mask, "route")?;
+                let net = Ipv4Net::new(net, len)
+                    .map_err(|_| invalid("route: bad prefix"))?
+                    .trunc();
+                if !via_net_gateway {
+                    routes.push(net);
+                }
+            }
+            "route-gateway" => {
+                let gw = ipv4(words.next(), "route-gateway")?;
+                set_once(&mut route_gateway, gw, "route-gateway")?;
+            }
+            "dhcp-option" => {
+                if words.next() == Some("DNS") {
+                    let addr = words
+                        .next()
+                        .and_then(|a| a.parse::<IpAddr>().ok())
+                        .ok_or_else(|| invalid("dhcp-option DNS: bad address"))?;
+                    // Inner traffic is IPv4 only; an IPv6 server would be unreachable.
+                    if addr.is_ipv4() {
+                        dns.push(addr);
+                    } else {
+                        tracing::debug!("ignoring pushed IPv6 DNS server");
+                    }
+                }
+            }
+            "peer-id" => {
+                let id = number(words.next(), "peer-id")?;
+                if id >= PEER_ID_LIMIT {
+                    return Err(invalid("peer-id: out of range"));
+                }
+                set_once(&mut peer_id, id, "peer-id")?;
+            }
+            "cipher" => {
+                let c = words.next().unwrap_or_default().to_owned();
+                set_once(&mut cipher, c, "cipher")?;
+            }
+            "ping" => {
+                let v = number(words.next(), "ping")?;
+                if !(1..=3600).contains(&v) {
+                    return Err(invalid("ping: outside 1..=3600"));
+                }
+                set_once(&mut ping, v, "ping")?;
+            }
+            "ping-restart" => {
+                let v = number(words.next(), "ping-restart")?;
+                set_once(&mut ping_restart, v, "ping-restart")?;
+            }
+            "tun-mtu" => {
+                let v = number(words.next(), "tun-mtu")?;
+                let v = u16::try_from(v)
+                    .ok()
+                    .filter(|v| (576..=9000).contains(v))
+                    .ok_or_else(|| invalid("tun-mtu: outside 576..=9000"))?;
+                set_once(&mut tun_mtu, v, "tun-mtu")?;
+            }
+            "key-derivation" => ekm |= words.next() == Some("tls-ekm"),
+            "protocol-flags" => ekm |= words.any(|w| w == "tls-ekm"),
+            other => tracing::debug!(option = other, "ignoring pushed option"),
+        }
+    }
+
+    match cipher.as_deref() {
+        Some(CIPHER) => {}
+        Some(_) => return Err(refused("server pushed a cipher this client did not offer")),
+        None => return Err(refused("server pushed no data-channel cipher")),
+    }
+    if !ekm {
+        return Err(refused(
+            "server did not agree to TLS-EKM key derivation (OpenVPN 2.5 or later required)",
+        ));
+    }
+    if topology.as_deref() != Some("subnet") {
+        return Err(refused("only `topology subnet` is supported"));
+    }
+    let (local, mask) = ifconfig.ok_or_else(|| invalid("missing ifconfig"))?;
+    let len = prefix(mask, "ifconfig")?;
+    let address = Ipv4Net::new(local, len).map_err(|_| invalid("ifconfig: bad prefix"))?;
+    let peer_id = peer_id.ok_or_else(|| invalid("missing peer-id"))?;
+    if let (Some(p), Some(r)) = (ping, ping_restart)
+        && r <= p
+    {
+        return Err(invalid("ping-restart must exceed ping"));
+    }
+    if ping_restart == Some(0) {
+        return Err(invalid("ping-restart: zero"));
+    }
+    Ok(PushOptions {
+        address,
+        routes,
+        route_gateway,
+        dns,
+        peer_id,
+        ping,
+        ping_restart,
+        tun_mtu,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    const BASE: &str = "PUSH_REPLY,route-gateway 10.208.0.1,topology subnet,ping 10,\
+        ping-restart 60,dhcp-option DNS 10.208.0.1,ifconfig 10.208.0.2 255.255.255.0,\
+        peer-id 3,cipher AES-256-GCM,protocol-flags cc-exit tls-ekm dyn-tls-crypt,tun-mtu 1500";
+
+    fn with(extra: &str) -> String {
+        format!("{BASE},{extra}")
+    }
+
+    fn without(name: &str) -> String {
+        BASE.split(',')
+            .filter(|o| o.split_ascii_whitespace().next() != Some(name))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    #[test]
+    fn base_reply_parses() {
+        let p = parse(BASE).unwrap();
+        assert_eq!(p.address, "10.208.0.2/24".parse().unwrap());
+        assert_eq!(p.peer_id, 3);
+        assert_eq!(p.dns, vec!["10.208.0.1".parse::<IpAddr>().unwrap()]);
+        assert_eq!(p.route_gateway, Some("10.208.0.1".parse().unwrap()));
+        assert_eq!(
+            (p.ping, p.ping_restart, p.tun_mtu),
+            (Some(10), Some(60), Some(1500))
+        );
+        assert!(p.routes.is_empty());
+    }
+
+    #[test]
+    fn ipv6_dns_servers_are_skipped() {
+        let p = parse(&with("dhcp-option DNS fd00::53")).unwrap();
+        assert_eq!(p.dns, vec!["10.208.0.1".parse::<IpAddr>().unwrap()]);
+    }
+
+    #[test]
+    fn key_derivation_option_also_signals_ekm() {
+        let s = without("protocol-flags") + ",key-derivation tls-ekm";
+        assert!(parse(&s).is_ok());
+    }
+
+    #[test]
+    fn routes_are_parsed_and_net_gateway_routes_skipped() {
+        let p = parse(&with(
+            "route 192.168.7.0 255.255.255.0,route 10.9.9.9,route 1.2.3.0 255.255.255.0 net_gateway",
+        ))
+        .unwrap();
+        assert_eq!(
+            p.routes,
+            vec![
+                "192.168.7.0/24".parse::<Ipv4Net>().unwrap(),
+                "10.9.9.9/32".parse().unwrap()
+            ]
+        );
+    }
+
+    #[test]
+    fn refusals_and_invalid_values() {
+        let refused_cases = [
+            with("comp-lzo no"),
+            with("comp-lzo"),
+            with("compress stub-v2"),
+            with("compress lz4"),
+            with("push-continuation 2"),
+            with("redirect-gateway def1"),
+            with("redirect-gateway def1 bypass-dhcp"),
+            without("cipher"),
+            without("cipher") + ",cipher AES-128-GCM",
+            without("protocol-flags"),
+            without("protocol-flags") + ",protocol-flags cc-exit",
+            without("topology"),
+            without("topology") + ",topology net30",
+        ];
+        for s in &refused_cases {
+            assert!(matches!(parse(s), Err(PushError::Refused(_))), "{s}");
+        }
+        let invalid_cases = [
+            with("cipher AES-256-GCM"),
+            with("ifconfig 10.208.0.3 255.255.255.0"),
+            with("peer-id 4"),
+            without("ifconfig"),
+            without("peer-id"),
+            without("ifconfig") + ",ifconfig 10.208.0.2 255.0.255.0",
+            without("peer-id") + ",peer-id 16777216",
+            without("ping") + ",ping 0",
+            without("ping") + ",ping 3601",
+            without("ping-restart") + ",ping-restart 10",
+            without("ping-restart") + ",ping-restart 5",
+            with("route 10.0.0.0 255.0.0.255"),
+            without("tun-mtu") + ",tun-mtu 100",
+            with("dhcp-option DNS nope"),
+            "PUSH_REQUEST".to_owned(),
+        ];
+        for s in &invalid_cases {
+            assert!(matches!(parse(s), Err(PushError::Invalid(_))), "{s}");
+        }
+        assert!(matches!(
+            VpnError::from(parse(&with("comp-lzo no")).unwrap_err()),
+            VpnError::Rejected(_)
+        ));
+        assert!(parse(&with("push-continuation 1")).is_ok());
+        assert!(parse(&(without("peer-id") + ",peer-id 16777215")).is_ok());
+    }
+
+    /// The reply the lab's stock OpenVPN 2.6 server sent to the stock oracle client
+    /// (pinned to `10.208.0.3`).
+    #[test]
+    fn lab_server_reply_parses() {
+        let reply = include_str!("../tests/fixtures/push-reply-lab.txt").trim_end();
+        let p = parse(reply).unwrap();
+        assert_eq!(p.address, "10.208.0.3/24".parse().unwrap());
+        assert_eq!(p.peer_id, 0);
+        assert_eq!(p.dns, vec!["10.208.0.1".parse::<IpAddr>().unwrap()]);
+    }
+
+    /// The reply of a stock OpenVPN 2.6 server configured with `compress stub-v2`
+    /// is refused: the offline proof of compression refusal.
+    #[test]
+    fn captured_compression_reply_is_refused() {
+        let reply = include_str!("../tests/fixtures/push-reply-compress-stub-v2.txt").trim_end();
+        assert!(matches!(parse(reply), Err(PushError::Refused(m)) if m.contains("compress")));
+    }
+
+    #[test]
+    fn redirect_gateway_is_refused_with_a_clear_error() {
+        let err = VpnError::from(parse(&with("redirect-gateway def1")).unwrap_err());
+        assert!(
+            matches!(&err, VpnError::Rejected(m) if m.contains("redirect-gateway") && m.contains("not supported")),
+            "{err}"
+        );
+    }
+
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn auth_token_value_never_logged() {
+        let capture = Capture::default();
+        let writer = capture.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || writer.clone())
+            .finish();
+        let secret = "SESS_ID_AT_c2VjcmV0LXRva2Vu";
+        tracing::subscriber::with_default(subscriber, || {
+            let p = parse(&with(&format!(
+                "auth-token {secret},auth-token-user dXNlcg=="
+            )));
+            let p = p.unwrap();
+            tracing::debug!(?p, "parsed");
+        });
+        let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("auth-token"), "option name is logged: {log}");
+        assert!(!log.contains(secret));
+        assert!(!log.contains("dXNlcg=="));
+    }
+}

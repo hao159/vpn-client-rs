@@ -13,6 +13,7 @@ publish = false
 vpn-core = { path = "crates/vpn-core", version = "0.1.0" }
 vpn-netstack = { path = "crates/vpn-netstack", version = "0.1.0" }
 vpn-wireguard = { path = "crates/vpn-wireguard", version = "0.1.0" }
+vpn-openvpn = { path = "crates/vpn-openvpn", version = "0.1.0" }
 vpn-client-rs = { path = "crates/vpn-client", version = "0.1.0" }
 async-trait = "0.1.92"
 base64 = "0.22"
@@ -23,12 +24,17 @@ getrandom = "0.4"
 hickory-proto = { version = "0.26.4", default-features = false, features = ["std"] }
 ipnet = { version = "2.12", features = ["serde"] }
 libc = "0.2"
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+ring = "0.17.14"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-webpki = { version = "0.103", default-features = false, features = ["ring", "std"] }
 secrecy = "0.10.3"
 serde = { version = "1", features = ["derive"] }
 smoltcp = { version = "0.14.0", default-features = false, features = ["std", "async", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-tcp-cubic", "socket-udp"] }
 socket2 = "0.6"
 tempfile = "3.27"
 thiserror = "2"
+time = "0.3"
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util", "signal"] }
 tokio-util = "0.7.20"
 toml = "1.2"

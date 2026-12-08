@@ -185,6 +185,33 @@ async fn retries_then_succeeds() {
     assert!(r1 < r2 && r2 < c, "{events:?}");
 }
 
+/// Fails every connect with a server refusal and counts the attempts.
+struct RejectingEngine(std::sync::atomic::AtomicU32);
+
+#[async_trait::async_trait]
+impl VpnEngine for RejectingEngine {
+    fn capabilities(&self) -> Capabilities {
+        MockEngine::static_capabilities()
+    }
+
+    async fn connect(&self, _ctx: EngineContext) -> Result<EstablishedTunnel> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(VpnError::Rejected("server: AUTH_FAILED".into()))
+    }
+}
+
+#[tokio::test]
+async fn rejected_connect_is_not_retried() {
+    let engine = Arc::new(RejectingEngine(Default::default()));
+    let opts = SessionOptions {
+        reconnect: fast_policy(5),
+        ..SessionOptions::default()
+    };
+    let result = connect(engine.clone(), opts).await;
+    assert!(matches!(result, Err(VpnError::Rejected(_))));
+    assert_eq!(engine.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
 #[tokio::test]
 async fn retries_exhausted() {
     let (engine, _peers) = mock(5, Duration::ZERO);

@@ -294,7 +294,7 @@ async fn run_one_attempt(
             }
             OneAttemptOutcome::Established(tunnel, attempt_cancel)
         }
-        Err(VpnError::Cancelled) => OneAttemptOutcome::Terminal(VpnError::Cancelled),
+        Err(e @ (VpnError::Cancelled | VpnError::Rejected(_))) => OneAttemptOutcome::Terminal(e),
         Err(e) => OneAttemptOutcome::Retryable(e),
     }
 }
