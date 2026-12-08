@@ -50,6 +50,10 @@ A `verb 7`, TLS 1.2 oracle capture (`run-m2.sh capture-kat`) prints the data-cha
 
 `cargo test -p vpn-core --features mock --test session_lifecycle rejected_connect_is_not_retried`: a `VpnError::Rejected` connect makes exactly one attempt.
 
+## CI
+
+[CI run 48059584730](https://github.com/hao159/vpn-client-rs/actions/runs/48059584730) on commit `4868509`: `check` on ubuntu-latest, macos-latest and windows-latest, and `deny`, all passed.
+
 ## Defects found by the live runs
 
 - The first full run failed its server-log check: the server never logged the echo client's exit notification. `Session::disconnect` retires the netstack before cancelling the tunnel, so the driver left through its closed-channel branch, which did not notify the server. Fixed in `driver.rs` (both shutdown paths notify), covered by `closed_packet_channel_notifies_the_server`, and the rerun passed.
@@ -58,6 +62,6 @@ A `verb 7`, TLS 1.2 oracle capture (`run-m2.sh capture-kat`) prints the data-cha
 
 ## Not verified
 
-- macOS and Windows: build, Clippy and offline tests only (CI); no live run.
+- macOS and Windows: build, Clippy and offline tests pass in CI; no live run.
 - Servers other than OpenVPN 2.6.23; behaviour across renegotiation (`reneg-sec`, default 3600 s), which ends the tunnel by design.
 - Long-running or bulk traffic, packet loss on the live path, and a pushed `tun-mtu` (the lab server pushed none).

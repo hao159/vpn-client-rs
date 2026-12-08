@@ -1,7 +1,7 @@
 ---
 title: "M2 — OpenVPN feasibility"
 description: "Decide how to support OpenVPN in an ADR and prove the decision with a Rust-native UDP prototype that completes a handshake and one TCP echo against a stock OpenVPN 2.6 server in Docker."
-status: in-progress
+status: completed
 priority: P1
 effort: 78h
 branch: main

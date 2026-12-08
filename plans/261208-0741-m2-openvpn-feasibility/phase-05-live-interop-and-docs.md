@@ -1,7 +1,7 @@
 ---
 phase: 5
 title: "Live interop and docs"
-status: in-progress
+status: completed
 priority: P1
 effort: 10h
 dependencies: [2, 4]
@@ -27,7 +27,7 @@ Meet the M2 exit criterion live (handshake and one TCP echo against OpenVPN in D
 - [x] Evidence report: server version, image, negotiated cipher and TLS version (from the server log), EMS, test names and timings, offline compression-refusal test name and the captured reply it uses, snapshot result, sanitized logs only.
 - [x] ADR 0006 status `Proposed` → `Accepted` on a passing live echo, plus a result section: what the prototype proved, what stayed unproven, effort spent against the 7–10 day estimate, and a recommendation for the production milestone (or the documented stop reason).
 - [x] PROTOCOL_MATRIX: OpenVPN row `experimental`, Mode A yes, auth "client certificate", verified against "OpenVPN 2.6.x (Docker)", UDP only, with a short OpenVPN feature table (handshake and TCP echo verified live; compression refusal verified offline; every non-goal listed as not supported). ROADMAP: M2 status completed with the report link.
-- [ ] Push and confirm CI green on Linux, macOS and Windows plus the deny job for the implementation commit; record the run link.
+- [x] Push and confirm CI green on Linux, macOS and Windows plus the deny job for the implementation commit; record the run link.
 
 ## Verification
 
