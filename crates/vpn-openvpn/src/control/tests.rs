@@ -184,6 +184,17 @@ fn raw(
     ack_sid: Option<[u8; 8]>,
     id: Option<u32>,
 ) -> Vec<u8> {
+    raw_with(opcode, sid, acks, ack_sid, id, &[])
+}
+
+fn raw_with(
+    opcode: u8,
+    sid: [u8; 8],
+    acks: &[u32],
+    ack_sid: Option<[u8; 8]>,
+    id: Option<u32>,
+    payload: &[u8],
+) -> Vec<u8> {
     let mut out = Vec::new();
     ControlPacket {
         opcode,
@@ -192,7 +203,7 @@ fn raw(
         acks: acks.to_vec(),
         ack_session_id: ack_sid,
         message_id: id,
-        payload: vec![],
+        payload: payload.to_vec(),
     }
     .encode(&mut out);
     out
@@ -351,4 +362,36 @@ fn server_key_method_2_needs_all_four_strings() {
 fn sanitize_keeps_printable_ascii() {
     assert_eq!(sanitize("a\nb\u{e9}c\x7f"), "abc");
     assert_eq!(sanitize(&"z".repeat(500)).len(), 128);
+}
+
+/// Before the server has authenticated, a TLS alert may be forged by an on-path
+/// attacker, so it must not end the session without a retry.
+#[test]
+fn alert_before_server_authentication_is_retryable() {
+    let pki = Pki::new();
+    let mut c = client(&pki);
+    let now = Instant::now();
+    let hello = c.poll_transmit(now).unwrap().unwrap();
+    let local = ControlPacket::decode(&hello).unwrap().session_id;
+    let sid = [0x42; 8];
+    c.handle_datagram(
+        &raw(HARD_RESET_SERVER_V2, sid, &[0], Some(local), Some(0)),
+        now,
+    )
+    .unwrap();
+    // Plaintext fatal handshake_failure alert record.
+    let alert = [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28];
+    let err = c
+        .handle_datagram(&raw_with(CONTROL_V1, sid, &[], None, Some(1), &alert), now)
+        .unwrap_err();
+    assert!(
+        matches!(&err, VpnError::Handshake(m) if m.contains("before the server was authenticated")),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn alert_after_the_handshake_stays_terminal() {
+    let alert = rustls::Error::AlertReceived(rustls::AlertDescription::HandshakeFailure);
+    assert!(matches!(tls_error(alert, false), VpnError::Rejected(_)));
 }

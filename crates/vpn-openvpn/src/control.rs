@@ -103,8 +103,15 @@ pub(crate) struct ControlChannel {
 }
 
 /// Maps a rustls failure: certificate and policy problems are terminal refusals.
-fn tls_error(e: rustls::Error) -> VpnError {
+///
+/// An alert received while the TLS handshake is still running is retryable: until the
+/// server has authenticated, an on-path attacker can forge one, and a terminal error
+/// would let that attacker stop every retry.
+fn tls_error(e: rustls::Error, handshaking: bool) -> VpnError {
     match e {
+        rustls::Error::AlertReceived(_) if handshaking => {
+            VpnError::Handshake(format!("tls: {e} (before the server was authenticated)"))
+        }
         rustls::Error::InvalidCertificate(_)
         | rustls::Error::PeerIncompatible(_)
         | rustls::Error::AlertReceived(_)
@@ -187,7 +194,7 @@ impl ControlChannel {
         let mut local_sid = [0u8; 8];
         getrandom::fill(&mut local_sid).map_err(|e| VpnError::Engine(format!("rng: {e}")))?;
         let tls = ClientConnection::new(config, ServerName::IpAddress(server.into()))
-            .map_err(tls_error)?;
+            .map_err(|e| tls_error(e, false))?;
         let mut reliable = Reliable::new(local_sid);
         reliable.queue(HARD_RESET_CLIENT_V2, Vec::new());
         Ok(Self {
@@ -302,7 +309,11 @@ impl ControlChannel {
                 self.tls
                     .read_tls(&mut rd)
                     .map_err(|e| VpnError::Handshake(format!("tls read: {e}")))?;
-                let state = self.tls.process_new_packets().map_err(tls_error)?;
+                let handshaking = self.tls.is_handshaking();
+                let state = self
+                    .tls
+                    .process_new_packets()
+                    .map_err(|e| tls_error(e, handshaking))?;
                 if state.plaintext_bytes_to_read() > 0 {
                     authenticated = true;
                     self.read_plaintext(state.plaintext_bytes_to_read())?;
@@ -391,7 +402,7 @@ impl ControlChannel {
                         EKM_LABEL,
                         None,
                     )
-                    .map_err(tls_error)?;
+                    .map_err(|e| tls_error(e, false))?;
                 self.established = Some(Established {
                     push,
                     keys,
