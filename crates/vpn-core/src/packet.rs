@@ -165,7 +165,7 @@ pub fn outbound_allowed(packet: &[u8], mtu: usize, routes: &[IpNet]) -> bool {
 /// down `EHOSTDOWN`, `ENONET`); they are matched by number.
 pub fn is_transient_udp_error(e: &std::io::Error) -> bool {
     use std::io::ErrorKind;
-    if matches!(
+    matches!(
         e.kind(),
         ErrorKind::ConnectionRefused
             | ErrorKind::ConnectionReset
@@ -174,23 +174,27 @@ pub fn is_transient_udp_error(e: &std::io::Error) -> bool {
             | ErrorKind::NetworkDown
             | ErrorKind::WouldBlock
             | ErrorKind::Interrupted
-    ) {
+    ) || e.raw_os_error().is_some_and(is_icmp_errno)
+}
+
+/// Raw errnos that ICMP errors produce without a portable `ErrorKind`.
+#[cfg(unix)]
+fn is_icmp_errno(code: i32) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if code == libc::ENONET {
         return true;
     }
-    #[cfg(unix)]
-    {
-        let mut icmp = vec![
-            libc::ENOPROTOOPT,
-            libc::EHOSTDOWN,
-            libc::EPROTO,
-            libc::EMSGSIZE,
-        ];
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        icmp.push(libc::ENONET);
-        if e.raw_os_error().is_some_and(|code| icmp.contains(&code)) {
-            return true;
-        }
-    }
+    [
+        libc::ENOPROTOOPT,
+        libc::EHOSTDOWN,
+        libc::EPROTO,
+        libc::EMSGSIZE,
+    ]
+    .contains(&code)
+}
+
+#[cfg(not(unix))]
+fn is_icmp_errno(_code: i32) -> bool {
     false
 }
 
