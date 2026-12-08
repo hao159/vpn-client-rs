@@ -44,6 +44,7 @@ Meet the M3 exit criterion live (a handshake and one TCP echo against strongSwan
   - sanitized logs only.
 - [ ] ADR 0007 status Proposed → Accepted on a passing live echo, plus a Result section:
   - what the prototype proved, and what stayed unproven (the client's NAT-D forcing is among them);
+  - the MSK half order: the RFC 3079 vector confirms the second half (server send key, Magic3); live strongSwan acceptance confirms the whole MSK (see phase 4 notes);
   - the effort spent against the 2–3 week estimate;
   - a recommendation for the production milestone: rekeying, fragmentation, MODP and AES-CBC, RSA signatures, client certificates and EAP-TLS/TTLS, fuzzing, review, and moving M1, M2 and WireGuard onto the shared helpers.
 

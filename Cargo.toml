@@ -21,12 +21,15 @@ boringtun = { version = "0.7.1", default-features = false }
 bytes = "1.12"
 clap = { version = "4.6", features = ["derive"] }
 getrandom = "0.4"
+md4 = "0.11"
+des = "0.9"
 hickory-proto = { version = "0.26.4", default-features = false, features = ["std"] }
 ipnet = { version = "2.12", features = ["serde"] }
 libc = "0.2"
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 ring = "0.17.14"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-pki-types = { version = "1.16", default-features = false, features = ["std"] }
 rustls-webpki = { version = "0.103", default-features = false, features = ["ring", "std"] }
 secrecy = "0.10.3"
 serde = { version = "1", features = ["derive"] }

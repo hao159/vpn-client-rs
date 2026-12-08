@@ -11,6 +11,20 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+des = { workspace = true, features = ["zeroize"] }
+getrandom.workspace = true
+md4 = { workspace = true, features = ["zeroize"] }
 ring.workspace = true
+rustls-pki-types.workspace = true
+rustls-webpki.workspace = true
+secrecy.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+vpn-core.workspace = true
 zeroize.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
+time.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

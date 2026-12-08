@@ -1,0 +1,962 @@
+//! Handshake tests against an in-test gateway built from this crate's codec, key schedule,
+//! verifier test PKI and in-test EAP server. The gateway shares code with the client, so
+//! these tests prove internal consistency and the client's decisions; the lab gateway
+//! provides the independent interop evidence.
+
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use ring::rand::SystemRandom;
+use tokio::net::UdpSocket;
+use tokio::time::Instant;
+
+use super::*;
+use crate::config::tests::config;
+use crate::eap::test_server::EapServer;
+use crate::keys::{derive_ike_keys, skeyseed};
+use crate::proposal::{ENCR_AES_GCM_16, ESN_NONE};
+use crate::verifier::tests::{GATEWAY, Leaf, TestCa};
+use crate::wire::{Proposal, Transform, payload_type, protocol, transform_type};
+
+const IDENTITY: &str = "user@example.test";
+const PASSWORD: &str = "not-a-real-password";
+const ASSIGNED: Ipv4Addr = Ipv4Addr::new(10, 209, 0, 2);
+
+/// Builds a replacement EAP request from the identifier of the response it answers.
+type MakeEap = fn(u8) -> Vec<u8>;
+
+/// The gateway's AUTH in the first IKE_AUTH response.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum FirstAuth {
+    /// A valid RFC 7427 ECDSA signature.
+    #[default]
+    Valid,
+    /// An ECDSA signature over the wrong octets.
+    BadSignature,
+    /// No AUTH payload: CERT and EAP only.
+    Missing,
+    /// A shared-key (method 2) AUTH instead of a signature.
+    SharedKey,
+}
+
+/// How the in-test gateway behaves.
+#[derive(Clone, Default)]
+struct Behaviour {
+    /// Demand a COOKIE before answering.
+    cookie: bool,
+    /// Answer INVALID_KE_PAYLOAD unless the KE uses this group.
+    group: Option<DhGroup>,
+    /// Answer every IKE_SA_INIT carrying this group with INVALID_KE_PAYLOAD for this other group.
+    ke_ping_pong: Option<(DhGroup, DhGroup)>,
+    /// Send a spoofed NO_PROPOSAL_CHOSEN before the first genuine IKE_SA_INIT reply.
+    spoof_no_proposal: bool,
+    /// Sign the first IKE SA's AUTH with a certificate from another CA.
+    forge_first_auth: bool,
+    /// What the first IKE_AUTH response carries as the gateway's AUTH.
+    first_auth: FirstAuth,
+    /// Answer the first IKE_AUTH request with this error notify instead (before the
+    /// gateway has authenticated).
+    first_auth_notify: Option<u16>,
+    /// Never answer IKE_AUTH on the first IKE SA, as after a forged IKE_SA_INIT reply.
+    silent_first_sa: bool,
+    /// Replace the gateway's n-th EAP request (0-based) with `f(id)`, where `id` is the
+    /// identifier of the EAP response being answered (1 for the first request).
+    replace_eap: Option<(usize, MakeEap)>,
+    /// Corrupt the MSCHAPv2 authenticator response.
+    corrupt_authenticator: bool,
+    /// Final response: omit AUTH, send a wrong AUTH, or refuse with this notify.
+    final_without_auth: bool,
+    final_bad_auth: bool,
+    final_notify: Option<u16>,
+    /// Drop the gateway's response to the n-th distinct request (1-based), once.
+    drop_response: Option<usize>,
+    /// Start EAP with Identity (false: straight to the MSCHAPv2 challenge, as strongSwan
+    /// does when the EAP identity equals IDi).
+    eap_identity_round: bool,
+}
+
+struct Sa {
+    spi_i: [u8; 8],
+    spi_r: [u8; 8],
+    prf: Prf,
+    ni: Vec<u8>,
+    nr: Vec<u8>,
+    init_request: Vec<u8>,
+    init_response: Vec<u8>,
+    keys: IkeKeys,
+    crypto: IkeSaCrypto,
+    eap: EapServer,
+    idi: Option<Identification>,
+    child_spi_i: Option<Vec<u8>>,
+    leaf_forged: bool,
+    eap_requests: usize,
+}
+
+struct Gateway {
+    b: Behaviour,
+    leaf: Leaf,
+    forger: Leaf,
+    rng: SystemRandom,
+    sa: Option<Sa>,
+    init_count: usize,
+    distinct_requests: usize,
+    last: Option<(Vec<u8>, Vec<Vec<u8>>)>,
+    dropped: bool,
+    /// EAP payloads received before the gateway's AUTH would have verified.
+    eap_seen_unauthenticated: usize,
+    established: bool,
+    /// INFORMATIONAL DELETEs received for an IKE SA.
+    deletes: usize,
+}
+
+impl Gateway {
+    fn new(b: Behaviour, ca: &TestCa) -> Self {
+        let other = TestCa::new("forger");
+        Self {
+            b,
+            leaf: ca.gateway(),
+            forger: other.gateway(),
+            rng: SystemRandom::new(),
+            sa: None,
+            init_count: 0,
+            distinct_requests: 0,
+            last: None,
+            dropped: false,
+            eap_seen_unauthenticated: 0,
+            established: false,
+            deletes: 0,
+        }
+    }
+
+    /// Responses to one request (normally one; a spoof adds an earlier one).
+    fn handle(&mut self, msg: &[u8]) -> Vec<Vec<u8>> {
+        if let Some((req, resp)) = &self.last
+            && req == msg
+        {
+            return resp.clone();
+        }
+        self.distinct_requests += 1;
+        let resp = self.respond(msg);
+        self.last = Some((msg.to_vec(), resp.clone()));
+        if self.b.drop_response == Some(self.distinct_requests) && !self.dropped {
+            self.dropped = true;
+            return Vec::new();
+        }
+        resp
+    }
+
+    fn respond(&mut self, msg: &[u8]) -> Vec<Vec<u8>> {
+        let (h, payloads) = match Header::decode(msg) {
+            Ok((h, _)) if h.exchange == exchange::IKE_SA_INIT => {
+                (h, wire::decode_message(msg).unwrap().1)
+            }
+            Ok((h, _)) => (h, Vec::new()),
+            Err(_) => return Vec::new(),
+        };
+        if h.exchange == exchange::IKE_SA_INIT {
+            self.init(&h, &payloads, msg)
+        } else {
+            self.auth(&h, msg).into_iter().collect()
+        }
+    }
+
+    fn plain(h: &Header, spi_r: [u8; 8], payloads: &[Payload]) -> Vec<u8> {
+        let header = Header {
+            spi_i: h.spi_i,
+            spi_r,
+            exchange: h.exchange,
+            flags: flags::RESPONSE,
+            message_id: h.message_id,
+        };
+        wire::encode_message(&header, payloads)
+    }
+
+    fn init(&mut self, h: &Header, payloads: &[Payload], raw: &[u8]) -> Vec<Vec<u8>> {
+        let notify_of = |kind| {
+            payloads.iter().find_map(|p| match p {
+                Payload::Notify(n) if n.kind == kind => Some(n.data.clone()),
+                _ => None,
+            })
+        };
+        let (group, ke) = payloads
+            .iter()
+            .find_map(|p| {
+                if let Payload::Ke { group, data } = p {
+                    Some((*group, data.clone()))
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        let ni = payloads
+            .iter()
+            .find_map(|p| {
+                if let Payload::Nonce(n) = p {
+                    Some(n.clone())
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        let group = DhGroup::from_id(group).unwrap();
+        if self.b.cookie
+            && notify_of(notify::COOKIE).as_deref() != Some(b"cookie-0123456789".as_slice())
+        {
+            return vec![Self::plain(
+                h,
+                [0; 8],
+                &[Payload::Notify(Notify::new(
+                    notify::COOKIE,
+                    b"cookie-0123456789".to_vec(),
+                ))],
+            )];
+        }
+        if let Some((from, to)) = self.b.ke_ping_pong {
+            let wanted = if group == from { to } else { from };
+            return vec![Self::plain(
+                h,
+                [0; 8],
+                &[Payload::Notify(Notify::new(
+                    notify::INVALID_KE_PAYLOAD,
+                    wanted.id().to_be_bytes().to_vec(),
+                ))],
+            )];
+        }
+        if let Some(want) = self.b.group
+            && want != group
+        {
+            return vec![Self::plain(
+                h,
+                [0; 8],
+                &[Payload::Notify(Notify::new(
+                    notify::INVALID_KE_PAYLOAD,
+                    want.id().to_be_bytes().to_vec(),
+                ))],
+            )];
+        }
+        self.init_count += 1;
+        let prf = Prf::HmacSha256;
+        let share = KeyShare::generate(group, &self.rng).unwrap();
+        let public = share.public_value().to_vec();
+        let shared = share.agree(&ke).unwrap();
+        let nr = random::<32>(&self.rng).unwrap().to_vec();
+        let spi_r = random::<8>(&self.rng).unwrap();
+        let sa = Proposal {
+            number: 1,
+            protocol: protocol::IKE,
+            spi: vec![],
+            transforms: vec![
+                Transform {
+                    kind: transform_type::ENCR,
+                    id: ENCR_AES_GCM_16,
+                    key_len: Some(256),
+                },
+                Transform {
+                    kind: transform_type::PRF,
+                    id: prf.transform_id(),
+                    key_len: None,
+                },
+                Transform {
+                    kind: transform_type::KE,
+                    id: group.id(),
+                    key_len: None,
+                },
+            ],
+        };
+        let response = Self::plain(
+            h,
+            spi_r,
+            &[
+                Payload::Sa(vec![sa]),
+                Payload::Ke {
+                    group: group.id(),
+                    data: public,
+                },
+                Payload::Nonce(nr.clone()),
+            ],
+        );
+        let seed = skeyseed(prf, &ni, &nr, &shared);
+        let keys = derive_ike_keys(prf, 32, &seed, &ni, &nr, &h.spi_i, &spi_r).unwrap();
+        let crypto = IkeSaCrypto::new(&keys.sk_er, &keys.sk_ei).unwrap();
+        let mut eap = EapServer::new(IDENTITY, PASSWORD, !self.b.eap_identity_round);
+        if self.b.corrupt_authenticator {
+            eap = eap.corrupt_authenticator();
+        }
+        self.sa = Some(Sa {
+            spi_i: h.spi_i,
+            spi_r,
+            prf,
+            ni,
+            nr,
+            init_request: raw.to_vec(),
+            init_response: response.clone(),
+            keys,
+            crypto,
+            eap,
+            idi: None,
+            child_spi_i: None,
+            leaf_forged: self.b.forge_first_auth && self.init_count == 1,
+            eap_requests: 0,
+        });
+        let mut out = Vec::new();
+        if self.b.spoof_no_proposal && self.init_count == 1 {
+            out.push(Self::plain(
+                h,
+                [0; 8],
+                &[Payload::Notify(Notify::new(
+                    notify::NO_PROPOSAL_CHOSEN,
+                    vec![],
+                ))],
+            ));
+        }
+        out.push(response);
+        out
+    }
+
+    /// The gateway's next EAP request, or the behaviour's replacement for it.
+    fn eap_request(b: &Behaviour, sa: &mut Sa, id: u8, genuine: Vec<u8>) -> Vec<u8> {
+        let n = sa.eap_requests;
+        sa.eap_requests += 1;
+        match b.replace_eap {
+            Some((at, make)) if at == n => make(id),
+            _ => genuine,
+        }
+    }
+
+    fn auth(&mut self, h: &Header, raw: &[u8]) -> Option<Vec<u8>> {
+        let sa = self.sa.as_mut()?;
+        if h.spi_i != sa.spi_i || h.spi_r != sa.spi_r {
+            return None;
+        }
+        if self.b.silent_first_sa && self.init_count == 1 {
+            return None;
+        }
+        let (_, payloads) = sa.crypto.open(raw).ok()?;
+        if h.exchange == exchange::INFORMATIONAL {
+            if payloads.iter().any(|p| matches!(p, Payload::Delete(_))) {
+                self.deletes += 1;
+            }
+            let header = Header {
+                spi_i: sa.spi_i,
+                spi_r: sa.spi_r,
+                exchange: exchange::INFORMATIONAL,
+                flags: flags::RESPONSE,
+                message_id: h.message_id,
+            };
+            return Some(sa.crypto.seal(&header, &[]).unwrap());
+        }
+        if let Some(kind) = self.b.first_auth_notify
+            && payloads.iter().any(|p| matches!(p, Payload::IdI(_)))
+        {
+            let header = Header {
+                spi_i: sa.spi_i,
+                spi_r: sa.spi_r,
+                exchange: exchange::IKE_AUTH,
+                flags: flags::RESPONSE,
+                message_id: h.message_id,
+            };
+            return Some(
+                sa.crypto
+                    .seal(&header, &[Payload::Notify(Notify::new(kind, vec![]))])
+                    .unwrap(),
+            );
+        }
+        let reply: Vec<Payload> = if let Some(Payload::IdI(idi)) =
+            payloads.iter().find(|p| matches!(p, Payload::IdI(_)))
+        {
+            // First IKE_AUTH: identities, CERT, AUTH and the first EAP request.
+            sa.idi = Some(idi.clone());
+            sa.child_spi_i = payloads.iter().find_map(|p| match p {
+                Payload::Sa(props) => Some(props[0].spi.clone()),
+                _ => None,
+            });
+            let idr = GatewayId::parse(GATEWAY).unwrap().idr();
+            let octets_message = if self.b.first_auth == FirstAuth::BadSignature {
+                &sa.init_request
+            } else {
+                &sa.init_response
+            };
+            let octets = auth::signed_octets(sa.prf, octets_message, &sa.ni, &sa.keys.sk_pr, &idr);
+            let leaf = if sa.leaf_forged {
+                &self.forger
+            } else {
+                &self.leaf
+            };
+            let first_eap = sa.eap.start();
+            let first_eap = Self::eap_request(&self.b, sa, 1, first_eap);
+            let mut reply = vec![
+                Payload::IdR(idr),
+                Payload::Cert {
+                    encoding: CERT_X509_SIGNATURE,
+                    data: leaf.der.clone(),
+                },
+            ];
+            match self.b.first_auth {
+                FirstAuth::Valid | FirstAuth::BadSignature => reply.push(Payload::Auth {
+                    method: METHOD_DIGITAL_SIGNATURE,
+                    data: leaf.auth_p256(&octets),
+                }),
+                FirstAuth::SharedKey => reply.push(Payload::Auth {
+                    method: METHOD_SHARED_KEY,
+                    data: vec![0; 32],
+                }),
+                FirstAuth::Missing => {}
+            }
+            reply.push(Payload::Eap(first_eap));
+            reply
+        } else if let Some(Payload::Eap(resp)) =
+            payloads.iter().find(|p| matches!(p, Payload::Eap(_)))
+        {
+            if sa.leaf_forged || self.b.first_auth != FirstAuth::Valid {
+                self.eap_seen_unauthenticated += 1;
+            }
+            let next = sa.eap.handle(resp);
+            let id = resp.get(1).copied().unwrap_or(0);
+            vec![Payload::Eap(Self::eap_request(&self.b, sa, id, next))]
+        } else if let Some(Payload::Auth { data, .. }) =
+            payloads.iter().find(|p| matches!(p, Payload::Auth { .. }))
+        {
+            let msk = sa.eap.msk().expect("EAP finished before AUTH");
+            let idi = sa.idi.clone().unwrap();
+            let expected = auth::msk_auth(
+                sa.prf,
+                &msk,
+                &auth::signed_octets(sa.prf, &sa.init_request, &sa.nr, &sa.keys.sk_pi, &idi),
+            );
+            if !auth::auth_matches(&expected, data) {
+                vec![Payload::Notify(Notify::new(
+                    notify::AUTHENTICATION_FAILED,
+                    vec![],
+                ))]
+            } else if let Some(kind) = self.b.final_notify {
+                vec![Payload::Notify(Notify::new(kind, vec![]))]
+            } else {
+                let idr = GatewayId::parse(GATEWAY).unwrap().idr();
+                let mut ours = auth::msk_auth(
+                    sa.prf,
+                    &msk,
+                    &auth::signed_octets(sa.prf, &sa.init_response, &sa.ni, &sa.keys.sk_pr, &idr),
+                )
+                .to_vec();
+                if self.b.final_bad_auth {
+                    ours[0] ^= 1;
+                }
+                let host = |a: Ipv4Addr| TrafficSelector {
+                    ip_protocol: 0,
+                    start_port: 0,
+                    end_port: 65535,
+                    start: IpAddr::V4(a),
+                    end: IpAddr::V4(a),
+                };
+                let mut reply = Vec::new();
+                if !self.b.final_without_auth {
+                    reply.push(Payload::Auth {
+                        method: METHOD_SHARED_KEY,
+                        data: ours,
+                    });
+                }
+                reply.extend([
+                    Payload::Cp(Configuration {
+                        cfg_type: cfg::REPLY,
+                        attributes: vec![
+                            (cfg::INTERNAL_IP4_ADDRESS, ASSIGNED.octets().to_vec()),
+                            (cfg::INTERNAL_IP4_DNS, vec![10, 209, 0, 1]),
+                        ],
+                    }),
+                    Payload::Sa(vec![Proposal {
+                        number: 1,
+                        protocol: protocol::ESP,
+                        spi: vec![0xc1, 0xc2, 0xc3, 0xc4],
+                        transforms: vec![
+                            Transform {
+                                kind: transform_type::ENCR,
+                                id: ENCR_AES_GCM_16,
+                                key_len: Some(256),
+                            },
+                            Transform {
+                                kind: transform_type::ESN,
+                                id: ESN_NONE,
+                                key_len: None,
+                            },
+                        ],
+                    }]),
+                    Payload::TsI(vec![host(ASSIGNED)]),
+                    Payload::TsR(vec![host(Ipv4Addr::new(10, 209, 0, 1))]),
+                ]);
+                self.established = true;
+                reply
+            }
+        } else {
+            return None;
+        };
+        let header = Header {
+            spi_i: sa.spi_i,
+            spi_r: sa.spi_r,
+            exchange: exchange::IKE_AUTH,
+            flags: flags::RESPONSE,
+            message_id: h.message_id,
+        };
+        Some(sa.crypto.seal(&header, &reply).unwrap())
+    }
+}
+
+/// Runs the gateway on a loopback socket; returns its address and a handle that yields
+/// the gateway after the test.
+async fn serve(
+    mut gw: Gateway,
+) -> (
+    SocketAddr,
+    tokio::task::JoinHandle<Gateway>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    let (stop_tx, mut stop) = tokio::sync::oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        let mut buf = vec![0u8; 65_536];
+        loop {
+            tokio::select! {
+                _ = &mut stop => return gw,
+                r = socket.recv_from(&mut buf) => {
+                    let (n, from) = r.unwrap();
+                    if n < 4 || buf[..4] != [0; 4] {
+                        continue;
+                    }
+                    for resp in gw.handle(&buf[4..n]) {
+                        let mut d = vec![0u8; 4];
+                        d.extend_from_slice(&resp);
+                        socket.send_to(&d, from).await.unwrap();
+                    }
+                }
+            }
+        }
+    });
+    (addr, task, stop_tx)
+}
+
+struct Outcome {
+    result: Result<IkeSa, VpnError>,
+    gateway: Gateway,
+    elapsed: Duration,
+}
+
+async fn run_with(b: Behaviour, password: &str) -> Outcome {
+    let ca = TestCa::new("test ca");
+    let gw = Gateway::new(b, &ca);
+    let (addr, task, stop) = serve(gw).await;
+    let mut cfg = config(addr, ca.pem.clone());
+    cfg.gateway_id = GATEWAY.into();
+    cfg.eap_identity = IDENTITY.into();
+    cfg.eap_password = crate::config::EapPassword::new(password.into());
+    // The default 15 s connect timeout minus the engine's margin.
+    let start = Instant::now();
+    let ex = Exchanger::connect(addr, start + Duration::from_secs(14))
+        .await
+        .unwrap();
+    let result = establish(&cfg, &ex, UnixTime::now).await;
+    let elapsed = Instant::now() - start;
+    stop.send(()).unwrap();
+    Outcome {
+        result,
+        gateway: task.await.unwrap(),
+        elapsed,
+    }
+}
+
+async fn run(b: Behaviour) -> Outcome {
+    run_with(b, PASSWORD).await
+}
+
+fn rejected_with(o: &Outcome, needle: &str) {
+    match &o.result {
+        Err(VpnError::Rejected(why)) => assert!(
+            why.contains(needle),
+            "rejected for {why:?}, expected {needle:?}"
+        ),
+        Err(e) => panic!("expected Rejected({needle}), got {e:?}"),
+        Ok(_) => panic!("expected Rejected({needle}), connected"),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn connects_and_hands_over_the_sa() {
+    for identity_round in [false, true] {
+        let o = run(Behaviour {
+            eap_identity_round: identity_round,
+            ..Default::default()
+        })
+        .await;
+        let sa = o.result.unwrap();
+        assert!(o.gateway.established);
+        assert_eq!(sa.tunnel.address, ASSIGNED);
+        assert_eq!(
+            sa.tunnel.dns,
+            vec![IpAddr::V4(Ipv4Addr::new(10, 209, 0, 1))]
+        );
+        assert_eq!(sa.tunnel.routes.len(), 1);
+        assert_eq!(sa.child.outbound_spi, [0xc1, 0xc2, 0xc3, 0xc4]);
+        assert_eq!(
+            o.gateway.sa.as_ref().unwrap().child_spi_i.as_deref(),
+            Some(sa.child.inbound_spi.as_slice())
+        );
+        assert_eq!(sa.child.encr_key_len, 32);
+        assert_eq!(sa.child.keys.encr_i.len(), 36);
+        // IKE_AUTH requests: identities, [EAP Identity], MSCHAPv2 response, Success
+        // acknowledgement, AUTH. The IV counter moved with the SA.
+        assert_eq!(sa.next_request_id, if identity_round { 6 } else { 5 });
+        assert!(
+            format!("{:?}", sa.crypto).contains(&format!("next_iv: {}", sa.next_request_id - 1))
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn cookie_and_invalid_ke_then_auth_covers_the_final_request() {
+    let o = run(Behaviour {
+        cookie: true,
+        group: Some(DhGroup::Ecp384),
+        ..Default::default()
+    })
+    .await;
+    // The gateway checked our AUTH over the request it finally answered.
+    assert!(o.result.is_ok(), "{:?}", o.result.err());
+    assert!(o.gateway.established);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_second_invalid_ke_is_refused() {
+    let o = run(Behaviour {
+        ke_ping_pong: Some((DhGroup::Ecp256, DhGroup::Ecp384)),
+        ..Default::default()
+    })
+    .await;
+    match o.result {
+        Err(VpnError::Handshake(why)) => assert!(why.contains("KE group"), "{why}"),
+        other => panic!(
+            "expected a retryable handshake error, got {:?}",
+            other.err()
+        ),
+    }
+    assert!(o.elapsed <= Duration::from_secs(14));
+}
+
+#[tokio::test(start_paused = true)]
+async fn spoofed_refusal_does_not_stop_the_genuine_reply() {
+    let o = run(Behaviour {
+        spoof_no_proposal: true,
+        ..Default::default()
+    })
+    .await;
+    assert!(o.result.is_ok(), "{:?}", o.result.err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn forged_reply_failing_auth_is_followed_by_a_genuine_one() {
+    let o = run(Behaviour {
+        forge_first_auth: true,
+        ..Default::default()
+    })
+    .await;
+    assert!(o.result.is_ok(), "{:?}", o.result.err());
+    assert_eq!(o.gateway.init_count, 2, "one restart");
+    assert_eq!(o.gateway.eap_seen_unauthenticated, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_eap_leaves_before_the_gateway_authenticates() {
+    // Each response carries an EAP request the client must not answer.
+    for (first_auth, needle) in [
+        (FirstAuth::BadSignature, "gateway AUTH"),
+        (FirstAuth::Missing, "no AUTH payload"),
+        (FirstAuth::SharedKey, "AUTH method 2"),
+    ] {
+        let o = run(Behaviour {
+            first_auth,
+            ..Default::default()
+        })
+        .await;
+        rejected_with(&o, needle);
+        assert_eq!(
+            o.gateway.eap_seen_unauthenticated, 0,
+            "{needle}: an EAP response was sent to an unauthenticated gateway"
+        );
+        assert_eq!(o.gateway.init_count, MAX_ATTEMPTS, "{needle}");
+        assert_eq!(
+            o.gateway.deletes, 0,
+            "{needle}: DELETE sent to an unauthenticated gateway"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn refusal_before_the_gateway_authenticates_restarts() {
+    let o = run(Behaviour {
+        first_auth_notify: Some(notify::AUTHENTICATION_FAILED),
+        ..Default::default()
+    })
+    .await;
+    rejected_with(&o, "IKE_AUTH refused: AUTHENTICATION_FAILED");
+    assert_eq!(o.gateway.init_count, MAX_ATTEMPTS);
+    assert_eq!(o.gateway.deletes, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn silence_after_the_init_reply_restarts_within_the_budget() {
+    // As after a forged IKE_SA_INIT reply that won the race: the IKE SA it names never
+    // answers IKE_AUTH.
+    let o = run(Behaviour {
+        silent_first_sa: true,
+        ..Default::default()
+    })
+    .await;
+    assert!(o.result.is_ok(), "{:?}", o.result.err());
+    assert_eq!(o.gateway.init_count, 2);
+    assert!(
+        o.elapsed >= FIRST_AUTH_WAIT && o.elapsed < FIRST_AUTH_WAIT + Duration::from_secs(1),
+        "{:?}",
+        o.elapsed
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_loss_on_each_exchange_still_connects() {
+    // IKE_SA_INIT, IKE_AUTH, EAP Identity, MSCHAPv2 response, MSCHAPv2 success, final AUTH.
+    for n in 1..=6 {
+        let o = run(Behaviour {
+            drop_response: Some(n),
+            eap_identity_round: true,
+            ..Default::default()
+        })
+        .await;
+        assert!(
+            o.result.is_ok(),
+            "loss on exchange {n}: {:?}",
+            o.result.err()
+        );
+        assert!(o.gateway.dropped, "exchange {n} was not reached");
+        assert!(
+            o.elapsed < Duration::from_secs(3),
+            "exchange {n} took {:?}",
+            o.elapsed
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn authenticated_failures_are_rejected() {
+    let cases: Vec<(Behaviour, &str, &str)> = vec![
+        (
+            Behaviour::default(),
+            "wrong-password",
+            "EAP authentication failed",
+        ),
+        (
+            Behaviour {
+                corrupt_authenticator: true,
+                ..Default::default()
+            },
+            PASSWORD,
+            "authenticator response does not verify",
+        ),
+        (
+            // EAP-MD5 instead of MSCHAPv2.
+            Behaviour {
+                replace_eap: Some((0, |id| vec![1, id, 0, 6, 4, 0])),
+                ..Default::default()
+            },
+            PASSWORD,
+            "EAP method 4 refused",
+        ),
+        (
+            // A switch to EAP-MD5 after the Identity round.
+            Behaviour {
+                eap_identity_round: true,
+                replace_eap: Some((1, |id| vec![1, id.wrapping_add(1), 0, 6, 4, 0])),
+                ..Default::default()
+            },
+            PASSWORD,
+            "EAP method 4 refused",
+        ),
+        (
+            // EAP-Success in place of the MSCHAPv2 Success request.
+            Behaviour {
+                replace_eap: Some((1, |id| vec![3, id, 0, 4])),
+                ..Default::default()
+            },
+            PASSWORD,
+            "EAP-Success before the gateway proved",
+        ),
+        (
+            Behaviour {
+                final_bad_auth: true,
+                ..Default::default()
+            },
+            PASSWORD,
+            "does not verify",
+        ),
+        (
+            Behaviour {
+                final_without_auth: true,
+                ..Default::default()
+            },
+            PASSWORD,
+            "lacks the gateway's AUTH",
+        ),
+        (
+            Behaviour {
+                final_notify: Some(notify::AUTHENTICATION_FAILED),
+                ..Default::default()
+            },
+            PASSWORD,
+            "AUTHENTICATION_FAILED",
+        ),
+        (
+            Behaviour {
+                final_notify: Some(notify::INTERNAL_ADDRESS_FAILURE),
+                ..Default::default()
+            },
+            PASSWORD,
+            "INTERNAL_ADDRESS_FAILURE",
+        ),
+        (
+            Behaviour {
+                final_notify: Some(notify::TS_UNACCEPTABLE),
+                ..Default::default()
+            },
+            PASSWORD,
+            "TS_UNACCEPTABLE",
+        ),
+        (
+            Behaviour {
+                final_notify: Some(notify::FAILED_CP_REQUIRED),
+                ..Default::default()
+            },
+            PASSWORD,
+            "FAILED_CP_REQUIRED",
+        ),
+        (
+            Behaviour {
+                final_notify: Some(notify::NO_PROPOSAL_CHOSEN),
+                ..Default::default()
+            },
+            PASSWORD,
+            "NO_PROPOSAL_CHOSEN",
+        ),
+    ];
+    for (b, password, needle) in cases {
+        let o = run_with(b, password).await;
+        rejected_with(&o, needle);
+        assert_eq!(
+            o.gateway.deletes, 1,
+            "{needle}: the authenticated IKE SA was not deleted"
+        );
+        assert_eq!(
+            o.gateway.init_count, 1,
+            "{needle}: no restart after the gateway authenticated"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn silent_gateway_times_out_before_the_budget() {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let ca = TestCa::new("silent");
+    let mut cfg = config(socket.local_addr().unwrap(), ca.pem.clone());
+    cfg.gateway_id = GATEWAY.into();
+    let start = Instant::now();
+    let ex = Exchanger::connect(cfg.gateway, start + Duration::from_secs(14))
+        .await
+        .unwrap();
+    let r = establish(&cfg, &ex, UnixTime::now).await;
+    assert!(matches!(r, Err(VpnError::Handshake(_))), "{:?}", r.err());
+    assert_eq!(Instant::now() - start, Duration::from_secs(14));
+}
+
+#[test]
+fn init_exchange_ignores_other_messages() {
+    let rng = SystemRandom::new();
+    let gw: SocketAddr = "192.0.2.1:4500".parse().unwrap();
+    let mut init = InitExchange::new(gw, &rng).unwrap();
+    let req = init.request().to_vec();
+    let (h, payloads) = wire::decode_message(&req).unwrap();
+    assert_eq!(h.exchange, exchange::IKE_SA_INIT);
+    assert_eq!(h.flags, flags::INITIATOR);
+    let kinds: Vec<u8> = payloads.iter().map(Payload::kind).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            payload_type::SA,
+            payload_type::KE,
+            payload_type::NONCE,
+            41,
+            41,
+            41
+        ]
+    );
+    assert!(
+        payloads
+            .iter()
+            .any(|p| matches!(p, Payload::Ke { group: 19, data } if data.len() == 64))
+    );
+    // Our own request echoed back, a response for another SPI, garbage: all ignored.
+    let mut other = h;
+    other.flags = flags::RESPONSE;
+    other.spi_i = [9; 8];
+    for msg in [
+        req.clone(),
+        wire::encode_message(&other, &[]),
+        vec![1, 2, 3],
+    ] {
+        assert!(matches!(
+            init.on_message(&msg, &rng),
+            InitEvent::Ignore(None)
+        ));
+    }
+    // A COOKIE longer than 64 bytes is not echoed.
+    let mut resp = h;
+    resp.flags = flags::RESPONSE;
+    let long = wire::encode_message(
+        &resp,
+        &[Payload::Notify(Notify::new(notify::COOKIE, vec![1; 65]))],
+    );
+    assert!(matches!(
+        init.on_message(&long, &rng),
+        InitEvent::Ignore(Some(_))
+    ));
+    // NAT_DETECTION_DESTINATION_IP hashes SPIi, a zero SPIr and the gateway address.
+    let nat_dst = payloads
+        .iter()
+        .find_map(|p| match p {
+            Payload::Notify(n) if n.kind == notify::NAT_DETECTION_DESTINATION_IP => {
+                Some(n.data.clone())
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(nat_dst, nat_hash(&h.spi_i, &[0; 8], gw));
+}
+
+#[test]
+fn unusable_assigned_addresses_are_refused() {
+    let any = TrafficSelector {
+        ip_protocol: 0,
+        start_port: 0,
+        end_port: 65535,
+        start: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        end: IpAddr::V4(Ipv4Addr::BROADCAST),
+    };
+    for (address, ok) in [
+        (ASSIGNED, true),
+        (Ipv4Addr::UNSPECIFIED, false),
+        (Ipv4Addr::BROADCAST, false),
+        (Ipv4Addr::new(224, 0, 0, 1), false),
+        (Ipv4Addr::LOCALHOST, false),
+    ] {
+        let cp = Configuration {
+            cfg_type: cfg::REPLY,
+            attributes: vec![(cfg::INTERNAL_IP4_ADDRESS, address.octets().to_vec())],
+        };
+        let r = tunnel_params(Some(cp), Some(vec![any]), Some(vec![any]));
+        assert_eq!(r.is_ok(), ok, "{address}: {r:?}");
+    }
+}

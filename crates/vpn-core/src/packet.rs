@@ -57,6 +57,17 @@ pub fn is_plausible_ip_packet(packet: &[u8], mtu: usize) -> bool {
     }
 }
 
+/// Server-supplied text (reasons, notification data, EAP messages) made safe for errors
+/// and logs: printable ASCII only, at most `max` bytes.
+pub fn sanitize_text(text: &[u8], max: usize) -> String {
+    text.iter()
+        .copied()
+        .filter(|b| (0x20..=0x7e).contains(b))
+        .take(max)
+        .map(char::from)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -105,5 +116,15 @@ mod tests {
             net.tx.try_send(Bytes::from_static(b"c")),
             Err(TrySendError::Full(_))
         ));
+    }
+
+    #[test]
+    fn sanitize_text_keeps_printable_ascii_up_to_the_limit() {
+        assert_eq!(
+            sanitize_text(b"bad\x1b[2Jpass\r\nword\xff!", 64),
+            "bad[2Jpassword!"
+        );
+        assert_eq!(sanitize_text(b"abcdef", 3), "abc");
+        assert_eq!(sanitize_text("caf\u{e9}".as_bytes(), 10), "caf");
     }
 }

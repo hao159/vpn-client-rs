@@ -55,7 +55,7 @@ flowchart LR
 | 1 | [ADR and license review](./phase-01-adr-and-license-review.md) | Completed |
 | 2 | [strongSwan lab fixture](./phase-02-lab-fixture.md) | Completed |
 | 3 | [IKE wire format and keys](./phase-03-ike-wire-and-keys.md) | Completed |
-| 4 | [Handshake and authentication](./phase-04-handshake-and-auth.md) | Pending |
+| 4 | [Handshake and authentication](./phase-04-handshake-and-auth.md) | Completed |
 | 5 | [ESP, driver and engine](./phase-05-esp-driver-and-engine.md) | Pending |
 | 6 | [Live interop and docs](./phase-06-live-interop-and-docs.md) | Pending |
 

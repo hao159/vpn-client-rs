@@ -30,8 +30,8 @@ KAT_FIXTURE="$REPO_ROOT/crates/vpn-ipsec/tests/fixtures/kat-strongswan-6.0.1.txt
 # An empty entry means the case is not wired yet and the runner exits 2 before
 # creating any VM resource.
 declare -A CARGO_CASES=(
-    [smoke]=""
-    [retry]=""
+    [smoke]="vpn-ipsec|--test live_ipsec_steps|live_ipsec_handshake|proto"
+    [retry]="vpn-ipsec|--test live_ipsec_steps|live_ipsec_retry|retry"
     [data]=""
     [echo]=""
 )
@@ -227,9 +227,34 @@ run_cargo_case() {
     [ "$leftover" = "0" ] || fx_die "LAB DEFECT: gateway still holds ${leftover} IKE SA(s) for ${id} before case $1"
     run_exact_live_test "$RUN_DIR/$1.log" "$case_pkg" "$case_args" "$case_name"
     echo "$1-test: PASS ($case_name)" | tee -a "$SUMMARY"
-    grep -E '^(established in|handshake [0-9]+ ms|icmp echo|tcp echo)' "$RUN_DIR/$1.log" \
+    # libtest prints a test's output after "test <name> ... " on the same line.
+    grep -oE '(established in|handshake [0-9]+ ms|icmp echo|tcp echo).*' "$RUN_DIR/$1.log" \
         | sed "s/^/$1-evidence: /" | tee -a "$SUMMARY" || true
     "$here/m3-fixture.sh" server-log >/dev/null
+    check_gateway_log "$1" "$id"
+    leftover="$("$here/m3-fixture.sh" sas "$id")"
+    [ "$leftover" = "0" ] || fx_die "gateway still holds ${leftover} IKE SA(s) for ${id} after case $1"
+    echo "$1-sas-after: PASS (none left for ${id})" | tee -a "$SUMMARY"
+}
+
+# Asserts that the gateway's own log shows what the client claimed: the IKE and CHILD
+# SAs, the virtual IP, the client's DELETE and, for retry, the COOKIE and INVALID_KE.
+check_gateway_log() {
+    local c="$1" id="$2" log="$RUN_DIR/server.log" conn addr pattern
+    conn="rw-${case_user}"
+    # shellcheck disable=SC1091
+    addr="$(source "$RUN_DIR/ipsec-exports.sh"; printf '%s' "${VPNRS_IPSEC_EXPECTED_ADDR%/*}")"
+    local patterns=(
+        "IKE_SA ${conn}\\[[0-9]+\\] established"
+        "CHILD_SA net\\{[0-9]+\\} established"
+        "assigning virtual IP ${addr//./\\.} to peer '${id}'"
+        "received DELETE for IKE_SA ${conn}\\["
+    )
+    [ "$c" = "retry" ] && patterns+=("N\\(COOKIE\\)" "requesting ECP_384")
+    for pattern in "${patterns[@]}"; do
+        grep -qE "$pattern" "$log" || fx_die "gateway log lacks /${pattern}/ for case $c"
+    done
+    echo "$c-gateway-log: PASS (${#patterns[@]} expected lines)" | tee -a "$SUMMARY"
 }
 
 case "$case_cmd" in
