@@ -1,7 +1,7 @@
 ---
 title: "M3 — IKEv2/IPsec feasibility"
 description: "Decide how to support IKEv2/IPsec in an ADR and prove the decision with a Rust-native initiator that authenticates a certificate gateway, logs in with EAP-MSCHAPv2 and runs one TCP echo over UDP-encapsulated ESP against stock strongSwan in Docker."
-status: pending
+status: in-progress
 priority: P1
 effort: 118h
 branch: main
