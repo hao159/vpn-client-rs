@@ -47,6 +47,7 @@ Prototype scope from [ADR 0006](adr/0006-openvpn-rust-native.md). Verified again
 | Exit notification on disconnect | verified live on Linux | `live_openvpn_echo` plus the server log; offline `closed_packet_channel_notifies_the_server` |
 | Server certificate verification (CA chain, EKU serverAuth, optional common name, handshake signatures) | verified offline | `tls::tests::*`, `handshake_signed_by_another_key_is_rejected`, `tls12_server_without_ems_is_rejected` |
 | Compression refusal | verified offline | `captured_compression_reply_is_refused` (push captured from a stock 2.6 server with `compress stub-v2`), `pushed_compression_is_rejected` |
+| Full-tunnel push (`redirect-gateway`) | refused with `VpnError::Rejected` naming the option; only pushed routes are supported | `redirect_gateway_is_refused_with_a_clear_error` |
 | Server refusals not retried (`AUTH_FAILED`, `HALT`, refused push) | verified offline | `auth_failed_is_terminal_and_sanitized`, `rejected_connect_is_not_retried` |
 | Ping and ping-restart | verified offline | `idle_tunnel_sends_pings`, `ping_restart_fires_under_busy_outbound_traffic` |
 | UDP sockets and tunnel DNS through an OpenVPN session | implemented through the shared netstack, unverified live | — |

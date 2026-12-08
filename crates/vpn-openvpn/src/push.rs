@@ -112,6 +112,13 @@ pub(crate) fn parse(message: &str) -> Result<PushOptions, PushError> {
         let mut words = option.split_ascii_whitespace();
         let Some(name) = words.next() else { continue };
         match name {
+            "redirect-gateway" => {
+                // Only the pushed routes reach the tunnel; ignoring this would drop
+                // all other traffic without any error.
+                return Err(refused(
+                    "server pushed `redirect-gateway`; full-tunnel routing is not supported",
+                ));
+            }
             "comp-lzo" | "compress" => {
                 return Err(refused(format!(
                     "server pushed `{name}`; compression is refused"
@@ -308,6 +315,8 @@ mod tests {
             with("compress stub-v2"),
             with("compress lz4"),
             with("push-continuation 2"),
+            with("redirect-gateway def1"),
+            with("redirect-gateway def1 bypass-dhcp"),
             without("cipher"),
             without("cipher") + ",cipher AES-128-GCM",
             without("protocol-flags"),
@@ -363,6 +372,15 @@ mod tests {
     fn captured_compression_reply_is_refused() {
         let reply = include_str!("../tests/fixtures/push-reply-compress-stub-v2.txt").trim_end();
         assert!(matches!(parse(reply), Err(PushError::Refused(m)) if m.contains("compress")));
+    }
+
+    #[test]
+    fn redirect_gateway_is_refused_with_a_clear_error() {
+        let err = VpnError::from(parse(&with("redirect-gateway def1")).unwrap_err());
+        assert!(
+            matches!(&err, VpnError::Rejected(m) if m.contains("redirect-gateway") && m.contains("not supported")),
+            "{err}"
+        );
     }
 
     #[derive(Clone, Default)]

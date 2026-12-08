@@ -95,4 +95,4 @@ Worked example, OpenVPN ([ADR 0006](adr/0006-openvpn-rust-native.md)): `vpn-open
 - smoltcp: no path-MTU discovery; it sends SACK options but ignores received SACK, so multi-segment loss recovers by retransmission timeout (minimum RTO 200 ms via the pinned git revision). Unverified beyond the tests named above.
 - IPv6 inner traffic is implemented but unverified live.
 - Live interop has run on Linux only. macOS and Windows builds and offline tests pass in CI.
-- OpenVPN is a prototype: UDP only, no renegotiation (the tunnel ends at the server's `reneg-sec`), no tls-auth/tls-crypt, IPv4 inner traffic only, no profiles, CLI or session rebinding ([ADR 0006](adr/0006-openvpn-rust-native.md)).
+- OpenVPN is a prototype: UDP only, split tunnel only (a pushed `redirect-gateway` is refused), no renegotiation (the tunnel ends at the server's `reneg-sec`), no tls-auth/tls-crypt, IPv4 inner traffic only, no profiles, CLI or session rebinding ([ADR 0006](adr/0006-openvpn-rust-native.md)).
