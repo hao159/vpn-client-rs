@@ -16,6 +16,8 @@ pub enum OperatingMode {
 pub enum ProtocolKind {
     /// WireGuard.
     WireGuard,
+    /// OpenVPN (experimental).
+    OpenVpn,
     /// In-process mock engine for tests.
     #[cfg(feature = "mock")]
     Mock,

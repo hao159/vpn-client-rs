@@ -16,12 +16,15 @@ name = "vpn_client"
 [features]
 default = ["wireguard"]
 wireguard = ["dep:vpn-wireguard", "dep:zeroize"]
+# Experimental OpenVPN (UDP, certificate auth); not in `default`.
+openvpn = ["dep:vpn-openvpn"]
 mock = ["vpn-core/mock"]
 
 [dependencies]
 vpn-core.workspace = true
 vpn-netstack.workspace = true
 vpn-wireguard = { workspace = true, optional = true }
+vpn-openvpn = { workspace = true, optional = true }
 async-trait.workspace = true
 getrandom.workspace = true
 hickory-proto.workspace = true
@@ -71,3 +74,7 @@ required-features = ["mock"]
 [[test]]
 name = "live_wireguard"
 required-features = ["wireguard"]
+
+[[test]]
+name = "live_openvpn"
+required-features = ["openvpn"]

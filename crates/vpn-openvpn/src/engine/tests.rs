@@ -1,0 +1,401 @@
+//! Engine and driver tests against the in-test server over localhost UDP.
+
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use rustls::version::TLS13;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use vpn_core::{EngineContext, SessionEvent, VpnEngine, VpnError};
+
+use super::*;
+use crate::config::ClientKey;
+use crate::data::{DataChannel, Inbound, OCC_EXIT};
+use crate::testing::{PUSH_REPLY, Pki, TestServer};
+
+/// What the server saw and how it behaves.
+#[derive(Default)]
+struct Observed {
+    data_packets: Vec<Vec<u8>>,
+    pings: u32,
+    exit_notifications: u32,
+    client_datagrams: u32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Behavior {
+    /// Drop every n-th client control datagram (0 = none).
+    drop_every: u32,
+    /// Stop answering anything once the push was sent.
+    silent_after_push: bool,
+    /// Never answer at all.
+    mute: bool,
+    /// Send a second PUSH_REPLY after the first data packet.
+    repeat_push: bool,
+}
+
+fn swap_addresses(p: &mut [u8]) {
+    let (src, dst) = (p[12..16].to_vec(), p[16..20].to_vec());
+    p[12..16].copy_from_slice(&dst);
+    p[16..20].copy_from_slice(&src);
+}
+
+async fn spawn_server(
+    pki: &Pki,
+    push: String,
+    behavior: Behavior,
+) -> (SocketAddr, Arc<Mutex<Observed>>) {
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    let mut server = TestServer::new(pki.server_config(&[&TLS13], None));
+    server.push_reply = push;
+    let observed = Arc::new(Mutex::new(Observed::default()));
+    let obs = observed.clone();
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 70_000];
+        let mut data: Option<DataChannel> = None;
+        let mut repeated = false;
+        let mut out = Vec::new();
+        let mut peer: Option<SocketAddr> = None;
+        loop {
+            let tick = tokio::time::sleep(Duration::from_millis(50));
+            let (n, from) = tokio::select! {
+                r = socket.recv_from(&mut buf) => r.unwrap(),
+                _ = tick => {
+                    if let Some(to) = peer
+                        && !(behavior.mute || (behavior.silent_after_push && server.keys.is_some()))
+                    {
+                        while let Some(d) = server.poll_transmit(std::time::Instant::now()) {
+                            let _ = socket.send_to(&d, to).await;
+                        }
+                    }
+                    continue;
+                }
+            };
+            peer = Some(from);
+            let d = &buf[..n];
+            let count = {
+                let mut o = obs.lock().unwrap();
+                o.client_datagrams += 1;
+                o.client_datagrams
+            };
+            if behavior.mute || (behavior.silent_after_push && server.keys.is_some()) {
+                continue;
+            }
+            if crate::wire::is_data(crate::wire::opcode(d).unwrap()) {
+                let Some(dc) = data.as_mut() else { continue };
+                match dc.open(d, std::time::Instant::now()) {
+                    Ok(Inbound::Packet(mut p)) => {
+                        obs.lock().unwrap().data_packets.push(p.clone());
+                        swap_addresses(&mut p);
+                        dc.seal(&p, &mut out).unwrap();
+                        socket.send_to(&out, from).await.unwrap();
+                        if behavior.repeat_push && !repeated {
+                            repeated = true;
+                            server.send_text(PUSH_REPLY);
+                        }
+                    }
+                    Ok(Inbound::Ping) => obs.lock().unwrap().pings += 1,
+                    Ok(Inbound::Occ(Some(OCC_EXIT))) => obs.lock().unwrap().exit_notifications += 1,
+                    _ => {}
+                }
+            } else {
+                if behavior.drop_every != 0 && count.is_multiple_of(behavior.drop_every) {
+                    continue;
+                }
+                server.handle(d).unwrap();
+                if data.is_none()
+                    && let Some(k) = &server.keys
+                {
+                    data = Some(DataChannel::new(k, 3, false));
+                }
+            }
+            while let Some(d) = server.poll_transmit(std::time::Instant::now()) {
+                socket.send_to(&d, from).await.unwrap();
+            }
+        }
+    });
+    (addr, observed)
+}
+
+fn engine(pki: &Pki, remote: SocketAddr) -> OpenVpnEngine {
+    OpenVpnEngine::new(OpenVpnConfig {
+        remote,
+        ca_pem: pki.ca.pem.clone(),
+        cert_chain_pem: pki.client.pem.clone(),
+        client_key: ClientKey::from_pem(pki.client.key.serialize_pem().into_bytes()),
+        verify_x509_name: Some("server".into()),
+        mtu: crate::DEFAULT_MTU,
+    })
+    .unwrap()
+}
+
+fn ctx(
+    timeout: Duration,
+) -> (
+    EngineContext,
+    CancellationToken,
+    mpsc::Receiver<SessionEvent>,
+) {
+    let cancel = CancellationToken::new();
+    let (events, rx) = mpsc::channel(64);
+    (
+        EngineContext {
+            cancel: cancel.clone(),
+            events,
+            packet_capacity: 8,
+            connect_timeout: timeout,
+        },
+        cancel,
+        rx,
+    )
+}
+
+fn ip(src: [u8; 4], dst: [u8; 4], len: usize) -> Vec<u8> {
+    let mut p = vec![0u8; len];
+    p[0] = 0x45;
+    p[2..4].copy_from_slice(&(len as u16).to_be_bytes());
+    p[12..16].copy_from_slice(&src);
+    p[16..20].copy_from_slice(&dst);
+    p
+}
+
+const ME: [u8; 4] = [10, 208, 0, 2];
+const SERVER: [u8; 4] = [10, 208, 0, 1];
+
+#[tokio::test]
+async fn ip_packet_is_echoed_through_the_engine() {
+    let pki = Pki::new();
+    let (addr, obs) = spawn_server(&pki, PUSH_REPLY.into(), Behavior::default()).await;
+    let (ctx, cancel, mut events) = ctx(Duration::from_secs(10));
+    let mut t = engine(&pki, addr).connect(ctx).await.unwrap();
+    assert_eq!(
+        t.config.addresses,
+        vec!["10.208.0.2/24".parse::<IpNet>().unwrap()]
+    );
+    assert_eq!(
+        t.config.dns,
+        vec!["10.208.0.1".parse::<std::net::IpAddr>().unwrap()]
+    );
+    assert_eq!(t.config.mtu, 1500);
+    assert_eq!(
+        t.config.routes,
+        vec!["10.208.0.0/24".parse::<IpNet>().unwrap()]
+    );
+    assert_eq!(events.recv().await, Some(SessionEvent::HandshakeCompleted));
+
+    // Not routed: never encrypted. Routed: echoed back with addresses swapped.
+    t.packets
+        .tx
+        .send(ip(ME, [8, 8, 8, 8], 40).into())
+        .await
+        .unwrap();
+    let p = ip(ME, SERVER, 60);
+    t.packets.tx.send(p.clone().into()).await.unwrap();
+    let back = tokio::time::timeout(Duration::from_secs(5), t.packets.rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&back[12..16], SERVER);
+    assert_eq!(&back[16..20], ME);
+    assert_eq!(obs.lock().unwrap().data_packets, vec![p]);
+
+    cancel.cancel();
+    t.driver.await.unwrap().unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(obs.lock().unwrap().exit_notifications, 1);
+}
+
+#[tokio::test]
+async fn connect_survives_lost_control_datagrams() {
+    let pki = Pki::new();
+    let behavior = Behavior {
+        drop_every: 3,
+        ..Behavior::default()
+    };
+    let (addr, _) = spawn_server(&pki, PUSH_REPLY.into(), behavior).await;
+    let (ctx, cancel, _events) = ctx(Duration::from_secs(14));
+    let t = engine(&pki, addr).connect(ctx).await.unwrap();
+    cancel.cancel();
+    t.driver.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn repeated_push_reply_keeps_the_tunnel_up() {
+    let pki = Pki::new();
+    let behavior = Behavior {
+        repeat_push: true,
+        ..Behavior::default()
+    };
+    let (addr, obs) = spawn_server(&pki, PUSH_REPLY.into(), behavior).await;
+    let (ctx, cancel, _events) = ctx(Duration::from_secs(10));
+    let mut t = engine(&pki, addr).connect(ctx).await.unwrap();
+    for _ in 0..2 {
+        t.packets.tx.send(ip(ME, SERVER, 40).into()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), t.packets.rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(obs.lock().unwrap().data_packets.len(), 2);
+    assert!(!t.driver.is_finished());
+    cancel.cancel();
+    t.driver.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn idle_tunnel_sends_pings() {
+    let pki = Pki::new();
+    let push = PUSH_REPLY.replace("ping 10,ping-restart 60", "ping 1,ping-restart 30");
+    let (addr, obs) = spawn_server(&pki, push, Behavior::default()).await;
+    let (ctx, cancel, _events) = ctx(Duration::from_secs(10));
+    let t = engine(&pki, addr).connect(ctx).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert!(
+        obs.lock().unwrap().pings >= 2,
+        "pings: {}",
+        obs.lock().unwrap().pings
+    );
+    cancel.cancel();
+    t.driver.await.unwrap().unwrap();
+}
+
+/// A silent server ends the tunnel at ping-restart even while the outbound arm is busy.
+#[tokio::test]
+async fn ping_restart_fires_under_busy_outbound_traffic() {
+    let pki = Pki::new();
+    let push = PUSH_REPLY.replace("ping 10,ping-restart 60", "ping 1,ping-restart 2");
+    let behavior = Behavior {
+        silent_after_push: true,
+        ..Behavior::default()
+    };
+    let (addr, _) = spawn_server(&pki, push, behavior).await;
+    let (ctx, _cancel, _events) = ctx(Duration::from_secs(10));
+    let t = engine(&pki, addr).connect(ctx).await.unwrap();
+    let tx = t.packets.tx.clone();
+    let flood = tokio::spawn(async move {
+        let p = bytes::Bytes::from(ip(ME, SERVER, 1000));
+        while tx.send(p.clone()).await.is_ok() {}
+    });
+    let started = std::time::Instant::now();
+    let r = tokio::time::timeout(Duration::from_secs(6), t.driver)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(&r, Err(VpnError::TunnelLost(m)) if m.contains("ping-restart")),
+        "{r:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(4));
+    flood.abort();
+}
+
+#[tokio::test]
+async fn unanswered_connect_fails_inside_the_budget() {
+    let pki = Pki::new();
+    let behavior = Behavior {
+        mute: true,
+        ..Behavior::default()
+    };
+    let (addr, obs) = spawn_server(&pki, PUSH_REPLY.into(), behavior).await;
+    let (ctx, _cancel, _events) = ctx(Duration::from_millis(2500));
+    let started = std::time::Instant::now();
+    let r = engine(&pki, addr).connect(ctx).await;
+    let elapsed = started.elapsed();
+    assert!(matches!(
+        r,
+        Err(VpnError::Timeout {
+            operation: "openvpn handshake",
+            ..
+        })
+    ));
+    assert!(
+        elapsed >= Duration::from_millis(1900) && elapsed < Duration::from_millis(2400),
+        "{elapsed:?}"
+    );
+    assert!(
+        obs.lock().unwrap().client_datagrams >= 2,
+        "hard reset retransmitted"
+    );
+}
+
+#[tokio::test]
+async fn pushed_compression_is_rejected() {
+    let pki = Pki::new();
+    let push = format!("{PUSH_REPLY},comp-lzo no");
+    let (addr, _) = spawn_server(&pki, push, Behavior::default()).await;
+    let (ctx, _cancel, _events) = ctx(Duration::from_secs(10));
+    let r = engine(&pki, addr).connect(ctx).await;
+    assert!(matches!(r, Err(VpnError::Rejected(m)) if m.contains("comp-lzo")));
+}
+
+#[test]
+fn tunnel_config_uses_pushed_values_and_default_mtu() {
+    let mut push = crate::push::parse(PUSH_REPLY).unwrap();
+    push.tun_mtu = None;
+    push.routes = vec![
+        "192.168.9.0/24".parse().unwrap(),
+        "10.208.0.0/24".parse().unwrap(),
+    ];
+    let c = tunnel_config(&push, 1400).unwrap();
+    assert_eq!(c.mtu, 1400);
+    assert_eq!(
+        c.routes,
+        vec![
+            "10.208.0.0/24".parse::<IpNet>().unwrap(),
+            "192.168.9.0/24".parse().unwrap()
+        ]
+    );
+}
+
+/// Sessions retire the netstack before cancelling the tunnel: a closed packet channel
+/// also sends the exit notification.
+#[tokio::test]
+async fn closed_packet_channel_notifies_the_server() {
+    let pki = Pki::new();
+    let (addr, obs) = spawn_server(&pki, PUSH_REPLY.into(), Behavior::default()).await;
+    let (ctx, _cancel, _events) = ctx(Duration::from_secs(10));
+    let t = engine(&pki, addr).connect(ctx).await.unwrap();
+    drop(t.packets);
+    t.driver.await.unwrap().unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(obs.lock().unwrap().exit_notifications, 1);
+}
+
+/// Inbound packets need a routed source and our address as destination; outbound
+/// packets need a routed destination. Others are dropped, never delivered or sent.
+#[tokio::test]
+async fn inbound_and_outbound_filters() {
+    let pki = Pki::new();
+    let (addr, obs) = spawn_server(&pki, PUSH_REPLY.into(), Behavior::default()).await;
+    let (ctx, cancel, _events) = ctx(Duration::from_secs(10));
+    let mut t = engine(&pki, addr).connect(ctx).await.unwrap();
+    // The server echoes with swapped addresses. ME -> .9 comes back as .9 -> ME
+    // (accepted); .7 -> SERVER comes back as SERVER -> .7, not addressed to us (dropped).
+    t.packets
+        .tx
+        .send(ip(ME, [10, 208, 0, 9], 40).into())
+        .await
+        .unwrap();
+    t.packets
+        .tx
+        .send(ip([10, 208, 0, 7], SERVER, 40).into())
+        .await
+        .unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(5), t.packets.rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&first[16..20], ME);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), t.packets.rx.recv())
+            .await
+            .is_err(),
+        "packet not addressed to us was delivered"
+    );
+    assert_eq!(obs.lock().unwrap().data_packets.len(), 2);
+    cancel.cancel();
+    t.driver.await.unwrap().unwrap();
+}
