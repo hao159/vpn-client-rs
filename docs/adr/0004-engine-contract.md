@@ -18,7 +18,7 @@ The master prompt (§6) asks for more than a `connect`/`disconnect`/`status` tra
 - Cancellation uses `tokio_util::sync::CancellationToken` from `EngineContext`; cancelling stops the driver and closes the packet channel.
 - Session-level retry with exponential backoff covers connect failures only. Mid-session re-establishment is engine-internal (WireGuard re-handshakes on its own timers); session-level rebinding of a live session to a new tunnel is not supported yet.
 
-Protocol registry: the registry is the `ConnectConfig` enum (one variant per compiled-in protocol) plus cargo features (`wireguard`, `mock`) plus `pub fn protocols() -> Vec<Capabilities>` in `vpn_client`, which lists the capabilities of compiled-in engines. Each engine exposes an associated `pub fn static_capabilities() -> Capabilities`, so no engine instance is needed to answer `protocols()`.
+Protocol registry: the registry is the `ConnectConfig` enum (one variant per compiled-in protocol) plus cargo features (`wireguard`, `openvpn`, `ipsec`, `mock`) plus `pub fn protocols() -> Vec<Capabilities>` in `vpn_client`, which lists the capabilities of compiled-in engines. Each engine exposes an associated `pub fn static_capabilities() -> Capabilities`, so no engine instance is needed to answer `protocols()`.
 
 ## Consequences
 

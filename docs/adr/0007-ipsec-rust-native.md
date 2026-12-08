@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed, 2026-12-08
+Accepted, 2026-12-08 (proposed the same day). The prototype passed the live handshake and TCP echo; see the Result section.
 
 The status moves to Accepted when the prototype completes the handshake and one verified TCP echo against a stock strongSwan gateway, or this ADR records the stop reason. Either result is added to this ADR as an amendment; the decision and its alternatives are not rewritten.
 
@@ -70,6 +70,50 @@ The roadmap asks for a userspace IKEv2 engine with ESP in UDP encapsulation, cov
   - the stock gateway rejects an RFC-following initiator after the reference strongSwan client passed, and `ike 4` logs cannot isolate the cause within the prototype budget;
   - strongSwan's RFC 7427 signatures cannot be verified with ring and webpki;
   - the lab cannot host the gateway with userspace ESP under the seccomp profile and an unchanged host snapshot.
+
+## Result (amendment, 2026-12-08)
+
+The prototype met the acceptance criterion. One `VpnClient` session completed IKEv2 with EAP-MSCHAPv2 against stock strongSwan 6.0.1 in Docker, which used userspace ESP (`kernel-libipsec`). The session echoed a TCP marker byte for byte through ESP in UDP and the unchanged netstack, with one connect attempt. The runner's host snapshot and the VM's kernel modules were unchanged. Evidence: [IKEv2/IPsec M3 interop](../reports/interop-ipsec-m3-2026-12.md). None of the stop conditions occurred.
+
+- **Proven live against one gateway:**
+  - The handshake and the gateway certificate check (ECDSA P-256).
+  - EAP-MSCHAPv2 with the MSK-keyed AUTH.
+  - The CP-assigned address and DNS, and narrowed traffic selectors becoming routes.
+  - AES-GCM ESP in UDP in both directions.
+  - COOKIE and INVALID_KE retries (the retry fixture negotiated ECP-384).
+  - A clean DELETE on disconnect, with no SA left on the gateway.
+- **Proven offline:**
+  - The key schedule against a strongSwan capture (`strongswan_capture_reproduces_every_key`).
+  - The verifier, the credential firewall, EAP binding, error classification, and the ESP and driver behaviour (see the report).
+- **Not proven:**
+  - That the deliberately wrong `NAT_DETECTION_SOURCE_IP` makes a gateway encapsulate. The lab gateway forces encapsulation on its own.
+  - Interop with any gateway other than strongSwan 6.0.1, and live runs on macOS and Windows.
+- **MSK half order.** The 64-byte MSK is the client's send start key (Magic2), then the client's receive start key (Magic3, which is the server's send key), each 16 bytes per RFC 3079, then 32 zero bytes. This is strongSwan's layout in `eap_mschapv2.c`, which names the same halves from the server's side, MasterReceiveKey then MasterSendKey.
+  - The RFC 3079 §3.5.3 vector confirms the second half, the server's send key (Magic3).
+  - No published vector exists for the first half (Magic2).
+  - The whole MSK is confirmed by strongSwan accepting the MSK-keyed AUTH in every live case.
+  - The strongSwan capture holds an MSK but not the MSCHAPv2 challenges, so it checks only the length.
+- **Deviations from the decision above:**
+  - The handshake restarts with fresh state, at most 3 attempts, after an unauthenticated failure, because ring's ephemeral key shares are single-use.
+  - A certificate or AUTH failure that persists through all attempts is `Rejected`. IKE_SA_INIT refusals and timeouts stay retryable.
+  - A DELETE goes out on every exit that leaves an IKE SA on the gateway, including authenticated handshake failures.
+  - ICMP-caused UDP errors are transient in both the IPsec and OpenVPN drivers (`vpn_core::is_transient_udp_error`).
+  - Protocol and port limits in traffic selectors are ignored. This fails closed, because the gateway drops traffic outside them.
+- **Effort.** The estimate was 2 to 3 weeks. The prototype took one agent-assisted working day, 2026-12-08:
+  - research and plan from about 05:10 Pacific;
+  - the live echo passed at 08:33;
+  - two independent code reviews in between.
+
+  Treat this as the cost of a narrow, well-specified envelope against one gateway. It is not a production estimate.
+- **Recommendation for the production milestone**, in order:
+  1. CHILD SA and IKE SA rekeying, because the session currently ends at about an hour.
+  2. IKE fragmentation (RFC 7383).
+  3. MODP-2048 and AES-CBC with HMAC-SHA2, RSA signatures, then client certificates and EAP-TLS/TTLS.
+  4. Fuzzing of the IKE, EAP and ESP parsers, and an independent review of the verifier and the credential firewall.
+  5. Interop with a second gateway that does not force encapsulation, to prove or drop the NAT-D forcing.
+  6. Moving the WireGuard filter and the M1 and M2 lab scripts onto the shared `vpn-core` helpers.
+
+  FortiGate-specific deltas stay with the Fortinet milestone.
 
 ## Alternatives considered
 

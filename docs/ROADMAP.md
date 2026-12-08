@@ -1,6 +1,6 @@
 # Roadmap
 
-Current state: experimental WireGuard and an experimental OpenVPN prototype (non-default feature), Mode A. See [PROTOCOL_MATRIX.md](PROTOCOL_MATRIX.md) for feature verification and platform limits.
+Current state: experimental WireGuard, plus experimental OpenVPN and IKEv2/IPsec prototypes (non-default features), Mode A. See [PROTOCOL_MATRIX.md](PROTOCOL_MATRIX.md) for feature verification and platform limits.
 
 Milestones are ordered; each starts only after the previous one meets its exit criteria. None has a date.
 
@@ -27,6 +27,7 @@ Milestones are ordered; each starts only after the previous one meets its exit c
 - **Goal:** a userspace IKEv2 engine with ESP in UDP encapsulation.
 - **Scope:** library selection or implementation plan (no custom crypto), NAT-T, EAP options, packet I/O without kernel XFRM.
 - **Exit criteria:** ADR, then a live echo against strongSwan in Docker with the host snapshot unchanged.
+- **Status:** completed. Decision: [ADR 0007](adr/0007-ipsec-rust-native.md) (Rust-native on ring and rustls-webpki). [IKEv2/IPsec M3 interop evidence](reports/interop-ipsec-m3-2026-12.md).
 
 ## M4 — Fortinet
 

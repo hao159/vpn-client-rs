@@ -1,7 +1,7 @@
 ---
 title: "M3 — IKEv2/IPsec feasibility"
 description: "Decide how to support IKEv2/IPsec in an ADR and prove the decision with a Rust-native initiator that authenticates a certificate gateway, logs in with EAP-MSCHAPv2 and runs one TCP echo over UDP-encapsulated ESP against stock strongSwan in Docker."
-status: in-progress
+status: completed
 priority: P1
 effort: 118h
 branch: main
@@ -57,7 +57,7 @@ flowchart LR
 | 3 | [IKE wire format and keys](./phase-03-ike-wire-and-keys.md) | Completed |
 | 4 | [Handshake and authentication](./phase-04-handshake-and-auth.md) | Completed |
 | 5 | [ESP, driver and engine](./phase-05-esp-driver-and-engine.md) | Completed |
-| 6 | [Live interop and docs](./phase-06-live-interop-and-docs.md) | Pending |
+| 6 | [Live interop and docs](./phase-06-live-interop-and-docs.md) | Completed |
 
 Execution order: 1 → 2 → 3 → 4 → 5 → 6. Phase 3 needs phase 2's known-answer capture. Phase 4's mandatory live smoke and phase 5's live data step need the lab.
 

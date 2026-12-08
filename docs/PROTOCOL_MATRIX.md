@@ -1,12 +1,12 @@
 # Protocol matrix
 
-Status values: `experimental` (implemented, tested, API may change), `not started` (research only, no code). A cell says only what its evidence column supports. Live evidence: [initial interop](reports/interop-wireguard-2026-12.md), [M1 interop](reports/interop-wireguard-m1-2026-12.md) and [OpenVPN M2 interop](reports/interop-openvpn-m2-2026-12.md). Research: [protocol landscape](research/protocol-landscape.md).
+Status values: `experimental` (implemented, tested, API may change), `not started` (research only, no code). A cell says only what its evidence column supports. Live evidence: [initial interop](reports/interop-wireguard-2026-12.md), [M1 interop](reports/interop-wireguard-m1-2026-12.md) [OpenVPN M2 interop](reports/interop-openvpn-m2-2026-12.md) and [IKEv2/IPsec M3 interop](reports/interop-ipsec-m3-2026-12.md). Research: [protocol landscape](research/protocol-landscape.md).
 
 | Protocol | Status | Mode A (userspace) | Mode B (system) | Auth | Verified against | Evidence |
 | --- | --- | --- | --- | --- | --- | --- |
 | WireGuard | experimental | yes | no | static keys + optional PSK | Linux kernel WireGuard 5.15 (Docker) | [interop report](reports/interop-wireguard-2026-12.md); offline `crates/vpn-wireguard/tests/loopback_peer.rs` |
 | OpenVPN | experimental (non-default feature `openvpn`; UDP only) | yes | no | client certificate | OpenVPN 2.6.23 (Docker) | [OpenVPN M2 interop](reports/interop-openvpn-m2-2026-12.md); [ADR 0006](adr/0006-openvpn-rust-native.md) |
-| IPsec/IKEv2 | not started | no | no | — | — | [docs/research/protocol-landscape.md](research/protocol-landscape.md) |
+| IPsec/IKEv2 | experimental (non-default feature `ipsec`; UDP-encapsulated ESP only) | yes | no | gateway certificate (ECDSA) + EAP-MSCHAPv2 | strongSwan 6.0.1 (Docker, kernel-libipsec) | [IKEv2/IPsec M3 interop](reports/interop-ipsec-m3-2026-12.md); [ADR 0007](adr/0007-ipsec-rust-native.md) |
 | Fortinet IPsec | not started | no | no | — | — | [docs/research/protocol-landscape.md](research/protocol-landscape.md) |
 | Fortinet SSL VPN | not started | no | no | — | — | [docs/research/protocol-landscape.md](research/protocol-landscape.md) |
 | SSTP | not started | no | no | — | — | [docs/research/protocol-landscape.md](research/protocol-landscape.md) |
@@ -34,6 +34,27 @@ WireGuard interop has been checked against one peer implementation only (Linux k
 | Proxy CLI | verified | `cli-proxy` step: loopback-only listener, `nc` round trip, SIGINT exit 0; offline `cli_rejects_non_loopback_listen` |
 | Host network untouched | verified | `host-unchanged` step: routes, addresses, links, `/etc/resolv.conf` and tun devices identical before and after; client non-root |
 | macOS / Windows | partial | M1 build, Clippy and offline tests pass in CI; live interop is unverified ([M1 report](reports/interop-wireguard-m1-2026-12.md)) |
+
+## Feature matrix (IPsec/IKEv2)
+
+Prototype scope from [ADR 0007](adr/0007-ipsec-rust-native.md). It has been verified against one gateway only (strongSwan 6.0.1, which forces UDP encapsulation). Behaviour with other gateways is unverified.
+
+| Feature | Status | Evidence |
+| --- | --- | --- |
+| IKEv2 handshake (AES-GCM, PRF HMAC-SHA2, ECP-256/X25519/ECP-384), gateway ECDSA certificate, EAP-MSCHAPv2, assigned IPv4 address and DNS | verified live on Linux | `live_ipsec_handshake` ([IKEv2/IPsec M3 interop](reports/interop-ipsec-m3-2026-12.md)) |
+| COOKIE and INVALID_KE retries | verified live on Linux | `live_ipsec_retry`: one COOKIE, then a retry with ECP-384 |
+| AES-GCM ESP in UDP (RFC 4303, RFC 3948) | verified live on Linux | `live_ipsec_data`: ICMP echo, the gateway's `ipsec0` counters grew, no gateway ESP errors |
+| TCP connect through the session | verified live on Linux | `live_ipsec_echo`: one `VpnClient` session, one connect attempt, byte-for-byte echo |
+| DELETE on disconnect | verified live on Linux | every live case: the gateway logged the DELETE and no SA was left; offline `exit_sends_exactly_one_delete_on_both_paths` |
+| Key schedule | verified against a strongSwan capture | `strongswan_capture_reproduces_every_key` |
+| Gateway verifier (CA chain, EKU, identity bound to IDr and the certificate, RFC 7427 ECDSA signatures) | verified offline | `verifier::tests::*` |
+| Credential firewall (no EAP response before the gateway authenticates) and EAP binding | verified offline | `no_eap_leaves_before_the_gateway_authenticates`, `forged_reply_failing_auth_is_followed_by_a_genuine_one`, `eap_success_before_the_authenticator_is_refused` |
+| Gateway refusals after authentication not retried; unauthenticated refusals and timeouts retried | verified offline | `authenticated_failures_are_rejected`, `spoofed_refusal_does_not_stop_the_genuine_reply` |
+| Liveness checks, NAT keepalives, replay window | verified offline | `silent_gateway_is_declared_lost_after_the_retransmits`, `keepalive_after_idle_outbound`, `replays_and_foreign_spis_are_dropped` |
+| Forcing UDP encapsulation through NAT detection | implemented, not proven | the lab gateway forces encapsulation on its own |
+| UDP sockets and tunnel DNS through an IPsec session | implemented through the shared netstack, unverified live | — |
+| Rekeying (the tunnel ends at the gateway's first CHILD SA rekey, about an hour with strongSwan defaults), IKE fragmentation, MODP groups, AES-CBC/CTR, RSA signatures, client certificates, PSK, EAP-TLS/TTLS, raw ESP, MOBIKE, session rebinding, IPv6 inner traffic, traffic selector protocol and port limits, profiles and CLI, Mode B | not supported | [ADR 0007](adr/0007-ipsec-rust-native.md) |
+| macOS / Windows | build and offline tests only | CI; live interop unverified |
 
 ## Feature matrix (OpenVPN)
 
