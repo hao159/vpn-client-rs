@@ -161,7 +161,8 @@ pub struct FortiSslConfig {
     /// When the gateway answers the login with a FortiToken push, the connect deadline
     /// is extended by this much while the user approves it. Default
     /// [`DEFAULT_PUSH_WAIT`], 5 s to 120 s. Only a push the gateway announced extends
-    /// the deadline.
+    /// the deadline, and the extension lasts for the rest of that attempt: the steps
+    /// after the login (tunnel configuration, PPP) keep any time the approval left.
     pub push_wait: Duration,
 }
 

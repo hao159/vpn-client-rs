@@ -275,7 +275,18 @@ impl Portal<'_> {
         } else {
             "one-time code"
         };
-        let response = self.post(operation, &form).await.map_err(after_one_time)?;
+        // A timeout names the whole limit, the push wait included.
+        let extended = |e: VpnError| match e {
+            VpnError::Timeout { operation, after } if push => VpnError::Timeout {
+                operation,
+                after: after + self.config.push_wait,
+            },
+            other => other,
+        };
+        let response = self
+            .post(operation, &form)
+            .await
+            .map_err(|e| after_one_time(extended(e)))?;
         response.cookie.ok_or_else(|| {
             VpnError::Rejected(if push {
                 "the push was not approved".into()

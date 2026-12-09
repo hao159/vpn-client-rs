@@ -187,8 +187,14 @@ async fn a_push_that_outlives_the_connect_deadline_is_rejected_not_retried() {
         .result
         .unwrap_err();
     assert!(matches!(err, VpnError::Rejected(_)), "{err}");
-    // The push is not paused time: it ends at the connect deadline, not at the push.
-    assert!(started.elapsed() < Duration::from_secs(600));
+    // The push is not paused time: it ends at the connect deadline (15 s, less the 1 s
+    // margin) plus one push_wait (60 s), and the error names that limit.
+    assert_eq!(started.elapsed(), Duration::from_secs(74));
+    assert!(
+        err.to_string()
+            .contains("push approval timed out after 75s"),
+        "{err}"
+    );
 }
 
 #[tokio::test(start_paused = true)]
