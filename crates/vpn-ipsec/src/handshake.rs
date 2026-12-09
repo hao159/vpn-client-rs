@@ -15,23 +15,32 @@
 //! - No EAP data leaves the client before the gateway's certificate chain, identity and
 //!   AUTH signature have verified.
 //! - After that, refusals and failed checks are final (`Rejected`).
+//!
+//! The client offers IKE fragmentation (RFC 7383) and, when the gateway agrees, accepts
+//! `IKE_AUTH` responses in Encrypted Fragments: a gateway with an RSA certificate can
+//! send a first response above common path MTUs. Each fragment is authenticated before
+//! it is kept, and a partial set is dropped with the request it answers. The client's own
+//! requests stay unfragmented, and messages after the handshake are not reassembled.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
+use ipnet::Ipv4Net;
 use ring::digest;
 use ring::rand::{SecureRandom, SystemRandom};
 use rustls_pki_types::UnixTime;
+use secrecy::{ExposeSecret, SecretString};
+use tokio::sync::mpsc;
 use tokio::time::Instant;
-use vpn_core::{VpnError, sanitize_text};
+use vpn_core::{SessionEvent, VpnError, sanitize_text};
 
-use crate::auth::{self, METHOD_DIGITAL_SIGNATURE, METHOD_SHARED_KEY};
+use crate::auth::{self, METHOD_SHARED_KEY};
 use crate::config::IpsecConfig;
 use crate::eap::{EapError, EapPeer, EapStep, Msk};
 use crate::exchange::{ExchangeError, Exchanger, SaContext, Verdict, informational};
 use crate::keys::{self, ChildKeys, DhGroup, IkeKeys, KeyShare, Prf, Secret};
-use crate::proposal::{self, GROUPS, IkeSuite};
-use crate::sk::IkeSaCrypto;
+use crate::proposal::{self, Cipher, GROUPS, IkeSuite};
+use crate::sk::{IkeSaCrypto, Reassembly};
 use crate::verifier::{GatewayId, GatewayTrust, VerifiedGateway, verify_gateway};
 use crate::wire::{
     self, Configuration, Delete, Header, Identification, Notify, Payload, TrafficSelector, cfg,
@@ -53,10 +62,20 @@ const FIRST_AUTH_WAIT: Duration = Duration::from_secs(5);
 /// Longest wait for the gateway to acknowledge the DELETE sent after an authenticated
 /// failure.
 const DELETE_WAIT: Duration = Duration::from_secs(2);
+/// The IANA number of the MODP-2048 group, which is not offered.
+const MODP_2048: u16 = 14;
+/// Why a gateway that insists on MODP-2048 cannot be reached, and the fix.
+const MODP_NOTE: &str = "gateway wants KE group 14 (MODP-2048), which this client does not \
+                         offer; add DH group 20 (ECP-256) to the gateway's phase 1 proposal";
+/// How long the client waits on the MSCHAPv2 verdict before it reports a pending push.
+const PUSH_NOTICE_AFTER: Duration = Duration::from_secs(5);
 /// Longest server text kept in an error.
 const MAX_TEXT: usize = 128;
-/// `SIGNATURE_HASH_ALGORITHMS` data: SHA2-256 (2), SHA2-384 (3), SHA2-512 (4).
-const SIGNATURE_HASHES: [u8; 6] = [0, 2, 0, 3, 0, 4];
+/// `SIGNATURE_HASH_ALGORITHMS` data: SHA2-256 (2) and SHA2-384 (3), the hashes the
+/// verifier accepts with ECDSA. SHA2-512 is not offered: a responder that prefers the
+/// strongest hash, as FortiGate does, would sign with ecdsa-with-SHA512, which ring
+/// cannot verify.
+const SIGNATURE_HASHES: [u8; 4] = [0, 2, 0, 3];
 /// CERT encoding: X.509 Certificate - Signature.
 const CERT_X509_SIGNATURE: u8 = 4;
 
@@ -101,8 +120,8 @@ pub(crate) struct ChildSa {
     pub(crate) inbound_spi: [u8; 4],
     /// SPI we put on packets to the gateway.
     pub(crate) outbound_spi: [u8; 4],
-    /// AES-GCM key length in bytes.
-    pub(crate) encr_key_len: usize,
+    /// Encryption and integrity.
+    pub(crate) cipher: Cipher,
     /// Keys: `encr_i` outbound, `encr_r` inbound.
     pub(crate) keys: ChildKeys,
 }
@@ -116,6 +135,10 @@ pub(crate) struct TunnelParams {
     pub(crate) dns: Vec<IpAddr>,
     /// The gateway's traffic selectors: networks reached through the tunnel.
     pub(crate) routes: Vec<TrafficSelector>,
+    /// Networks the configuration reply names (`INTERNAL_IP4_SUBNET`, and the network
+    /// of `INTERNAL_IP4_NETMASK`), in order, possibly none. They narrow `routes`, never
+    /// widen them.
+    pub(crate) subnets: Vec<Ipv4Net>,
 }
 
 /// A failure in one handshake attempt.
@@ -181,6 +204,8 @@ fn nat_hash(spi_i: &[u8; 8], spi_r: &[u8; 8], addr: SocketAddr) -> Vec<u8> {
 /// One `IKE_SA_INIT` exchange: our request (rebuilt after COOKIE or INVALID_KE) and the
 /// judgement of each reply.
 pub(crate) struct InitExchange {
+    /// Offer, and accept, the AES-CBC/HMAC proposal too.
+    compat: bool,
     spi_i: [u8; 8],
     ni: [u8; NONCE_LEN],
     share: KeyShare,
@@ -212,6 +237,8 @@ pub(crate) struct InitReply {
     nr: Vec<u8>,
     ke: Vec<u8>,
     raw: Vec<u8>,
+    /// The reply carried `FRAGMENTATION_SUPPORTED`.
+    fragmentation: bool,
 }
 
 /// Everything `IKE_AUTH` needs from `IKE_SA_INIT`.
@@ -226,15 +253,22 @@ pub(crate) struct InitDone {
     /// The gateway's reply (`RealMessage2`).
     response: Vec<u8>,
     keys: IkeKeys,
+    /// Both sides support IKE fragmentation.
+    fragmentation: bool,
 }
 
 impl InitExchange {
     /// A fresh exchange: new SPI, nonce and key share for the first offered group.
-    pub(crate) fn new(gateway: SocketAddr, rng: &dyn SecureRandom) -> Result<Self, VpnError> {
+    pub(crate) fn new(
+        gateway: SocketAddr,
+        compat: bool,
+        rng: &dyn SecureRandom,
+    ) -> Result<Self, VpnError> {
         let spi_i = random::<8>(rng)?;
         let share =
             KeyShare::generate(GROUPS[0], rng).map_err(|e| VpnError::Engine(e.to_string()))?;
         let mut init = Self {
+            compat,
             spi_i,
             ni: random(rng)?,
             share,
@@ -269,7 +303,7 @@ impl InitExchange {
             payloads.push(Payload::Notify(Notify::new(notify::COOKIE, cookie.clone())));
         }
         payloads.extend([
-            Payload::Sa(vec![proposal::ike_offer()]),
+            Payload::Sa(proposal::ike_offer(self.compat)),
             Payload::Ke {
                 group: self.share.group().id(),
                 data: self.share.public_value().to_vec(),
@@ -287,6 +321,7 @@ impl InitExchange {
                 notify::SIGNATURE_HASH_ALGORITHMS,
                 SIGNATURE_HASHES.to_vec(),
             )),
+            Payload::Notify(Notify::new(notify::FRAGMENTATION_SUPPORTED, Vec::new())),
         ]);
         let header = Header {
             spi_i: self.spi_i,
@@ -353,6 +388,7 @@ impl InitExchange {
                         }
                     }
                 }
+                _ if wanted == Some(MODP_2048) => InitEvent::Ignore(Some(MODP_NOTE.into())),
                 _ => InitEvent::Ignore(Some(format!(
                     "gateway wants KE group {wanted:?}, which cannot be used"
                 ))),
@@ -391,7 +427,8 @@ impl InitExchange {
         let (Some(sa), Some((group, ke)), Some(nr)) = (sa, ke, nr) else {
             return Err("IKE_SA_INIT reply lacks SA, KE or nonce".into());
         };
-        let suite = proposal::select_ike(sa).map_err(|e| format!("IKE_SA_INIT reply: {e}"))?;
+        let suite =
+            proposal::select_ike(sa, self.compat).map_err(|e| format!("IKE_SA_INIT reply: {e}"))?;
         if suite.group != self.share.group()
             || group != suite.group.id()
             || ke.len() != suite.group.public_len()
@@ -404,6 +441,9 @@ impl InitExchange {
             nr: nr.clone(),
             ke: ke.clone(),
             raw: raw.to_vec(),
+            fragmentation: payloads.iter().any(
+                |p| matches!(p, Payload::Notify(n) if n.kind == notify::FRAGMENTATION_SUPPORTED),
+            ),
         })
     }
 
@@ -416,7 +456,7 @@ impl InitExchange {
         let seed = keys::skeyseed(prf, &self.ni, &reply.nr, &shared);
         let keys = keys::derive_ike_keys(
             prf,
-            reply.suite.encr_key_len,
+            reply.suite.cipher,
             &seed,
             &self.ni,
             &reply.nr,
@@ -433,6 +473,7 @@ impl InitExchange {
             request: self.request,
             response: reply.raw,
             keys,
+            fragmentation: reply.fragmentation,
         })
     }
 }
@@ -467,10 +508,14 @@ pub(crate) struct AuthSession {
     trust: GatewayTrust,
     now: UnixTime,
     eap: EapPeer,
+    compat: bool,
     inbound_spi: [u8; 4],
     phase: Phase,
     idr: Option<Identification>,
     msk: Option<Msk>,
+    /// Fragments of the awaited response, when fragmentation was negotiated; emptied
+    /// with every new request.
+    fragments: Option<Reassembly>,
 }
 
 impl AuthSession {
@@ -482,10 +527,29 @@ impl AuthSession {
         gateway_id: GatewayId,
         now: UnixTime,
         rng: &dyn SecureRandom,
+        otp: Option<&SecretString>,
     ) -> Result<Self, VpnError> {
-        let crypto = IkeSaCrypto::new(&init.keys.sk_ei, &init.keys.sk_er)
-            .map_err(|e| VpnError::Engine(e.to_string()))?;
+        let password = match otp {
+            Some(code) => {
+                let password = config.eap_password.secret();
+                let (password, code) = (password.expose_secret(), code.expose_secret());
+                // Sized up front, so no reallocation leaves a copy behind.
+                let mut joined = String::with_capacity(password.len() + code.len());
+                joined.push_str(password);
+                joined.push_str(code);
+                SecretString::from(joined)
+            }
+            None => config.eap_password.secret(),
+        };
+        let crypto = IkeSaCrypto::for_cipher(
+            init.suite.cipher,
+            (&init.keys.sk_ei, &init.keys.sk_ai),
+            (&init.keys.sk_er, &init.keys.sk_ar),
+        )
+        .map_err(|e| VpnError::Engine(e.to_string()))?;
+        let fragments = init.fragmentation.then(Reassembly::default);
         Ok(Self {
+            fragments,
             init,
             crypto,
             next_id: 1,
@@ -496,7 +560,8 @@ impl AuthSession {
             gateway_id,
             trust,
             now,
-            eap: EapPeer::new(config.eap_identity.clone(), config.eap_password.secret()),
+            eap: EapPeer::new(config.eap_identity.clone(), password),
+            compat: config.fortigate_compat,
             inbound_spi: inbound_spi(rng)?,
             phase: Phase::GatewayAuth,
             idr: None,
@@ -517,6 +582,9 @@ impl AuthSession {
             .seal(&header, payloads)
             .map_err(|e| Failure::Final(VpnError::Engine(e.to_string())))?;
         self.next_id += 1;
+        if let Some(r) = &mut self.fragments {
+            *r = Reassembly::default();
+        }
         Ok(msg)
     }
 
@@ -546,10 +614,12 @@ impl AuthSession {
                 cfg_type: cfg::REQUEST,
                 attributes: vec![
                     (cfg::INTERNAL_IP4_ADDRESS, Vec::new()),
+                    (cfg::INTERNAL_IP4_NETMASK, Vec::new()),
                     (cfg::INTERNAL_IP4_DNS, Vec::new()),
+                    (cfg::INTERNAL_IP4_SUBNET, Vec::new()),
                 ],
             }),
-            Payload::Sa(vec![proposal::esp_offer(self.inbound_spi)]),
+            Payload::Sa(proposal::esp_offer(self.inbound_spi, self.compat)),
             Payload::TsI(vec![any]),
             Payload::TsR(vec![any]),
         ]);
@@ -558,7 +628,7 @@ impl AuthSession {
 
     /// Judges one received message.
     pub(crate) fn on_response(&mut self, msg: &[u8]) -> AuthStep {
-        let Ok((h, _)) = Header::decode(msg) else {
+        let Ok((h, first)) = Header::decode(msg) else {
             return AuthStep::Ignore;
         };
         let expected_id = self.next_id.wrapping_sub(1);
@@ -572,9 +642,27 @@ impl AuthSession {
             return AuthStep::Ignore;
         }
         // A message that fails the ICV is not from the peer holding our keys; drop it
-        // and keep waiting, as for any forged datagram.
-        let Ok((_, payloads)) = self.crypto.open(msg) else {
-            return AuthStep::Ignore;
+        // and keep waiting, as for any forged datagram. So is a fragment, before it is
+        // kept; a response is judged once its last fragment is in.
+        let payloads = if first == wire::payload_type::SKF {
+            let Some(fragments) = &mut self.fragments else {
+                return AuthStep::Ignore;
+            };
+            let Ok((_, fragment)) = self.crypto.open_fragment(msg) else {
+                return AuthStep::Ignore;
+            };
+            let Some((first_inner, chain)) = fragments.add(fragment) else {
+                return AuthStep::Ignore;
+            };
+            match wire::decode_payloads(first_inner, &chain) {
+                Ok(payloads) => payloads,
+                Err(_) => return AuthStep::Ignore,
+            }
+        } else {
+            let Ok((_, payloads)) = self.crypto.open(msg) else {
+                return AuthStep::Ignore;
+            };
+            payloads
         };
         let result = match self.phase {
             Phase::GatewayAuth => self.on_gateway_auth(&payloads),
@@ -594,6 +682,12 @@ impl AuthSession {
     /// Whether the gateway's certificate and AUTH signature verified.
     pub(crate) fn gateway_authenticated(&self) -> bool {
         self.idr.is_some()
+    }
+
+    /// True while the next request is the MSCHAPv2 Response, whose answer a RADIUS
+    /// backend may hold for a push approval.
+    pub(crate) fn awaiting_verdict(&self) -> bool {
+        self.eap.awaiting_verdict()
     }
 
     /// The IKE SA as an INFORMATIONAL exchange needs it.
@@ -654,11 +748,6 @@ impl AuthSession {
                 let why = sanitize_text(e.to_string().as_bytes(), MAX_TEXT);
                 pre(rejected(format!("gateway certificate: {why}")))
             })?;
-        if method != METHOD_DIGITAL_SIGNATURE {
-            return Err(pre(rejected(format!(
-                "gateway AUTH method {method} is not accepted"
-            ))));
-        }
         let octets = auth::signed_octets(
             self.init.suite.prf,
             &self.init.response,
@@ -667,7 +756,7 @@ impl AuthSession {
             &idr,
         );
         gateway
-            .verify_auth(method, data, &octets)
+            .verify_auth(method, data, &octets, self.compat)
             .map_err(|e| pre(rejected(format!("gateway AUTH: {e}"))))?;
         // The gateway is authenticated from here on.
         self.idr = Some(idr);
@@ -772,11 +861,11 @@ impl AuthSession {
             }
         }
         let tunnel = tunnel_params(cp, tsi, tsr).map_err(fail)?;
-        let esp = proposal::select_esp(sa.as_deref().unwrap_or_default())
+        let esp = proposal::select_esp(sa.as_deref().unwrap_or_default(), self.compat)
             .map_err(|e| fail(format!("child SA: {e}")))?;
         let keys = keys::derive_child_keys(
             prf,
-            esp.encr_key_len,
+            esp.cipher,
             &self.init.keys.sk_d,
             &self.init.ni,
             &self.init.nr,
@@ -799,7 +888,7 @@ impl AuthSession {
             child: ChildSa {
                 inbound_spi: self.inbound_spi,
                 outbound_spi: esp.peer_spi,
-                encr_key_len: esp.encr_key_len,
+                cipher: esp.cipher,
                 keys,
             },
             tunnel,
@@ -816,15 +905,21 @@ fn tunnel_params(
 ) -> Result<TunnelParams, String> {
     let cp = cp.ok_or("gateway sent no configuration reply")?;
     let mut address = None;
+    let mut netmask = None;
     let mut dns = Vec::new();
+    let mut subnets = Vec::new();
+    let v4 = |b: &[u8]| Ipv4Addr::new(b[0], b[1], b[2], b[3]);
     for (kind, value) in &cp.attributes {
         match (*kind, value.len()) {
-            (cfg::INTERNAL_IP4_ADDRESS, 4) if address.is_none() => {
-                address = Some(Ipv4Addr::new(value[0], value[1], value[2], value[3]));
+            (cfg::INTERNAL_IP4_ADDRESS, 4) if address.is_none() => address = Some(v4(value)),
+            (cfg::INTERNAL_IP4_NETMASK, 4) if netmask.is_none() => netmask = Some(v4(value)),
+            (cfg::INTERNAL_IP4_DNS, 4) => dns.push(IpAddr::V4(v4(value))),
+            // A non-contiguous mask names no network; it is skipped, not guessed at.
+            (cfg::INTERNAL_IP4_SUBNET, 8) => {
+                if let Ok(net) = Ipv4Net::with_netmask(v4(&value[..4]), v4(&value[4..])) {
+                    subnets.push(net.trunc());
+                }
             }
-            (cfg::INTERNAL_IP4_DNS, 4) => dns.push(IpAddr::V4(Ipv4Addr::new(
-                value[0], value[1], value[2], value[3],
-            ))),
             _ => {}
         }
     }
@@ -847,11 +942,25 @@ fn tunnel_params(
         ));
     }
     let routes = tsr.ok_or("gateway sent no TSr")?;
+    // A netmask describes the network the assigned address sits in, not what the
+    // gateway protects; narrowing a full tunnel to the address pool would break it. It is
+    // requested for gateways that expect the attribute, and otherwise unused.
+    let _ = netmask;
     Ok(TunnelParams {
         address,
         dns,
         routes,
+        subnets,
     })
+}
+
+/// What the engine adds to a handshake for interactive authentication.
+#[derive(Default)]
+pub(crate) struct Interactive {
+    /// The one-time code to append to the password, prompted for this attempt.
+    pub(crate) otp: Option<SecretString>,
+    /// Where the pending-push notice goes.
+    pub(crate) events: Option<mpsc::Sender<SessionEvent>>,
 }
 
 /// Runs the handshake over `ex` until it succeeds, fails finally, or runs out of
@@ -861,6 +970,22 @@ pub(crate) async fn establish(
     ex: &Exchanger,
     now: impl Fn() -> UnixTime,
 ) -> Result<IkeSa, VpnError> {
+    establish_with(config, ex, now, Interactive::default()).await
+}
+
+/// [`establish`] with an appended one-time code and push notices.
+///
+/// The round that waits on the gateway's answer to the MSCHAPv2 Response may be held by
+/// a RADIUS backend for a push approval. With `config.push_wait`, the deadline moves by
+/// that much for the round, and a notice goes out after [`PUSH_NOTICE_AFTER`]. A
+/// timeout in that round is `Rejected` either way: the password, and any push or
+/// one-time code, was used, so a retry would ask the user again.
+pub(crate) async fn establish_with(
+    config: &IpsecConfig,
+    ex: &Exchanger,
+    now: impl Fn() -> UnixTime,
+    interactive: Interactive,
+) -> Result<IkeSa, VpnError> {
     let rng = SystemRandom::new();
     let trust =
         GatewayTrust::from_pem(&config.ca_pem).map_err(|e| VpnError::Config(format!("ca: {e}")))?;
@@ -869,7 +994,7 @@ pub(crate) async fn establish(
     let budget = ex.deadline().saturating_duration_since(Instant::now());
     let mut last: Option<VpnError> = None;
     for attempt in 1..=MAX_ATTEMPTS {
-        let mut init = InitExchange::new(config.gateway, &rng)?;
+        let mut init = InitExchange::new(config.gateway, config.fortigate_compat, &rng)?;
         let mut note: Option<String> = None;
         let reply = loop {
             let request = init.request().to_vec();
@@ -890,6 +1015,11 @@ pub(crate) async fn establish(
                 Ok(Ok(Some(reply))) => break reply,
                 Ok(Ok(None)) => continue,
                 Ok(Err(e)) => return Err(e),
+                // Unauthenticated, so only reported once the genuine reply did not come;
+                // retryable, since the gateway's proposal may change.
+                Err(ExchangeError::Timeout) if note.as_deref() == Some(MODP_NOTE) => {
+                    return Err(VpnError::Handshake(MODP_NOTE.into()));
+                }
                 Err(e) => {
                     return Err(exchange_failure(
                         e,
@@ -908,24 +1038,53 @@ pub(crate) async fn establish(
             }
             Err(Failure::Final(e)) => return Err(e),
         };
-        let mut session =
-            AuthSession::new(done, config, trust.clone(), gateway_id.clone(), now(), &rng)?;
+        let mut session = AuthSession::new(
+            done,
+            config,
+            trust.clone(),
+            gateway_id.clone(),
+            now(),
+            &rng,
+            interactive.otp.as_ref(),
+        )?;
         let mut request = match session.first_request() {
             Ok(r) => r,
             Err(Failure::Final(e) | Failure::Unauthenticated(e)) => return Err(e),
         };
+        let mut extended = false;
         loop {
+            let verdict_round = session.awaiting_verdict();
+            let push_wait = config.push_wait.filter(|_| verdict_round);
+            if let Some(wait) = push_wait
+                && !extended
+            {
+                ex.extend_deadline(wait);
+                extended = true;
+            }
             let until = if session.gateway_authenticated() {
                 ex.deadline()
             } else {
                 (Instant::now() + FIRST_AUTH_WAIT).min(ex.deadline())
             };
-            let step = ex
-                .round_trip_until(&request, until, |m| match session.on_response(m) {
-                    AuthStep::Ignore => Verdict::Ignore,
-                    other => Verdict::Done(other),
-                })
-                .await;
+            let round = ex.round_trip_until(&request, until, |m| match session.on_response(m) {
+                AuthStep::Ignore => Verdict::Ignore,
+                other => Verdict::Done(other),
+            });
+            let step = match (push_wait, &interactive.events) {
+                (Some(_), Some(events)) => {
+                    tokio::pin!(round);
+                    tokio::select! {
+                        r = &mut round => r,
+                        _ = tokio::time::sleep(PUSH_NOTICE_AFTER) => {
+                            let _ = events.try_send(SessionEvent::PushPending {
+                                message: "waiting for the sign-in approval".into(),
+                            });
+                            round.await
+                        }
+                    }
+                }
+                _ => round.await,
+            };
             match step {
                 Ok(AuthStep::Send(next)) => request = next,
                 Ok(AuthStep::Done(mut sa)) => {
@@ -944,6 +1103,15 @@ pub(crate) async fn establish(
                     return Err(e);
                 }
                 Ok(AuthStep::Ignore) => unreachable!("ignored messages keep the exchange waiting"),
+                Err(ExchangeError::Timeout) if verdict_round => {
+                    // The connect deadline has passed, but the gateway holds an
+                    // authenticated SA and lease for us: DELETE gets its own short wait.
+                    delete_until(ex, &mut session, Instant::now() + DELETE_WAIT).await;
+                    return Err(rejected(
+                        "gateway did not answer the password in time (a push approval or \
+                         one-time code may have been refused or ignored); not retrying",
+                    ));
+                }
                 Err(ExchangeError::Timeout) if !session.gateway_authenticated() => {
                     tracing::debug!("no authenticated IKE_AUTH response; restarting");
                     last = Some(VpnError::Handshake(
@@ -965,7 +1133,16 @@ pub(crate) async fn establish(
 /// §1.2); a session that will not retry must not leave it, its CHILD SA and the virtual
 /// address behind. Best effort: the outcome only goes to the debug log.
 async fn delete_after_failure(ex: &Exchanger, session: &mut AuthSession) {
-    let until = (Instant::now() + DELETE_WAIT).min(ex.deadline());
+    delete_until(
+        ex,
+        session,
+        (Instant::now() + DELETE_WAIT).min(ex.deadline()),
+    )
+    .await;
+}
+
+/// Sends a DELETE of the IKE SA and waits for its answer until `until`.
+async fn delete_until(ex: &Exchanger, session: &mut AuthSession, until: Instant) {
     let delete = [Payload::Delete(Delete {
         protocol: protocol::IKE,
         spis: vec![],

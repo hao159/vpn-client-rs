@@ -11,6 +11,8 @@ use tokio::net::UdpSocket;
 use tokio::time::Instant;
 
 use super::*;
+use crate::auth::METHOD_DIGITAL_SIGNATURE;
+use crate::cbc_hmac::{ENCR_AES_CBC, Integ};
 use crate::config::tests::config;
 use crate::eap::test_server::EapServer;
 use crate::esp::EspSa;
@@ -38,6 +40,23 @@ enum FirstAuth {
     Missing,
     /// A shared-key (method 2) AUTH instead of a signature.
     SharedKey,
+}
+
+/// How the gateway sends its first IKE_AUTH response in Encrypted Fragments.
+#[derive(Clone, Copy, Default)]
+struct Fragmenting {
+    /// Plaintext bytes per fragment.
+    chunk: usize,
+    /// Send the last fragment first.
+    reversed: bool,
+    /// Send a copy of fragment 1 with one ciphertext byte flipped before the set.
+    forged_first: bool,
+    /// Leave the last fragment out of the first transmission only.
+    drop_last_once: bool,
+    /// Fragment without answering FRAGMENTATION_SUPPORTED.
+    unannounced: bool,
+    /// Fragment every IKE_AUTH response, not only the first.
+    every_response: bool,
 }
 
 /// How the in-test gateway behaves.
@@ -76,9 +95,21 @@ pub(crate) struct Behaviour {
     /// Start EAP with Identity (false: straight to the MSCHAPv2 challenge, as strongSwan
     /// does when the EAP identity equals IDi).
     eap_identity_round: bool,
+    /// Answer the MSCHAPv2 Response only after this long, ignoring its retransmits
+    /// meanwhile, as when a RADIUS backend waits for a push approval.
+    pub(crate) hold_verdict: Option<Duration>,
+    /// Answer every IKE_SA_INIT with INVALID_KE_PAYLOAD naming this raw group number.
+    invalid_ke_raw: Option<u16>,
+    /// Accept only AES-256-CBC with this integrity (proposal 2 of a compat offer), as a
+    /// FortiGate whose policy has no AES-GCM; refuse other offers with
+    /// NO_PROPOSAL_CHOSEN.
+    pub(crate) cbc_only: Option<Integ>,
+    /// Fragment the first IKE_AUTH response, if the client offered fragmentation.
+    fragment: Option<Fragmenting>,
 }
 
 struct Sa {
+    cipher: Cipher,
     spi_i: [u8; 8],
     spi_r: [u8; 8],
     prf: Prf,
@@ -95,14 +126,54 @@ struct Sa {
     eap_requests: usize,
 }
 
+impl Behaviour {
+    fn cipher(&self) -> Cipher {
+        match self.cbc_only {
+            Some(integ) => Cipher::Cbc { key_len: 32, integ },
+            None => Cipher::Gcm { key_len: 32 },
+        }
+    }
+}
+
+/// The proposal number a compat offer gives `cipher`.
+fn proposal_number(cipher: Cipher) -> u8 {
+    match cipher {
+        Cipher::Gcm { .. } => 1,
+        Cipher::Cbc { .. } => 2,
+    }
+}
+
+/// The encryption (and integrity) transforms of a reply choosing `cipher`.
+fn cipher_transforms(cipher: Cipher) -> Vec<Transform> {
+    match cipher {
+        Cipher::Gcm { .. } => vec![Transform {
+            kind: transform_type::ENCR,
+            id: ENCR_AES_GCM_16,
+            key_len: Some(256),
+        }],
+        Cipher::Cbc { integ, .. } => vec![
+            Transform {
+                kind: transform_type::ENCR,
+                id: ENCR_AES_CBC,
+                key_len: Some(256),
+            },
+            Transform {
+                kind: transform_type::INTEG,
+                id: integ.transform_id(),
+                key_len: None,
+            },
+        ],
+    }
+}
+
 pub(crate) struct Gateway {
     b: Behaviour,
     leaf: Leaf,
     forger: Leaf,
     rng: SystemRandom,
     sa: Option<Sa>,
-    init_count: usize,
-    distinct_requests: usize,
+    pub(crate) init_count: usize,
+    pub(crate) distinct_requests: usize,
     last: Option<(Vec<u8>, Vec<Vec<u8>>)>,
     dropped: bool,
     /// EAP payloads received before the gateway's AUTH would have verified.
@@ -114,6 +185,19 @@ pub(crate) struct Gateway {
     esp: Option<EspSa>,
     /// The IV of every SK message the client sent, in order.
     pub(crate) client_ivs: Vec<[u8; 8]>,
+    /// Distinct MSCHAPv2 Responses received.
+    pub(crate) verdict_requests: usize,
+    /// A hold the server loop must apply to the responses just produced.
+    hold: Option<Duration>,
+    /// Until then, retransmits of the held request are ignored.
+    holding_until: Option<Instant>,
+    /// The client offered FRAGMENTATION_SUPPORTED in its last IKE_SA_INIT.
+    client_fragmentation: bool,
+    /// Encrypted Fragments of the response being built, sent in place of it.
+    pending_fragments: Vec<Vec<u8>>,
+    /// Fragments sent in all, forged ones and retransmissions included.
+    pub(crate) fragments_sent: usize,
+    fragment_dropped: bool,
 }
 
 impl Gateway {
@@ -134,6 +218,13 @@ impl Gateway {
             deletes: 0,
             esp: None,
             client_ivs: Vec::new(),
+            verdict_requests: 0,
+            hold: None,
+            holding_until: None,
+            client_fragmentation: false,
+            pending_fragments: Vec::new(),
+            fragments_sent: 0,
+            fragment_dropped: false,
         }
     }
 
@@ -142,16 +233,35 @@ impl Gateway {
         if let Some((req, resp)) = &self.last
             && req == msg
         {
-            return resp.clone();
+            if self.holding_until.is_some_and(|t| Instant::now() < t) {
+                return Vec::new();
+            }
+            let resp = resp.clone();
+            self.fragments_sent += Self::count_fragments(&resp);
+            return resp;
         }
         self.distinct_requests += 1;
-        let resp = self.respond(msg);
+        let mut resp = self.respond(msg);
         self.last = Some((msg.to_vec(), resp.clone()));
         if self.b.drop_response == Some(self.distinct_requests) && !self.dropped {
             self.dropped = true;
             return Vec::new();
         }
+        if self.b.fragment.is_some_and(|f| f.drop_last_once)
+            && Self::count_fragments(&resp) > 1
+            && !self.fragment_dropped
+        {
+            self.fragment_dropped = true;
+            resp.pop();
+        }
+        self.fragments_sent += Self::count_fragments(&resp);
         resp
+    }
+
+    fn count_fragments(resp: &[Vec<u8>]) -> usize {
+        resp.iter()
+            .filter(|m| m.get(16) == Some(&payload_type::SKF))
+            .count()
     }
 
     fn respond(&mut self, msg: &[u8]) -> Vec<Vec<u8>> {
@@ -165,7 +275,9 @@ impl Gateway {
         if h.exchange == exchange::IKE_SA_INIT {
             self.init(&h, &payloads, msg)
         } else {
-            self.auth(&h, msg).into_iter().collect()
+            let mut out: Vec<Vec<u8>> = self.auth(&h, msg).into_iter().collect();
+            out.append(&mut self.pending_fragments);
+            out
         }
     }
 
@@ -208,6 +320,21 @@ impl Gateway {
             })
             .unwrap();
         let group = DhGroup::from_id(group).unwrap();
+        let offered_cbc = payloads.iter().any(|p| {
+            matches!(p, Payload::Sa(props) if props.iter().any(|pr| {
+                pr.number == 2 && pr.transforms.iter().any(|t| t.id == ENCR_AES_CBC && t.kind == transform_type::ENCR)
+            }))
+        });
+        if self.b.cbc_only.is_some() && !offered_cbc {
+            return vec![Self::plain(
+                h,
+                [0; 8],
+                &[Payload::Notify(Notify::new(
+                    notify::NO_PROPOSAL_CHOSEN,
+                    vec![],
+                ))],
+            )];
+        }
         if self.b.cookie
             && notify_of(notify::COOKIE).as_deref() != Some(b"cookie-0123456789".as_slice())
         {
@@ -217,6 +344,16 @@ impl Gateway {
                 &[Payload::Notify(Notify::new(
                     notify::COOKIE,
                     b"cookie-0123456789".to_vec(),
+                ))],
+            )];
+        }
+        if let Some(raw) = self.b.invalid_ke_raw {
+            return vec![Self::plain(
+                h,
+                [0; 8],
+                &[Payload::Notify(Notify::new(
+                    notify::INVALID_KE_PAYLOAD,
+                    raw.to_be_bytes().to_vec(),
                 ))],
             )];
         }
@@ -244,54 +381,62 @@ impl Gateway {
             )];
         }
         self.init_count += 1;
+        self.client_fragmentation = notify_of(notify::FRAGMENTATION_SUPPORTED).is_some();
         let prf = Prf::HmacSha256;
         let share = KeyShare::generate(group, &self.rng).unwrap();
         let public = share.public_value().to_vec();
         let shared = share.agree(&ke).unwrap();
         let nr = random::<32>(&self.rng).unwrap().to_vec();
         let spi_r = random::<8>(&self.rng).unwrap();
+        let cipher = self.b.cipher();
+        let mut transforms = cipher_transforms(cipher);
+        transforms.extend([
+            Transform {
+                kind: transform_type::PRF,
+                id: prf.transform_id(),
+                key_len: None,
+            },
+            Transform {
+                kind: transform_type::KE,
+                id: group.id(),
+                key_len: None,
+            },
+        ]);
         let sa = Proposal {
-            number: 1,
+            number: proposal_number(cipher),
             protocol: protocol::IKE,
             spi: vec![],
-            transforms: vec![
-                Transform {
-                    kind: transform_type::ENCR,
-                    id: ENCR_AES_GCM_16,
-                    key_len: Some(256),
-                },
-                Transform {
-                    kind: transform_type::PRF,
-                    id: prf.transform_id(),
-                    key_len: None,
-                },
-                Transform {
-                    kind: transform_type::KE,
-                    id: group.id(),
-                    key_len: None,
-                },
-            ],
+            transforms,
         };
-        let response = Self::plain(
-            h,
-            spi_r,
-            &[
-                Payload::Sa(vec![sa]),
-                Payload::Ke {
-                    group: group.id(),
-                    data: public,
-                },
-                Payload::Nonce(nr.clone()),
-            ],
-        );
+        let mut reply = vec![
+            Payload::Sa(vec![sa]),
+            Payload::Ke {
+                group: group.id(),
+                data: public,
+            },
+            Payload::Nonce(nr.clone()),
+        ];
+        if self.client_fragmentation && self.b.fragment.is_some_and(|f| !f.unannounced) {
+            reply.push(Payload::Notify(Notify::new(
+                notify::FRAGMENTATION_SUPPORTED,
+                vec![],
+            )));
+        }
+        let response = Self::plain(h, spi_r, &reply);
         let seed = skeyseed(prf, &ni, &nr, &shared);
-        let keys = derive_ike_keys(prf, 32, &seed, &ni, &nr, &h.spi_i, &spi_r).unwrap();
-        let crypto = IkeSaCrypto::new(&keys.sk_er, &keys.sk_ei).unwrap();
+        let keys = derive_ike_keys(prf, cipher, &seed, &ni, &nr, &h.spi_i, &spi_r).unwrap();
+        let crypto = IkeSaCrypto::for_cipher(
+            cipher,
+            (&keys.sk_er, &keys.sk_ar),
+            (&keys.sk_ei, &keys.sk_ai),
+        )
+        .unwrap();
         let mut eap = EapServer::new(IDENTITY, PASSWORD, !self.b.eap_identity_round);
         if self.b.corrupt_authenticator {
             eap = eap.corrupt_authenticator();
         }
         self.sa = Some(Sa {
+            cipher,
             spi_i: h.spi_i,
             spi_r,
             prf,
@@ -345,6 +490,16 @@ impl Gateway {
             self.client_ivs.push(iv.try_into().unwrap());
         }
         let (_, payloads) = sa.crypto.open(raw).ok()?;
+        let mschap_response = payloads.iter().any(
+            |p| matches!(p, Payload::Eap(e) if e.len() > 5 && e[0] == 2 && e[4] == 26 && e[5] == 2),
+        );
+        if mschap_response {
+            self.verdict_requests += 1;
+            if let Some(d) = self.b.hold_verdict {
+                self.hold = Some(d);
+                self.holding_until = Some(Instant::now() + d);
+            }
+        }
         if h.exchange == exchange::INFORMATIONAL {
             if payloads.iter().any(|p| matches!(p, Payload::Delete(_))) {
                 self.deletes += 1;
@@ -477,21 +632,17 @@ impl Gateway {
                         ],
                     }),
                     Payload::Sa(vec![Proposal {
-                        number: 1,
+                        number: proposal_number(sa.cipher),
                         protocol: protocol::ESP,
                         spi: vec![0xc1, 0xc2, 0xc3, 0xc4],
-                        transforms: vec![
-                            Transform {
-                                kind: transform_type::ENCR,
-                                id: ENCR_AES_GCM_16,
-                                key_len: Some(256),
-                            },
-                            Transform {
+                        transforms: cipher_transforms(sa.cipher)
+                            .into_iter()
+                            .chain([Transform {
                                 kind: transform_type::ESN,
                                 id: ESN_NONE,
                                 key_len: None,
-                            },
-                        ],
+                            }])
+                            .collect(),
                     }]),
                     Payload::TsI(vec![host(ASSIGNED)]),
                     Payload::TsR(vec![if self.b.tsr_ipv6_only {
@@ -507,16 +658,19 @@ impl Gateway {
                     }]),
                 ]);
                 self.established = true;
-                let keys = derive_child_keys(sa.prf, 32, &sa.keys.sk_d, &sa.ni, &sa.nr).unwrap();
+                let keys =
+                    derive_child_keys(sa.prf, sa.cipher, &sa.keys.sk_d, &sa.ni, &sa.nr).unwrap();
                 let client_spi: [u8; 4] = sa.child_spi_i.as_deref().unwrap().try_into().unwrap();
                 self.esp = Some(
                     EspSa::new(&ChildSa {
                         inbound_spi: [0xc1, 0xc2, 0xc3, 0xc4],
                         outbound_spi: client_spi,
-                        encr_key_len: 32,
+                        cipher: sa.cipher,
                         keys: ChildKeys {
                             encr_i: keys.encr_r,
+                            integ_i: keys.integ_r,
                             encr_r: keys.encr_i,
+                            integ_r: keys.integ_i,
                         },
                     })
                     .unwrap(),
@@ -533,6 +687,22 @@ impl Gateway {
             flags: flags::RESPONSE,
             message_id: h.message_id,
         };
+        if let Some(f) = self.b.fragment
+            && (h.message_id == 1 || f.every_response)
+            && (self.client_fragmentation || f.unannounced)
+        {
+            let mut fragments = sa.crypto.seal_fragments(&header, &reply, f.chunk).unwrap();
+            if f.reversed {
+                fragments.reverse();
+            }
+            if f.forged_first {
+                let mut forged = fragments[0].clone();
+                *forged.last_mut().unwrap() ^= 1;
+                fragments.insert(0, forged);
+            }
+            self.pending_fragments = fragments;
+            return None;
+        }
         Some(sa.crypto.seal(&header, &reply).unwrap())
     }
 }
@@ -564,7 +734,7 @@ pub(crate) async fn serve(
     tokio::task::JoinHandle<Gateway>,
     tokio::sync::oneshot::Sender<()>,
 ) {
-    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let socket = std::sync::Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
     let addr = socket.local_addr().unwrap();
     let (stop_tx, mut stop) = tokio::sync::oneshot::channel::<()>();
     let task = tokio::spawn(async move {
@@ -582,10 +752,26 @@ pub(crate) async fn serve(
                         }
                         continue;
                     }
-                    for resp in gw.handle(&buf[4..n]) {
-                        let mut d = vec![0u8; 4];
-                        d.extend_from_slice(&resp);
-                        let _ = socket.send_to(&d, from).await;
+                    let datagrams: Vec<Vec<u8>> = gw
+                        .handle(&buf[4..n])
+                        .into_iter()
+                        .map(|resp| [&[0u8; 4][..], &resp].concat())
+                        .collect();
+                    match gw.hold.take() {
+                        Some(delay) => {
+                            let socket = std::sync::Arc::clone(&socket);
+                            tokio::spawn(async move {
+                                tokio::time::sleep(delay).await;
+                                for d in datagrams {
+                                    let _ = socket.send_to(&d, from).await;
+                                }
+                            });
+                        }
+                        None => {
+                            for d in datagrams {
+                                let _ = socket.send_to(&d, from).await;
+                            }
+                        }
                     }
                 }
             }
@@ -602,17 +788,23 @@ struct Outcome {
 
 async fn run_with(b: Behaviour, password: &str) -> Outcome {
     let ca = TestCa::new("test ca");
+    // A CBC-only gateway is reachable only with the compat offer.
+    let compat = b.cbc_only.is_some();
     let gw = Gateway::new(b, &ca);
     let (addr, task, stop) = serve(gw).await;
     let mut cfg = config(addr, ca.pem.clone());
     cfg.gateway_id = GATEWAY.into();
     cfg.eap_identity = IDENTITY.into();
     cfg.eap_password = crate::config::EapPassword::new(password.into());
+    cfg.fortigate_compat = compat;
     // The default 15 s connect timeout minus the engine's margin.
     let start = Instant::now();
-    let ex = Exchanger::connect(addr, start + Duration::from_secs(14))
-        .await
-        .unwrap();
+    let ex = Exchanger::connect(
+        addr,
+        vpn_core::ConnectDeadline::new(Duration::from_secs(14), Duration::ZERO),
+    )
+    .await
+    .unwrap();
     let result = establish(&cfg, &ex, UnixTime::now).await;
     let elapsed = Instant::now() - start;
     stop.send(()).unwrap();
@@ -659,7 +851,7 @@ async fn connects_and_hands_over_the_sa() {
             o.gateway.sa.as_ref().unwrap().child_spi_i.as_deref(),
             Some(sa.child.inbound_spi.as_slice())
         );
-        assert_eq!(sa.child.encr_key_len, 32);
+        assert_eq!(sa.child.cipher, Cipher::Gcm { key_len: 32 });
         assert_eq!(sa.child.keys.encr_i.len(), 36);
         // IKE_AUTH requests: identities, [EAP Identity], MSCHAPv2 response, Success
         // acknowledgement, AUTH. The IV counter moved with the SA.
@@ -924,19 +1116,105 @@ async fn silent_gateway_times_out_before_the_budget() {
     let mut cfg = config(socket.local_addr().unwrap(), ca.pem.clone());
     cfg.gateway_id = GATEWAY.into();
     let start = Instant::now();
-    let ex = Exchanger::connect(cfg.gateway, start + Duration::from_secs(14))
-        .await
-        .unwrap();
+    let ex = Exchanger::connect(
+        cfg.gateway,
+        vpn_core::ConnectDeadline::new(Duration::from_secs(14), Duration::ZERO),
+    )
+    .await
+    .unwrap();
     let r = establish(&cfg, &ex, UnixTime::now).await;
     assert!(matches!(r, Err(VpnError::Timeout { .. })), "{:?}", r.err());
     assert_eq!(Instant::now() - start, Duration::from_secs(14));
+}
+
+fn fragmenting(f: Fragmenting) -> Behaviour {
+    Behaviour {
+        fragment: Some(Fragmenting {
+            chunk: if f.chunk == 0 { 200 } else { f.chunk },
+            ..f
+        }),
+        ..Default::default()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fragmented_first_response_connects_in_any_order_past_a_forgery() {
+    for f in [
+        Fragmenting::default(),
+        Fragmenting {
+            reversed: true,
+            ..Default::default()
+        },
+        Fragmenting {
+            forged_first: true,
+            ..Default::default()
+        },
+    ] {
+        let o = run(fragmenting(f)).await;
+        o.result.unwrap();
+        assert!(o.gateway.established);
+        assert!(
+            o.gateway.fragments_sent >= 3,
+            "{}",
+            o.gateway.fragments_sent
+        );
+        assert_eq!(o.gateway.eap_seen_unauthenticated, 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn every_response_fragmented_connects_with_gcm_and_cbc() {
+    for cbc_only in [None, Some(Integ::Sha256)] {
+        let o = run(Behaviour {
+            cbc_only,
+            ..fragmenting(Fragmenting {
+                every_response: true,
+                chunk: 40,
+                ..Default::default()
+            })
+        })
+        .await;
+        let sa = o.result.unwrap();
+        assert!(o.gateway.established);
+        assert_eq!(sa.tunnel.address, ASSIGNED);
+        assert_eq!(sa.child.cipher, o.gateway.b.cipher());
+        // EAP and the final AUTH with its configuration reply came in fragments too:
+        // more than one per response.
+        assert!(o.gateway.fragments_sent > 8, "{}", o.gateway.fragments_sent);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_fragment_is_recovered_by_the_retransmission() {
+    let o = run(fragmenting(Fragmenting {
+        drop_last_once: true,
+        ..Default::default()
+    }))
+    .await;
+    o.result.unwrap();
+    // The partial set, then the whole set again for the retransmitted request.
+    let sent = o.gateway.fragments_sent;
+    assert!(sent >= 5, "{sent}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn fragments_without_negotiated_fragmentation_are_ignored() {
+    let o = run(fragmenting(Fragmenting {
+        unannounced: true,
+        ..Default::default()
+    }))
+    .await;
+    assert!(o.result.is_err());
+    assert!(!o.gateway.established);
+    assert!(o.gateway.fragments_sent > 0);
+    assert_eq!(o.gateway.eap_seen_unauthenticated, 0);
 }
 
 #[test]
 fn init_exchange_ignores_other_messages() {
     let rng = SystemRandom::new();
     let gw: SocketAddr = "192.0.2.1:4500".parse().unwrap();
-    let mut init = InitExchange::new(gw, &rng).unwrap();
+    let mut init = InitExchange::new(gw, false, &rng).unwrap();
     let req = init.request().to_vec();
     let (h, payloads) = wire::decode_message(&req).unwrap();
     assert_eq!(h.exchange, exchange::IKE_SA_INIT);
@@ -950,7 +1228,22 @@ fn init_exchange_ignores_other_messages() {
             payload_type::NONCE,
             41,
             41,
+            41,
             41
+        ]
+    );
+    let notifies: Vec<u16> = payloads
+        .iter()
+        .filter_map(|p| match p {
+            Payload::Notify(n) => Some(n.kind),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        notifies[2..],
+        [
+            notify::SIGNATURE_HASH_ALGORITHMS,
+            notify::FRAGMENTATION_SUPPORTED
         ]
     );
     assert!(
@@ -1019,4 +1312,70 @@ fn unusable_assigned_addresses_are_refused() {
         let r = tunnel_params(Some(cp), Some(vec![any]), Some(vec![any]));
         assert_eq!(r.is_ok(), ok, "{address}: {r:?}");
     }
+}
+
+#[test]
+fn configuration_subnets_and_netmask_are_parsed() {
+    let any = TrafficSelector {
+        ip_protocol: 0,
+        start_port: 0,
+        end_port: 65535,
+        start: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        end: IpAddr::V4(Ipv4Addr::BROADCAST),
+    };
+    let cp = Configuration {
+        cfg_type: cfg::REPLY,
+        attributes: vec![
+            (cfg::INTERNAL_IP4_ADDRESS, ASSIGNED.octets().to_vec()),
+            (cfg::INTERNAL_IP4_NETMASK, vec![255, 255, 255, 0]),
+            (cfg::INTERNAL_IP4_SUBNET, vec![10, 20, 3, 7, 255, 255, 0, 0]),
+            // Non-contiguous: skipped.
+            (cfg::INTERNAL_IP4_SUBNET, vec![10, 30, 0, 0, 255, 0, 255, 0]),
+            // Wrong length: skipped.
+            (cfg::INTERNAL_IP4_SUBNET, vec![10, 40, 0, 0]),
+        ],
+    };
+    let params = tunnel_params(Some(cp), Some(vec![any]), Some(vec![any])).unwrap();
+    let got: Vec<String> = params.subnets.iter().map(ToString::to_string).collect();
+    // The netmask names the address pool, which never narrows the routes.
+    assert_eq!(got, ["10.20.0.0/16".to_string()]);
+    // A netmask alone leaves a full tunnel full.
+    let cp = Configuration {
+        cfg_type: cfg::REPLY,
+        attributes: vec![
+            (cfg::INTERNAL_IP4_ADDRESS, ASSIGNED.octets().to_vec()),
+            (cfg::INTERNAL_IP4_NETMASK, vec![255, 255, 255, 0]),
+        ],
+    };
+    let params = tunnel_params(Some(cp), Some(vec![any]), Some(vec![any])).unwrap();
+    assert!(params.subnets.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_gateway_insisting_on_modp_2048_names_the_workaround() {
+    let o = run(Behaviour {
+        invalid_ke_raw: Some(14),
+        ..Default::default()
+    })
+    .await;
+    match o.result {
+        Err(VpnError::Handshake(why)) => {
+            assert!(
+                why.contains("group 14") && why.contains("DH group 20"),
+                "{why}"
+            );
+        }
+        other => panic!("{:?}", other.err()),
+    }
+    // Any other unusable group stays a plain timeout.
+    let o = run(Behaviour {
+        invalid_ke_raw: Some(2),
+        ..Default::default()
+    })
+    .await;
+    assert!(
+        matches!(o.result, Err(VpnError::Timeout { .. })),
+        "{:?}",
+        o.result.err()
+    );
 }

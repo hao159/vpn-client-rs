@@ -20,6 +20,8 @@ pub enum ProtocolKind {
     OpenVpn,
     /// IKEv2/IPsec with EAP-MSCHAPv2 (experimental).
     Ipsec,
+    /// Fortinet SSL VPN tunnel mode (experimental).
+    FortiSsl,
     /// In-process mock engine for tests.
     #[cfg(feature = "mock")]
     Mock,

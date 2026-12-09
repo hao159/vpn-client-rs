@@ -33,3 +33,14 @@ Protocol registry: the registry is the `ConnectConfig` enum (one variant per com
 - Omnitun's `connect` → settings then `run(PacketIo)` on one mutable engine: workable, but it keeps the engine object borrowed for the session's life and has no capability discovery.
 - Unbounded channels: simpler, but no backpressure and unbounded memory.
 - Dynamic plugin registry (engines registered at run time by name, or loaded from shared libraries): no use case now, adds unsafe or global state; the enum plus features is checked at compile time.
+
+## Amendment: interactive authentication (2026-12-08)
+
+The decision above is unchanged. [ADR 0008](0008-fortinet.md) adds interactive authentication to the contract:
+
+- `EngineContext.connect_timeout` is replaced by `deadline: ConnectDeadline`, a handle shared by the session's outer wait and the engine for one attempt. Engines read it on every wait (`instant()`, `sleep_until()`, `with_margin()`), never once at the start.
+- `EngineContext.prompter` carries `SessionOptions.prompter`. `ctx.prompt(PromptRequest)` asks the application, and `ctx.interactive(fut)` runs any wait on the user (a prompt, a browser login callback). Both pause the deadline, bounded by `SessionOptions.interactive_timeout` per attempt, and both end with `Cancelled` when the attempt is cancelled.
+- A prompt with no prompter fails with `Rejected`; a dismissed prompt fails with `Cancelled`. `VpnClient` checks `ConnectConfig::needs_prompter()` before the first attempt and returns `Config` instead.
+- Browser logins and push approvals are reported as `SessionEvent::OpenBrowser` and `SessionEvent::PushPending`, not as prompts.
+- An answer is never replayed: each attempt prompts again with a new `PromptId`, and the session tells the prompter (`Prompter::cancel`) when an attempt ends with a prompt still open.
+- `Capabilities::interactive_auth` means "may require interactive authentication"; an engine that can prompt reports `true` whatever its configuration.

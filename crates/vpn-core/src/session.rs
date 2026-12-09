@@ -10,9 +10,11 @@ use tokio::task::{AbortHandle, JoinHandle};
 use tokio_util::sync::CancellationToken;
 
 use crate::capabilities::Capabilities;
+use crate::deadline::ConnectDeadline;
 use crate::engine::{EngineContext, EstablishedTunnel, VpnEngine};
 use crate::error::{Result, VpnError};
 use crate::packet::{DEFAULT_PACKET_CAPACITY, NetstackPackets};
+use crate::prompt::Prompter;
 use crate::state::{SessionEvent, SessionState};
 use crate::tunnel::TunnelConfig;
 
@@ -67,10 +69,16 @@ impl ReconnectPolicy {
 }
 
 /// Options for [`TunnelSession::connect`] and [`TunnelSession::connect_managed`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SessionOptions {
-    /// Time limit for each connect attempt.
+    /// Time limit for each connect attempt, not counting time spent waiting on the user.
     pub connect_timeout: Duration,
+    /// Total time each connect attempt may spend waiting on the user (prompts and
+    /// browser logins).
+    pub interactive_timeout: Duration,
+    /// Answers the engine's prompts. A profile that needs one fails before the first
+    /// attempt without it.
+    pub prompter: Option<Arc<dyn Prompter>>,
     /// Time limit for the driver to stop on disconnect or rejection.
     pub shutdown_timeout: Duration,
     /// Retry policy for connect attempts.
@@ -87,12 +95,29 @@ impl Default for SessionOptions {
     fn default() -> Self {
         Self {
             connect_timeout: Duration::from_secs(15),
+            interactive_timeout: Duration::from_secs(300),
+            prompter: None,
             shutdown_timeout: Duration::from_secs(5),
             reconnect: ReconnectPolicy::default(),
             packet_capacity: DEFAULT_PACKET_CAPACITY,
             event_capacity: 64,
             cancel: CancellationToken::new(),
         }
+    }
+}
+
+impl fmt::Debug for SessionOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionOptions")
+            .field("connect_timeout", &self.connect_timeout)
+            .field("interactive_timeout", &self.interactive_timeout)
+            .field("prompter", &self.prompter.as_ref().map(|_| "set"))
+            .field("shutdown_timeout", &self.shutdown_timeout)
+            .field("reconnect", &self.reconnect)
+            .field("packet_capacity", &self.packet_capacity)
+            .field("event_capacity", &self.event_capacity)
+            .field("cancel", &self.cancel)
+            .finish()
     }
 }
 
@@ -232,7 +257,8 @@ enum OneAttemptOutcome {
     Retryable(VpnError),
 }
 
-/// Runs one `engine.connect` attempt bounded by `opts.connect_timeout` and `shutdown_intent`.
+/// Runs one `engine.connect` attempt bounded by a fresh [`ConnectDeadline`] and
+/// `shutdown_intent`. Interactive waits inside the engine pause that deadline.
 ///
 /// The attempt uses an independent `attempt_cancel` token so once a managed generation is
 /// established, `shutdown_intent` can retire the stack first before cancelling the driver.
@@ -247,11 +273,13 @@ async fn run_one_attempt(
         return OneAttemptOutcome::Terminal(VpnError::Cancelled);
     }
     let attempt_cancel = CancellationToken::new();
+    let deadline = ConnectDeadline::new(opts.connect_timeout, opts.interactive_timeout);
     let ctx = EngineContext {
         cancel: attempt_cancel.clone(),
         events: events_tx.clone(),
         packet_capacity: opts.packet_capacity,
-        connect_timeout: opts.connect_timeout,
+        deadline: deadline.clone(),
+        prompter: opts.prompter.clone(),
     };
     let result = tokio::select! {
         biased;
@@ -259,17 +287,13 @@ async fn run_one_attempt(
             attempt_cancel.cancel();
             return OneAttemptOutcome::Terminal(VpnError::Cancelled);
         }
-        r = tokio::time::timeout(opts.connect_timeout, engine.connect(ctx)) => {
-            match r {
-                Ok(inner) => inner,
-                Err(_) => {
-                    attempt_cancel.cancel();
-                    Err(VpnError::Timeout {
-                        operation: "connect",
-                        after: opts.connect_timeout,
-                    })
-                }
-            }
+        r = engine.connect(ctx) => r,
+        _ = deadline.sleep_until() => {
+            attempt_cancel.cancel();
+            Err(VpnError::Timeout {
+                operation: "connect",
+                after: opts.connect_timeout,
+            })
         }
     };
 

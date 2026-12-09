@@ -53,6 +53,7 @@ async fn main() -> Result<(), BoxError> {
             fail_first: 0,
             connect_delay: Duration::ZERO,
             tunnel: tunnel("10.0.0.2/24"),
+            prompts: vec![],
         });
         spawn_peer(peers, banner);
         sessions.push(

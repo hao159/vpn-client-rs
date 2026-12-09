@@ -4,8 +4,13 @@
 //! The certificate must chain to the profile CA only (never system roots), the leaf must
 //! be an end entity, and an EKU extension, if present, must contain serverAuth or
 //! `id-kp-ipsecIKE`. The configured identity must equal IDr and be named by the
-//! certificate's subject alternative names. AUTH must use the Digital Signature method
-//! with ECDSA P-256/SHA-256 or P-384/SHA-384. This verifier is security-critical.
+//! certificate's subject alternative names. Exactly one CERT payload may be such a leaf;
+//! other certificates are intermediates or ignored roots.
+//!
+//! AUTH may use the Digital Signature method (RFC 7427) or RFC 4754 ECDSA (methods 9 and
+//! 10), with ECDSA P-256/SHA-256 or P-384/SHA-384, and, only with `fortigate_compat`,
+//! the legacy RSA method 1 (PKCS#1 v1.5 with SHA-1, see [`crate::legacy_sig`]). This
+//! verifier is security-critical.
 
 use std::fmt;
 use std::net::IpAddr;
@@ -18,6 +23,16 @@ use crate::wire::{Identification, id_type};
 
 /// AUTH method: Digital Signature (RFC 7427 §3).
 pub(crate) const AUTH_DIGITAL_SIGNATURE: u8 = 14;
+/// AUTH method: RSA Digital Signature, PKCS#1 v1.5 with SHA-1 (RFC 7296 §3.8).
+/// Most CERT payloads accepted from the gateway: a leaf, intermediates and stray roots.
+pub(crate) const MAX_CERTS: usize = 8;
+pub(crate) const AUTH_RSA_SHA1: u8 = 1;
+/// AUTH method: ECDSA with SHA-256 on P-256 (RFC 4754).
+pub(crate) const AUTH_ECDSA_P256: u8 = 9;
+/// AUTH method: ECDSA with SHA-384 on P-384 (RFC 4754).
+pub(crate) const AUTH_ECDSA_P384: u8 = 10;
+/// AUTH method: ECDSA with SHA-512 on P-521 (RFC 4754); ring has no P-521.
+pub(crate) const AUTH_ECDSA_P521: u8 = 11;
 
 /// DER contents of the serverAuth key purpose OID 1.3.6.1.5.5.7.3.1.
 const EKU_SERVER_AUTH: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
@@ -66,15 +81,24 @@ pub(crate) enum VerifyError {
     /// The EKU extension contains neither serverAuth nor `id-kp-ipsecIKE`.
     #[error("gateway certificate extended key usage does not allow IKE")]
     Eku,
-    /// IDr differs from the configured gateway identity.
+    /// IDr names neither the configured gateway nor the certificate's own subject.
     #[error("gateway IDr does not match the configured gateway")]
     IdentityMismatch,
     /// The certificate does not name the configured gateway identity.
     #[error("gateway certificate does not name the configured gateway")]
     NameMismatch,
-    /// The AUTH method is not Digital Signature.
+    /// The AUTH method is not one this client verifies.
     #[error("gateway AUTH method {0} is not allowed")]
     AuthMethod(u8),
+    /// The legacy RSA method needs the profile's `fortigate_compat` opt-in.
+    #[error("gateway AUTH method 1 (RSA with SHA-1) needs fortigate_compat")]
+    RsaNeedsCompat,
+    /// More than one certificate qualifies as the gateway's leaf.
+    #[error("more than one gateway certificate names the configured gateway")]
+    AmbiguousLeaf,
+    /// More CERT payloads than a gateway chain needs; each would be tried as the leaf.
+    #[error("gateway sent {0} certificates, more than {MAX_CERTS}")]
+    TooManyCertificates(usize),
     /// The AUTH data is too short to hold an AlgorithmIdentifier and a signature.
     #[error("gateway AUTH data is malformed")]
     MalformedAuth,
@@ -237,9 +261,12 @@ impl ExtendedKeyUsageValidator for IkeGatewayEku {
     }
 }
 
-/// Verifies the gateway's certificates (leaf first, then intermediates) at `now`:
-/// chain to `trust`, end-entity leaf, EKU policy, then `id` equal to `idr` and named by
-/// the leaf's subject alternative names.
+/// Verifies the gateway's certificates at `now` and picks its leaf: exactly one CERT
+/// payload must chain to `trust` (the others serving as intermediates), be an end entity
+/// that passes the EKU policy, and be named `id` by its subject alternative names. `idr`
+/// must name `id`, or be that certificate's own subject DN. Certificates that do not
+/// qualify, such as an extra self-signed root, are ignored; when none qualifies, the
+/// first certificate's failure is reported.
 pub(crate) fn verify_gateway(
     trust: &GatewayTrust,
     certs: &[Vec<u8>],
@@ -247,29 +274,84 @@ pub(crate) fn verify_gateway(
     idr: &Identification,
     now: UnixTime,
 ) -> Result<VerifiedGateway, VerifyError> {
-    let (leaf, rest) = certs.split_first().ok_or(VerifyError::NoCertificate)?;
-    let leaf_der = CertificateDer::from(leaf.as_slice());
-    let cert = EndEntityCert::try_from(&leaf_der).map_err(|_| VerifyError::BadCertificate)?;
-    let intermediates: Vec<CertificateDer<'_>> = rest
+    if certs.is_empty() {
+        return Err(VerifyError::NoCertificate);
+    }
+    // Every certificate is tried as the leaf with the rest as intermediates, before the
+    // gateway is authenticated: bound the chain builds.
+    if certs.len() > MAX_CERTS {
+        return Err(VerifyError::TooManyCertificates(certs.len()));
+    }
+    let all: Vec<CertificateDer<'_>> = certs
         .iter()
         .map(|c| CertificateDer::from(c.as_slice()))
         .collect();
+    let mut leaf = None;
+    let mut first_error = None;
+    for (i, der) in all.iter().enumerate() {
+        let others: Vec<CertificateDer<'_>> = all
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| *j != i)
+            .map(|(_, c)| c.clone())
+            .collect();
+        match qualify_leaf(trust, der, &others, id, idr, now) {
+            Ok(()) if leaf.is_some() => return Err(VerifyError::AmbiguousLeaf),
+            Ok(()) => leaf = Some(i),
+            Err(e) => {
+                first_error.get_or_insert(e);
+            }
+        }
+    }
+    match leaf {
+        Some(i) => Ok(VerifiedGateway {
+            leaf: certs[i].clone(),
+        }),
+        None => Err(first_error.unwrap_or(VerifyError::NoCertificate)),
+    }
+}
+
+/// Whether `der` is a valid gateway leaf with `intermediates`: chain, end entity, EKU,
+/// IDr, then the name.
+fn qualify_leaf(
+    trust: &GatewayTrust,
+    der: &CertificateDer<'_>,
+    intermediates: &[CertificateDer<'_>],
+    id: &GatewayId,
+    idr: &Identification,
+    now: UnixTime,
+) -> Result<(), VerifyError> {
+    let cert = EndEntityCert::try_from(der).map_err(|_| VerifyError::BadCertificate)?;
     cert.verify_for_usage(
         webpki::ALL_VERIFICATION_ALGS,
         &trust.anchors,
-        &intermediates,
+        intermediates,
         now,
         IkeGatewayEku,
         None,
         None,
     )
     .map_err(chain_error)?;
-    if !id.matches(idr) {
+    if !id.matches(idr) && !names_own_subject(&cert, idr) {
         return Err(VerifyError::IdentityMismatch);
     }
     cert.verify_is_valid_for_subject_name(&id.server_name()?)
-        .map_err(|_| VerifyError::NameMismatch)?;
-    Ok(VerifiedGateway { leaf: leaf.clone() })
+        .map_err(|_| VerifyError::NameMismatch)
+}
+
+/// Whether `idr` is an `ID_DER_ASN1_DN` equal, byte for byte, to the certificate's own
+/// subject. A FortiGate sends that IDr by default. It adds no identity claim: the
+/// certificate must still be named by the configured `gateway_id` in its subject
+/// alternative names.
+fn names_own_subject(cert: &EndEntityCert<'_>, idr: &Identification) -> bool {
+    if idr.id_type != id_type::DER_ASN1_DN {
+        return false;
+    }
+    let contents = cert.subject();
+    let mut name = vec![0x30];
+    der_length(contents.len(), &mut name);
+    name.extend_from_slice(contents);
+    idr.data == name
 }
 
 fn chain_error(e: webpki::Error) -> VerifyError {
@@ -286,16 +368,43 @@ fn chain_error(e: webpki::Error) -> VerifyError {
 impl VerifiedGateway {
     /// AUTH payload method and data, verified over the responder's signed octets.
     ///
-    /// `data` is `L | AlgorithmIdentifier (L bytes) | signature` (RFC 7427 §3), and the
-    /// signature is a DER `ECDSA-Sig-Value`.
+    /// - Method 14: `data` is `L | AlgorithmIdentifier (L bytes) | signature` (RFC 7427
+    ///   §3), and the signature is a DER `ECDSA-Sig-Value`.
+    /// - Methods 9 and 10: `data` is the fixed-length `r ‖ s` (RFC 4754 §7).
+    /// - Method 1, only when `compat`: `data` is a PKCS#1 v1.5 SHA-1 signature.
     pub(crate) fn verify_auth(
         &self,
         method: u8,
         data: &[u8],
         signed_octets: &[u8],
+        compat: bool,
     ) -> Result<(), VerifyError> {
-        if method != AUTH_DIGITAL_SIGNATURE {
-            return Err(VerifyError::AuthMethod(method));
+        let leaf = CertificateDer::from(self.leaf.as_slice());
+        let cert = EndEntityCert::try_from(&leaf).map_err(|_| VerifyError::BadCertificate)?;
+        let check = |alg: &dyn rustls_pki_types::SignatureVerificationAlgorithm, sig: &[u8]| {
+            cert.verify_signature(alg, signed_octets, sig)
+                .map_err(|e| match e {
+                    webpki::Error::UnsupportedSignatureAlgorithmForPublicKeyContext(_) => {
+                        VerifyError::SignatureAlgorithm
+                    }
+                    _ => VerifyError::Signature,
+                })
+        };
+        match method {
+            AUTH_DIGITAL_SIGNATURE => {}
+            AUTH_ECDSA_P256 | AUTH_ECDSA_P384 => {
+                let (alg, scalar_len) = if method == AUTH_ECDSA_P256 {
+                    (webpki::ring::ECDSA_P256_SHA256, 32)
+                } else {
+                    (webpki::ring::ECDSA_P384_SHA384, 48)
+                };
+                let der = crate::legacy_sig::fixed_to_der(data, scalar_len)
+                    .ok_or(VerifyError::MalformedAuth)?;
+                return check(alg, &der);
+            }
+            AUTH_RSA_SHA1 if compat => return check(&crate::legacy_sig::RSA_PKCS1_SHA1, data),
+            AUTH_RSA_SHA1 => return Err(VerifyError::RsaNeedsCompat),
+            other => return Err(VerifyError::AuthMethod(other)),
         }
         let (&len, rest) = data.split_first().ok_or(VerifyError::MalformedAuth)?;
         let len = usize::from(len);
@@ -303,20 +412,23 @@ impl VerifiedGateway {
             return Err(VerifyError::MalformedAuth);
         }
         let (alg_id, signature) = rest.split_at(len);
-        let alg = match alg_id {
-            ALG_ECDSA_SHA256 => webpki::ring::ECDSA_P256_SHA256,
-            ALG_ECDSA_SHA384 => webpki::ring::ECDSA_P384_SHA384,
+        // The hash is the responder's choice from our SIGNATURE_HASH_ALGORITHMS and need
+        // not follow the curve: try the leaf's curve, P-256 then P-384.
+        let algs = match alg_id {
+            ALG_ECDSA_SHA256 => [
+                webpki::ring::ECDSA_P256_SHA256,
+                webpki::ring::ECDSA_P384_SHA256,
+            ],
+            ALG_ECDSA_SHA384 => [
+                webpki::ring::ECDSA_P256_SHA384,
+                webpki::ring::ECDSA_P384_SHA384,
+            ],
             _ => return Err(VerifyError::SignatureAlgorithm),
         };
-        let leaf = CertificateDer::from(self.leaf.as_slice());
-        let cert = EndEntityCert::try_from(&leaf).map_err(|_| VerifyError::BadCertificate)?;
-        cert.verify_signature(alg, signed_octets, signature)
-            .map_err(|e| match e {
-                webpki::Error::UnsupportedSignatureAlgorithmForPublicKeyContext(_) => {
-                    VerifyError::SignatureAlgorithm
-                }
-                _ => VerifyError::Signature,
-            })
+        match check(algs[0], signature) {
+            Err(VerifyError::SignatureAlgorithm) => check(algs[1], signature),
+            other => other,
+        }
     }
 }
 
@@ -331,7 +443,8 @@ pub(crate) mod tests {
     };
     use ring::rand::SystemRandom;
     use ring::signature::{
-        ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P384_SHA384_ASN1_SIGNING, EcdsaKeyPair,
+        ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P256_SHA256_FIXED_SIGNING,
+        ECDSA_P384_SHA384_ASN1_SIGNING, ECDSA_P384_SHA384_FIXED_SIGNING, EcdsaKeyPair,
         EcdsaSigningAlgorithm,
     };
 
@@ -359,6 +472,8 @@ pub(crate) mod tests {
         ca: bool,
         alg: &'static SignatureAlgorithm,
         days: i64,
+        /// An organizational unit added to the subject, to lengthen it.
+        unit: Option<&'a str>,
     }
 
     impl Default for Spec<'_> {
@@ -369,6 +484,7 @@ pub(crate) mod tests {
                 ca: false,
                 alg: &rcgen::PKCS_ECDSA_P256_SHA256,
                 days: 2,
+                unit: None,
             }
         }
     }
@@ -406,6 +522,10 @@ pub(crate) mod tests {
             let sans: Vec<String> = spec.sans.iter().map(|s| (*s).to_owned()).collect();
             let mut p = CertificateParams::new(sans).unwrap();
             p.distinguished_name.push(DnType::CommonName, "gateway");
+            if let Some(unit) = spec.unit {
+                p.distinguished_name
+                    .push(DnType::OrganizationalUnitName, unit);
+            }
             p.extended_key_usages = spec.eku;
             if spec.ca {
                 p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -478,7 +598,12 @@ pub(crate) mod tests {
         let id = dns_id();
         let verified = verify(&ca, std::slice::from_ref(&leaf.der), &id).unwrap();
         verified
-            .verify_auth(AUTH_DIGITAL_SIGNATURE, &leaf.auth_p256(SIGNED), SIGNED)
+            .verify_auth(
+                AUTH_DIGITAL_SIGNATURE,
+                &leaf.auth_p256(SIGNED),
+                SIGNED,
+                false,
+            )
             .unwrap();
     }
 
@@ -492,7 +617,7 @@ pub(crate) mod tests {
         let verified = verify(&ca, std::slice::from_ref(&leaf.der), &dns_id()).unwrap();
         let auth = leaf.auth(ALG_ECDSA_SHA384, &ECDSA_P384_SHA384_ASN1_SIGNING, SIGNED);
         verified
-            .verify_auth(AUTH_DIGITAL_SIGNATURE, &auth, SIGNED)
+            .verify_auth(AUTH_DIGITAL_SIGNATURE, &auth, SIGNED, false)
             .unwrap();
     }
 
@@ -519,7 +644,12 @@ pub(crate) mod tests {
             let id = GatewayId::parse(addr).unwrap();
             let verified = verify(&ca, std::slice::from_ref(&leaf.der), &id).unwrap();
             verified
-                .verify_auth(AUTH_DIGITAL_SIGNATURE, &leaf.auth_p256(SIGNED), SIGNED)
+                .verify_auth(
+                    AUTH_DIGITAL_SIGNATURE,
+                    &leaf.auth_p256(SIGNED),
+                    SIGNED,
+                    false,
+                )
                 .unwrap();
         }
     }
@@ -651,6 +781,81 @@ pub(crate) mod tests {
         }
     }
 
+    /// The DER Name of a certificate's subject, as an `ID_DER_ASN1_DN` IDr carries it.
+    fn subject_idr(der: &[u8]) -> Identification {
+        let der = CertificateDer::from(der);
+        let cert = EndEntityCert::try_from(&der).unwrap();
+        let mut name = vec![0x30];
+        der_length(cert.subject().len(), &mut name);
+        name.extend_from_slice(cert.subject());
+        Identification::new(id_type::DER_ASN1_DN, name)
+    }
+
+    #[test]
+    fn a_dn_idr_must_be_the_leaf_subject_and_the_san_must_name_the_gateway() {
+        let ca = TestCa::new("ca");
+        let leaf = ca.gateway();
+        let impostor = ca.issue(Spec {
+            sans: &["other.example.com"],
+            ..Spec::default()
+        });
+        let trust = ca.trust();
+        let id = dns_id();
+        verify_gateway(
+            &trust,
+            std::slice::from_ref(&leaf.der),
+            &id,
+            &subject_idr(&leaf.der),
+            now(),
+        )
+        .unwrap();
+        // The impostor's own DN passes the IDr check, not the name check.
+        assert_eq!(
+            verify_gateway(
+                &trust,
+                std::slice::from_ref(&impostor.der),
+                &id,
+                &subject_idr(&impostor.der),
+                now()
+            )
+            .unwrap_err(),
+            VerifyError::NameMismatch
+        );
+        // A subject of 128 bytes or more takes the long DER length form.
+        let long = ca.issue(Spec {
+            unit: Some(&"remote access gateways ".repeat(6)),
+            ..Spec::default()
+        });
+        let long_idr = subject_idr(&long.der);
+        assert_eq!(long_idr.data[1], 0x81);
+        verify_gateway(
+            &trust,
+            std::slice::from_ref(&long.der),
+            &id,
+            &long_idr,
+            now(),
+        )
+        .unwrap();
+        // The CA's DN is not the leaf's subject.
+        let ca_der = CertificateDer::pem_slice_iter(ca.pem.as_bytes())
+            .next()
+            .unwrap()
+            .unwrap()
+            .to_vec();
+        let ca_name = subject_idr(&ca_der);
+        assert_eq!(
+            verify_gateway(
+                &trust,
+                std::slice::from_ref(&leaf.der),
+                &id,
+                &ca_name,
+                now()
+            )
+            .unwrap_err(),
+            VerifyError::IdentityMismatch
+        );
+    }
+
     #[test]
     fn same_ca_certificate_for_another_identity_is_rejected() {
         let ca = TestCa::new("ca");
@@ -682,35 +887,208 @@ pub(crate) mod tests {
         let last = auth.len() - 1;
         auth[last] ^= 0x01;
         assert_eq!(
-            verified.verify_auth(AUTH_DIGITAL_SIGNATURE, &auth, SIGNED),
+            verified.verify_auth(AUTH_DIGITAL_SIGNATURE, &auth, SIGNED, false),
             Err(VerifyError::Signature)
         );
         let other = leaf.auth_p256(b"other octets");
         assert_eq!(
-            verified.verify_auth(AUTH_DIGITAL_SIGNATURE, &other, SIGNED),
+            verified.verify_auth(AUTH_DIGITAL_SIGNATURE, &other, SIGNED, false),
             Err(VerifyError::Signature)
         );
         // A valid signature by a different key from the same CA.
         let stranger = ca.gateway().auth_p256(SIGNED);
         assert_eq!(
-            verified.verify_auth(AUTH_DIGITAL_SIGNATURE, &stranger, SIGNED),
+            verified.verify_auth(AUTH_DIGITAL_SIGNATURE, &stranger, SIGNED, false),
             Err(VerifyError::Signature)
         );
     }
 
     #[test]
-    fn non_signature_auth_methods_are_rejected() {
+    fn auth_methods_outside_the_envelope_are_rejected() {
         let ca = TestCa::new("ca");
         let leaf = ca.gateway();
         let verified = verify(&ca, std::slice::from_ref(&leaf.der), &dns_id()).unwrap();
         let auth = leaf.auth_p256(SIGNED);
-        // RSA signature, shared key MIC, RFC 4754 ECDSA P-256/P-384/P-521.
-        for method in [1, 2, 9, 10, 11] {
+        // Shared key MIC (the PSK method) and RFC 4754 ECDSA P-521.
+        for method in [2, 11, 0, 255] {
             assert_eq!(
-                verified.verify_auth(method, &auth, SIGNED),
+                verified.verify_auth(method, &auth, SIGNED, true),
                 Err(VerifyError::AuthMethod(method))
             );
         }
+        // RSA with SHA-1 only with fortigate_compat.
+        assert_eq!(
+            verified.verify_auth(AUTH_RSA_SHA1, &auth, SIGNED, false),
+            Err(VerifyError::RsaNeedsCompat)
+        );
+        // RFC 7427 data is not a fixed-length RFC 4754 signature.
+        for method in [AUTH_ECDSA_P256, AUTH_ECDSA_P384] {
+            assert_eq!(
+                verified.verify_auth(method, &auth, SIGNED, false),
+                Err(VerifyError::MalformedAuth)
+            );
+        }
+    }
+
+    fn fixed_signature(leaf: &Leaf, alg: &'static EcdsaSigningAlgorithm, msg: &[u8]) -> Vec<u8> {
+        let rng = SystemRandom::new();
+        let pair = EcdsaKeyPair::from_pkcs8(alg, &leaf.key.serialize_der(), &rng).unwrap();
+        pair.sign(&rng, msg).unwrap().as_ref().to_vec()
+    }
+
+    #[test]
+    fn rfc4754_ecdsa_verifies_and_enforces_the_curve() {
+        let ca = TestCa::new("ca");
+        let p256 = ca.gateway();
+        let p384 = ca.issue(Spec {
+            alg: &rcgen::PKCS_ECDSA_P384_SHA384,
+            ..Spec::default()
+        });
+        let v256 = verify(&ca, std::slice::from_ref(&p256.der), &dns_id()).unwrap();
+        let v384 = verify(&ca, std::slice::from_ref(&p384.der), &dns_id()).unwrap();
+        let sig256 = fixed_signature(&p256, &ECDSA_P256_SHA256_FIXED_SIGNING, SIGNED);
+        let sig384 = fixed_signature(&p384, &ECDSA_P384_SHA384_FIXED_SIGNING, SIGNED);
+        assert_eq!(sig256.len(), 64);
+        assert_eq!(sig384.len(), 96);
+        v256.verify_auth(AUTH_ECDSA_P256, &sig256, SIGNED, false)
+            .unwrap();
+        v384.verify_auth(AUTH_ECDSA_P384, &sig384, SIGNED, false)
+            .unwrap();
+        // Method 9 names P-256; a P-384 key cannot satisfy it, whatever the length.
+        assert_eq!(
+            v384.verify_auth(AUTH_ECDSA_P256, &sig384[..64], SIGNED, false),
+            Err(VerifyError::SignatureAlgorithm)
+        );
+        assert_eq!(
+            v256.verify_auth(
+                AUTH_ECDSA_P384,
+                &[sig256.clone(), vec![1; 32]].concat(),
+                SIGNED,
+                false
+            ),
+            Err(VerifyError::SignatureAlgorithm)
+        );
+        let mut forged = sig256.clone();
+        forged[63] ^= 1;
+        assert_eq!(
+            v256.verify_auth(AUTH_ECDSA_P256, &forged, SIGNED, false),
+            Err(VerifyError::Signature)
+        );
+        assert_eq!(
+            v256.verify_auth(AUTH_ECDSA_P256, &sig256, b"other octets", false),
+            Err(VerifyError::Signature)
+        );
+    }
+
+    /// An independent known answer made with OpenSSL 3.5 (`openssl dgst -sha1 -sign`
+    /// over [`SIGNED`]): an ECDSA root and intermediate and two RSA gateway leaves for
+    /// [`GATEWAY`], valid for 100 years. The private keys were discarded.
+    mod legacy_rsa {
+        pub(super) const CA_PEM: &str = include_str!("../tests/fixtures/legacy-rsa/ca.pem");
+        pub(super) const INTERMEDIATE: &[u8] =
+            include_bytes!("../tests/fixtures/legacy-rsa/intermediate.der");
+        pub(super) const LEAF_2048: &[u8] =
+            include_bytes!("../tests/fixtures/legacy-rsa/leaf-2048.der");
+        pub(super) const SIG_2048: &[u8] =
+            include_bytes!("../tests/fixtures/legacy-rsa/leaf-2048-sha1.sig");
+        pub(super) const LEAF_1024: &[u8] =
+            include_bytes!("../tests/fixtures/legacy-rsa/leaf-1024.der");
+        pub(super) const SIG_1024: &[u8] =
+            include_bytes!("../tests/fixtures/legacy-rsa/leaf-1024-sha1.sig");
+    }
+
+    #[test]
+    fn legacy_rsa_auth_needs_compat_and_a_2048_bit_key() {
+        let trust = GatewayTrust::from_pem(legacy_rsa::CA_PEM).unwrap();
+        let id = dns_id();
+        let chain = |leaf: &[u8]| {
+            verify_gateway(
+                &trust,
+                &[leaf.to_vec(), legacy_rsa::INTERMEDIATE.to_vec()],
+                &id,
+                &id.idr(),
+                now(),
+            )
+            .unwrap()
+        };
+        let v2048 = chain(legacy_rsa::LEAF_2048);
+        v2048
+            .verify_auth(AUTH_RSA_SHA1, legacy_rsa::SIG_2048, SIGNED, true)
+            .unwrap();
+        assert_eq!(
+            v2048.verify_auth(AUTH_RSA_SHA1, legacy_rsa::SIG_2048, SIGNED, false),
+            Err(VerifyError::RsaNeedsCompat)
+        );
+        let mut forged = legacy_rsa::SIG_2048.to_vec();
+        forged[100] ^= 1;
+        assert_eq!(
+            v2048.verify_auth(AUTH_RSA_SHA1, &forged, SIGNED, true),
+            Err(VerifyError::Signature)
+        );
+        // An RSA key cannot satisfy an ECDSA method.
+        assert_eq!(
+            v2048.verify_auth(AUTH_ECDSA_P256, &[1u8; 64], SIGNED, true),
+            Err(VerifyError::SignatureAlgorithm)
+        );
+        // The chain is fine, but ring refuses SHA-1 RSA keys under 2048 bits.
+        let v1024 = chain(legacy_rsa::LEAF_1024);
+        assert_eq!(
+            v1024.verify_auth(AUTH_RSA_SHA1, legacy_rsa::SIG_1024, SIGNED, true),
+            Err(VerifyError::Signature)
+        );
+    }
+
+    #[test]
+    fn the_leaf_is_the_one_certificate_naming_the_gateway() {
+        let ca = TestCa::new("ca");
+        let (sub, sub_der) = ca.intermediate("sub");
+        let leaf = sub.gateway();
+        let stranger = TestCa::new("stranger");
+        let stranger_root = CertificateDer::pem_slice_iter(stranger.pem.as_bytes())
+            .next()
+            .unwrap()
+            .unwrap()
+            .to_vec();
+        let own_root = CertificateDer::pem_slice_iter(ca.pem.as_bytes())
+            .next()
+            .unwrap()
+            .unwrap()
+            .to_vec();
+        // Extra self-signed roots, in any order, are ignored.
+        for certs in [
+            vec![leaf.der.clone(), sub_der.clone(), stranger_root.clone()],
+            vec![stranger_root.clone(), sub_der.clone(), leaf.der.clone()],
+            vec![own_root.clone(), leaf.der.clone(), sub_der.clone()],
+        ] {
+            let v = verify(&ca, &certs, &dns_id()).unwrap();
+            v.verify_auth(
+                AUTH_DIGITAL_SIGNATURE,
+                &leaf.auth_p256(SIGNED),
+                SIGNED,
+                false,
+            )
+            .unwrap();
+        }
+        // Two certificates that both qualify are refused.
+        let twin = sub.gateway();
+        assert_eq!(
+            verify(
+                &ca,
+                &[leaf.der.clone(), sub_der.clone(), twin.der],
+                &dns_id()
+            )
+            .unwrap_err(),
+            VerifyError::AmbiguousLeaf
+        );
+        // One that names another gateway does not qualify, and none is left.
+        let other = sub.issue(Spec {
+            sans: &["other.example.com"],
+            ..Spec::default()
+        });
+        assert_eq!(
+            verify(&ca, &[other.der, sub_der], &dns_id()).unwrap_err(),
+            VerifyError::NameMismatch
+        );
     }
 
     #[test]
@@ -729,14 +1107,24 @@ pub(crate) mod tests {
         for alg_id in [rsa, pss] {
             let auth = leaf.auth(alg_id, &ECDSA_P256_SHA256_ASN1_SIGNING, SIGNED);
             assert_eq!(
-                verified.verify_auth(AUTH_DIGITAL_SIGNATURE, &auth, SIGNED),
+                verified.verify_auth(AUTH_DIGITAL_SIGNATURE, &auth, SIGNED, false),
                 Err(VerifyError::SignatureAlgorithm)
             );
         }
-        // ecdsa-with-SHA384 over a P-256 key.
+        // ecdsa-with-SHA384 is accepted over a P-256 key (a FortiGate signs that way), so
+        // a SHA-256 signature labelled SHA-384 fails as a signature.
         let auth = leaf.auth(ALG_ECDSA_SHA384, &ECDSA_P256_SHA256_ASN1_SIGNING, SIGNED);
         assert_eq!(
-            verified.verify_auth(AUTH_DIGITAL_SIGNATURE, &auth, SIGNED),
+            verified.verify_auth(AUTH_DIGITAL_SIGNATURE, &auth, SIGNED, false),
+            Err(VerifyError::Signature)
+        );
+        // ecdsa-with-SHA512, which ring cannot verify and the client does not offer.
+        let sha512: &[u8] = &[
+            0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x04,
+        ];
+        let auth = leaf.auth(sha512, &ECDSA_P256_SHA256_ASN1_SIGNING, SIGNED);
+        assert_eq!(
+            verified.verify_auth(AUTH_DIGITAL_SIGNATURE, &auth, SIGNED, false),
             Err(VerifyError::SignatureAlgorithm)
         );
     }
@@ -750,13 +1138,13 @@ pub(crate) mod tests {
         let alg_end = 1 + ALG_ECDSA_SHA256.len();
         for cut in [0, 1, 5, alg_end] {
             assert_eq!(
-                verified.verify_auth(AUTH_DIGITAL_SIGNATURE, &auth[..cut], SIGNED),
+                verified.verify_auth(AUTH_DIGITAL_SIGNATURE, &auth[..cut], SIGNED, false),
                 Err(VerifyError::MalformedAuth),
                 "cut at {cut}"
             );
         }
         assert_eq!(
-            verified.verify_auth(AUTH_DIGITAL_SIGNATURE, &auth[..alg_end + 4], SIGNED),
+            verified.verify_auth(AUTH_DIGITAL_SIGNATURE, &auth[..alg_end + 4], SIGNED, false),
             Err(VerifyError::Signature)
         );
     }
@@ -854,5 +1242,177 @@ pub(crate) mod tests {
         let mut long = Vec::new();
         der_length(300, &mut long);
         assert_eq!(long, vec![0x82, 0x01, 0x2c]);
+    }
+
+    #[test]
+    fn too_many_certificates_are_refused_before_any_chain_is_built() {
+        let ca = TestCa::new("ca");
+        let leaf = ca.gateway();
+        let certs = vec![leaf.der.clone(); MAX_CERTS + 1];
+        assert_eq!(
+            verify(&ca, &certs, &dns_id()).unwrap_err(),
+            VerifyError::TooManyCertificates(MAX_CERTS + 1)
+        );
+    }
+
+    /// Gateway authentication captured from a FortiGate-VM (FortiOS 7.4.14) by
+    /// `scripts/interop/m4-capture.sh`: what a stock strongSwan initiator received and
+    /// verified. Throwaway certificates, valid for three days from the capture.
+    mod fortigate {
+        use crate::testing::GatewayCapture;
+
+        pub(super) const CA_ECDSA: &str =
+            include_str!("../tests/fixtures/fortigate-7.4/ca-ecdsa.pem");
+        pub(super) const CA_RSA: &str = include_str!("../tests/fixtures/fortigate-7.4/ca-rsa.pem");
+
+        pub(super) fn capture(name: &str) -> GatewayCapture {
+            let text = match name {
+                "ecdsa-method9" => {
+                    include_str!("../tests/fixtures/fortigate-7.4/ecdsa-method9.txt")
+                }
+                "ecdsa-method14" => {
+                    include_str!("../tests/fixtures/fortigate-7.4/ecdsa-method14.txt")
+                }
+                "ecdsa-method14-sha512" => {
+                    include_str!("../tests/fixtures/fortigate-7.4/ecdsa-method14-sha512.txt")
+                }
+                "rsa-method1" => include_str!("../tests/fixtures/fortigate-7.4/rsa-method1.txt"),
+                "rsa-method14" => include_str!("../tests/fixtures/fortigate-7.4/rsa-method14.txt"),
+                "ecdsa-dn-idr" => include_str!("../tests/fixtures/fortigate-7.4/ecdsa-dn-idr.txt"),
+                "rsa4096-nofrag" => {
+                    include_str!("../tests/fixtures/fortigate-7.4/rsa4096-nofrag.txt")
+                }
+                other => panic!("no capture {other}"),
+            };
+            GatewayCapture::parse(text).expect("committed capture matches the schema")
+        }
+    }
+
+    /// Verifies a capture's chain at its capture time, with its own IDr.
+    fn verify_capture(c: &GatewayCapture, ca_pem: &str) -> Result<VerifiedGateway, VerifyError> {
+        let trust = GatewayTrust::from_pem(ca_pem).unwrap();
+        let id = GatewayId::parse(&c.gateway_id).unwrap();
+        let idr = Identification::new(c.idr_type, c.idr.clone());
+        verify_gateway(
+            &trust,
+            &c.certs,
+            &id,
+            &idr,
+            UnixTime::since_unix_epoch(Duration::from_secs(c.captured_at)),
+        )
+    }
+
+    use crate::testing::GatewayCapture;
+
+    #[test]
+    fn a_fortigate_ecdsa_gateway_verifies_with_classic_and_digital_signature_auth() {
+        // Under RFC 7427 the P-256 key signs with SHA-384, the first hash of FortiGate's
+        // default list that the client offers.
+        let alg_id = |c: &GatewayCapture| c.auth_data[1..=usize::from(c.auth_data[0])].to_vec();
+        assert_eq!(
+            alg_id(&fortigate::capture("ecdsa-method14")),
+            ALG_ECDSA_SHA384
+        );
+        for (name, method) in [
+            ("ecdsa-method9", AUTH_ECDSA_P256),
+            ("ecdsa-method14", AUTH_DIGITAL_SIGNATURE),
+        ] {
+            let c = fortigate::capture(name);
+            assert_eq!(c.auth_method, method, "{name}");
+            assert_eq!(c.idr_type, id_type::FQDN, "{name}");
+            // FortiGate sends the leaf, then the issuing root it holds.
+            assert_eq!(c.certs.len(), 2, "{name}");
+            let v = verify_capture(&c, fortigate::CA_ECDSA).unwrap();
+            for compat in [false, true] {
+                v.verify_auth(c.auth_method, &c.auth_data, &c.octets, compat)
+                    .unwrap_or_else(|e| panic!("{name} (compat {compat}): {e:?}"));
+            }
+            let mut forged = c.octets.clone();
+            forged[0] ^= 1;
+            assert_eq!(
+                v.verify_auth(c.auth_method, &c.auth_data, &forged, false),
+                Err(VerifyError::Signature),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_fortigate_rsa_gateway_signs_with_sha1_and_needs_compat() {
+        // RSA-2048, and RSA-4096, whose first IKE_AUTH response exceeds 1280 bytes.
+        for (name, bytes) in [("rsa-method1", 1200..1280), ("rsa4096-nofrag", 1700..1800)] {
+            let c = fortigate::capture(name);
+            assert_eq!(c.auth_method, AUTH_RSA_SHA1);
+            assert_eq!(c.certs.len(), 1, "FortiGate sends only the RSA leaf");
+            assert!(
+                bytes.contains(&c.auth_response_bytes),
+                "{name}: {}",
+                c.auth_response_bytes
+            );
+            let v = verify_capture(&c, fortigate::CA_RSA).unwrap();
+            v.verify_auth(c.auth_method, &c.auth_data, &c.octets, true)
+                .unwrap();
+            assert_eq!(
+                v.verify_auth(c.auth_method, &c.auth_data, &c.octets, false),
+                Err(VerifyError::RsaNeedsCompat)
+            );
+        }
+    }
+
+    #[test]
+    fn a_fortigate_ecdsa_signature_with_sha512_is_refused() {
+        // What FortiGate sends to a client that lists SHA-512, as this one no longer does.
+        let c = fortigate::capture("ecdsa-method14-sha512");
+        let v = verify_capture(&c, fortigate::CA_ECDSA).unwrap();
+        assert_eq!(
+            v.verify_auth(c.auth_method, &c.auth_data, &c.octets, true),
+            Err(VerifyError::SignatureAlgorithm)
+        );
+    }
+
+    #[test]
+    fn a_fortigate_rsa_gateway_with_digital_signature_auth_is_refused() {
+        // RFC 7427 with an RSA key signs PKCS#1 v1.5 with SHA-2, which the verifier
+        // does not accept under method 14.
+        let c = fortigate::capture("rsa-method14");
+        assert_eq!(c.auth_method, AUTH_DIGITAL_SIGNATURE);
+        let v = verify_capture(&c, fortigate::CA_RSA).unwrap();
+        for compat in [false, true] {
+            assert_eq!(
+                v.verify_auth(c.auth_method, &c.auth_data, &c.octets, compat),
+                Err(VerifyError::SignatureAlgorithm)
+            );
+        }
+    }
+
+    #[test]
+    fn a_fortigate_default_identity_the_certificate_subject_dn_is_accepted() {
+        let c = fortigate::capture("ecdsa-dn-idr");
+        assert_eq!(c.idr_type, id_type::DER_ASN1_DN);
+        let subject = EndEntityCert::try_from(&CertificateDer::from(c.certs[0].as_slice()))
+            .map(|cert| cert.subject().to_vec())
+            .unwrap();
+        // IDr carries the DER Name, tag and length included; webpki's subject is its contents.
+        assert_eq!(&c.idr[2..], subject.as_slice());
+        // The DN IDr is accepted because it is the leaf's own subject, and the leaf's
+        // subject alternative name is the configured gateway.
+        let v = verify_capture(&c, fortigate::CA_ECDSA).unwrap();
+        v.verify_auth(c.auth_method, &c.auth_data, &c.octets, false)
+            .unwrap();
+        // Any other DN is refused.
+        let mut other = c.idr.clone();
+        *other.last_mut().unwrap() ^= 1;
+        let trust = GatewayTrust::from_pem(fortigate::CA_ECDSA).unwrap();
+        assert_eq!(
+            verify_gateway(
+                &trust,
+                &c.certs,
+                &GatewayId::parse(&c.gateway_id).unwrap(),
+                &Identification::new(id_type::DER_ASN1_DN, other),
+                UnixTime::since_unix_epoch(Duration::from_secs(c.captured_at)),
+            )
+            .unwrap_err(),
+            VerifyError::IdentityMismatch
+        );
     }
 }

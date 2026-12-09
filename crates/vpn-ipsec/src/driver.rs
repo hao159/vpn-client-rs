@@ -265,10 +265,20 @@ impl State {
     }
 
     async fn inbound_ike(&mut self, msg: &[u8]) -> vpn_core::Result<()> {
-        let Ok((h, _)) = Header::decode(msg) else {
+        let Ok((h, first)) = Header::decode(msg) else {
             self.counters.ike_dropped += 1;
             return Ok(());
         };
+        if first == crate::wire::payload_type::SKF {
+            // Only the handshake reassembles fragments; after it, the gateway's messages
+            // are small enough to come whole.
+            tracing::debug!(
+                message_id = h.message_id,
+                "IKE fragment after the handshake dropped"
+            );
+            self.counters.ike_dropped += 1;
+            return Ok(());
+        }
         if h.spi_i != self.spi_i || h.spi_r != self.spi_r {
             self.counters.ike_dropped += 1;
             return Ok(());

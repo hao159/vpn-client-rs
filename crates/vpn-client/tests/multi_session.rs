@@ -32,6 +32,7 @@ fn mock() -> (ConnectConfig, MockPeers) {
         fail_first: 0,
         connect_delay: Duration::ZERO,
         tunnel: tunnel("10.0.0.2/24"),
+        prompts: vec![],
     });
     (ConnectConfig::Mock(engine), peers)
 }

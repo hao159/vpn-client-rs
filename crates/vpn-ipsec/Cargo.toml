@@ -11,8 +11,10 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+aes.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
+cbc.workspace = true
 des = { workspace = true, features = ["zeroize"] }
 getrandom.workspace = true
 ipnet.workspace = true
@@ -22,6 +24,7 @@ rustls-pki-types.workspace = true
 rustls-webpki.workspace = true
 secrecy.workspace = true
 socket2.workspace = true
+subtle.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true

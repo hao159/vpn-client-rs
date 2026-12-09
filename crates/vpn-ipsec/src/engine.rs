@@ -6,15 +6,15 @@ use std::time::Duration;
 use ipnet::{IpNet, Ipv4Net, Ipv4Subnets};
 use tokio::time::Instant;
 use vpn_core::{
-    Capabilities, EngineContext, EstablishedTunnel, OperatingMode, ProtocolKind, SessionEvent,
-    TunnelConfig, VpnEngine, VpnError, packet_channel,
+    Capabilities, EngineContext, EstablishedTunnel, OperatingMode, OtpMode, PromptRequest,
+    ProtocolKind, SessionEvent, TunnelConfig, VpnEngine, VpnError, packet_channel,
 };
 
 use crate::config::IpsecConfig;
 use crate::driver::{self, BUF_SIZE, DriverParams};
 use crate::esp::{ESP_OVERHEAD, EspSa};
 use crate::exchange::Exchanger;
-use crate::handshake::{IkeSa, TunnelParams, establish};
+use crate::handshake::{IkeSa, Interactive, TunnelParams, establish_with};
 use crate::wire::TrafficSelector;
 
 /// The engine gives up this long before the session's connect timeout, so its own typed
@@ -48,7 +48,7 @@ impl IpsecEngine {
             modes: vec![OperatingMode::Userspace],
             ipv4: true,
             ipv6: false,
-            interactive_auth: false,
+            interactive_auth: true,
         }
     }
 }
@@ -63,24 +63,81 @@ fn selector_networks(ts: &TrafficSelector) -> Vec<IpNet> {
     }
 }
 
-/// Interface configuration from the gateway's assignment.
-pub(crate) fn tunnel_config(tunnel: &TunnelParams, mtu: u16) -> Result<TunnelConfig, VpnError> {
-    let routes: Vec<IpNet> = tunnel.routes.iter().flat_map(selector_networks).collect();
+/// The networks both `a` and `b` contain: the smaller one when one holds the other.
+fn intersect(a: Ipv4Net, b: Ipv4Net) -> Option<Ipv4Net> {
+    if a.contains(&b) {
+        Some(b)
+    } else if b.contains(&a) {
+        Some(a)
+    } else {
+        None
+    }
+}
+
+/// Interface configuration from the gateway's assignment, and warnings for the user.
+///
+/// Routes are the traffic selectors, narrowed to the configuration reply's subnets when
+/// it names any: a subnet outside every selector is dropped, since ESP could not carry
+/// it. A DNS server outside the routes but inside a selector gets a host route; one
+/// outside every selector is dropped with a warning.
+pub(crate) fn tunnel_config(
+    tunnel: &TunnelParams,
+    mtu: u16,
+) -> Result<(TunnelConfig, Vec<String>), VpnError> {
+    let selected: Vec<Ipv4Net> = tunnel
+        .routes
+        .iter()
+        .flat_map(selector_networks)
+        .filter_map(|n| match n {
+            IpNet::V4(n) => Some(n),
+            IpNet::V6(_) => None,
+        })
+        .collect();
+    let mut routes: Vec<Ipv4Net> = if tunnel.subnets.is_empty() {
+        selected.clone()
+    } else {
+        let mut narrowed = Vec::new();
+        for subnet in &tunnel.subnets {
+            for net in selected.iter().filter_map(|s| intersect(*s, *subnet)) {
+                if !narrowed.contains(&net) {
+                    narrowed.push(net);
+                }
+            }
+        }
+        narrowed
+    };
     if routes.is_empty() {
-        return Err(VpnError::Rejected(
-            "gateway traffic selectors contain no IPv4 network".into(),
-        ));
+        return Err(VpnError::Rejected(if tunnel.subnets.is_empty() {
+            "gateway traffic selectors contain no IPv4 network".into()
+        } else {
+            "gateway subnets lie outside its traffic selectors".into()
+        }));
+    }
+    let mut dns = Vec::new();
+    let mut warnings = Vec::new();
+    for server in &tunnel.dns {
+        let IpAddr::V4(v4) = *server else { continue };
+        if routes.iter().any(|r| r.contains(&v4)) {
+            dns.push(*server);
+        } else if selected.iter().any(|s| s.contains(&v4)) {
+            routes.push(Ipv4Net::new(v4, 32).expect("prefix 32 is valid"));
+            dns.push(*server);
+        } else {
+            warnings.push(format!(
+                "DNS server {v4} lies outside the tunnel's traffic selectors and is not used"
+            ));
+        }
     }
     let config = TunnelConfig {
         addresses: vec![IpNet::V4(
             Ipv4Net::new(tunnel.address, 32).expect("prefix 32 is valid"),
         )],
-        dns: tunnel.dns.clone(),
+        dns,
         mtu,
-        routes,
+        routes: routes.into_iter().map(IpNet::V4).collect(),
     };
     config.validate()?;
-    Ok(config)
+    Ok((config, warnings))
 }
 
 #[async_trait::async_trait]
@@ -90,11 +147,21 @@ impl VpnEngine for IpsecEngine {
     }
 
     /// Runs `IKE_SA_INIT` and `IKE_AUTH` (EAP-MSCHAPv2) over UDP port 4500, then starts the
-    /// tunnel driver. Fails with its own error [`CONNECT_MARGIN`] before
-    /// `ctx.connect_timeout`; gateway and policy refusals are [`VpnError::Rejected`].
+    /// tunnel driver. Fails with its own error [`CONNECT_MARGIN`] before `ctx.deadline`;
+    /// gateway and policy refusals are [`VpnError::Rejected`].
     async fn connect(&self, ctx: EngineContext) -> vpn_core::Result<EstablishedTunnel> {
         let started = Instant::now();
-        let deadline = started + ctx.connect_timeout.saturating_sub(CONNECT_MARGIN);
+        // Prompted before the IKE SA exists, so the wait opens nothing on the gateway.
+        let otp = match self.config.otp {
+            OtpMode::Append => Some(
+                ctx.prompt(PromptRequest::Otp {
+                    message: "One-time code for the VPN".into(),
+                })
+                .await?,
+            ),
+            OtpMode::None => None,
+        };
+        let deadline = ctx.deadline.with_margin(CONNECT_MARGIN);
         let ex = tokio::select! {
             biased;
             _ = ctx.cancel.cancelled() => return Err(VpnError::Cancelled),
@@ -103,7 +170,12 @@ impl VpnEngine for IpsecEngine {
         let ike: IkeSa = tokio::select! {
             biased;
             _ = ctx.cancel.cancelled() => return Err(VpnError::Cancelled),
-            r = establish(&self.config, &ex, rustls_pki_types::UnixTime::now) => r?,
+            r = establish_with(
+                &self.config,
+                &ex,
+                rustls_pki_types::UnixTime::now,
+                Interactive { otp, events: Some(ctx.events.clone()) },
+            ) => r?,
         };
         let mut ike = ike;
         let ready = tunnel_config(&ike.tunnel, self.config.mtu).and_then(|config| {
@@ -111,7 +183,7 @@ impl VpnEngine for IpsecEngine {
                 EspSa::new(&ike.child).map_err(|e| VpnError::Engine(format!("esp keys: {e}")))?;
             Ok((config, esp))
         });
-        let (config, esp) = match ready {
+        let ((config, warnings), esp) = match ready {
             Ok(r) => r,
             Err(e) => {
                 // The gateway holds an established IKE SA and lease for us.
@@ -133,6 +205,9 @@ impl VpnEngine for IpsecEngine {
             "ikev2 handshake completed"
         );
         let _ = ctx.events.try_send(SessionEvent::HandshakeCompleted);
+        for warning in warnings {
+            let _ = ctx.events.try_send(SessionEvent::Warning(warning));
+        }
         let (packets, engine_packets) = packet_channel(ctx.packet_capacity);
         debug_assert!(usize::from(config.mtu) + ESP_OVERHEAD < BUF_SIZE);
         let local = IpAddr::V4(ike.tunnel.address);

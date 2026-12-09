@@ -77,6 +77,18 @@ pub enum SessionEvent {
     },
     /// A non-fatal warning.
     Warning(String),
+    /// The engine needs the user to log in through a browser at `url`. The engine waits
+    /// for the result itself, with the connect deadline paused.
+    OpenBrowser {
+        /// The login page to open.
+        url: String,
+    },
+    /// The gateway sent an approval request to the user's device, and the engine waits
+    /// for it within the connect deadline.
+    PushPending {
+        /// What the user should expect, sanitized.
+        message: String,
+    },
 }
 
 #[cfg(test)]

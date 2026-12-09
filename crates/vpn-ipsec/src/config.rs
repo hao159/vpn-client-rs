@@ -1,11 +1,11 @@
 //! Connection settings for one IKEv2 gateway.
 
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use secrecy::{ExposeSecret, SecretString};
-use vpn_core::VpnError;
+use vpn_core::{OtpMode, VpnError};
 
 use crate::verifier::{GatewayId, GatewayTrust};
 
@@ -19,10 +19,15 @@ const MIN_DPD_INTERVAL: Duration = Duration::from_secs(10);
 const MAX_DPD_INTERVAL: Duration = Duration::from_secs(3600);
 /// Longest EAP identity accepted.
 const MAX_IDENTITY_LEN: usize = 253;
+/// Shortest allowed push wait.
+const MIN_PUSH_WAIT: Duration = Duration::from_secs(5);
+/// Longest allowed push wait.
+const MAX_PUSH_WAIT: Duration = Duration::from_secs(120);
 
 /// The EAP-MSCHAPv2 password. Held in a [`secrecy::SecretString`], zeroized on drop and
 /// never printed; load it from a 0600 file, never from an environment variable or a
 /// command-line argument (ADR 0005).
+#[derive(Default)]
 pub struct EapPassword(SecretString);
 
 impl EapPassword {
@@ -48,10 +53,11 @@ impl fmt::Debug for EapPassword {
 }
 
 /// Settings for one IKEv2 gateway reached over UDP port 4500 with EAP-MSCHAPv2 client
-/// authentication and an ECDSA gateway certificate.
+/// authentication and a certificate-authenticated gateway.
 ///
-/// Experimental: AES-GCM only, one child SA, no rekeying, no MOBIKE, no fragmentation;
-/// see ADR 0007.
+/// Experimental: one child SA, no rekeying, no MOBIKE; see ADR 0007 and, for the
+/// FortiGate settings, ADR 0008. Build it with `..IpsecConfig::default()` so that new
+/// fields keep their defaults; [`Default`] alone is not a valid configuration.
 #[derive(Debug)]
 pub struct IpsecConfig {
     /// Gateway UDP endpoint (normally port 4500).
@@ -71,6 +77,35 @@ pub struct IpsecConfig {
     /// After this long without traffic from the gateway, the client checks that it is
     /// alive; default [`DEFAULT_DPD_INTERVAL`], allowed 10 s to 3600 s.
     pub dpd_interval: Duration,
+    /// Also offer AES-CBC with HMAC-SHA2 after AES-GCM and accept the gateway's legacy
+    /// RSA AUTH (method 1, SHA-1), for FortiGate tunnels configured that way. Off by
+    /// default: without it the offer is AES-GCM only.
+    pub fortigate_compat: bool,
+    /// With [`OtpMode::Append`], each attempt prompts for a one-time code and sends the
+    /// password followed by the code as the MSCHAPv2 secret.
+    pub otp: OtpMode,
+    /// How long, beyond the connect deadline, the client waits for the gateway after the
+    /// MSCHAPv2 response, for an out-of-band push approval; allowed 5 s to 120 s. When
+    /// that wait runs out, the connection is rejected and not retried, so the user is
+    /// not pushed twice.
+    pub push_wait: Option<Duration>,
+}
+
+impl Default for IpsecConfig {
+    fn default() -> Self {
+        Self {
+            gateway: SocketAddr::from((Ipv4Addr::UNSPECIFIED, 4500)),
+            ca_pem: String::new(),
+            gateway_id: String::new(),
+            eap_identity: String::new(),
+            eap_password: EapPassword::default(),
+            mtu: DEFAULT_MTU,
+            dpd_interval: DEFAULT_DPD_INTERVAL,
+            fortigate_compat: false,
+            otp: OtpMode::None,
+            push_wait: None,
+        }
+    }
 }
 
 impl IpsecConfig {
@@ -95,7 +130,19 @@ impl IpsecConfig {
                 self.dpd_interval
             )));
         }
+        if let Some(wait) = self.push_wait
+            && !(MIN_PUSH_WAIT..=MAX_PUSH_WAIT).contains(&wait)
+        {
+            return Err(VpnError::Config(format!(
+                "push_wait {wait:?} outside {MIN_PUSH_WAIT:?}..={MAX_PUSH_WAIT:?}"
+            )));
+        }
         Ok(())
+    }
+
+    /// True when connecting prompts the user.
+    pub fn needs_prompter(&self) -> bool {
+        self.otp == OtpMode::Append
     }
 }
 
@@ -129,9 +176,23 @@ pub(crate) mod tests {
             gateway_id: "gw.example.test".into(),
             eap_identity: "user@example.test".into(),
             eap_password: EapPassword::new("not-a-real-password".into()),
-            mtu: DEFAULT_MTU,
-            dpd_interval: DEFAULT_DPD_INTERVAL,
+            ..IpsecConfig::default()
         }
+    }
+
+    #[test]
+    fn push_wait_is_bounded_and_otp_needs_a_prompter() {
+        let ca = crate::verifier::tests::TestCa::new("ca");
+        let mut c = config("192.0.2.1:4500".parse().unwrap(), ca.pem.clone());
+        c.gateway_id = crate::verifier::tests::GATEWAY.into();
+        c.validate().unwrap();
+        assert!(!c.needs_prompter());
+        for (wait, ok) in [(4, false), (5, true), (120, true), (121, false)] {
+            c.push_wait = Some(Duration::from_secs(wait));
+            assert_eq!(c.validate().is_ok(), ok, "{wait} s");
+        }
+        c.otp = OtpMode::Append;
+        assert!(c.needs_prompter());
     }
 
     #[test]

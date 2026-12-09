@@ -33,9 +33,12 @@
     feature = "wireguard",
     feature = "openvpn",
     feature = "ipsec",
+    feature = "fortissl",
     feature = "mock"
 )))]
-compile_error!("enable at least one of the `wireguard`, `openvpn`, `ipsec` or `mock` features");
+compile_error!(
+    "enable at least one of the `wireguard`, `openvpn`, `ipsec`, `fortissl` or `mock` features"
+);
 
 mod client;
 mod dns;
@@ -51,8 +54,14 @@ pub use session::Session;
 #[cfg(feature = "mock")]
 pub use vpn_core::mock::{MockBehavior, MockEngine, MockPeers};
 pub use vpn_core::{
-    Capabilities, Direction, OperatingMode, ProtocolKind, ReconnectPolicy, SessionEvent, SessionId,
-    SessionState, TunnelConfig,
+    Capabilities, ChannelPrompter, Direction, OperatingMode, OtpMode, PendingPrompt, PromptAnswer,
+    PromptAnswers, PromptId, PromptRequest, Prompter, ProtocolKind, ReconnectPolicy, SessionEvent,
+    SessionId, SessionState, TunnelConfig, prompt_channel,
+};
+#[cfg(feature = "fortissl")]
+pub use vpn_fortissl::{
+    Auth as FortiSslAuth, ClientCertificate as FortiSslClientCertificate, FortiSslConfig,
+    Gateway as FortiSslGateway,
 };
 #[cfg(feature = "ipsec")]
 pub use vpn_ipsec::{EapPassword, IpsecConfig};
@@ -64,7 +73,8 @@ pub use vpn_wireguard::{PeerConfig, PresharedKey, PrivateKey, PublicKey, WireGua
 
 /// Capabilities of every compiled-in protocol, in this order: WireGuard (feature
 /// `wireguard`), OpenVPN (feature `openvpn`, experimental), IPsec (feature `ipsec`,
-/// experimental), then Mock (feature `mock`).
+/// experimental), Fortinet SSL VPN (feature `fortissl`, experimental), then Mock
+/// (feature `mock`).
 pub fn protocols() -> Vec<Capabilities> {
     Vec::from([
         #[cfg(feature = "wireguard")]
@@ -73,6 +83,8 @@ pub fn protocols() -> Vec<Capabilities> {
         vpn_openvpn::OpenVpnEngine::static_capabilities(),
         #[cfg(feature = "ipsec")]
         vpn_ipsec::IpsecEngine::static_capabilities(),
+        #[cfg(feature = "fortissl")]
+        vpn_fortissl::FortiSslEngine::static_capabilities(),
         #[cfg(feature = "mock")]
         vpn_core::mock::MockEngine::static_capabilities(),
     ])

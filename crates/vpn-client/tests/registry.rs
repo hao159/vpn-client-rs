@@ -12,6 +12,9 @@ fn protocols_lists_compiled_engines_in_order() {
     if cfg!(feature = "ipsec") {
         expected.push(ProtocolKind::Ipsec);
     }
+    if cfg!(feature = "fortissl") {
+        expected.push(ProtocolKind::FortiSsl);
+    }
     expected.push(ProtocolKind::Mock);
     assert_eq!(kinds, expected);
 }

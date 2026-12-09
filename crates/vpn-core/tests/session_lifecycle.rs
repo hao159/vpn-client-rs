@@ -31,6 +31,7 @@ fn mock(fail_first: u32, connect_delay: Duration) -> (Arc<MockEngine>, vpn_core:
         fail_first,
         connect_delay,
         tunnel: tunnel(),
+        prompts: vec![],
     });
     (Arc::new(engine), peers)
 }

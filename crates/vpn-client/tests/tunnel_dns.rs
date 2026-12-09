@@ -270,6 +270,7 @@ async fn connect_mock(tunnel: TunnelConfig) -> (VpnClient, Session, MockPeers) {
         fail_first: 0,
         connect_delay: Duration::ZERO,
         tunnel,
+        prompts: vec![],
     });
     let client = VpnClient::new();
     let session = client

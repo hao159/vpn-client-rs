@@ -89,9 +89,12 @@ pub(crate) mod payload_type {
     pub(crate) const CP: u8 = 47;
     /// Extensible Authentication.
     pub(crate) const EAP: u8 = 48;
+    /// Encrypted and Authenticated Fragment (RFC 7383).
+    pub(crate) const SKF: u8 = 53;
 }
 
-/// Notify message types this client sends or acts on (RFC 7296 §3.10.1, RFC 7427).
+/// Notify message types this client sends or acts on (RFC 7296 §3.10.1, RFC 7383,
+/// RFC 7427).
 pub(crate) mod notify {
     /// Error: a critical payload was not understood.
     pub(crate) const UNSUPPORTED_CRITICAL_PAYLOAD: u16 = 1;
@@ -145,6 +148,8 @@ pub(crate) mod notify {
     pub(crate) const EAP_ONLY_AUTHENTICATION: u16 = 16417;
     /// Status: supported signature hash algorithms (RFC 7427).
     pub(crate) const SIGNATURE_HASH_ALGORITHMS: u16 = 16431;
+    /// Status: the sender can receive IKE messages in Encrypted Fragments (RFC 7383).
+    pub(crate) const FRAGMENTATION_SUPPORTED: u16 = 16430;
 }
 
 /// Why a message could not be parsed.
@@ -429,6 +434,8 @@ pub(crate) mod cfg {
     pub(crate) const INTERNAL_IP4_DNS: u16 = 3;
     /// `INTERNAL_IP6_ADDRESS`.
     pub(crate) const INTERNAL_IP6_ADDRESS: u16 = 8;
+    /// `INTERNAL_IP4_SUBNET`: an address and a netmask, 8 bytes.
+    pub(crate) const INTERNAL_IP4_SUBNET: u16 = 13;
     /// `INTERNAL_IP6_DNS`.
     pub(crate) const INTERNAL_IP6_DNS: u16 = 10;
 }

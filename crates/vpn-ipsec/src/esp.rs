@@ -1,18 +1,27 @@
-//! UDP-encapsulated ESP in tunnel mode with AES-GCM-16 (RFC 4303 §2, RFC 4106, RFC 3948).
+//! UDP-encapsulated ESP in tunnel mode (RFC 4303 §2, RFC 3948) with AES-GCM-16
+//! (RFC 4106), or with `fortigate_compat` AES-CBC and a truncated HMAC (RFC 3602,
+//! RFC 4868).
 //!
-//! An ESP packet is `SPI (4) | Seq (4) | IV (8) | ciphertext | ICV (16)`; the plaintext is
-//! `inner IP packet | padding 1, 2, 3, … | pad length | next header`, padded to a 4-byte
-//! boundary. The AAD is `SPI | Seq` (no ESN) and the nonce `salt | IV`. The IV is the
-//! sequence number, so a (key, nonce) pair never repeats.
+//! The plaintext is `inner IP packet | padding 1, 2, 3, … | pad length | next header`.
+//! With AES-GCM a packet is `SPI (4) | Seq (4) | IV (8) | ciphertext | ICV (16)`, padded
+//! to a 4-byte boundary; the AAD is `SPI | Seq` (no ESN) and the nonce `salt | IV`. The
+//! IV is the sequence number, so a (key, nonce) pair never repeats.
+//!
+//! With AES-CBC a packet is `SPI | Seq | IV (16) | ciphertext | ICV`, padded to the
+//! block size, with a random IV; the ICV is the truncated HMAC of everything before it,
+//! and is verified before anything is decrypted.
 
 use std::fmt;
 use std::time::Instant;
 
 use ring::aead::{Aad, LessSafeKey, Tag};
+use ring::rand::SystemRandom;
 use vpn_core::ReplayWindow;
 
+use crate::cbc_hmac::{BLOCK_LEN, CbcHmac};
 use crate::handshake::ChildSa;
 use crate::keys::GCM_SALT_LEN;
+use crate::proposal::Cipher;
 use crate::sk::{ICV_LEN, IV_LEN, SkError, nonce, split_key};
 
 /// SPI and sequence number.
@@ -21,9 +30,9 @@ const HEADER_LEN: usize = 8;
 const NEXT_HEADER_IPV4: u8 = 4;
 /// Next header value of a dummy packet (RFC 4303 §2.6), discarded silently.
 const NEXT_HEADER_NONE: u8 = 59;
-/// Most bytes ESP adds to an inner packet: header, IV, up to 3 pad bytes, pad length,
-/// next header and ICV.
-pub(crate) const ESP_OVERHEAD: usize = HEADER_LEN + IV_LEN + 3 + 2 + ICV_LEN;
+/// Most bytes ESP adds to an inner packet, over every suite: header, a 16-byte CBC IV,
+/// up to 15 pad bytes, pad length, next header and the longest (HMAC-SHA-512) ICV.
+pub(crate) const ESP_OVERHEAD: usize = HEADER_LEN + BLOCK_LEN + (BLOCK_LEN - 1) + 2 + 32;
 
 /// Why an inbound ESP packet was dropped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,20 +60,44 @@ pub(crate) enum EspInbound {
     Dummy,
 }
 
-/// The outbound sequence number would wrap; the SA must be rekeyed, which this engine
-/// does not support.
+/// Why an outbound packet was not sealed; the packet is dropped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("ESP sequence numbers exhausted (rekeying is not supported)")]
-pub(crate) struct SequenceExhausted;
+pub(crate) enum SealError {
+    /// The outbound sequence number would wrap; the SA must be rekeyed, which this
+    /// engine does not support.
+    #[error("ESP sequence numbers exhausted (rekeying is not supported)")]
+    SequenceExhausted,
+    /// No random IV could be drawn for AES-CBC; a predictable IV is never used.
+    #[error("random generator failed")]
+    Random,
+}
+
+/// AES-CBC and HMAC keys for both directions.
+struct CbcKeys {
+    seal: CbcHmac,
+    open: CbcHmac,
+}
+
+/// AES-GCM keys and salts for both directions.
+struct GcmKeys {
+    seal_key: LessSafeKey,
+    seal_salt: [u8; GCM_SALT_LEN],
+    open_key: LessSafeKey,
+    open_salt: [u8; GCM_SALT_LEN],
+}
+
+/// The keys of one child SA.
+enum Protection {
+    // Boxed: key schedules are large, and a value of either variant moves around.
+    Gcm(Box<GcmKeys>),
+    Cbc(Box<CbcKeys>),
+}
 
 /// One child SA's ESP state in both directions.
 pub(crate) struct EspSa {
     outbound_spi: [u8; 4],
     inbound_spi: [u8; 4],
-    seal_key: LessSafeKey,
-    seal_salt: [u8; GCM_SALT_LEN],
-    open_key: LessSafeKey,
-    open_salt: [u8; GCM_SALT_LEN],
+    protection: Protection,
     /// Sequence number of the next outbound packet; starts at 1.
     next_seq: u64,
     replay: ReplayWindow,
@@ -79,17 +112,30 @@ impl fmt::Debug for EspSa {
 }
 
 impl EspSa {
-    /// ESP state for a child SA negotiated in IKE_AUTH; keys `encr_i` seal, `encr_r` open.
+    /// ESP state for a child SA negotiated in IKE_AUTH; the `_i` keys seal, the `_r`
+    /// keys open.
     pub(crate) fn new(child: &ChildSa) -> Result<Self, SkError> {
-        let (seal_key, seal_salt) = split_key(&child.keys.encr_i)?;
-        let (open_key, open_salt) = split_key(&child.keys.encr_r)?;
+        let keys = &child.keys;
+        let protection = match child.cipher {
+            Cipher::Gcm { .. } => {
+                let (seal_key, seal_salt) = split_key(&keys.encr_i)?;
+                let (open_key, open_salt) = split_key(&keys.encr_r)?;
+                Protection::Gcm(Box::new(GcmKeys {
+                    seal_key,
+                    seal_salt,
+                    open_key,
+                    open_salt,
+                }))
+            }
+            Cipher::Cbc { integ, .. } => Protection::Cbc(Box::new(CbcKeys {
+                seal: CbcHmac::new(integ, &keys.encr_i, &keys.integ_i).map_err(|_| SkError::Key)?,
+                open: CbcHmac::new(integ, &keys.encr_r, &keys.integ_r).map_err(|_| SkError::Key)?,
+            })),
+        };
         Ok(Self {
             outbound_spi: child.outbound_spi,
             inbound_spi: child.inbound_spi,
-            seal_key,
-            seal_salt,
-            open_key,
-            open_salt,
+            protection,
             next_seq: 1,
             replay: ReplayWindow::new(None),
         })
@@ -101,41 +147,51 @@ impl EspSa {
     }
 
     /// Encapsulates `inner` into `out` (cleared first).
-    pub(crate) fn seal(
-        &mut self,
-        inner: &[u8],
-        out: &mut Vec<u8>,
-    ) -> Result<(), SequenceExhausted> {
-        let seq = u32::try_from(self.next_seq).map_err(|_| SequenceExhausted)?;
+    pub(crate) fn seal(&mut self, inner: &[u8], out: &mut Vec<u8>) -> Result<(), SealError> {
+        let seq = u32::try_from(self.next_seq).map_err(|_| SealError::SequenceExhausted)?;
         self.next_seq += 1;
-        let iv = u64::from(seq).to_be_bytes();
         out.clear();
         out.extend_from_slice(&self.outbound_spi);
         out.extend_from_slice(&seq.to_be_bytes());
-        out.extend_from_slice(&iv);
-        let body = out.len();
-        out.extend_from_slice(inner);
-        let pad = (4 - (inner.len() + 2) % 4) % 4;
-        out.extend((1..=pad).map(|i| i as u8));
-        out.push(pad as u8);
-        out.push(NEXT_HEADER_IPV4);
-        let (head, plaintext) = out.split_at_mut(body);
-        let tag = self
-            .seal_key
-            .seal_in_place_separate_tag(
-                nonce(&self.seal_salt, &iv),
-                Aad::from(&head[..HEADER_LEN]),
-                plaintext,
-            )
-            .expect("AES-GCM sealing cannot fail for packets this size");
-        out.extend_from_slice(tag.as_ref());
+        match &self.protection {
+            Protection::Gcm(keys) => {
+                let (seal_key, seal_salt) = (&keys.seal_key, &keys.seal_salt);
+                let iv = u64::from(seq).to_be_bytes();
+                out.extend_from_slice(&iv);
+                let body = out.len();
+                push_plaintext(out, inner, 4);
+                let (head, plaintext) = out.split_at_mut(body);
+                let tag = seal_key
+                    .seal_in_place_separate_tag(
+                        nonce(seal_salt, &iv),
+                        Aad::from(&head[..HEADER_LEN]),
+                        plaintext,
+                    )
+                    .expect("AES-GCM sealing cannot fail for packets this size");
+                out.extend_from_slice(tag.as_ref());
+            }
+            Protection::Cbc(keys) => {
+                let seal = &keys.seal;
+                let iv = CbcHmac::iv(&SystemRandom::new()).map_err(|_| SealError::Random)?;
+                out.extend_from_slice(&iv);
+                let body = out.len();
+                push_plaintext(out, inner, BLOCK_LEN);
+                seal.encrypt(&iv, &mut out[body..])
+                    .expect("the plaintext is padded to whole blocks");
+                seal.append_tag(out);
+            }
+        }
         Ok(())
     }
 
     /// Checks the SPI and replay window, authenticates, checks the padding, and only then
     /// records the sequence number.
     pub(crate) fn open(&mut self, packet: &[u8], now: Instant) -> Result<EspInbound, EspDrop> {
-        if packet.len() < HEADER_LEN + IV_LEN + 2 + ICV_LEN {
+        let (iv_len, icv_len) = match &self.protection {
+            Protection::Gcm(_) => (IV_LEN, ICV_LEN),
+            Protection::Cbc(keys) => (BLOCK_LEN, keys.open.tag_len()),
+        };
+        if packet.len() < HEADER_LEN + iv_len + 2 + icv_len {
             return Err(EspDrop::Short);
         }
         if packet[..4] != self.inbound_spi {
@@ -145,22 +201,39 @@ impl EspSa {
         if !self.replay.check(seq, now) {
             return Err(EspDrop::Replay);
         }
-        let iv: [u8; IV_LEN] = packet[HEADER_LEN..HEADER_LEN + IV_LEN]
-            .try_into()
-            .expect("8 bytes");
-        let (ciphertext, tag) =
-            packet[HEADER_LEN + IV_LEN..].split_at(packet.len() - HEADER_LEN - IV_LEN - ICV_LEN);
-        let tag = Tag::try_from(tag).map_err(|_| EspDrop::Authentication)?;
+        let ciphertext = &packet[HEADER_LEN + iv_len..packet.len() - icv_len];
         let mut plaintext = ciphertext.to_vec();
-        self.open_key
-            .open_in_place_separate_tag(
-                nonce(&self.open_salt, &iv),
-                Aad::from(&packet[..HEADER_LEN]),
-                tag,
-                &mut plaintext,
-                0..,
-            )
-            .map_err(|_| EspDrop::Authentication)?;
+        match &self.protection {
+            Protection::Gcm(keys) => {
+                let (open_key, open_salt) = (&keys.open_key, &keys.open_salt);
+                let iv: [u8; IV_LEN] = packet[HEADER_LEN..HEADER_LEN + IV_LEN]
+                    .try_into()
+                    .expect("8 bytes");
+                let tag = Tag::try_from(&packet[packet.len() - icv_len..])
+                    .map_err(|_| EspDrop::Authentication)?;
+                open_key
+                    .open_in_place_separate_tag(
+                        nonce(open_salt, &iv),
+                        Aad::from(&packet[..HEADER_LEN]),
+                        tag,
+                        &mut plaintext,
+                        0..,
+                    )
+                    .map_err(|_| EspDrop::Authentication)?;
+            }
+            Protection::Cbc(keys) => {
+                let open = &keys.open;
+                let (signed, tag) = packet.split_at(packet.len() - icv_len);
+                if !open.verify(signed, tag) {
+                    return Err(EspDrop::Authentication);
+                }
+                let iv: [u8; BLOCK_LEN] = packet[HEADER_LEN..HEADER_LEN + BLOCK_LEN]
+                    .try_into()
+                    .expect("16 bytes");
+                open.decrypt(&iv, &mut plaintext)
+                    .map_err(|_| EspDrop::Padding)?;
+            }
+        }
         let next_header = plaintext[plaintext.len() - 1];
         let pad = usize::from(plaintext[plaintext.len() - 2]);
         let inner_len = plaintext
@@ -185,6 +258,16 @@ impl EspSa {
             other => Err(EspDrop::NextHeader(other)),
         }
     }
+}
+
+/// Appends `inner`, RFC 4303 padding (1, 2, 3, …) to a multiple of `block` with the
+/// trailer, the pad length and the next header.
+fn push_plaintext(out: &mut Vec<u8>, inner: &[u8], block: usize) {
+    out.extend_from_slice(inner);
+    let pad = (block - (inner.len() + 2) % block) % block;
+    out.extend((1..=pad).map(|i| i as u8));
+    out.push(pad as u8);
+    out.push(NEXT_HEADER_IPV4);
 }
 
 #[cfg(test)]

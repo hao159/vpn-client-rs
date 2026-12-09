@@ -217,6 +217,12 @@ impl EapPeer {
         }
     }
 
+    /// True after the MSCHAPv2 Response was sent and before the gateway answered it: the
+    /// round a RADIUS backend may hold while it waits for a push approval.
+    pub(crate) fn awaiting_verdict(&self) -> bool {
+        matches!(self.state, State::ResponseSent { .. })
+    }
+
     /// Uses `challenge` as the peer challenge instead of a random one.
     #[cfg(test)]
     fn with_peer_challenge(mut self, challenge: [u8; CHALLENGE_LEN]) -> Self {
