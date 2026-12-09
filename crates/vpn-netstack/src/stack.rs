@@ -57,6 +57,8 @@ impl Shared {
         self.inner.lock().unwrap_or_else(|poisoned| {
             let mut guard = poisoned.into_inner();
             guard.close_after_failure();
+            // Lets the stack task see `closed` and exit.
+            self.notify.notify_one();
             guard
         })
     }
@@ -70,7 +72,6 @@ impl Drop for CloseOnUnwind<'_> {
     fn drop(&mut self) {
         if std::thread::panicking() {
             self.0.lock().close_after_failure();
-            self.0.notify.notify_waiters();
         }
     }
 }
@@ -144,10 +145,13 @@ impl Inner {
         self.listeners.clear();
     }
 
-    /// Closes the stack after a panic, without polling smoltcp again.
+    /// Closes the stack after a panic, without polling smoltcp again. Closing the
+    /// device ends the engine's packet channel once the stack task exits, so the
+    /// session learns that the tunnel is gone.
     fn close_after_failure(&mut self) {
         if !self.closed {
             self.close_sockets();
+            self.device.close();
             self.release_storage();
         }
     }
@@ -360,6 +364,10 @@ async fn run(
         }
         let (delay, tx_blocked) = {
             let mut guard = shared.lock();
+            if guard.closed {
+                // Closed after a panic: the sockets and device are already shut.
+                return;
+            }
             let inner = &mut *guard;
             for _ in 0..INBOUND_BATCH {
                 let Ok(packet) = rx.try_recv() else {
@@ -518,7 +526,7 @@ mod tests {
             mtu: 1400,
             routes: Vec::new(),
         });
-        let (packets, _engine) = packet_channel(64);
+        let (packets, mut engine) = packet_channel(64);
         let stack = NetStack::spawn(config, packets).unwrap();
         let socket = Arc::new(stack.udp_bind("10.0.0.2:5000".parse().unwrap()).unwrap());
         let reader = tokio::spawn({
@@ -551,6 +559,11 @@ mod tests {
             stack.udp_bind("10.0.0.2:5001".parse().unwrap()),
             Err(NetStackError::Closed)
         ));
+        // The engine's packet channel ends, so the session learns the tunnel is gone.
+        let ended = tokio::time::timeout(Duration::from_secs(5), engine.from_netstack.recv())
+            .await
+            .expect("the packet channel closed");
+        assert!(ended.is_none());
         stack.stop().await;
     }
 }
