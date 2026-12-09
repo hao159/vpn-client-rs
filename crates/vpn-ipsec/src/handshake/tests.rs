@@ -839,6 +839,19 @@ fn rejected_with(o: &Outcome, needle: &str) {
     }
 }
 
+/// After every attempt failed before the gateway authenticated, the error is retryable
+/// for the session, so a forged refusal cannot end it, and it keeps the last reason.
+fn retryable_before_auth(o: &Outcome, needle: &str) {
+    match &o.result {
+        Err(VpnError::Handshake(why)) => assert!(
+            why.contains(needle) && why.contains("before the gateway authenticated"),
+            "failed for {why:?}, expected {needle:?}"
+        ),
+        Err(e) => panic!("expected a retryable Handshake({needle}), got {e:?}"),
+        Ok(_) => panic!("expected a retryable Handshake({needle}), connected"),
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn connects_and_hands_over_the_sa() {
     for identity_round in [false, true] {
@@ -948,7 +961,7 @@ async fn no_eap_leaves_before_the_gateway_authenticates() {
             ..Default::default()
         })
         .await;
-        rejected_with(&o, needle);
+        retryable_before_auth(&o, needle);
         assert_eq!(
             o.gateway.eap_seen_unauthenticated, 0,
             "{needle}: an EAP response was sent to an unauthenticated gateway"
@@ -962,13 +975,13 @@ async fn no_eap_leaves_before_the_gateway_authenticates() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn refusal_before_the_gateway_authenticates_restarts() {
+async fn refusal_before_the_gateway_authenticates_restarts_and_stays_retryable() {
     let o = run(Behaviour {
         first_auth_notify: Some(notify::AUTHENTICATION_FAILED),
         ..Default::default()
     })
     .await;
-    rejected_with(&o, "IKE_AUTH refused: AUTHENTICATION_FAILED");
+    retryable_before_auth(&o, "IKE_AUTH refused: AUTHENTICATION_FAILED");
     assert_eq!(o.gateway.init_count, MAX_ATTEMPTS);
     assert_eq!(o.gateway.deletes, 0);
 }

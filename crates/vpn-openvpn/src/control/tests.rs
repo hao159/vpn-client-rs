@@ -59,31 +59,43 @@ fn expect_rejected(err: VpnError, needle: &str) {
     }
 }
 
+/// A handshake failure before the server authenticated is retryable, so a forged
+/// handshake record cannot end the session; the reason is kept for the final error.
+fn expect_retryable_before_auth(err: VpnError, needle: &str) {
+    match err {
+        VpnError::Handshake(m) => {
+            assert!(m.contains(needle), "{m}");
+            assert!(m.contains("before the server was authenticated"), "{m}");
+        }
+        other => panic!("expected a retryable Handshake containing {needle}, got {other:?}"),
+    }
+}
+
 #[test]
-fn handshake_signed_by_another_key_is_rejected() {
+fn handshake_signed_by_another_key_is_refused_and_retryable() {
     for versions in [&[&TLS12][..], &[&TLS13][..]] {
         let pki = Pki::new();
         let thief = pki.ca.server();
         let mut c = client(&pki);
         let mut s = TestServer::new(pki.server_config(versions, Some(&thief)));
         let err = run_handshake(&mut c, &mut s, 0, 50).err().unwrap();
-        expect_rejected(err, "BadSignature");
+        expect_retryable_before_auth(err, "BadSignature");
         assert!(s.keys.is_none());
     }
 }
 
 #[test]
-fn tls12_server_without_ems_is_rejected() {
+fn tls12_server_without_ems_is_refused_and_retryable() {
     let pki = Pki::new();
     let mut c = client(&pki);
     let mut s = TestServer::new(pki.server_config(&[&TLS12], None));
     s.strip_ems = true;
     let err = run_handshake(&mut c, &mut s, 0, 50).err().unwrap();
-    expect_rejected(err, "ExtendedMasterSecret");
+    expect_retryable_before_auth(err, "ExtendedMasterSecret");
 }
 
 #[test]
-fn server_from_other_ca_is_rejected() {
+fn server_from_other_ca_is_refused_and_retryable() {
     let pki = Pki::new();
     let other = Pki::new();
     let mut c = client(&pki);
@@ -91,7 +103,7 @@ fn server_from_other_ca_is_rejected() {
     let err = run_handshake(&mut c, &mut s, 0, 50).err().unwrap();
     // Both test CAs share a subject name, so webpki finds the wrong issuer and fails
     // on its signature; a differently named CA fails with UnknownIssuer.
-    expect_rejected(err, "invalid peer certificate");
+    expect_retryable_before_auth(err, "invalid peer certificate");
 }
 
 #[test]

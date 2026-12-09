@@ -102,16 +102,19 @@ pub(crate) struct ControlChannel {
     drops: ControlDrops,
 }
 
-/// Maps a rustls failure: certificate and policy problems are terminal refusals.
+/// Maps a rustls failure.
 ///
-/// An alert received while the TLS handshake is still running is retryable: until the
-/// server has authenticated, an on-path attacker can forge one, and a terminal error
-/// would let that attacker stop every retry.
+/// Every failure while the TLS handshake is still running is retryable: until the
+/// server has authenticated, an on-path attacker can forge an alert, a ServerHello
+/// rustls refuses, or a certificate chain from its own CA, and a terminal error would
+/// let that attacker stop every retry. A genuinely misconfigured server fails the same
+/// way on each attempt and ends the session when the retry budget runs out. After the
+/// handshake, certificate and policy problems are terminal refusals.
 fn tls_error(e: rustls::Error, handshaking: bool) -> VpnError {
+    if handshaking {
+        return VpnError::Handshake(format!("tls: {e} (before the server was authenticated)"));
+    }
     match e {
-        rustls::Error::AlertReceived(_) if handshaking => {
-            VpnError::Handshake(format!("tls: {e} (before the server was authenticated)"))
-        }
         rustls::Error::InvalidCertificate(_)
         | rustls::Error::PeerIncompatible(_)
         | rustls::Error::AlertReceived(_)

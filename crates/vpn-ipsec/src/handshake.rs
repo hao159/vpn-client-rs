@@ -144,8 +144,8 @@ pub(crate) struct TunnelParams {
 /// A failure in one handshake attempt.
 #[derive(Debug)]
 pub(crate) enum Failure {
-    /// Before the gateway authenticated: the attempt may be restarted. The error is the
-    /// one reported if no attempt succeeds.
+    /// Before the gateway authenticated: the attempt may be restarted. If no attempt
+    /// succeeds, the last such error is reported as retryable, never as `Rejected`.
     Unauthenticated(VpnError),
     /// After the gateway authenticated, or a local failure: final.
     Final(VpnError),
@@ -1126,7 +1126,15 @@ pub(crate) async fn establish_with(
             }
         }
     }
-    Err(last.unwrap_or_else(|| VpnError::Handshake("IKEv2 handshake failed".into())))
+    // Every recorded failure came before the gateway authenticated, so an on-path
+    // attacker could have forged it: the session may still retry, keeping the reason.
+    Err(match last {
+        Some(VpnError::Rejected(why)) => {
+            VpnError::Handshake(format!("{why} (before the gateway authenticated)"))
+        }
+        Some(e) => e,
+        None => VpnError::Handshake("IKEv2 handshake failed".into()),
+    })
 }
 
 /// After the gateway authenticated, a failure leaves an IKE SA on the gateway (RFC 7296
