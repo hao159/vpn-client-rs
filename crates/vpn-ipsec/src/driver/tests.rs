@@ -541,7 +541,7 @@ fn icmp_errors_on_the_socket_are_counted_not_fatal() {
         let unreachable: io::Result<()> = Err(io::Error::from_raw_os_error(libc::ENOPROTOOPT));
         assert!(matches!(check_io(unreachable, &mut n), Ok(None)));
     }
-    let fatal: io::Result<()> = Err(io::ErrorKind::PermissionDenied.into());
+    let fatal: io::Result<()> = Err(io::ErrorKind::InvalidInput.into());
     assert!(matches!(check_io(fatal, &mut n), Err(VpnError::Io(_))));
 }
 

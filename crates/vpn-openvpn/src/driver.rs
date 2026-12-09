@@ -335,7 +335,7 @@ mod tests {
             assert!(matches!(check_io(r, &mut n), Ok(None)));
             n -= 1;
         }
-        let r: io::Result<()> = Err(io::ErrorKind::PermissionDenied.into());
+        let r: io::Result<()> = Err(io::ErrorKind::InvalidInput.into());
         assert!(matches!(check_io(r, &mut n), Err(VpnError::Io(_))));
         assert_eq!(n, 1);
     }

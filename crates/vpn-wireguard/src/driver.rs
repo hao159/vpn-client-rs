@@ -27,43 +27,20 @@ const UNDERLOAD_WARN_INTERVAL: Duration = Duration::from_secs(5);
 /// Size of the encapsulation and decapsulation buffers.
 pub(crate) const BUF_SIZE: usize = MAX_IP_PACKET + 32;
 
-/// Maps a UDP I/O result: errors that ICMP or a local condition can cause (refused,
-/// reset, host/network unreachable, would-block, message too long) are transient and
-/// counted (`Ok(None)`), as unauthenticated input must not tear down the tunnel; any
-/// other error ends the caller.
+/// Maps a UDP I/O result: errors that a spoofable ICMP message or a local condition can
+/// cause ([`vpn_core::is_transient_udp_error`]) are transient and counted (`Ok(None)`),
+/// as unauthenticated input must not tear down the tunnel; any other error ends the
+/// caller.
 pub(crate) fn check_io<T>(r: io::Result<T>, transient_io: &mut u64) -> vpn_core::Result<Option<T>> {
     match r {
         Ok(v) => Ok(Some(v)),
-        Err(e) if is_transient(&e) => {
+        Err(e) if vpn_core::is_transient_udp_error(&e) => {
             tracing::debug!(?e, "transient udp error");
             *transient_io += 1;
             Ok(None)
         }
         Err(e) => Err(VpnError::Io(e)),
     }
-}
-
-fn is_transient(e: &io::Error) -> bool {
-    matches!(
-        e.kind(),
-        io::ErrorKind::ConnectionRefused
-            | io::ErrorKind::ConnectionReset
-            | io::ErrorKind::HostUnreachable
-            | io::ErrorKind::NetworkUnreachable
-            | io::ErrorKind::WouldBlock
-    ) || is_message_too_long(e)
-}
-
-/// ICMP "fragmentation needed" reported on the connected socket; the kernel lowers its
-/// path MTU estimate and fragments later datagrams locally.
-#[cfg(unix)]
-fn is_message_too_long(e: &io::Error) -> bool {
-    e.raw_os_error() == Some(libc::EMSGSIZE)
-}
-
-#[cfg(not(unix))]
-fn is_message_too_long(_: &io::Error) -> bool {
-    false
 }
 
 /// Sends one datagram, applying the transient error rule.
@@ -337,19 +314,35 @@ async fn run_timers(
 mod tests {
     use super::*;
 
+    /// Every errno an ICMP error can raise on the connected socket (Linux) is counted,
+    /// not fatal: one spoofed ICMP packet quoting the 4-tuple must not end the tunnel.
     #[cfg(unix)]
     #[test]
-    fn message_too_long_is_transient() {
-        let mut count = 0;
-        let r: io::Result<()> = Err(io::Error::from_raw_os_error(libc::EMSGSIZE));
-        assert!(matches!(check_io(r, &mut count), Ok(None)));
-        assert_eq!(count, 1);
+    fn icmp_caused_errors_do_not_end_the_driver() {
+        let mut codes = vec![
+            libc::ECONNREFUSED,
+            libc::EHOSTUNREACH,
+            libc::ENETUNREACH,
+            libc::ENOPROTOOPT,
+            libc::EHOSTDOWN,
+            libc::EPROTO,
+            libc::EMSGSIZE,
+            libc::EACCES,
+        ];
+        #[cfg(target_os = "linux")]
+        codes.push(libc::ENONET);
+        for code in codes {
+            let mut count = 0;
+            let r: io::Result<()> = Err(io::Error::from_raw_os_error(code));
+            assert!(matches!(check_io(r, &mut count), Ok(None)), "errno {code}");
+            assert_eq!(count, 1);
+        }
     }
 
     #[test]
     fn other_io_errors_end_the_driver() {
         let mut count = 0;
-        let r: io::Result<()> = Err(io::ErrorKind::PermissionDenied.into());
+        let r: io::Result<()> = Err(io::ErrorKind::InvalidInput.into());
         assert!(matches!(check_io(r, &mut count), Err(VpnError::Io(_))));
         assert_eq!(count, 0);
     }
