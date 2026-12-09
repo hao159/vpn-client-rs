@@ -63,10 +63,10 @@ The source is the [protocol notes](../../docs/research/fortinet-protocol-notes.m
    `form.rs` writes `application/x-www-form-urlencoded` bodies with every name and value percent-encoded, including the values echoed from a challenge. <!-- Red Team: form encoding -->
 4. **Login state machine.**
    - Password, then (`tokeninfo` or HTML form) → `ctx.prompt(Otp)`.
-   - For `ftm_push`: emit `SessionEvent::PushPending`, then poll as the notes describe, inside the normal connect deadline (push is not paused time).
+   - For `ftm_push`: emit `SessionEvent::PushPending`, then poll as the notes describe. Push is not paused time; the connect deadline is extended once by `push_wait` (default 60 s, 5–120 s; decided 2026-12-09).
    - Errors:
      - 405, a refused token, or an expired push is `Rejected`;
-     - a network fault or timeout before the password was sent is retryable;
+     - a network fault or timeout before the password was sent is retryable, including a failure to connect before a form carrying an appended OTP was sent (decided 2026-12-09);
      - after an OTP or push was used, every failure is `Rejected`, so no new OTP or push is requested;
      - a dismissed prompt is `Cancelled`.
    - Challenge text reaches the prompt only after `vpn_core::sanitize_text`.

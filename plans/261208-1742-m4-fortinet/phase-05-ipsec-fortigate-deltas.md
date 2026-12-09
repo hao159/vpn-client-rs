@@ -126,7 +126,8 @@ Done offline, verified by `cargo test -p vpn-ipsec --all-features` and `run-m3.s
 
 Step 1 done on 2026-12-09 against the FortiOS 7.4.14 trial through a DES strongSwan oracle (`scripts/interop/m4-capture.sh`); the known answers are in `crates/vpn-ipsec/tests/fixtures/fortigate-7.4/` and verified by the verifier tests. The capture found that FortiGate signs RFC 7427 AUTH with the first hash of its list the client offers (SHA-512 by default), so the client now offers SHA-256 and SHA-384 only and accepts either on P-256 and P-384.
 
+The IDr DN decision (user, 2026-12-09): instead of `GatewayId::Dn`, the verifier accepts an `ID_DER_ASN1_DN` IDr equal to the verified leaf's own subject, the leaf still being named by `gateway_id`. The FortiGate DN capture verifies, and a unit test refuses another certificate's DN and the CA's DN.
+
 Open:
-- the IDr DN decision: FortiGate's default IDr is `ID_DER_ASN1_DN`, which the verifier refuses for a DNS `gateway_id` (user decision pending);
 - step 6: the ECDSA and RSA-leaf-only replies fit in 1280 bytes, but an RSA leaf with its root could not be produced on the trial;
 - the `INTERNAL_IP4_SUBNET` reply and the live smoke, which need a licence without the low-encryption limit.
