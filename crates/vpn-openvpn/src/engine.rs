@@ -35,6 +35,12 @@ impl OpenVpnEngine {
     /// Validates `config` and prepares the TLS configuration.
     pub fn new(config: OpenVpnConfig) -> Result<Self, VpnError> {
         config.validate()?;
+        if config.verify_x509_name.is_none() {
+            tracing::warn!(
+                "verify_x509_name is not set: any server certificate issued by the \
+                 configured CA is accepted as this server"
+            );
+        }
         let tls = tls::client_config(
             &parse_certs(&config.ca_pem, "ca")?,
             parse_certs(&config.cert_chain_pem, "client certificate")?,
