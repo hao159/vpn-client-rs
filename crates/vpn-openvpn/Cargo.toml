@@ -32,6 +32,7 @@ tracing.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 rcgen.workspace = true
 time.workspace = true
 tokio.workspace = true
@@ -40,3 +41,8 @@ vpn-netstack.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
 libc.workspace = true
+
+[[bench]]
+name = "data_channel"
+harness = false
+required-features = ["testing"]

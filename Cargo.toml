@@ -24,6 +24,7 @@ boringtun = { version = "0.7.1", default-features = false }
 bytes = "1.12"
 cbc = { version = "0.2", features = ["zeroize"] }
 clap = { version = "4.6", features = ["derive"] }
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 getrandom = "0.4"
 md4 = "0.11"
 des = "0.9"

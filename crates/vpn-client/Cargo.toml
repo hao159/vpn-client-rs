@@ -46,6 +46,7 @@ tracing.workspace = true
 zeroize = { workspace = true, optional = true }
 
 [dev-dependencies]
+criterion.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 tracing-subscriber.workspace = true
@@ -95,3 +96,8 @@ required-features = ["ipsec"]
 [[test]]
 name = "fortissl_offline"
 required-features = ["fortissl"]
+
+[[bench]]
+name = "session_throughput"
+harness = false
+required-features = ["testing", "mock", "wireguard"]
