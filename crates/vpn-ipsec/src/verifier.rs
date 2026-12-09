@@ -472,6 +472,8 @@ pub(crate) mod tests {
         ca: bool,
         alg: &'static SignatureAlgorithm,
         days: i64,
+        /// An organizational unit added to the subject, to lengthen it.
+        unit: Option<&'a str>,
     }
 
     impl Default for Spec<'_> {
@@ -482,6 +484,7 @@ pub(crate) mod tests {
                 ca: false,
                 alg: &rcgen::PKCS_ECDSA_P256_SHA256,
                 days: 2,
+                unit: None,
             }
         }
     }
@@ -519,6 +522,10 @@ pub(crate) mod tests {
             let sans: Vec<String> = spec.sans.iter().map(|s| (*s).to_owned()).collect();
             let mut p = CertificateParams::new(sans).unwrap();
             p.distinguished_name.push(DnType::CommonName, "gateway");
+            if let Some(unit) = spec.unit {
+                p.distinguished_name
+                    .push(DnType::OrganizationalUnitName, unit);
+            }
             p.extended_key_usages = spec.eku;
             if spec.ca {
                 p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -814,6 +821,21 @@ pub(crate) mod tests {
             .unwrap_err(),
             VerifyError::NameMismatch
         );
+        // A subject of 128 bytes or more takes the long DER length form.
+        let long = ca.issue(Spec {
+            unit: Some(&"remote access gateways ".repeat(6)),
+            ..Spec::default()
+        });
+        let long_idr = subject_idr(&long.der);
+        assert_eq!(long_idr.data[1], 0x81);
+        verify_gateway(
+            &trust,
+            std::slice::from_ref(&long.der),
+            &id,
+            &long_idr,
+            now(),
+        )
+        .unwrap();
         // The CA's DN is not the leaf's subject.
         let ca_der = CertificateDer::pem_slice_iter(ca.pem.as_bytes())
             .next()
