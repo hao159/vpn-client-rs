@@ -102,6 +102,12 @@ async fn token_login_tcp_echo_and_clean_disconnect() {
         let started = Instant::now();
         session.disconnect().await.expect("disconnect");
         assert!(started.elapsed() < shutdown_timeout);
+        // The Terminate-Request is best effort: the client waits for the Ack only briefly,
+        // so on a loaded host the gateway may read the request after disconnect returns.
+        let until = Instant::now() + Duration::from_secs(5);
+        while gw.counters().lcp_terminates == 0 && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         let counters = gw.counters();
         assert_eq!(counters.tunnels, 1);
         assert_eq!(counters.lcp_terminates, 1);
