@@ -76,6 +76,33 @@ impl fmt::Debug for ConnectConfig {
     }
 }
 
+impl ConnectConfig {
+    /// True when connecting may prompt the user, so
+    /// [`SessionOptions::prompter`](vpn_core::SessionOptions::prompter) must be set.
+    pub fn needs_prompter(&self) -> bool {
+        match *self {
+            #[cfg(feature = "wireguard")]
+            ConnectConfig::WireGuard(_) => false,
+            #[cfg(feature = "openvpn")]
+            ConnectConfig::OpenVpn(_) => false,
+            #[cfg(feature = "ipsec")]
+            ConnectConfig::Ipsec(_) => false,
+            #[cfg(feature = "mock")]
+            ConnectConfig::Mock(ref engine) => engine.needs_prompter(),
+        }
+    }
+}
+
+/// Refuses a configuration that needs a prompter when none is set, before any attempt.
+fn check_prompter(config: &ConnectConfig, options: &ConnectOptions) -> Result<(), Error> {
+    if config.needs_prompter() && options.session.prompter.is_none() {
+        return Err(Error::Vpn(vpn_core::VpnError::Config(
+            "this profile needs interactive authentication: set SessionOptions::prompter".into(),
+        )));
+    }
+    Ok(())
+}
+
 /// Options for [`VpnClient::connect`] and [`VpnClient::connect_rebinding`].
 #[derive(Debug, Clone, Default)]
 pub struct ConnectOptions {
@@ -105,6 +132,7 @@ impl VpnClient {
         config: ConnectConfig,
         options: ConnectOptions,
     ) -> Result<Session, Error> {
+        check_prompter(&config, &options)?;
         let engine: Arc<dyn VpnEngine> = match config {
             #[cfg(feature = "wireguard")]
             ConnectConfig::WireGuard(c) => Arc::new(vpn_wireguard::WireGuardEngine::new(c)?),
@@ -152,6 +180,7 @@ impl VpnClient {
         config: ConnectConfig,
         options: ConnectOptions,
     ) -> Result<Session, Error> {
+        check_prompter(&config, &options)?;
         match config {
             #[cfg(feature = "wireguard")]
             ConnectConfig::WireGuard(c) => {
@@ -1266,11 +1295,45 @@ mod tests {
 
     #[cfg(feature = "mock")]
     #[tokio::test]
+    async fn a_profile_that_prompts_needs_a_prompter_before_any_attempt() {
+        for rebinding in [false, true] {
+            let (mock_engine, _peers) = vpn_core::MockEngine::new(vpn_core::MockBehavior {
+                fail_first: 0,
+                connect_delay: Duration::ZERO,
+                tunnel: base_tunnel(),
+                prompts: vec![vpn_core::PromptRequest::Otp {
+                    message: "code".into(),
+                }],
+            });
+            let config = ConnectConfig::Mock(mock_engine);
+            assert!(config.needs_prompter());
+            let client = VpnClient::new();
+            let res = if rebinding {
+                client
+                    .connect_rebinding(config, ConnectOptions::default())
+                    .await
+            } else {
+                client.connect(config, ConnectOptions::default()).await
+            };
+            // Inside the engine, a missing prompter is `Rejected`; `Config` shows the
+            // check ran before any attempt.
+            assert!(
+                matches!(&res, Err(Error::Vpn(VpnError::Config(m))) if m.contains("prompter")),
+                "rebinding {rebinding}: {:?}",
+                res.err()
+            );
+            assert!(client.sessions().is_empty());
+        }
+    }
+
+    #[cfg(feature = "mock")]
+    #[tokio::test]
     async fn connect_rebinding_rejects_mock_config() {
         let (mock_engine, _peers) = vpn_core::MockEngine::new(vpn_core::MockBehavior {
             fail_first: 0,
             connect_delay: Duration::ZERO,
             tunnel: base_tunnel(),
+            prompts: vec![],
         });
         let client = VpnClient::new();
         let res = client

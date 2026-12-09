@@ -26,7 +26,8 @@ fn context(
         cancel: cancel.clone(),
         events,
         packet_capacity: 64,
-        connect_timeout: Duration::from_secs(15),
+        deadline: vpn_core::ConnectDeadline::new(Duration::from_secs(15), Duration::ZERO),
+        prompter: None,
     };
     (ctx, events_rx)
 }

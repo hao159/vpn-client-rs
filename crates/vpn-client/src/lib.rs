@@ -51,8 +51,9 @@ pub use session::Session;
 #[cfg(feature = "mock")]
 pub use vpn_core::mock::{MockBehavior, MockEngine, MockPeers};
 pub use vpn_core::{
-    Capabilities, Direction, OperatingMode, ProtocolKind, ReconnectPolicy, SessionEvent, SessionId,
-    SessionState, TunnelConfig,
+    Capabilities, ChannelPrompter, Direction, OperatingMode, OtpMode, PendingPrompt, PromptAnswer,
+    PromptAnswers, PromptId, PromptRequest, Prompter, ProtocolKind, ReconnectPolicy, SessionEvent,
+    SessionId, SessionState, TunnelConfig, prompt_channel,
 };
 #[cfg(feature = "ipsec")]
 pub use vpn_ipsec::{EapPassword, IpsecConfig};

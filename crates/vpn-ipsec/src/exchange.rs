@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use tokio::net::UdpSocket;
 use tokio::time::Instant;
+use vpn_core::ConnectDeadline;
 
 use crate::sk::{IkeSaCrypto, SkError};
 use crate::wire::{Header, Payload, exchange, flags};
@@ -49,12 +50,15 @@ pub(crate) enum Verdict<T> {
 /// A UDP socket connected to the gateway's port 4500 and a deadline for all exchanges.
 pub(crate) struct Exchanger {
     socket: UdpSocket,
-    deadline: Instant,
+    deadline: ConnectDeadline,
 }
 
 impl Exchanger {
     /// Binds an ephemeral local port of the gateway's address family and connects it.
-    pub(crate) async fn connect(gateway: SocketAddr, deadline: Instant) -> io::Result<Self> {
+    pub(crate) async fn connect(
+        gateway: SocketAddr,
+        deadline: ConnectDeadline,
+    ) -> io::Result<Self> {
         let local: SocketAddr = if gateway.is_ipv4() {
             "0.0.0.0:0"
         } else {
@@ -72,9 +76,10 @@ impl Exchanger {
         self.socket.local_addr()
     }
 
-    /// The deadline every exchange observes.
+    /// The deadline every exchange observes, read anew on each call: an interactive wait
+    /// or an extension moves it.
     pub(crate) fn deadline(&self) -> Instant {
-        self.deadline
+        self.deadline.instant()
     }
 
     /// Sends one IKE message with the non-ESP marker.
@@ -133,7 +138,7 @@ impl Exchanger {
         request: &[u8],
         on_message: impl FnMut(&[u8]) -> Verdict<T>,
     ) -> Result<T, ExchangeError> {
-        self.round_trip_until(request, self.deadline, on_message)
+        self.round_trip_until(request, self.deadline(), on_message)
             .await
     }
 
@@ -228,9 +233,12 @@ mod tests {
     async fn retransmits_identically_and_doubles_the_wait() {
         let (gw, addr) = peer().await;
         let start = Instant::now();
-        let ex = Exchanger::connect(addr, start + Duration::from_secs(20))
-            .await
-            .unwrap();
+        let ex = Exchanger::connect(
+            addr,
+            ConnectDeadline::new(Duration::from_secs(20), Duration::ZERO),
+        )
+        .await
+        .unwrap();
         let task = tokio::spawn(async move {
             let mut seen = Vec::new();
             let mut buf = [0u8; 64];
@@ -269,9 +277,12 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn ignores_unmatched_and_unmarked_datagrams() {
         let (gw, addr) = peer().await;
-        let ex = Exchanger::connect(addr, Instant::now() + Duration::from_secs(5))
-            .await
-            .unwrap();
+        let ex = Exchanger::connect(
+            addr,
+            ConnectDeadline::new(Duration::from_secs(5), Duration::ZERO),
+        )
+        .await
+        .unwrap();
         let task = tokio::spawn(async move {
             let mut buf = [0u8; 64];
             let (_, from) = gw.recv_from(&mut buf).await.unwrap();
@@ -301,9 +312,12 @@ mod tests {
     async fn drops_datagrams_from_other_addresses() {
         let (gw, addr) = peer().await;
         let (stranger, _) = peer().await;
-        let ex = Exchanger::connect(addr, Instant::now() + Duration::from_millis(1500))
-            .await
-            .unwrap();
+        let ex = Exchanger::connect(
+            addr,
+            ConnectDeadline::new(Duration::from_millis(1500), Duration::ZERO),
+        )
+        .await
+        .unwrap();
         let local = ex.local_addr().unwrap();
         stranger
             .send_to(&[0, 0, 0, 0, b'o', b'k'], local)
@@ -326,9 +340,12 @@ mod tests {
     async fn stops_at_the_deadline() {
         let (_gw, addr) = peer().await;
         let start = Instant::now();
-        let ex = Exchanger::connect(addr, start + Duration::from_millis(2500))
-            .await
-            .unwrap();
+        let ex = Exchanger::connect(
+            addr,
+            ConnectDeadline::new(Duration::from_millis(2500), Duration::ZERO),
+        )
+        .await
+        .unwrap();
         let got = ex.round_trip(b"req", |_| Verdict::<()>::Ignore).await;
         assert!(matches!(got, Err(ExchangeError::Timeout)));
         assert_eq!(Instant::now() - start, Duration::from_millis(2500));

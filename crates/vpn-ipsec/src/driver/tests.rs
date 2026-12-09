@@ -160,9 +160,12 @@ struct Rig {
 
 async fn rig(dpd_interval: Duration) -> Rig {
     let peer_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let ex = Exchanger::connect(peer_socket.local_addr().unwrap(), Instant::now())
-        .await
-        .unwrap();
+    let ex = Exchanger::connect(
+        peer_socket.local_addr().unwrap(),
+        vpn_core::ConnectDeadline::new(Duration::ZERO, Duration::ZERO),
+    )
+    .await
+    .unwrap();
     peer_socket.connect(ex.local_addr().unwrap()).await.unwrap();
     let (sk_ei, sk_er) = ([3u8; 36], [4u8; 36]);
     let ike = IkeSa {

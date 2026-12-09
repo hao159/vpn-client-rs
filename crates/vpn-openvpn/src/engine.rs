@@ -101,12 +101,12 @@ impl VpnEngine for OpenVpnEngine {
     }
 
     /// Completes reset, TLS, key method 2 and the push over UDP, then starts the
-    /// tunnel driver. Fails with its own error `CONNECT_MARGIN` before
-    /// `ctx.connect_timeout`; server and policy refusals are [`VpnError::Rejected`].
+    /// tunnel driver. Fails with its own error `CONNECT_MARGIN` before `ctx.deadline`;
+    /// server and policy refusals are [`VpnError::Rejected`].
     async fn connect(&self, ctx: EngineContext) -> vpn_core::Result<EstablishedTunnel> {
         let started = Instant::now();
-        let budget = ctx.connect_timeout.saturating_sub(CONNECT_MARGIN);
-        let deadline = started + budget;
+        let budget = ctx.deadline.timeout().saturating_sub(CONNECT_MARGIN);
+        let deadline = ctx.deadline.with_margin(CONNECT_MARGIN);
         let socket = tokio::select! {
             biased;
             _ = ctx.cancel.cancelled() => return Err(VpnError::Cancelled),
@@ -117,14 +117,15 @@ impl VpnEngine for OpenVpnEngine {
         let mut transient = 0u64;
         while !control.is_established() {
             flush_control(&mut control, &socket, Instant::now(), &mut transient).await?;
+            let until = deadline.instant();
             let wake = control
                 .next_timeout()
-                .map_or(deadline, |t| Instant::from_std(t).min(deadline));
+                .map_or(until, |t| Instant::from_std(t).min(until));
             tokio::select! {
                 biased;
                 _ = ctx.cancel.cancelled() => return Err(VpnError::Cancelled),
                 _ = tokio::time::sleep_until(wake) => {
-                    if Instant::now() >= deadline {
+                    if deadline.has_passed() {
                         return Err(VpnError::Timeout { operation: "openvpn handshake", after: budget });
                     }
                 }

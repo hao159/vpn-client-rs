@@ -71,8 +71,9 @@ pub mod live {
     ) -> Result<HandshakeReport, VpnError> {
         config.validate()?;
         let started = Instant::now();
-        let budget = connect_timeout.saturating_sub(CONNECT_MARGIN);
-        let ex = Exchanger::connect(config.gateway, tokio::time::Instant::now() + budget)
+        let deadline = vpn_core::ConnectDeadline::new(connect_timeout, Duration::ZERO)
+            .with_margin(CONNECT_MARGIN);
+        let ex = Exchanger::connect(config.gateway, deadline)
             .await
             .map_err(|e| VpnError::Engine(format!("ike socket: {e}")))?;
         let mut sa = establish(config, &ex, rustls_pki_types::UnixTime::now).await?;

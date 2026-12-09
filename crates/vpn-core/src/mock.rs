@@ -9,6 +9,7 @@ use crate::capabilities::{Capabilities, OperatingMode, ProtocolKind};
 use crate::engine::{EngineContext, EstablishedTunnel, VpnEngine};
 use crate::error::{Result, VpnError};
 use crate::packet::{EnginePackets, packet_channel};
+use crate::prompt::PromptRequest;
 use crate::tunnel::TunnelConfig;
 
 /// Behaviour of a [`MockEngine`].
@@ -20,6 +21,8 @@ pub struct MockBehavior {
     pub connect_delay: Duration,
     /// Tunnel configuration returned on success.
     pub tunnel: TunnelConfig,
+    /// Prompts asked, in order, at the start of every connect attempt.
+    pub prompts: Vec<PromptRequest>,
 }
 
 /// Engine that hands the far end of each tunnel to the test through [`MockPeers`].
@@ -54,6 +57,11 @@ impl MockEngine {
         self.attempts.load(Ordering::SeqCst)
     }
 
+    /// True when a connect attempt prompts the user.
+    pub fn needs_prompter(&self) -> bool {
+        !self.behavior.prompts.is_empty()
+    }
+
     /// Capabilities of every mock engine.
     pub fn static_capabilities() -> Capabilities {
         Capabilities {
@@ -74,6 +82,9 @@ impl VpnEngine for MockEngine {
 
     async fn connect(&self, ctx: EngineContext) -> Result<EstablishedTunnel> {
         let attempts = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
+        for request in &self.behavior.prompts {
+            ctx.prompt(request.clone()).await?;
+        }
         tokio::select! {
             _ = ctx.cancel.cancelled() => return Err(VpnError::Cancelled),
             _ = tokio::time::sleep(self.behavior.connect_delay) => {}

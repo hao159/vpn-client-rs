@@ -1892,6 +1892,7 @@ dependencies = [
  "bytes",
  "ipnet",
  "libc",
+ "secrecy",
  "thiserror",
  "tokio",
  "tokio-util",

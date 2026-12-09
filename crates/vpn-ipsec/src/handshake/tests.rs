@@ -610,9 +610,12 @@ async fn run_with(b: Behaviour, password: &str) -> Outcome {
     cfg.eap_password = crate::config::EapPassword::new(password.into());
     // The default 15 s connect timeout minus the engine's margin.
     let start = Instant::now();
-    let ex = Exchanger::connect(addr, start + Duration::from_secs(14))
-        .await
-        .unwrap();
+    let ex = Exchanger::connect(
+        addr,
+        vpn_core::ConnectDeadline::new(Duration::from_secs(14), Duration::ZERO),
+    )
+    .await
+    .unwrap();
     let result = establish(&cfg, &ex, UnixTime::now).await;
     let elapsed = Instant::now() - start;
     stop.send(()).unwrap();
@@ -924,9 +927,12 @@ async fn silent_gateway_times_out_before_the_budget() {
     let mut cfg = config(socket.local_addr().unwrap(), ca.pem.clone());
     cfg.gateway_id = GATEWAY.into();
     let start = Instant::now();
-    let ex = Exchanger::connect(cfg.gateway, start + Duration::from_secs(14))
-        .await
-        .unwrap();
+    let ex = Exchanger::connect(
+        cfg.gateway,
+        vpn_core::ConnectDeadline::new(Duration::from_secs(14), Duration::ZERO),
+    )
+    .await
+    .unwrap();
     let r = establish(&cfg, &ex, UnixTime::now).await;
     assert!(matches!(r, Err(VpnError::Timeout { .. })), "{:?}", r.err());
     assert_eq!(Instant::now() - start, Duration::from_secs(14));

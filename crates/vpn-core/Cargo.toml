@@ -17,6 +17,7 @@ mock = []
 async-trait.workspace = true
 bytes.workspace = true
 ipnet.workspace = true
+secrecy.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
@@ -26,8 +27,12 @@ tracing.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
-tokio.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [[test]]
 name = "session_lifecycle"
+required-features = ["mock"]
+
+[[test]]
+name = "interactive_auth"
 required-features = ["mock"]
