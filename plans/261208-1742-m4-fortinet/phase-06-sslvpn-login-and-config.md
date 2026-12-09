@@ -1,7 +1,7 @@
 ---
 phase: 6
 title: "SSL VPN login and config"
-status: pending
+status: done
 priority: P1
 effort: "22h"
 dependencies: [2, 4]

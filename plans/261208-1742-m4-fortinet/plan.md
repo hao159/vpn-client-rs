@@ -66,8 +66,8 @@ flowchart LR
 | 3 | [FortiGate lab fixture](./phase-03-fortigate-lab-fixture.md) | Pending |
 | 4 | [Interactive-auth contract](./phase-04-interactive-auth-contract.md) | Done |
 | 5 | [IPsec FortiGate deltas](./phase-05-ipsec-fortigate-deltas.md) | In progress (offline done; capture, fragmentation decision and live smoke wait for phase 3) |
-| 6 | [SSL VPN login and config](./phase-06-sslvpn-login-and-config.md) | Pending |
-| 7 | [SSL VPN tunnel and engine](./phase-07-sslvpn-tunnel-and-engine.md) | Pending |
+| 6 | [SSL VPN login and config](./phase-06-sslvpn-login-and-config.md) | Done (offline fixture) |
+| 7 | [SSL VPN tunnel and engine](./phase-07-sslvpn-tunnel-and-engine.md) | Done (offline fixture) |
 | 8 | [Live interop and docs](./phase-08-live-interop-and-docs.md) | Pending |
 
 Branches: phase 1 lands on `feat/ipsec-prototype`, so M3's PR goes green and merges. Phases 2–8 go on `feat/fortinet`, branched from `main` after that merge.
