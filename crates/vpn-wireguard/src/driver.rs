@@ -319,7 +319,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn icmp_caused_errors_do_not_end_the_driver() {
-        let mut codes = vec![
+        #[cfg(target_os = "linux")]
+        let platform = [libc::ENONET];
+        #[cfg(not(target_os = "linux"))]
+        let platform: [i32; 0] = [];
+        let codes = [
             libc::ECONNREFUSED,
             libc::EHOSTUNREACH,
             libc::ENETUNREACH,
@@ -329,9 +333,7 @@ mod tests {
             libc::EMSGSIZE,
             libc::EACCES,
         ];
-        #[cfg(target_os = "linux")]
-        codes.push(libc::ENONET);
-        for code in codes {
+        for code in codes.into_iter().chain(platform) {
             let mut count = 0;
             let r: io::Result<()> = Err(io::Error::from_raw_os_error(code));
             assert!(matches!(check_io(r, &mut count), Ok(None)), "errno {code}");
