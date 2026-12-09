@@ -56,7 +56,8 @@ pub(crate) fn open_checked(path: &Path, object: Object) -> Result<File, OpenErro
         options.read(true);
     }
     // Identification-level impersonation only: should the path still reach a named pipe,
-    // its server cannot act as this user.
+    // its server can identify this user but not act as them. This does not stop NTLM
+    // authentication to an SMB server; only the key path rules prevent that.
     let file = options
         .custom_flags(flags)
         .security_qos_flags(SECURITY_IDENTIFICATION)

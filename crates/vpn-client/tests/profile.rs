@@ -302,10 +302,12 @@ fn errors_never_contain_key_material() {
 /// so they do not depend on the system language.
 #[cfg(windows)]
 mod windows_acl {
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::process::Command;
 
-    use super::{Fixture, fs};
+    use vpn_client::Profile;
+
+    use super::{Fixture, fs, profile_toml};
 
     const EVERYONE: &str = "S-1-1-0";
     const USERS: &str = "S-1-5-32-545";
@@ -449,17 +451,65 @@ mod windows_acl {
             r"\\server\share\company.key",
             r"//server/share/company.key",
             r"\\.\pipe\company",
+            r"//./pipe/company",
             r"\\?\C:\company.key",
             r"\\?\UNC\server\share\company.key",
+            r"\??\UNC\server\share\company.key",
+            r"\??\pipe\company",
+            r"/??/pipe/company",
         ] {
             let f = Fixture::new();
-            f.write_profile(&profile_toml("wireguard", "").replace(
-                r#"private_key_file = "company.key""#,
-                &format!("private_key_file = '{path}'"),
-            ));
-            let text = f.convert().expect_err(path).to_string();
-            assert!(text.contains("must be a local file path"), "{path}: {text}");
+            f.write_profile(&with_private_key_file(path));
+            // Through the drive-prefixed directory and, where a prefix-less key path
+            // once kept no prefix after joining, through a root-relative one.
+            let rooted = root_relative(f.dir.path());
+            for dir in [f.dir.path(), rooted.as_path()] {
+                let err = match Profile::load(dir, "company") {
+                    Ok(p) => p.into_connect_config().expect_err(path),
+                    Err(e) => e,
+                };
+                let text = err.to_string();
+                assert!(
+                    text.contains("must be a local file path"),
+                    "{path} in {}: {text}",
+                    dir.display()
+                );
+            }
         }
+    }
+
+    #[test]
+    fn windows_local_absolute_and_parent_key_paths_are_accepted() {
+        let f = Fixture::new();
+        let absolute = f.path("company.key");
+        f.write_profile(&with_private_key_file(&absolute.display().to_string()));
+        f.convert().expect("absolute local key path refused");
+
+        let sub = f.path("profiles");
+        fs::create_dir(&sub).expect("create profiles dir");
+        let relative = with_private_key_file(r"..\company.key").replace(
+            r#"preshared_key_file = "company.psk""#,
+            r#"preshared_key_file = '..\company.psk'"#,
+        );
+        fs::write(sub.join("company.toml"), relative).expect("write profile");
+        Profile::load(&sub, "company")
+            .and_then(Profile::into_connect_config)
+            .expect("parent-relative local key path refused");
+    }
+
+    /// The profile with its private key path replaced by `path` (TOML literal string).
+    fn with_private_key_file(path: &str) -> String {
+        profile_toml("wireguard", "").replace(
+            r#"private_key_file = "company.key""#,
+            &format!("private_key_file = '{path}'"),
+        )
+    }
+
+    /// `dir` without its drive prefix (`\Users\...`), resolved against the current drive.
+    fn root_relative(dir: &Path) -> PathBuf {
+        dir.components()
+            .skip_while(|c| matches!(c, std::path::Component::Prefix(_)))
+            .collect()
     }
 
     #[test]

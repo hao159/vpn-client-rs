@@ -212,23 +212,51 @@ fn config_base() -> Option<PathBuf> {
     None
 }
 
-/// Resolves a key path from the profile against the profile directory. On Windows only
-/// drive paths (`C:\...`, or relative) are accepted, before any file system call: a UNC
-/// path would send the user's credentials to that host, and a device path such as a
-/// named pipe would let its server impersonate the client.
+/// Resolves a key path from the profile against the profile directory. On Windows a
+/// key path must be a drive path (`C:\...`) or relative, and is checked before any file
+/// system call: a UNC path would send the user's credentials to that host, and a device
+/// path such as a named pipe would let its server impersonate the client. The joined
+/// path is made absolute without I/O and must not resolve to a device or verbatim path
+/// either (an NT `\??\` path, a legacy device name such as `COM1`).
 #[cfg(feature = "wireguard")]
 fn key_path(dir: &Path, file: &Path, field: &str) -> Result<PathBuf, Error> {
     #[cfg(windows)]
-    if let Some(std::path::Component::Prefix(prefix)) = file.components().next()
-        && !matches!(prefix.kind(), std::path::Prefix::Disk(_))
     {
-        return Err(Error::Profile(format!(
-            "{field} must be a local file path; network (\\\\server\\share), device and \\\\?\\ paths are refused"
-        )));
+        use std::path::{Component, Prefix};
+
+        let refused = || {
+            Error::Profile(format!(
+                "{field} must be a local file path; network (\\\\server\\share), device, \\\\?\\ and \\??\\ paths are refused"
+            ))
+        };
+        if let Some(Component::Prefix(prefix)) = file.components().next()
+            && !matches!(prefix.kind(), Prefix::Disk(_))
+        {
+            return Err(refused());
+        }
+        let text = file.as_os_str().to_string_lossy().replace('/', "\\");
+        if text.starts_with("\\??\\") {
+            return Err(refused());
+        }
+        let joined = std::path::absolute(dir.join(file)).map_err(|e| io_context(e, &field))?;
+        if let Some(Component::Prefix(prefix)) = joined.components().next()
+            && matches!(
+                prefix.kind(),
+                Prefix::DeviceNS(_)
+                    | Prefix::Verbatim(_)
+                    | Prefix::VerbatimUNC(..)
+                    | Prefix::VerbatimDisk(_)
+            )
+        {
+            return Err(refused());
+        }
+        Ok(joined)
     }
     #[cfg(not(windows))]
-    let _ = field;
-    Ok(dir.join(file))
+    {
+        let _ = field;
+        Ok(dir.join(file))
+    }
 }
 
 /// Checks the profile directory, then opens the profile file and checks that handle
@@ -424,17 +452,23 @@ fn read_key_file(path: &Path, field: &str) -> Result<zeroize::Zeroizing<String>,
             path.display()
         ))
     };
-    let link = std::fs::symlink_metadata(path).map_err(context)?;
-    if link.file_type().is_symlink() {
-        return Err(Error::Profile(format!(
-            "key file {} must not be a symlink",
-            path.display()
-        )));
-    }
-    // Checked before opening: opening a FIFO blocks until a writer appears.
-    if !link.is_file() {
-        return Err(not_regular());
-    }
+    // Not on Windows, where every file system call on the path must go through the
+    // checked open (which refuses reparse points by handle).
+    #[cfg(not(windows))]
+    let link = {
+        let link = std::fs::symlink_metadata(path).map_err(context)?;
+        if link.file_type().is_symlink() {
+            return Err(Error::Profile(format!(
+                "key file {} must not be a symlink",
+                path.display()
+            )));
+        }
+        // Checked before opening: opening a FIFO blocks until a writer appears.
+        if !link.is_file() {
+            return Err(not_regular());
+        }
+        link
+    };
     // On Windows the open itself refuses reparse points and checks the owner and DACL.
     #[cfg(windows)]
     let file = windows_acl::open_checked(path, acl::Object::KeyFile)
