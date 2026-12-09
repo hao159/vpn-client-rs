@@ -302,7 +302,7 @@ fn errors_never_contain_key_material() {
 /// so they do not depend on the system language.
 #[cfg(windows)]
 mod windows_acl {
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
     use std::process::Command;
 
     use vpn_client::Profile;
@@ -460,21 +460,8 @@ mod windows_acl {
         ] {
             let f = Fixture::new();
             f.write_profile(&with_private_key_file(path));
-            // Through the drive-prefixed directory and, where a prefix-less key path
-            // once kept no prefix after joining, through a root-relative one.
-            let rooted = root_relative(f.dir.path());
-            for dir in [f.dir.path(), rooted.as_path()] {
-                let err = match Profile::load(dir, "company") {
-                    Ok(p) => p.into_connect_config().expect_err(path),
-                    Err(e) => e,
-                };
-                let text = err.to_string();
-                assert!(
-                    text.contains("must be a local file path"),
-                    "{path} in {}: {text}",
-                    dir.display()
-                );
-            }
+            let text = f.convert().expect_err(path).to_string();
+            assert!(text.contains("must be a local file path"), "{path}: {text}");
         }
     }
 
@@ -503,13 +490,6 @@ mod windows_acl {
             r#"private_key_file = "company.key""#,
             &format!("private_key_file = '{path}'"),
         )
-    }
-
-    /// `dir` without its drive prefix (`\Users\...`), resolved against the current drive.
-    fn root_relative(dir: &Path) -> PathBuf {
-        dir.components()
-            .skip_while(|c| matches!(c, std::path::Component::Prefix(_)))
-            .collect()
     }
 
     #[test]

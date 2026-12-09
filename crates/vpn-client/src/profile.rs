@@ -526,6 +526,39 @@ fn read_key_file(path: &Path, field: &str) -> Result<zeroize::Zeroizing<String>,
 mod tests {
     use super::owner_allowed;
 
+    /// The refusal needs no file system access, so it holds whatever the profile
+    /// directory is: drive-prefixed, root-relative or relative. A prefix-less NT path
+    /// once kept no prefix after joining a prefix-less directory.
+    #[cfg(all(windows, feature = "wireguard"))]
+    #[test]
+    fn windows_key_paths_to_shares_and_devices_are_refused_from_any_directory() {
+        use std::path::Path;
+
+        for dir in [r"C:\profiles", r"\profiles", "profiles"] {
+            for file in [
+                r"\\server\share\k",
+                r"//server/share/k",
+                r"\\.\pipe\k",
+                r"//./pipe/k",
+                r"\\?\C:\k",
+                r"\??\UNC\server\share\k",
+                r"\??\pipe\k",
+                r"/??/pipe/k",
+            ] {
+                let err = super::key_path(Path::new(dir), Path::new(file), "private_key_file")
+                    .expect_err(file);
+                assert!(
+                    err.to_string().contains("must be a local file path"),
+                    "{file} in {dir}: {err}"
+                );
+            }
+            for file in [r"k.key", r"..\k.key", r"C:\keys\k.key", r"\keys\k.key"] {
+                super::key_path(Path::new(dir), Path::new(file), "private_key_file")
+                    .unwrap_or_else(|e| panic!("{file} in {dir}: {e}"));
+            }
+        }
+    }
+
     #[test]
     fn only_the_current_user_and_root_are_trusted_owners() {
         assert!(owner_allowed(1000, 1000));
