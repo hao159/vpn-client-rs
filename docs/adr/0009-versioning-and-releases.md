@@ -1,0 +1,86 @@
+# ADR 0009: Versioning and releases
+
+## Status
+
+Accepted, 2026-12-09.
+
+## Context
+
+No version of vpn-client-rs has been released. Every crate in the workspace inherits `version = "0.1.0"`, `publish = false` and `rust-version = "1.100"` from the root [`Cargo.toml`](../../Cargo.toml), and [`rust-toolchain.toml`](../../rust-toolchain.toml) pins Rust 1.100.1. [CHANGELOG.md](../../CHANGELOG.md) keeps an `[Unreleased]` section in Keep a Changelog format, and [SECURITY.md](../../SECURITY.md) lists no supported version.
+
+The roadmap's M5 milestone asks for a release process and a first release ([ROADMAP](../ROADMAP.md)). The plan is [M5 — Hardening and releases](../../plans/261209-0421-m5-hardening-and-release/plan.md). On 2026-12-09 the user decided that:
+
+- M5 starts now, in parallel with M4, while M4's live FortiGate steps wait for a full-encryption licence;
+- `0.1.0` is a git tag and a GitHub Release, and nothing is published to crates.io;
+- the tag is cut only after M4 closes and after the user approves it;
+- one Windows-only module may use `unsafe` to read file ACLs, because no maintained safe wrapper exists.
+
+Three engines are experimental cargo features of `vpn-client-rs` and are off by default: `openvpn`, `ipsec` and `fortissl` ([PROTOCOL_MATRIX](../PROTOCOL_MATRIX.md)). Two features exist only for tests: `mock` (`vpn-core` and `vpn-client-rs`) and `testing` (`vpn-fortissl`, extended to more crates by the M5 fuzzing work).
+
+The root `Cargo.toml` patches smoltcp to a git revision, because `set_min_rto` exists only on smoltcp's main branch. A package uploaded to crates.io cannot carry a `[patch]` entry or a git dependency.
+
+## Decision
+
+### Versions
+
+- The project follows Semantic Versioning in its 0.x form. While the major version is 0, a breaking change bumps the minor version (0.1 → 0.2), and every other change bumps the patch version.
+- All workspace crates share one version and are released together. The version lives once, in `[workspace.package]`.
+
+### Stability promise
+
+While the version is 0.x, every minor release may break the public API. The CHANGELOG names each break. Beyond that, each cargo feature is classified:
+
+| Feature | Crates | Promise |
+| --- | --- | --- |
+| `wireguard` (default) | `vpn-client-rs` | The 0.x promise above: patch releases do not break it. |
+| `openvpn`, `ipsec`, `fortissl` | `vpn-client-rs` | Experimental. They may change in any release, patch releases included. |
+| `mock` | `vpn-core`, `vpn-client-rs` | Test surface: no stability promise, not for production builds. |
+| `testing` | `vpn-fortissl`, and the crates the M5 fuzzing work extends it to | Test and fuzzing surface, `#[doc(hidden)]`: no stability promise, not for production builds. |
+
+`vpn-core`, `vpn-netstack` and the engine crates (`vpn-wireguard`, `vpn-openvpn`, `vpn-ipsec`, `vpn-fortissl`) are implementation crates behind `vpn-client-rs`. An item that `vpn-client-rs` re-exports (`crates/vpn-client/src/lib.rs`) carries the promise of the feature it is re-exported under; the rest of their APIs carry no promise.
+
+"Experimental" in [PROTOCOL_MATRIX](../PROTOCOL_MATRIX.md) describes the verification evidence of a protocol. The API promise is the one in this table.
+
+### Unsafe code
+
+`unsafe_code = "forbid"` stays the workspace lint. There is one exception: a `cfg(windows)` module in `vpn-client-rs` that reads the owner and DACL of key files, profile files and profile directories through `windows-sys`. It is the only module with `#![allow(unsafe_code)]`, every `unsafe` block carries a `// SAFETY:` comment, and it is on the [security model](../SECURITY_MODEL.md)'s list of code that needs independent review. Any other exception needs a new ADR.
+
+### Minimum supported Rust version
+
+The MSRV equals the pinned toolchain in `rust-toolchain.toml`, and `rust-version` in `[workspace.package]` states it. While the version is 0.x, raising the MSRV is a minor version bump.
+
+### Release process
+
+1. Move the CHANGELOG's `[Unreleased]` entries into a `[X.Y.Z] - <date>` section, and update SECURITY.md's supported versions.
+2. Merge that change through a pull request.
+3. Check the merge commit: `ci.yml` green on Linux, macOS and Windows (including the leak-audit job), a green `fuzz.yml` run on that commit, and `cargo deny check`.
+4. The maintainer approves, then creates an annotated tag `vX.Y.Z` on the merge commit and pushes it.
+5. The maintainer runs `gh release create vX.Y.Z --verify-tag` once, from their own credentials, with the CHANGELOG section as the notes.
+
+There is no release workflow and no registry publish. Nothing in CI holds a token that can write tags or releases.
+
+### CI budget
+
+`ci.yml` runs the checks every pull request needs. `fuzz.yml` replays the committed seed corpora on pull requests that touch code and on pushes to `main`. The time-boxed fuzzing runs weekly and on manual dispatch.
+
+### crates.io
+
+Publishing to crates.io is deferred. These blockers must be resolved first, in a later decision:
+
+- every crate has `publish = false`;
+- the smoltcp git patch, which needs a smoltcp release that contains `set_min_rto`;
+- the availability of the crate names on crates.io;
+- the naming of `vpn-cli`, whose binary is called `vpn-client`.
+
+## Consequences
+
+- A user of `0.1.x` can rely on the default WireGuard API across patch releases, and on nothing else.
+- Git tags and GitHub Releases are the only distribution channel. A user depends on the project with a git dependency pinned to a tag.
+- The Windows ACL module is a reviewed, bounded exception to the no-`unsafe` invariant. The rest of the workspace stays free of `unsafe`.
+- A release requires a human approval step; no automation can create one on its own.
+
+## Alternatives considered
+
+- **Publish 0.1.0 to crates.io.** Rejected for now: the smoltcp git patch cannot be published, and the user decided against a registry release.
+- **A release workflow triggered by tags.** Rejected: it duplicates `ci.yml`, needs a token with write access and an approval gate, and saves one manual command per release.
+- **Independent versions per crate.** Rejected: the crates are released together and only `vpn-client-rs` is meant to be used directly.
