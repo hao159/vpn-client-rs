@@ -221,6 +221,13 @@ if len(summaries) != 1:
 # Runs one exact ignored Cargo test: run_exact_live_test <log> <package> <extra args> <test name>.
 run_exact_live_test() {
     local log_file="$1" pkg="$2" args="$3" expected_name="$4"
+    # --leak-audit: the marked live test runs under strace and the shared leak rules.
+    if [ -n "${LEAK_AUDIT_TEST:-}" ] && [ "$expected_name" = "$LEAK_AUDIT_TEST" ]; then
+        VPNRS_LEAK_DIR="$RUN_DIR/leak" CARGO="$CARGO_BIN" "$REPO_ROOT/scripts/leak/audit.sh" \
+            --live "$log_file" "$pkg" "$args" "$expected_name" || return 1
+        verify_exact_test_log "$log_file" "$expected_name"
+        return
+    fi
     local extra=() rc=0
     [ -n "$args" ] && read -r -a extra <<< "$args"
     "$CARGO_BIN" test -p "$pkg" "${extra[@]}" \

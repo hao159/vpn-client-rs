@@ -15,6 +15,11 @@ use vpn_client::{
     VpnClient,
 };
 
+#[path = "support/audit.rs"]
+mod support;
+
+use support::audit;
+
 /// Echo service on the server's tunnel address.
 const ECHO: &str = "10.208.0.1:7";
 
@@ -70,6 +75,8 @@ async fn live_openvpn_echo() {
     };
     options.session.connect_timeout = Duration::from_secs(15);
 
+    audit(&format!("endpoint/{}", config.remote));
+    audit("session-begin");
     let client = VpnClient::new();
     let started = Instant::now();
     let session = client
@@ -117,5 +124,6 @@ async fn live_openvpn_echo() {
 
     let state = session.watch_state();
     session.disconnect().await.expect("clean disconnect");
+    audit("session-end");
     assert_eq!(*state.borrow(), SessionState::Disconnected);
 }

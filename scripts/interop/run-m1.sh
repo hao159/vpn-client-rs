@@ -281,7 +281,8 @@ for p in sorted(pathlib.Path(sys.argv[1]).glob("*.toml")):
     local target_filter="${VPNRS_M1_EXACT_FILTER:-live_tunnel_dns}"
     local rc=0
     env "VPNRS_LIVE_PROFILE_DIR=$RUN_DIR/profiles" "VPNRS_M1_RUN_ID=$RUN_ID" \
-        strace -f -e trace=network -o "$RUN_DIR/dns.strace" \
+        strace -f -e trace=socket,connect,bind,getsockname,sendto,sendmsg,sendmmsg,openat,ioctl \
+        -e signal=none -s 0 -yy -o "$RUN_DIR/dns.strace" \
         "$test_bin" --ignored --exact --nocapture --test-threads=1 "$target_filter" \
         2>&1 | tee "$RUN_DIR/dns.log" || rc=${PIPESTATUS[0]}
     [ "$rc" -eq 0 ] || die "traced live_tunnel_dns exited with $rc"
@@ -290,31 +291,18 @@ for p in sorted(pathlib.Path(sys.argv[1]).glob("*.toml")):
 
     # shellcheck disable=SC1090
     source "$RUN_DIR/fixture-state.env"
-    python3 -c '
-import re, sys
-
-trace_path, peer_ip, port_a, port_b = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
-allowed_ports = {port_a, port_b}
-allowed_seen = set()
-with open(trace_path, "r", encoding="utf-8", errors="replace") as f:
-    for lineno, line in enumerate(f, 1):
-        if "htons(53)" in line or "/resolv" in line or "/nscd" in line or "systemd/resolve" in line:
-            sys.exit(f"host DNS activity detected at {trace_path}:{lineno}: {line.strip()}")
-        m = re.search(r"sin_port=htons\((\d+)\).*?sin_addr=inet_addr\(\"([^\"]+)\"\)", line)
-        if not m:
-            m = re.search(r"sin6_port=htons\((\d+)\).*?inet_pton\(AF_INET6,\s*\"([^\"]+)\"", line)
-        if m:
-            port, ip = m.group(1), m.group(2)
-            if port == "0" and ip in ("0.0.0.0", "::"):
-                continue
-            if ip != peer_ip or port not in allowed_ports:
-                sys.exit(f"unexpected host network destination {ip}:{port} at {trace_path}:{lineno}: {line.strip()}")
-            allowed_seen.add((ip, port))
-
-if len(allowed_seen) != 2:
-    sys.exit(f"expected outer UDP activity to both fixture endpoints, saw {allowed_seen}")
-print(f"strace verified: 0 host DNS syscalls; outer endpoints strictly {sorted(allowed_seen)}")
-' "$RUN_DIR/dns.strace" "$peer_ip" "$peer_a_port" "$peer_b_port" | tee -a "$SUMMARY"
+    # The shared leak-audit rules (scripts/leak/check-trace.py), applied between the
+    # test's session markers; both fixture endpoints must have been reached.
+    local verdict
+    verdict="$(python3 -I "$REPO_ROOT/scripts/leak/check-trace.py" "$RUN_DIR/dns.strace")" \
+        || die "leak audit failed for live_tunnel_dns"
+    echo "strace verified: $verdict" | tee -a "$SUMMARY"
+    for port in "$peer_a_port" "$peer_b_port"; do
+        case "$verdict" in
+            *"$peer_ip:$port"*) ;;
+            *) die "no outer traffic to fixture endpoint $peer_ip:$port" ;;
+        esac
+    done
     echo "dns-strace: PASS" | tee -a "$SUMMARY"
 
     "$here/m1-fixture.sh" verify-dns-stats | tee -a "$SUMMARY"

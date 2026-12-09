@@ -162,6 +162,15 @@ fn ip(src: [u8; 4], dst: [u8; 4], len: usize) -> Vec<u8> {
     p
 }
 
+/// Leak-audit marker. `scripts/leak/audit.sh` traces this test with strace and applies
+/// its rules between the `session-begin` and `session-end` opens; `endpoint/<ip:port>`
+/// names the only outside destination the session may send to. The opens fail
+/// harmlessly; strace records their paths.
+fn audit(marker: &str) {
+    eprintln!("AUDIT {marker}");
+    let _ = std::fs::File::open(format!("/vpnrs-audit/{marker}"));
+}
+
 const ME: [u8; 4] = [10, 208, 0, 2];
 const SERVER: [u8; 4] = [10, 208, 0, 1];
 
@@ -170,6 +179,8 @@ async fn ip_packet_is_echoed_through_the_engine() {
     let pki = Pki::new();
     let (addr, obs) = spawn_server(&pki, PUSH_REPLY.into(), Behavior::default()).await;
     let (ctx, cancel, mut events) = ctx(Duration::from_secs(10));
+    audit(&format!("endpoint/{addr}"));
+    audit("session-begin");
     let mut t = engine(&pki, addr).connect(ctx).await.unwrap();
     assert_eq!(
         t.config.addresses,
@@ -204,6 +215,7 @@ async fn ip_packet_is_echoed_through_the_engine() {
 
     cancel.cancel();
     t.driver.await.unwrap().unwrap();
+    audit("session-end");
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(obs.lock().unwrap().exit_notifications, 1);
 }

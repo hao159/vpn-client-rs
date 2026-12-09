@@ -18,6 +18,11 @@ use vpn_core::VpnError;
 use vpn_fortissl::testing::{Gateway, INNER_PEER, PppScript, Script, SecondFactor};
 use vpn_netstack::{NetStack, NetStackConfig};
 
+#[path = "support/audit.rs"]
+mod support;
+
+use support::audit;
+
 /// Upper bound for every test.
 const LIMIT: Duration = Duration::from_secs(30);
 const CODE: &str = "246810";
@@ -78,6 +83,8 @@ async fn token_login_tcp_echo_and_clean_disconnect() {
         let config = ConnectConfig::FortiSsl(gw.config(gw.password_auth(OtpMode::None)));
         let debug = format!("{config:?}");
         assert!(!debug.contains(&Script::default().password), "{debug}");
+        audit(&format!("endpoint/{}", gw.addr));
+        audit("session-begin");
         let session = client.connect(config, options).await.expect("connect");
 
         let data: Vec<u8> = (0..20_000u32).map(|i| (i * 31 % 251) as u8).collect();
@@ -101,6 +108,7 @@ async fn token_login_tcp_echo_and_clean_disconnect() {
 
         let started = Instant::now();
         session.disconnect().await.expect("disconnect");
+        audit("session-end");
         assert!(started.elapsed() < shutdown_timeout);
         // The Terminate-Request is best effort: the client waits for the Ack only briefly,
         // so on a loaded host the gateway may read the request after disconnect returns.
