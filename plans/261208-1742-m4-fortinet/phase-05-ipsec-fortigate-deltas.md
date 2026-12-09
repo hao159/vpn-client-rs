@@ -1,7 +1,7 @@
 ---
 phase: 5
 title: "IPsec FortiGate deltas"
-status: pending
+status: in-progress
 priority: P1
 effort: "28h (+8h if fragmentation is needed)"
 dependencies: [3, 4]
@@ -116,3 +116,12 @@ The gateway is never authenticated by PSK, and a profile without the opt-in nego
 - The legacy signature adapters (and the fragment reassembly, if added) are security-critical and join the independent-review list in SECURITY_MODEL.
 - SHA-1 RSA AUTH is opt-in, never used for certificate chains (webpki policy unchanged), and documented as a weakness in ADR 0008.
 - The credential firewall rule from M3 holds for every new method: no EAP response is sent before the gateway AUTH is verified.
+
+## Progress (2026-12-08)
+
+Done offline, verified by `cargo test -p vpn-ipsec --all-features` and `run-m3.sh all` against strongSwan with `fortigate_compat` off:
+- step 2 (verifier): methods 9/10 and compat-only method 1; method 11 and PSK refused; the leaf rule; negative tests. The method 1 known answer is an OpenSSL-made RSA-2048/1024 chain under `crates/vpn-ipsec/tests/fixtures/legacy-rsa/` (no private keys), standing in until the FortiGate capture.
+- step 3 (proposals): CBC/HMAC as proposal 2 behind `fortigate_compat`; RFC 3602 and RFC 4868 vectors; end to end against the test gateway with each integrity; MODP-2048 message.
+- steps 4, 5 and 7: CP subnets with DNS host routes or warnings; OTP append and `push_wait`; `Default`, `interactive_auth: true`, `needs_prompter()`.
+
+Waiting for the phase 3 lab: step 1 (captures and the FortiGate known-answer fixtures, which replace nothing above but add the gateway's own bytes), the IDr DN decision, step 6 (the fragmentation measurement) and the live smoke.

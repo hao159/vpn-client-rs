@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 use super::*;
+use crate::cbc_hmac::Integ;
 use crate::keys::ChildKeys;
 
 const CLIENT_SPI: [u8; 4] = [0xc0, 0, 0, 1];
@@ -12,10 +13,12 @@ fn child(inbound: [u8; 4], outbound: [u8; 4], seal: u8, open: u8) -> ChildSa {
     ChildSa {
         inbound_spi: inbound,
         outbound_spi: outbound,
-        encr_key_len: 32,
+        cipher: Cipher::Gcm { key_len: 32 },
         keys: ChildKeys {
             encr_i: Zeroizing::new(vec![seal; 36]),
+            integ_i: Zeroizing::new(Vec::new()),
             encr_r: Zeroizing::new(vec![open; 36]),
+            integ_r: Zeroizing::new(Vec::new()),
         },
     }
 }
@@ -39,10 +42,13 @@ fn seal_raw(sa: &mut EspSa, seq: u32, plaintext: &[u8]) -> Vec<u8> {
     let iv = u64::from(seq).to_be_bytes();
     let mut out = [&sa.outbound_spi[..], &seq.to_be_bytes(), &iv].concat();
     let mut body = plaintext.to_vec();
-    let tag = sa
-        .seal_key
+    let Protection::Gcm(keys) = &sa.protection else {
+        panic!("AES-GCM keys")
+    };
+    let (seal_key, seal_salt) = (&keys.seal_key, &keys.seal_salt);
+    let tag = seal_key
         .seal_in_place_separate_tag(
-            nonce(&sa.seal_salt, &iv),
+            nonce(seal_salt, &iv),
             Aad::from(&out[..HEADER_LEN]),
             &mut body,
         )
@@ -162,6 +168,60 @@ fn sequence_numbers_never_wrap() {
     let mut out = Vec::new();
     client.seal(&ipv4(20), &mut out).unwrap();
     assert_eq!(out[4..8], u32::MAX.to_be_bytes());
-    assert_eq!(client.seal(&ipv4(20), &mut out), Err(SequenceExhausted));
-    assert_eq!(client.seal(&ipv4(20), &mut out), Err(SequenceExhausted));
+    assert_eq!(
+        client.seal(&ipv4(20), &mut out),
+        Err(SealError::SequenceExhausted)
+    );
+    assert_eq!(
+        client.seal(&ipv4(20), &mut out),
+        Err(SealError::SequenceExhausted)
+    );
+}
+
+fn cbc_child(inbound: [u8; 4], outbound: [u8; 4], seal: u8, open: u8, integ: Integ) -> ChildSa {
+    ChildSa {
+        inbound_spi: inbound,
+        outbound_spi: outbound,
+        cipher: Cipher::Cbc { key_len: 16, integ },
+        keys: ChildKeys {
+            encr_i: Zeroizing::new(vec![seal; 16]),
+            integ_i: Zeroizing::new(vec![seal ^ 0x80; integ.key_len()]),
+            encr_r: Zeroizing::new(vec![open; 16]),
+            integ_r: Zeroizing::new(vec![open ^ 0x80; integ.key_len()]),
+        },
+    }
+}
+
+#[test]
+fn cbc_round_trips_with_block_padding_and_rejects_tampering() {
+    for integ in Integ::ALL {
+        let mut client = EspSa::new(&cbc_child(CLIENT_SPI, GATEWAY_SPI, 1, 2, integ)).unwrap();
+        let mut gateway = EspSa::new(&cbc_child(GATEWAY_SPI, CLIENT_SPI, 2, 1, integ)).unwrap();
+        let now = Instant::now();
+        let mut out = Vec::new();
+        for len in 20..=36 {
+            client.seal(&ipv4(len), &mut out).unwrap();
+            let body = out.len() - HEADER_LEN - BLOCK_LEN - integ.tag_len();
+            assert_eq!(body % BLOCK_LEN, 0, "{len}");
+            assert!(out.len() <= len + ESP_OVERHEAD);
+            // Every byte, SPI and sequence number included, is authenticated.
+            for i in 0..out.len() {
+                let mut forged = out.clone();
+                forged[i] ^= 0x01;
+                assert!(gateway.open(&forged, now).is_err(), "byte {i} flipped");
+            }
+            assert_eq!(
+                gateway.open(&out, now),
+                Ok(EspInbound::Packet(ipv4(len))),
+                "{integ:?} {len}"
+            );
+            // Replays are dropped after the window recorded the packet.
+            assert_eq!(gateway.open(&out, now), Err(EspDrop::Replay));
+        }
+        // A packet sealed with the AES-GCM SA of the same SPIs does not authenticate.
+        let mut fresh = EspSa::new(&cbc_child(GATEWAY_SPI, CLIENT_SPI, 2, 1, integ)).unwrap();
+        let (mut gcm_client, _) = pair();
+        gcm_client.seal(&ipv4(40), &mut out).unwrap();
+        assert_eq!(fresh.open(&out, now), Err(EspDrop::Authentication));
+    }
 }

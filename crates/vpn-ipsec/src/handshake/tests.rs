@@ -12,6 +12,7 @@ use tokio::time::Instant;
 
 use super::*;
 use crate::auth::METHOD_DIGITAL_SIGNATURE;
+use crate::cbc_hmac::{ENCR_AES_CBC, Integ};
 use crate::config::tests::config;
 use crate::eap::test_server::EapServer;
 use crate::esp::EspSa;
@@ -82,9 +83,14 @@ pub(crate) struct Behaviour {
     pub(crate) hold_verdict: Option<Duration>,
     /// Answer every IKE_SA_INIT with INVALID_KE_PAYLOAD naming this raw group number.
     invalid_ke_raw: Option<u16>,
+    /// Accept only AES-256-CBC with this integrity (proposal 2 of a compat offer), as a
+    /// FortiGate whose policy has no AES-GCM; refuse other offers with
+    /// NO_PROPOSAL_CHOSEN.
+    pub(crate) cbc_only: Option<Integ>,
 }
 
 struct Sa {
+    cipher: Cipher,
     spi_i: [u8; 8],
     spi_r: [u8; 8],
     prf: Prf,
@@ -99,6 +105,46 @@ struct Sa {
     child_spi_i: Option<Vec<u8>>,
     leaf_forged: bool,
     eap_requests: usize,
+}
+
+impl Behaviour {
+    fn cipher(&self) -> Cipher {
+        match self.cbc_only {
+            Some(integ) => Cipher::Cbc { key_len: 32, integ },
+            None => Cipher::Gcm { key_len: 32 },
+        }
+    }
+}
+
+/// The proposal number a compat offer gives `cipher`.
+fn proposal_number(cipher: Cipher) -> u8 {
+    match cipher {
+        Cipher::Gcm { .. } => 1,
+        Cipher::Cbc { .. } => 2,
+    }
+}
+
+/// The encryption (and integrity) transforms of a reply choosing `cipher`.
+fn cipher_transforms(cipher: Cipher) -> Vec<Transform> {
+    match cipher {
+        Cipher::Gcm { .. } => vec![Transform {
+            kind: transform_type::ENCR,
+            id: ENCR_AES_GCM_16,
+            key_len: Some(256),
+        }],
+        Cipher::Cbc { integ, .. } => vec![
+            Transform {
+                kind: transform_type::ENCR,
+                id: ENCR_AES_CBC,
+                key_len: Some(256),
+            },
+            Transform {
+                kind: transform_type::INTEG,
+                id: integ.transform_id(),
+                key_len: None,
+            },
+        ],
+    }
 }
 
 pub(crate) struct Gateway {
@@ -226,6 +272,21 @@ impl Gateway {
             })
             .unwrap();
         let group = DhGroup::from_id(group).unwrap();
+        let offered_cbc = payloads.iter().any(|p| {
+            matches!(p, Payload::Sa(props) if props.iter().any(|pr| {
+                pr.number == 2 && pr.transforms.iter().any(|t| t.id == ENCR_AES_CBC && t.kind == transform_type::ENCR)
+            }))
+        });
+        if self.b.cbc_only.is_some() && !offered_cbc {
+            return vec![Self::plain(
+                h,
+                [0; 8],
+                &[Payload::Notify(Notify::new(
+                    notify::NO_PROPOSAL_CHOSEN,
+                    vec![],
+                ))],
+            )];
+        }
         if self.b.cookie
             && notify_of(notify::COOKIE).as_deref() != Some(b"cookie-0123456789".as_slice())
         {
@@ -278,27 +339,25 @@ impl Gateway {
         let shared = share.agree(&ke).unwrap();
         let nr = random::<32>(&self.rng).unwrap().to_vec();
         let spi_r = random::<8>(&self.rng).unwrap();
+        let cipher = self.b.cipher();
+        let mut transforms = cipher_transforms(cipher);
+        transforms.extend([
+            Transform {
+                kind: transform_type::PRF,
+                id: prf.transform_id(),
+                key_len: None,
+            },
+            Transform {
+                kind: transform_type::KE,
+                id: group.id(),
+                key_len: None,
+            },
+        ]);
         let sa = Proposal {
-            number: 1,
+            number: proposal_number(cipher),
             protocol: protocol::IKE,
             spi: vec![],
-            transforms: vec![
-                Transform {
-                    kind: transform_type::ENCR,
-                    id: ENCR_AES_GCM_16,
-                    key_len: Some(256),
-                },
-                Transform {
-                    kind: transform_type::PRF,
-                    id: prf.transform_id(),
-                    key_len: None,
-                },
-                Transform {
-                    kind: transform_type::KE,
-                    id: group.id(),
-                    key_len: None,
-                },
-            ],
+            transforms,
         };
         let response = Self::plain(
             h,
@@ -313,13 +372,19 @@ impl Gateway {
             ],
         );
         let seed = skeyseed(prf, &ni, &nr, &shared);
-        let keys = derive_ike_keys(prf, 32, &seed, &ni, &nr, &h.spi_i, &spi_r).unwrap();
-        let crypto = IkeSaCrypto::new(&keys.sk_er, &keys.sk_ei).unwrap();
+        let keys = derive_ike_keys(prf, cipher, &seed, &ni, &nr, &h.spi_i, &spi_r).unwrap();
+        let crypto = IkeSaCrypto::for_cipher(
+            cipher,
+            (&keys.sk_er, &keys.sk_ar),
+            (&keys.sk_ei, &keys.sk_ai),
+        )
+        .unwrap();
         let mut eap = EapServer::new(IDENTITY, PASSWORD, !self.b.eap_identity_round);
         if self.b.corrupt_authenticator {
             eap = eap.corrupt_authenticator();
         }
         self.sa = Some(Sa {
+            cipher,
             spi_i: h.spi_i,
             spi_r,
             prf,
@@ -515,21 +580,17 @@ impl Gateway {
                         ],
                     }),
                     Payload::Sa(vec![Proposal {
-                        number: 1,
+                        number: proposal_number(sa.cipher),
                         protocol: protocol::ESP,
                         spi: vec![0xc1, 0xc2, 0xc3, 0xc4],
-                        transforms: vec![
-                            Transform {
-                                kind: transform_type::ENCR,
-                                id: ENCR_AES_GCM_16,
-                                key_len: Some(256),
-                            },
-                            Transform {
+                        transforms: cipher_transforms(sa.cipher)
+                            .into_iter()
+                            .chain([Transform {
                                 kind: transform_type::ESN,
                                 id: ESN_NONE,
                                 key_len: None,
-                            },
-                        ],
+                            }])
+                            .collect(),
                     }]),
                     Payload::TsI(vec![host(ASSIGNED)]),
                     Payload::TsR(vec![if self.b.tsr_ipv6_only {
@@ -545,16 +606,19 @@ impl Gateway {
                     }]),
                 ]);
                 self.established = true;
-                let keys = derive_child_keys(sa.prf, 32, &sa.keys.sk_d, &sa.ni, &sa.nr).unwrap();
+                let keys =
+                    derive_child_keys(sa.prf, sa.cipher, &sa.keys.sk_d, &sa.ni, &sa.nr).unwrap();
                 let client_spi: [u8; 4] = sa.child_spi_i.as_deref().unwrap().try_into().unwrap();
                 self.esp = Some(
                     EspSa::new(&ChildSa {
                         inbound_spi: [0xc1, 0xc2, 0xc3, 0xc4],
                         outbound_spi: client_spi,
-                        encr_key_len: 32,
+                        cipher: sa.cipher,
                         keys: ChildKeys {
                             encr_i: keys.encr_r,
+                            integ_i: keys.integ_r,
                             encr_r: keys.encr_i,
+                            integ_r: keys.integ_i,
                         },
                     })
                     .unwrap(),
@@ -716,7 +780,7 @@ async fn connects_and_hands_over_the_sa() {
             o.gateway.sa.as_ref().unwrap().child_spi_i.as_deref(),
             Some(sa.child.inbound_spi.as_slice())
         );
-        assert_eq!(sa.child.encr_key_len, 32);
+        assert_eq!(sa.child.cipher, Cipher::Gcm { key_len: 32 });
         assert_eq!(sa.child.keys.encr_i.len(), 36);
         // IKE_AUTH requests: identities, [EAP Identity], MSCHAPv2 response, Success
         // acknowledgement, AUTH. The IV counter moved with the SA.
@@ -996,7 +1060,7 @@ async fn silent_gateway_times_out_before_the_budget() {
 fn init_exchange_ignores_other_messages() {
     let rng = SystemRandom::new();
     let gw: SocketAddr = "192.0.2.1:4500".parse().unwrap();
-    let mut init = InitExchange::new(gw, &rng).unwrap();
+    let mut init = InitExchange::new(gw, false, &rng).unwrap();
     let req = init.request().to_vec();
     let (h, payloads) = wire::decode_message(&req).unwrap();
     assert_eq!(h.exchange, exchange::IKE_SA_INIT);
@@ -1104,16 +1168,14 @@ fn configuration_subnets_and_netmask_are_parsed() {
     };
     let params = tunnel_params(Some(cp), Some(vec![any]), Some(vec![any])).unwrap();
     let got: Vec<String> = params.subnets.iter().map(ToString::to_string).collect();
-    let own = Ipv4Net::with_netmask(ASSIGNED, Ipv4Addr::new(255, 255, 255, 0))
-        .unwrap()
-        .trunc();
-    assert_eq!(got, ["10.20.0.0/16".to_string(), own.to_string()]);
-    // A host netmask adds nothing.
+    // The netmask names the address pool, which never narrows the routes.
+    assert_eq!(got, ["10.20.0.0/16".to_string()]);
+    // A netmask alone leaves a full tunnel full.
     let cp = Configuration {
         cfg_type: cfg::REPLY,
         attributes: vec![
             (cfg::INTERNAL_IP4_ADDRESS, ASSIGNED.octets().to_vec()),
-            (cfg::INTERNAL_IP4_NETMASK, vec![255; 4]),
+            (cfg::INTERNAL_IP4_NETMASK, vec![255, 255, 255, 0]),
         ],
     };
     let params = tunnel_params(Some(cp), Some(vec![any]), Some(vec![any])).unwrap();

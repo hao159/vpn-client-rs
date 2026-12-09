@@ -53,7 +53,7 @@ Scope: the code in this repository at version 0.1.0 (unreleased). Every mitigati
 - **Wiped:** configuration-layer keys are held in `secrecy`/`Zeroizing` wrappers until they are handed to boringtun, and their `Debug` output is redacted.
 - **Not wiped:** the boringtun preshared key (a `Copy` array), boringtun session keys, copies made by the compiler, swap and core dumps.
 - **OpenVPN:** the client key PEM (`ClientKey`), the key method 2 randoms and the exported EKM block are zeroized on drop; copies inside rustls and ring (the parsed private key, TLS secrets, AES key schedules) are not.
-- **IKEv2/IPsec:** the EAP password, NT hash, MSK, SK_* keys and CHILD SA keys are zeroized on drop; copies inside ring (ECDH and AES key schedules) are not.
+- **IKEv2/IPsec:** the EAP password (with an appended one-time code), NT hash, MSK, SK_* keys and CHILD SA encryption and integrity keys are zeroized on drop; copies inside ring (ECDH and AES key schedules, HMAC keys) and the RustCrypto AES-CBC key schedules are not.
 - **Out of scope:** an attacker who can read process memory.
 
 ## Needs independent review before production
@@ -64,6 +64,7 @@ Scope: the code in this repository at version 0.1.0 (unreleased). Every mitigati
 - The loopback proxy: no authentication, concurrency limit only.
 - OpenVPN: the hand-written server certificate verifier (`crates/vpn-openvpn/src/tls.rs`), the wire, push and key method parsers (not fuzzed), and the unauthenticated control channel.
 - IKEv2/IPsec: the gateway verifier (`crates/vpn-ipsec/src/verifier.rs`), the credential firewall in the handshake, the IKE, EAP and ESP parsers (not fuzzed), and the unproven NAT-detection forcing.
+- IKEv2/IPsec for FortiGate: the legacy AUTH adapters (`crates/vpn-ipsec/src/legacy_sig.rs`: RSA SHA-1 and the RFC 4754 `r‖s` to DER re-encoding), the AES-CBC/HMAC encrypt-then-MAC construction (`crates/vpn-ipsec/src/cbc_hmac.rs` and its use in `sk.rs` and `esp.rs`), and the `fortigate_compat` boundary in `proposal.rs` that keeps proposal 2 out of a profile without the opt-in.
 
 ## Reporting
 

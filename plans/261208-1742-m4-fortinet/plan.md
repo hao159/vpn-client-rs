@@ -64,8 +64,8 @@ flowchart LR
 | 1 | [macOS timing tests](./phase-01-macos-timing-tests.md) | Done |
 | 2 | [ADR and protocol notes](./phase-02-adr-and-protocol-notes.md) | Done |
 | 3 | [FortiGate lab fixture](./phase-03-fortigate-lab-fixture.md) | Pending |
-| 4 | [Interactive-auth contract](./phase-04-interactive-auth-contract.md) | Pending |
-| 5 | [IPsec FortiGate deltas](./phase-05-ipsec-fortigate-deltas.md) | Pending |
+| 4 | [Interactive-auth contract](./phase-04-interactive-auth-contract.md) | Done |
+| 5 | [IPsec FortiGate deltas](./phase-05-ipsec-fortigate-deltas.md) | In progress (offline done; capture, fragmentation decision and live smoke wait for phase 3) |
 | 6 | [SSL VPN login and config](./phase-06-sslvpn-login-and-config.md) | Pending |
 | 7 | [SSL VPN tunnel and engine](./phase-07-sslvpn-tunnel-and-engine.md) | Pending |
 | 8 | [Live interop and docs](./phase-08-live-interop-and-docs.md) | Pending |

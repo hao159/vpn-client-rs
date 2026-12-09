@@ -1,7 +1,7 @@
 ---
 phase: 4
 title: "Interactive-auth contract"
-status: pending
+status: done
 priority: P1
 effort: "18h"
 dependencies: [2]

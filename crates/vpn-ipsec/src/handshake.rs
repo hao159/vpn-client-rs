@@ -33,7 +33,7 @@ use crate::config::IpsecConfig;
 use crate::eap::{EapError, EapPeer, EapStep, Msk};
 use crate::exchange::{ExchangeError, Exchanger, SaContext, Verdict, informational};
 use crate::keys::{self, ChildKeys, DhGroup, IkeKeys, KeyShare, Prf, Secret};
-use crate::proposal::{self, GROUPS, IkeSuite};
+use crate::proposal::{self, Cipher, GROUPS, IkeSuite};
 use crate::sk::IkeSaCrypto;
 use crate::verifier::{GatewayId, GatewayTrust, VerifiedGateway, verify_gateway};
 use crate::wire::{
@@ -111,8 +111,8 @@ pub(crate) struct ChildSa {
     pub(crate) inbound_spi: [u8; 4],
     /// SPI we put on packets to the gateway.
     pub(crate) outbound_spi: [u8; 4],
-    /// AES-GCM key length in bytes.
-    pub(crate) encr_key_len: usize,
+    /// Encryption and integrity.
+    pub(crate) cipher: Cipher,
     /// Keys: `encr_i` outbound, `encr_r` inbound.
     pub(crate) keys: ChildKeys,
 }
@@ -195,6 +195,8 @@ fn nat_hash(spi_i: &[u8; 8], spi_r: &[u8; 8], addr: SocketAddr) -> Vec<u8> {
 /// One `IKE_SA_INIT` exchange: our request (rebuilt after COOKIE or INVALID_KE) and the
 /// judgement of each reply.
 pub(crate) struct InitExchange {
+    /// Offer, and accept, the AES-CBC/HMAC proposal too.
+    compat: bool,
     spi_i: [u8; 8],
     ni: [u8; NONCE_LEN],
     share: KeyShare,
@@ -244,11 +246,16 @@ pub(crate) struct InitDone {
 
 impl InitExchange {
     /// A fresh exchange: new SPI, nonce and key share for the first offered group.
-    pub(crate) fn new(gateway: SocketAddr, rng: &dyn SecureRandom) -> Result<Self, VpnError> {
+    pub(crate) fn new(
+        gateway: SocketAddr,
+        compat: bool,
+        rng: &dyn SecureRandom,
+    ) -> Result<Self, VpnError> {
         let spi_i = random::<8>(rng)?;
         let share =
             KeyShare::generate(GROUPS[0], rng).map_err(|e| VpnError::Engine(e.to_string()))?;
         let mut init = Self {
+            compat,
             spi_i,
             ni: random(rng)?,
             share,
@@ -283,7 +290,7 @@ impl InitExchange {
             payloads.push(Payload::Notify(Notify::new(notify::COOKIE, cookie.clone())));
         }
         payloads.extend([
-            Payload::Sa(vec![proposal::ike_offer()]),
+            Payload::Sa(proposal::ike_offer(self.compat)),
             Payload::Ke {
                 group: self.share.group().id(),
                 data: self.share.public_value().to_vec(),
@@ -406,7 +413,8 @@ impl InitExchange {
         let (Some(sa), Some((group, ke)), Some(nr)) = (sa, ke, nr) else {
             return Err("IKE_SA_INIT reply lacks SA, KE or nonce".into());
         };
-        let suite = proposal::select_ike(sa).map_err(|e| format!("IKE_SA_INIT reply: {e}"))?;
+        let suite =
+            proposal::select_ike(sa, self.compat).map_err(|e| format!("IKE_SA_INIT reply: {e}"))?;
         if suite.group != self.share.group()
             || group != suite.group.id()
             || ke.len() != suite.group.public_len()
@@ -431,7 +439,7 @@ impl InitExchange {
         let seed = keys::skeyseed(prf, &self.ni, &reply.nr, &shared);
         let keys = keys::derive_ike_keys(
             prf,
-            reply.suite.encr_key_len,
+            reply.suite.cipher,
             &seed,
             &self.ni,
             &reply.nr,
@@ -501,15 +509,23 @@ impl AuthSession {
         otp: Option<&SecretString>,
     ) -> Result<Self, VpnError> {
         let password = match otp {
-            Some(code) => SecretString::from(format!(
-                "{}{}",
-                config.eap_password.secret().expose_secret(),
-                code.expose_secret()
-            )),
+            Some(code) => {
+                let password = config.eap_password.secret();
+                let (password, code) = (password.expose_secret(), code.expose_secret());
+                // Sized up front, so no reallocation leaves a copy behind.
+                let mut joined = String::with_capacity(password.len() + code.len());
+                joined.push_str(password);
+                joined.push_str(code);
+                SecretString::from(joined)
+            }
             None => config.eap_password.secret(),
         };
-        let crypto = IkeSaCrypto::new(&init.keys.sk_ei, &init.keys.sk_er)
-            .map_err(|e| VpnError::Engine(e.to_string()))?;
+        let crypto = IkeSaCrypto::for_cipher(
+            init.suite.cipher,
+            (&init.keys.sk_ei, &init.keys.sk_ai),
+            (&init.keys.sk_er, &init.keys.sk_ar),
+        )
+        .map_err(|e| VpnError::Engine(e.to_string()))?;
         Ok(Self {
             init,
             crypto,
@@ -577,7 +593,7 @@ impl AuthSession {
                     (cfg::INTERNAL_IP4_SUBNET, Vec::new()),
                 ],
             }),
-            Payload::Sa(vec![proposal::esp_offer(self.inbound_spi)]),
+            Payload::Sa(proposal::esp_offer(self.inbound_spi, self.compat)),
             Payload::TsI(vec![any]),
             Payload::TsR(vec![any]),
         ]);
@@ -801,11 +817,11 @@ impl AuthSession {
             }
         }
         let tunnel = tunnel_params(cp, tsi, tsr).map_err(fail)?;
-        let esp = proposal::select_esp(sa.as_deref().unwrap_or_default())
+        let esp = proposal::select_esp(sa.as_deref().unwrap_or_default(), self.compat)
             .map_err(|e| fail(format!("child SA: {e}")))?;
         let keys = keys::derive_child_keys(
             prf,
-            esp.encr_key_len,
+            esp.cipher,
             &self.init.keys.sk_d,
             &self.init.ni,
             &self.init.nr,
@@ -828,7 +844,7 @@ impl AuthSession {
             child: ChildSa {
                 inbound_spi: self.inbound_spi,
                 outbound_spi: esp.peer_spi,
-                encr_key_len: esp.encr_key_len,
+                cipher: esp.cipher,
                 keys,
             },
             tunnel,
@@ -882,14 +898,10 @@ fn tunnel_params(
         ));
     }
     let routes = tsr.ok_or("gateway sent no TSr")?;
-    // A netmask describes the network the address sits in. 255.255.255.255 (what
-    // gateways send for a point-to-point address) adds nothing.
-    if let Some(mask) = netmask
-        && let Ok(net) = Ipv4Net::with_netmask(address, mask)
-        && net.prefix_len() < 32
-    {
-        subnets.push(net.trunc());
-    }
+    // A netmask describes the network the assigned address sits in, not what the
+    // gateway protects; narrowing a full tunnel to the address pool would break it. It is
+    // requested for gateways that expect the attribute, and otherwise unused.
+    let _ = netmask;
     Ok(TunnelParams {
         address,
         dns,
@@ -938,7 +950,7 @@ pub(crate) async fn establish_with(
     let budget = ex.deadline().saturating_duration_since(Instant::now());
     let mut last: Option<VpnError> = None;
     for attempt in 1..=MAX_ATTEMPTS {
-        let mut init = InitExchange::new(config.gateway, &rng)?;
+        let mut init = InitExchange::new(config.gateway, config.fortigate_compat, &rng)?;
         let mut note: Option<String> = None;
         let reply = loop {
             let request = init.request().to_vec();
@@ -1048,6 +1060,9 @@ pub(crate) async fn establish_with(
                 }
                 Ok(AuthStep::Ignore) => unreachable!("ignored messages keep the exchange waiting"),
                 Err(ExchangeError::Timeout) if verdict_round => {
+                    // The connect deadline has passed, but the gateway holds an
+                    // authenticated SA and lease for us: DELETE gets its own short wait.
+                    delete_until(ex, &mut session, Instant::now() + DELETE_WAIT).await;
                     return Err(rejected(
                         "gateway did not answer the password in time (a push approval or \
                          one-time code may have been refused or ignored); not retrying",
@@ -1074,7 +1089,16 @@ pub(crate) async fn establish_with(
 /// §1.2); a session that will not retry must not leave it, its CHILD SA and the virtual
 /// address behind. Best effort: the outcome only goes to the debug log.
 async fn delete_after_failure(ex: &Exchanger, session: &mut AuthSession) {
-    let until = (Instant::now() + DELETE_WAIT).min(ex.deadline());
+    delete_until(
+        ex,
+        session,
+        (Instant::now() + DELETE_WAIT).min(ex.deadline()),
+    )
+    .await;
+}
+
+/// Sends a DELETE of the IKE SA and waits for its answer until `until`.
+async fn delete_until(ex: &Exchanger, session: &mut AuthSession, until: Instant) {
     let delete = [Payload::Delete(Delete {
         protocol: protocol::IKE,
         spis: vec![],

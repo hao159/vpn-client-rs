@@ -24,6 +24,8 @@ use crate::wire::{Identification, id_type};
 /// AUTH method: Digital Signature (RFC 7427 §3).
 pub(crate) const AUTH_DIGITAL_SIGNATURE: u8 = 14;
 /// AUTH method: RSA Digital Signature, PKCS#1 v1.5 with SHA-1 (RFC 7296 §3.8).
+/// Most CERT payloads accepted from the gateway: a leaf, intermediates and stray roots.
+pub(crate) const MAX_CERTS: usize = 8;
 pub(crate) const AUTH_RSA_SHA1: u8 = 1;
 /// AUTH method: ECDSA with SHA-256 on P-256 (RFC 4754).
 pub(crate) const AUTH_ECDSA_P256: u8 = 9;
@@ -94,6 +96,9 @@ pub(crate) enum VerifyError {
     /// More than one certificate qualifies as the gateway's leaf.
     #[error("more than one gateway certificate names the configured gateway")]
     AmbiguousLeaf,
+    /// More CERT payloads than a gateway chain needs; each would be tried as the leaf.
+    #[error("gateway sent {0} certificates, more than {MAX_CERTS}")]
+    TooManyCertificates(usize),
     /// The AUTH data is too short to hold an AlgorithmIdentifier and a signature.
     #[error("gateway AUTH data is malformed")]
     MalformedAuth,
@@ -270,6 +275,11 @@ pub(crate) fn verify_gateway(
 ) -> Result<VerifiedGateway, VerifyError> {
     if certs.is_empty() {
         return Err(VerifyError::NoCertificate);
+    }
+    // Every certificate is tried as the leaf with the rest as intermediates, before the
+    // gateway is authenticated: bound the chain builds.
+    if certs.len() > MAX_CERTS {
+        return Err(VerifyError::TooManyCertificates(certs.len()));
     }
     let all: Vec<CertificateDer<'_>> = certs
         .iter()
@@ -1113,5 +1123,16 @@ pub(crate) mod tests {
         let mut long = Vec::new();
         der_length(300, &mut long);
         assert_eq!(long, vec![0x82, 0x01, 0x2c]);
+    }
+
+    #[test]
+    fn too_many_certificates_are_refused_before_any_chain_is_built() {
+        let ca = TestCa::new("ca");
+        let leaf = ca.gateway();
+        let certs = vec![leaf.der.clone(); MAX_CERTS + 1];
+        assert_eq!(
+            verify(&ca, &certs, &dns_id()).unwrap_err(),
+            VerifyError::TooManyCertificates(MAX_CERTS + 1)
+        );
     }
 }

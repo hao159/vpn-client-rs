@@ -1,10 +1,10 @@
 //! IKEv2 key material (RFC 7296 §2.13, §2.14, §2.17): the PRF and prf+, ECDH key shares
 //! (RFC 5903, RFC 8031), SKEYSEED, the seven `SK_*` values and child SA keys.
 //!
-//! Only AES-GCM is negotiated, so there are no integrity keys: `SK_ai`, `SK_ar` and the
-//! child integrity keys are empty, and each encryption key carries its 4-byte salt
-//! (RFC 5282 §7.1). Secret values live in [`Zeroizing`] buffers and no `Debug` output
-//! shows them.
+//! With AES-GCM there are no integrity keys: `SK_ai`, `SK_ar` and the child integrity
+//! keys are empty, and each encryption key carries its 4-byte salt (RFC 5282 §7.1). The
+//! AES-CBC suites of `fortigate_compat` add HMAC keys and have no salt. Secret values
+//! live in [`Zeroizing`] buffers and no `Debug` output shows them.
 
 use std::fmt;
 
@@ -12,6 +12,8 @@ use ring::agreement::{self, EphemeralPrivateKey, UnparsedPublicKey};
 use ring::hmac;
 use ring::rand::SecureRandom;
 use zeroize::Zeroizing;
+
+use crate::proposal::Cipher;
 
 /// Bytes of salt appended to each AES-GCM key (RFC 5282 §7.1).
 pub(crate) const GCM_SALT_LEN: usize = 4;
@@ -244,13 +246,17 @@ pub(crate) fn skeyseed(prf: Prf, ni: &[u8], nr: &[u8], shared: &[u8]) -> Secret 
     prf.prf(&nonces, shared)
 }
 
-/// The IKE SA keys for an AES-GCM suite.
+/// The IKE SA keys.
 pub(crate) struct IkeKeys {
     /// `SK_d`: seeds child SA keys.
     pub(crate) sk_d: Secret,
-    /// `SK_ei`: initiator-to-responder AES-GCM key and salt.
+    /// `SK_ai`: initiator-to-responder integrity key; empty for AES-GCM.
+    pub(crate) sk_ai: Secret,
+    /// `SK_ar`: responder-to-initiator integrity key; empty for AES-GCM.
+    pub(crate) sk_ar: Secret,
+    /// `SK_ei`: initiator-to-responder encryption key (and AES-GCM salt).
     pub(crate) sk_ei: Secret,
-    /// `SK_er`: responder-to-initiator AES-GCM key and salt.
+    /// `SK_er`: responder-to-initiator encryption key (and AES-GCM salt).
     pub(crate) sk_er: Secret,
     /// `SK_pi`: authenticates the initiator's identity in AUTH.
     pub(crate) sk_pi: Secret,
@@ -265,11 +271,11 @@ impl fmt::Debug for IkeKeys {
 }
 
 /// Derives `{SK_d | SK_ai | SK_ar | SK_ei | SK_er | SK_pi | SK_pr} =
-/// prf+(SKEYSEED, Ni | Nr | SPIi | SPIr)` for AES-GCM with `encr_key_len`-byte keys
-/// (`SK_ai` and `SK_ar` are empty).
+/// prf+(SKEYSEED, Ni | Nr | SPIi | SPIr)` sized for `cipher` (`SK_ai` and `SK_ar` are
+/// empty for AES-GCM).
 pub(crate) fn derive_ike_keys(
     prf: Prf,
-    encr_key_len: usize,
+    cipher: Cipher,
     skeyseed: &[u8],
     ni: &[u8],
     nr: &[u8],
@@ -282,16 +288,19 @@ pub(crate) fn derive_ike_keys(
     seed.extend_from_slice(spi_i);
     seed.extend_from_slice(spi_r);
     let d = prf.output_len();
-    let e = encr_key_len + GCM_SALT_LEN;
-    let stream = prf.prf_plus(skeyseed, &seed, d + 2 * e + 2 * d)?;
-    let mut parts = [d, e, e, d, d].into_iter().scan(0usize, |at, len| {
+    let a = cipher.integ_len();
+    let e = cipher.encr_len();
+    let stream = prf.prf_plus(skeyseed, &seed, d + 2 * a + 2 * e + 2 * d)?;
+    let mut parts = [d, a, a, e, e, d, d].into_iter().scan(0usize, |at, len| {
         let part = Zeroizing::new(stream[*at..*at + len].to_vec());
         *at += len;
         Some(part)
     });
-    let mut next = || parts.next().expect("five parts");
+    let mut next = || parts.next().expect("seven parts");
     Ok(IkeKeys {
         sk_d: next(),
+        sk_ai: next(),
+        sk_ar: next(),
         sk_ei: next(),
         sk_er: next(),
         sk_pi: next(),
@@ -299,12 +308,17 @@ pub(crate) fn derive_ike_keys(
     })
 }
 
-/// The keys of one child SA: AES-GCM key and salt per direction.
+/// The keys of one child SA per direction: the encryption key (and AES-GCM salt), and
+/// the integrity key, empty for AES-GCM.
 pub(crate) struct ChildKeys {
-    /// Initiator-to-responder (our outbound) key and salt.
+    /// Initiator-to-responder (our outbound) encryption key.
     pub(crate) encr_i: Secret,
-    /// Responder-to-initiator (our inbound) key and salt.
+    /// Initiator-to-responder integrity key.
+    pub(crate) integ_i: Secret,
+    /// Responder-to-initiator (our inbound) encryption key.
     pub(crate) encr_r: Secret,
+    /// Responder-to-initiator integrity key.
+    pub(crate) integ_r: Secret,
 }
 
 impl fmt::Debug for ChildKeys {
@@ -314,10 +328,11 @@ impl fmt::Debug for ChildKeys {
 }
 
 /// Derives child SA keys without PFS: `KEYMAT = prf+(SK_d, Ni | Nr)`, initiator-to-
-/// responder keys first (RFC 7296 §2.17), each `encr_key_len` bytes plus the salt.
+/// responder keys first, and in each direction the encryption key before the integrity
+/// key (RFC 7296 §2.17).
 pub(crate) fn derive_child_keys(
     prf: Prf,
-    encr_key_len: usize,
+    cipher: Cipher,
     sk_d: &[u8],
     ni: &[u8],
     nr: &[u8],
@@ -325,11 +340,15 @@ pub(crate) fn derive_child_keys(
     let mut seed = Vec::with_capacity(ni.len() + nr.len());
     seed.extend_from_slice(ni);
     seed.extend_from_slice(nr);
-    let e = encr_key_len + GCM_SALT_LEN;
-    let keymat = prf.prf_plus(sk_d, &seed, 2 * e)?;
+    let e = cipher.encr_len();
+    let a = cipher.integ_len();
+    let keymat = prf.prf_plus(sk_d, &seed, 2 * (e + a))?;
+    let part = |from: usize, len: usize| Zeroizing::new(keymat[from..from + len].to_vec());
     Ok(ChildKeys {
-        encr_i: Zeroizing::new(keymat[..e].to_vec()),
-        encr_r: Zeroizing::new(keymat[e..].to_vec()),
+        encr_i: part(0, e),
+        integ_i: part(e, a),
+        encr_r: part(e + a, e),
+        integ_r: part(2 * e + a, a),
     })
 }
 
@@ -473,7 +492,7 @@ mod tests {
         let spi = |k| <[u8; 8]>::try_from(kat.get(k)).unwrap();
         let keys = derive_ike_keys(
             prf,
-            32,
+            Cipher::Gcm { key_len: 32 },
             &seed,
             kat.get("ni"),
             kat.get("nr"),
@@ -491,8 +510,11 @@ mod tests {
             assert_eq!(value.as_slice(), kat.get(name), "{name}");
         }
         assert_eq!(keys.sk_ei.len(), 36, "AES-256-GCM key and salt");
+        assert!(keys.sk_ai.is_empty() && keys.sk_ar.is_empty());
 
-        let child = derive_child_keys(prf, 32, &keys.sk_d, kat.get("ni"), kat.get("nr")).unwrap();
+        let gcm = Cipher::Gcm { key_len: 32 };
+        let child = derive_child_keys(prf, gcm, &keys.sk_d, kat.get("ni"), kat.get("nr")).unwrap();
+        assert!(child.integ_i.is_empty() && child.integ_r.is_empty());
         assert_eq!(
             child.encr_i.as_slice(),
             kat.get("child_enc_i"),
@@ -508,5 +530,42 @@ mod tests {
             format!("{keys:?} {child:?}"),
             "IkeKeys { .. } ChildKeys { .. }"
         );
+    }
+
+    #[test]
+    fn cbc_keys_take_integrity_material_in_rfc_order() {
+        let prf = Prf::HmacSha384;
+        let cipher = Cipher::Cbc {
+            key_len: 16,
+            integ: crate::cbc_hmac::Integ::Sha256,
+        };
+        let (ni, nr, seed) = ([1u8; 32], [2u8; 32], [3u8; 48]);
+        let (spi_i, spi_r) = ([4u8; 8], [5u8; 8]);
+        let keys = derive_ike_keys(prf, cipher, &seed, &ni, &nr, &spi_i, &spi_r).unwrap();
+        let input = [&ni[..], &nr, &spi_i, &spi_r].concat();
+        let stream = prf
+            .prf_plus(&seed, &input, 48 + 2 * 32 + 2 * 16 + 2 * 48)
+            .unwrap();
+        let mut at = 0;
+        for (name, value, len) in [
+            ("sk_d", &keys.sk_d, 48),
+            ("sk_ai", &keys.sk_ai, 32),
+            ("sk_ar", &keys.sk_ar, 32),
+            ("sk_ei", &keys.sk_ei, 16),
+            ("sk_er", &keys.sk_er, 16),
+            ("sk_pi", &keys.sk_pi, 48),
+            ("sk_pr", &keys.sk_pr, 48),
+        ] {
+            assert_eq!(value.as_slice(), &stream[at..at + len], "{name}");
+            at += len;
+        }
+        let child = derive_child_keys(prf, cipher, &keys.sk_d, &ni, &nr).unwrap();
+        let keymat = prf
+            .prf_plus(&keys.sk_d, &[&ni[..], &nr].concat(), 2 * (16 + 32))
+            .unwrap();
+        assert_eq!(child.encr_i.as_slice(), &keymat[..16]);
+        assert_eq!(child.integ_i.as_slice(), &keymat[16..48]);
+        assert_eq!(child.encr_r.as_slice(), &keymat[48..64]);
+        assert_eq!(child.integ_r.as_slice(), &keymat[64..96]);
     }
 }

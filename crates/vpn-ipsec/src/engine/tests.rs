@@ -275,6 +275,7 @@ async fn a_password_verdict_that_never_comes_is_rejected_without_a_restart() {
     let gw = gateway.await.unwrap();
     assert_eq!(gw.init_count, 1);
     assert_eq!(gw.verdict_requests, 1);
+    assert_eq!(gw.deletes, 1, "the authenticated SA was deleted");
 }
 
 fn net(s: &str) -> Ipv4Net {
@@ -363,4 +364,58 @@ fn a_kept_dns_server_is_reachable_through_the_routes() {
     for server in &config.dns {
         assert!(config.routes.iter().any(|r| r.contains(server)), "{server}");
     }
+}
+
+/// Connects to a gateway that accepts only AES-256-CBC with `integ` and echoes one ICMP
+/// packet through ESP.
+async fn cbc_echo(integ: crate::cbc_hmac::Integ) {
+    let ca = TestCa::new("engine ca");
+    let mut behaviour = Behaviour::default();
+    behaviour.cbc_only = Some(integ);
+    let (addr, gateway, stop) = serve(Gateway::new(behaviour, &ca)).await;
+    let mut cfg = mfa_config(addr, &ca, PASSWORD);
+    cfg.fortigate_compat = true;
+    let cancel = CancellationToken::new();
+    let (ctx, _events) = context(&cancel);
+    let mut tunnel = IpsecEngine::new(cfg).unwrap().connect(ctx).await.unwrap();
+    let mut packet = vec![0u8; 84];
+    packet[0] = 0x45;
+    packet[12..16].copy_from_slice(&ASSIGNED.octets());
+    packet[16..20].copy_from_slice(&[10, 209, 0, 1]);
+    packet[20] = 8;
+    tunnel
+        .packets
+        .tx
+        .send(Bytes::from(packet.clone()))
+        .await
+        .unwrap();
+    let echo = tunnel.packets.rx.recv().await.unwrap();
+    assert_eq!(echo[20..], packet[20..], "{integ:?}");
+    cancel.cancel();
+    assert!(tunnel.driver.await.unwrap().is_ok());
+    stop.send(()).unwrap();
+    assert!(gateway.await.unwrap().established);
+}
+
+#[tokio::test(start_paused = true)]
+async fn compat_connects_to_a_cbc_only_gateway_with_each_integrity() {
+    for integ in crate::cbc_hmac::Integ::ALL {
+        cbc_echo(integ).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn without_compat_a_cbc_only_gateway_is_not_reached() {
+    let ca = TestCa::new("engine ca");
+    let mut behaviour = Behaviour::default();
+    behaviour.cbc_only = Some(crate::cbc_hmac::Integ::Sha256);
+    let (addr, gateway, stop) = serve(Gateway::new(behaviour, &ca)).await;
+    let cfg = mfa_config(addr, &ca, PASSWORD);
+    let cancel = CancellationToken::new();
+    let (ctx, _events) = context(&cancel);
+    let r = IpsecEngine::new(cfg).unwrap().connect(ctx).await;
+    assert!(r.is_err());
+    stop.send(()).unwrap();
+    let gw = gateway.await.unwrap();
+    assert_eq!(gw.init_count, 0, "the gateway never accepted an offer");
 }

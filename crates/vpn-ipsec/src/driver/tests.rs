@@ -34,10 +34,12 @@ fn child(inbound: [u8; 4], outbound: [u8; 4], seal: u8, open: u8) -> ChildSa {
     ChildSa {
         inbound_spi: inbound,
         outbound_spi: outbound,
-        encr_key_len: 32,
+        cipher: crate::proposal::Cipher::Gcm { key_len: 32 },
         keys: ChildKeys {
             encr_i: Zeroizing::new(vec![seal; 36]),
+            integ_i: Zeroizing::new(Vec::new()),
             encr_r: Zeroizing::new(vec![open; 36]),
+            integ_r: Zeroizing::new(Vec::new()),
         },
     }
 }

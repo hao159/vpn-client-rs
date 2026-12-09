@@ -7,12 +7,22 @@
 //! ([`sk`]), gateway verification ([`verifier`]), the EAP-MSCHAPv2 peer ([`eap`]) and the
 //! handshake ([`handshake`]) over a UDP exchange loop ([`exchange`]). The scope and its
 //! limits are recorded in ADR 0007.
+//!
+//! FortiGate gateways (ADR 0008) add RFC 4754 ECDSA AUTH, configuration subnets, an
+//! appended one-time code ([`IpsecConfig::otp`]) and a bounded wait for a push approval
+//! ([`IpsecConfig::push_wait`]). [`IpsecConfig::fortigate_compat`] opts a profile into
+//! AES-CBC with HMAC-SHA2 (offered after AES-GCM) and RSA SHA-1 AUTH; without it the offer
+//! is unchanged.
+//!
+//! Source compatibility: [`IpsecConfig`] gained fields and a `Default`. Struct literals
+//! must end with `..IpsecConfig::default()`.
 
 // The ESP data path and the engine that consume the established IKE SA are not written
 // yet; until they are, only the tests and the live hook reach some items.
 #![allow(dead_code)]
 
 mod auth;
+mod cbc_hmac;
 mod config;
 mod driver;
 mod eap;
