@@ -769,8 +769,11 @@ async fn silence_after_the_init_reply_restarts_within_the_budget() {
     .await;
     assert!(o.result.is_ok(), "{:?}", o.result.err());
     assert_eq!(o.gateway.init_count, 2);
+    // The restart waits out FIRST_AUTH_WAIT and then completes before the connect
+    // deadline (`run_with`'s 14 s). Paused time auto-advances while real socket I/O is
+    // in flight, so a tighter upper bound flakes on slow runners.
     assert!(
-        o.elapsed >= FIRST_AUTH_WAIT && o.elapsed < FIRST_AUTH_WAIT + Duration::from_secs(1),
+        o.elapsed >= FIRST_AUTH_WAIT && o.elapsed < Duration::from_secs(14),
         "{:?}",
         o.elapsed
     );

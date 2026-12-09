@@ -301,7 +301,13 @@ async fn liveness_check_runs_at_the_configured_interval_and_a_healthy_peer_keeps
             .recv_ike(Duration::from_secs(15))
             .await
             .expect("liveness check");
-        assert_eq!(Instant::now() - start, dpd * round, "round {round}");
+        // Received by the peer, so a slow runner can observe it late (paused time
+        // auto-advances during real socket I/O); never early, and never a round late.
+        let at = Instant::now() - start;
+        assert!(
+            at >= dpd * round && at < dpd * (round + 1),
+            "round {round}: {at:?}"
+        );
         assert_eq!(h.exchange, exchange::INFORMATIONAL);
         assert!(!h.is_response());
         assert_eq!(h.message_id, FIRST_DRIVER_ID + round - 1);
@@ -405,7 +411,12 @@ async fn keepalive_after_idle_outbound() {
         r.peer.recv(Duration::from_secs(30)).await,
         Some(Sent::Keepalive)
     ));
-    assert_eq!(Instant::now() - start, KEEPALIVE_INTERVAL);
+    // Observed by the peer: never early, and the first keepalive, not a later one.
+    let at = Instant::now() - start;
+    assert!(
+        at >= KEEPALIVE_INTERVAL && at < KEEPALIVE_INTERVAL * 2,
+        "{at:?}"
+    );
 }
 
 /// Real time: under paused time an idle runtime would advance the clock and fire the

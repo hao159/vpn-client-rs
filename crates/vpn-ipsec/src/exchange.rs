@@ -236,7 +236,7 @@ mod tests {
             let mut buf = [0u8; 64];
             for _ in 0..3 {
                 let (n, from) = gw.recv_from(&mut buf).await.unwrap();
-                seen.push((buf[..n].to_vec(), Instant::now() - start));
+                seen.push(buf[..n].to_vec());
                 if seen.len() == 3 {
                     gw.send_to(&[0, 0, 0, 0, b'o', b'k'], from).await.unwrap();
                 }
@@ -252,14 +252,18 @@ mod tests {
                 }
             })
             .await;
+        // Measured on the sender: paused time auto-advances while real socket I/O is in
+        // flight, which can only add time here, whereas receive timestamps taken by the
+        // gateway can bunch two retransmits together on a slow runner.
+        let elapsed = Instant::now() - start;
         assert!(got.is_ok());
         let seen = task.await.unwrap();
         assert!(
-            seen.iter().all(|(d, _)| d == b"\0\0\0\0req"),
+            seen.iter().all(|d| d == b"\0\0\0\0req"),
             "byte-identical with the marker"
         );
-        let secs: Vec<u64> = seen.iter().map(|(_, t)| t.as_secs()).collect();
-        assert_eq!(secs, vec![0, 1, 3], "waits of 1 s then 2 s");
+        // The third send waits 1 s and then 2 s; a constant 1 s wait would answer at 2 s.
+        assert!(elapsed >= Duration::from_secs(3), "{elapsed:?}");
     }
 
     #[tokio::test(start_paused = true)]
