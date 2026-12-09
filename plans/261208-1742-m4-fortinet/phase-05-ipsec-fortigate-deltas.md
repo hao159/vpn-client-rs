@@ -124,4 +124,9 @@ Done offline, verified by `cargo test -p vpn-ipsec --all-features` and `run-m3.s
 - step 3 (proposals): CBC/HMAC as proposal 2 behind `fortigate_compat`; RFC 3602 and RFC 4868 vectors; end to end against the test gateway with each integrity; MODP-2048 message.
 - steps 4, 5 and 7: CP subnets with DNS host routes or warnings; OTP append and `push_wait`; `Default`, `interactive_auth: true`, `needs_prompter()`.
 
-Waiting for the phase 3 lab: step 1 (captures and the FortiGate known-answer fixtures, which replace nothing above but add the gateway's own bytes), the IDr DN decision, step 6 (the fragmentation measurement) and the live smoke.
+Step 1 done on 2026-12-09 against the FortiOS 7.4.14 trial through a DES strongSwan oracle (`scripts/interop/m4-capture.sh`); the known answers are in `crates/vpn-ipsec/tests/fixtures/fortigate-7.4/` and verified by the verifier tests. The capture found that FortiGate signs RFC 7427 AUTH with the first hash of its list the client offers (SHA-512 by default), so the client now offers SHA-256 and SHA-384 only and accepts either on P-256 and P-384.
+
+Open:
+- the IDr DN decision: FortiGate's default IDr is `ID_DER_ASN1_DN`, which the verifier refuses for a DNS `gateway_id` (user decision pending);
+- step 6: the ECDSA and RSA-leaf-only replies fit in 1280 bytes, but an RSA leaf with its root could not be produced on the trial;
+- the `INTERNAL_IP4_SUBNET` reply and the live smoke, which need a licence without the low-encryption limit.

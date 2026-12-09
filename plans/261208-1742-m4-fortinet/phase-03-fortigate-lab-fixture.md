@@ -1,7 +1,7 @@
 ---
 phase: 3
 title: "FortiGate lab fixture"
-status: pending
+status: in-progress
 priority: P1
 effort: "30h"
 dependencies: [2]
@@ -93,3 +93,11 @@ Run a FortiOS 8.0.x permanent-trial FortiGate-VM as a run-owned gateway on the s
 - TCG may be too slow. The latency gate catches this, and the response is nested KVM, the user-approved route.
 - The trial may re-validate against FortiCare on every boot. With `restrict=on`, that shows up as an invalid license after restore. Record it; the only remedy is allowing outbound access per boot, and that needs a user decision.
 - Restore failures (QEMU mechanics) are handled separately from license refusal: the first falls back to a cold boot, the second is a stop condition.
+
+## As run (2026-12-09)
+
+The user provided the gateway, replacing the QEMU-in-Docker steps above: a FortiGate-VM running FortiOS 7.4.14 on a permanent-trial licence, reachable from the runner. Port 1 is on the LAN and port 2 is on an internal bridge with no hosts yet. The admin password stays outside the tree (`~/.local/state/vpn-client-rs/fortigate-lab/admin.secret`, mode 0600).
+
+- **Licence limits found:** IKE and ESP proposals are DES only. The local-user EAP proxy fails to start its TLS context, so EAP goes to a RADIUS server. There is no SSL VPN daemon. The CA store refuses RSA CAs and intermediates.
+- **Done instead:** `scripts/interop/m4-capture.sh`, a strongSwan oracle negotiating DES with FreeRADIUS behind the gateway. It covers seven cases, including a delayed RADIUS verdict. Every case passed in one run. The gateway configuration was restored and diffed against its snapshot, the VM's IPsec modules were unchanged, and the leak check was clean. Findings are in ADR 0008's amendment.
+- **Still blocked:** steps 7 (oracle latency through our client), the live smoke and phase 8 need a licence without the low-encryption limit. A manual spike before the script existed ran the oracle with kernel IPsec and loaded IPsec modules on the lab VM (`esp4`, `des_generic`, `xfrm_interface` and their dependencies). They are unused, but unloading them needs sudo on the VM. The script runs ESP in userspace and checks the modules.
