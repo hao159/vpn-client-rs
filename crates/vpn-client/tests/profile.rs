@@ -355,6 +355,27 @@ mod windows_acl {
     }
 
     #[test]
+    fn windows_key_file_with_an_open_write_handle_is_refused() {
+        let f = Fixture::new();
+        let user = std::env::var("USERNAME").expect("USERNAME");
+        for file in ["company.key", "company.psk"] {
+            icacls(
+                &f.path(file),
+                &["/inheritance:r", "/grant:r", &format!("{user}:F")],
+            );
+        }
+        // As a handle opened while the ACL was loose would: still able to write.
+        let writer = fs::OpenOptions::new()
+            .write(true)
+            .open(f.path("company.key"))
+            .expect("open for writing");
+        f.convert()
+            .expect_err("key read while another handle could write it");
+        drop(writer);
+        f.convert().expect("key refused once no writer remains");
+    }
+
+    #[test]
     fn windows_key_file_readable_by_everyone_is_refused() {
         let f = Fixture::new();
         grant(&f.path("company.key"), EVERYONE, "R");

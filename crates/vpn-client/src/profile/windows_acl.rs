@@ -24,7 +24,7 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_READ_ATTRIBUTES, READ_CONTROL, SECURITY_IDENTIFICATION,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_READ, READ_CONTROL, SECURITY_IDENTIFICATION,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -54,6 +54,10 @@ pub(crate) fn open_checked(path: &Path, object: Object) -> Result<File, OpenErro
     } else {
         // GENERIC_READ includes READ_CONTROL, which `GetSecurityInfo` needs.
         options.read(true);
+        // Readers only: the open fails while any handle can write the file, so a
+        // principal that opened it for writing while its ACL was loose cannot keep
+        // changing it after the ACL is tightened, nor during the read.
+        options.share_mode(FILE_SHARE_READ);
     }
     // Identification-level impersonation only: should the path still reach a named pipe,
     // its server can identify this user but not act as them. This does not stop NTLM
