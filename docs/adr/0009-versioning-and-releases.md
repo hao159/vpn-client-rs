@@ -43,7 +43,7 @@ While the version is 0.x, every minor release may break the public API. The CHAN
 
 ### Unsafe code
 
-`unsafe_code = "forbid"` stays the workspace lint. There is one exception: a `cfg(windows)` module in `vpn-client-rs` that reads the owner and DACL of key files, profile files and profile directories through `windows-sys`. It is the only module with `#![allow(unsafe_code)]`, every `unsafe` block carries a `// SAFETY:` comment, and it is on the [security model](../SECURITY_MODEL.md)'s list of code that needs independent review. Any other exception needs a new ADR.
+`unsafe_code = "forbid"` stays the workspace lint. There is one exception: a `cfg(windows)` module in `vpn-client-rs` that reads the owner and DACL of key files, profile files and profile directories through `windows-sys`. It is the only module with `#![allow(unsafe_code)]`. Because `forbid` cannot be lifted for one module, `vpn-client-rs` sets `unsafe_code = "deny"` in its manifest and forbids it in `lib.rs` on every other OS; every other crate keeps the workspace `forbid`. Every `unsafe` block carries a `// SAFETY:` comment, and it is on the [security model](../SECURITY_MODEL.md)'s list of code that needs independent review. Any other exception needs a new ADR.
 
 ### Minimum supported Rust version
 
