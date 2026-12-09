@@ -21,6 +21,10 @@
 #   rsa-method14      the same with digital-signature-auth
 #   ecdsa-dn-idr      ECDSA leaf with FortiGate's default local ID
 #   push-delay        ECDSA, the RADIUS Access-Accept held for 20 s
+#   rsa4096-nofrag    RSA-4096 leaf (an IKE_AUTH reply over 1280 bytes), classic AUTH,
+#                     the oracle not offering IKE fragmentation, as the client does not
+#   rsa4096-frag      the same with the oracle offering RFC 7383 fragmentation; recorded
+#                     in the summary only (the reply arrives in fragments)
 #
 # Environment:
 #   VPNRS_VM            user@host of the Docker lab VM (scripts/interop/env.sh)
@@ -58,7 +62,9 @@ DNS_OUTSIDE="192.0.2.53"
 IMAGE="debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0"
 ORACLE_PACKAGES="strongswan-charon strongswan-swanctl libcharon-extra-plugins libcharon-extauth-plugins"
 MODULE_RE='^(xfrm[a-z_0-9]*|esp4|esp6|ah4|ah6|af_key|ipcomp|ipcomp6|xfrm4_tunnel|xfrm6_tunnel|ip_vti|ip6_vti|des_generic|authenc|echainiv) '
-CASES="ecdsa-method9 ecdsa-method14 ecdsa-method14-sha512 rsa-method1 rsa-method14 ecdsa-dn-idr push-delay"
+CASES="ecdsa-method9 ecdsa-method14 ecdsa-method14-sha512 rsa-method1 rsa-method14 ecdsa-dn-idr push-delay rsa4096-nofrag rsa4096-frag"
+# Cases recorded in the summary only, without a known answer.
+SUMMARY_ONLY="push-delay rsa4096-frag"
 
 fx_refuse_root
 cmd="${1:-}"
@@ -135,6 +141,9 @@ generate_pki() {
         openssl genrsa -traditional -out gw-rsa.key 2048 2>/dev/null
         openssl req -new -key gw-rsa.key -subj "/CN=$GATEWAY_ID" -out gw-rsa.csr
         openssl x509 -req -in gw-rsa.csr -CA ca-rsa.pem -CAkey ca-rsa.key -CAcreateserial -days 3 -sha256 -extfile leaf.ext -out gw-rsa.pem 2>/dev/null
+        openssl genrsa -traditional -out gw-rsa4k.key 4096 2>/dev/null
+        openssl req -new -key gw-rsa4k.key -subj "/CN=$GATEWAY_ID" -out gw-rsa4k.csr
+        openssl x509 -req -in gw-rsa4k.csr -CA ca-rsa.pem -CAkey ca-rsa.key -CAcreateserial -days 3 -sha256 -extfile leaf.ext -out gw-rsa4k.pem 2>/dev/null
         rm -f ./*.csr ./*.srl ca-ecdsa.key ca-rsa.key
         fx_rand_hex 12 > eap.secret
         fx_rand_hex 16 > radius.secret
@@ -230,6 +239,28 @@ connections {
             }
         }
     }
+    fgt-frag {
+        version = 2
+        remote_addrs = ${FGT_HOST}
+        vips = 0.0.0.0
+        proposals = des-sha256-ecp384
+        fragmentation = yes
+        local {
+            auth = eap-mschapv2
+            eap_id = vpnrs-eap
+        }
+        remote {
+            auth = pubkey
+            id = %any
+            cacerts = ca-ecdsa.pem, ca-rsa.pem
+        }
+        children {
+            c {
+                remote_ts = 0.0.0.0/0
+                esp_proposals = des-sha256
+            }
+        }
+    }
 }
 secrets {
     eap-1 {
@@ -266,7 +297,8 @@ configure_fortigate() {
     {
         printf 'config vpn certificate ca\nedit "vpnrs-lab-ca"\nset ca "%s"\nnext\nend\n' "$(cat "$p/ca-ecdsa.pem")"
         printf 'config vpn certificate local\nedit "vpnrs-gw-ecdsa"\nset private-key "%s"\nset certificate "%s"\nnext\n' "$(cat "$p/gw-ecdsa.key")" "$(cat "$p/gw-ecdsa.pem")"
-        printf 'edit "vpnrs-gw-rsa"\nset private-key "%s"\nset certificate "%s"\nnext\nend\n' "$(cat "$p/gw-rsa.key")" "$(cat "$p/gw-rsa.pem")"
+        printf 'edit "vpnrs-gw-rsa"\nset private-key "%s"\nset certificate "%s"\nnext\n' "$(cat "$p/gw-rsa.key")" "$(cat "$p/gw-rsa.pem")"
+        printf 'edit "vpnrs-gw-rsa4k"\nset private-key "%s"\nset certificate "%s"\nnext\nend\n' "$(cat "$p/gw-rsa4k.key")" "$(cat "$p/gw-rsa4k.pem")"
         printf 'config user radius\nedit "vpnrs-radius"\nset server "%s"\nset secret %s\nset timeout 40\nnext\nend\n' "$vm_ip" "$(cat "$p/radius.secret")"
         cat <<EOF
 config user group
@@ -364,13 +396,14 @@ set_case() {
     sleep 2
 }
 
-# One oracle connection; the raw log (with the session's keys) stays in the run dir.
+# One oracle connection, `fgt` unless named; the raw log (with the session's keys) stays
+# in the run dir: run_case <name> [connection].
 run_case() {
-    local name="$1"
-    vm "docker exec '${ORACLE}' sh -c 'swanctl --terminate --ike fgt --force >/dev/null 2>&1; sleep 1; : > /var/log/charon.log; timeout 45 swanctl --initiate --ike fgt --child c >/dev/null 2>&1; rc=\$?; swanctl --terminate --ike fgt >/dev/null 2>&1; exit \$rc'" \
+    local name="$1" conn="${2:-fgt}"
+    vm "docker exec '${ORACLE}' sh -c 'swanctl --terminate --ike ${conn} --force >/dev/null 2>&1; sleep 1; : > /var/log/charon.log; timeout 45 swanctl --initiate --ike ${conn} --child c >/dev/null 2>&1; rc=\$?; swanctl --terminate --ike ${conn} >/dev/null 2>&1; exit \$rc'" \
         || echo "${FX_TAG}: ${name}: the oracle did not establish (see ${name}.log)" >&2
     (umask 077; vm "docker exec '${ORACLE}' cat /var/log/charon.log" > "$RUN_DIR/${name}.log")
-    grep -E 'parsed IKE_AUTH response|retransmit|IKE_SA .* established' "$RUN_DIR/${name}.log" \
+    grep -E 'parsed IKE_AUTH response|received fragment|reassembled|retransmit|IKE_SA .* established|received packet: from' "$RUN_DIR/${name}.log" \
         | sed -E 's/^[0-9]+ [0-9]+\[[A-Z]+\] //' > "$RUN_DIR/${name}.summary"
     vm "docker exec '${RADIUS}' sh -c 'grep -a -E \"(Received|Sent) Access|delay\" /var/log/radius.log | tail -n 6; : > /var/log/radius.log'" \
         >> "$RUN_DIR/${name}.summary" 2>&1 || true
@@ -430,9 +463,12 @@ cmd_all() {
     run_case push-delay
     vm "docker exec '${RADIUS}' rm -f /tmp/hold"
     restore_remoteauthtimeout
+    set_case vpnrs-gw-rsa4k disable fqdn
+    run_case rsa4096-nofrag
+    run_case rsa4096-frag fgt-frag
     local c rc=0
     for c in $CASES; do
-        [ "$c" = push-delay ] && continue
+        case " $SUMMARY_ONLY " in *" $c "*) continue ;; esac
         python3 -I "$here/m4-capture-extract.py" extract "$RUN_DIR/$c.log" "$GATEWAY_ID" "$fortios" \
             "$(stat -c %Y "$RUN_DIR/$c.log")" "$RUN_DIR/$c.txt" || rc=1
     done
@@ -443,12 +479,14 @@ cmd_all() {
         expect_case rsa-method1 1 2 || rc=1
         expect_case rsa-method14 14 2 || rc=1
         expect_case ecdsa-dn-idr 9 9 || rc=1
+        expect_case rsa4096-nofrag 1 2 || rc=1
     fi
     if [ "${VPNRS_M4_PROMOTE:-0}" = 1 ] && [ "$rc" -eq 0 ]; then
         local dest="$REPO_ROOT/crates/vpn-ipsec/tests/fixtures/fortigate-${fortios%.*}"
         mkdir -p "$dest"
         for c in $CASES; do
-            [ "$c" = push-delay ] || install -m 644 "$RUN_DIR/$c.txt" "$dest/$c.txt"
+            case " $SUMMARY_ONLY " in *" $c "*) continue ;; esac
+            install -m 644 "$RUN_DIR/$c.txt" "$dest/$c.txt"
         done
         install -m 644 "$RUN_DIR/pki/ca-ecdsa.pem" "$dest/ca-ecdsa.pem"
         install -m 644 "$RUN_DIR/pki/ca-rsa.pem" "$dest/ca-rsa.pem"
@@ -496,6 +534,7 @@ end
 config vpn certificate local
 delete "vpnrs-gw-ecdsa"
 delete "vpnrs-gw-rsa"
+delete "vpnrs-gw-rsa4k"
 end
 config vpn certificate ca
 delete "vpnrs-lab-ca"

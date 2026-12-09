@@ -1279,6 +1279,9 @@ pub(crate) mod tests {
                 "rsa-method1" => include_str!("../tests/fixtures/fortigate-7.4/rsa-method1.txt"),
                 "rsa-method14" => include_str!("../tests/fixtures/fortigate-7.4/rsa-method14.txt"),
                 "ecdsa-dn-idr" => include_str!("../tests/fixtures/fortigate-7.4/ecdsa-dn-idr.txt"),
+                "rsa4096-nofrag" => {
+                    include_str!("../tests/fixtures/fortigate-7.4/rsa4096-nofrag.txt")
+                }
                 other => panic!("no capture {other}"),
             };
             GatewayCapture::parse(text).expect("committed capture matches the schema")
@@ -1336,16 +1339,24 @@ pub(crate) mod tests {
 
     #[test]
     fn a_fortigate_rsa_gateway_signs_with_sha1_and_needs_compat() {
-        let c = fortigate::capture("rsa-method1");
-        assert_eq!(c.auth_method, AUTH_RSA_SHA1);
-        assert_eq!(c.certs.len(), 1, "FortiGate sends only the RSA leaf");
-        let v = verify_capture(&c, fortigate::CA_RSA).unwrap();
-        v.verify_auth(c.auth_method, &c.auth_data, &c.octets, true)
-            .unwrap();
-        assert_eq!(
-            v.verify_auth(c.auth_method, &c.auth_data, &c.octets, false),
-            Err(VerifyError::RsaNeedsCompat)
-        );
+        // RSA-2048, and RSA-4096, whose first IKE_AUTH response exceeds 1280 bytes.
+        for (name, bytes) in [("rsa-method1", 1200..1280), ("rsa4096-nofrag", 1700..1800)] {
+            let c = fortigate::capture(name);
+            assert_eq!(c.auth_method, AUTH_RSA_SHA1);
+            assert_eq!(c.certs.len(), 1, "FortiGate sends only the RSA leaf");
+            assert!(
+                bytes.contains(&c.auth_response_bytes),
+                "{name}: {}",
+                c.auth_response_bytes
+            );
+            let v = verify_capture(&c, fortigate::CA_RSA).unwrap();
+            v.verify_auth(c.auth_method, &c.auth_data, &c.octets, true)
+                .unwrap();
+            assert_eq!(
+                v.verify_auth(c.auth_method, &c.auth_data, &c.octets, false),
+                Err(VerifyError::RsaNeedsCompat)
+            );
+        }
     }
 
     #[test]
