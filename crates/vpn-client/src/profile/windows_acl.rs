@@ -24,7 +24,7 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_READ_ATTRIBUTES, READ_CONTROL,
+    FILE_READ_ATTRIBUTES, READ_CONTROL, SECURITY_IDENTIFICATION,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -55,8 +55,11 @@ pub(crate) fn open_checked(path: &Path, object: Object) -> Result<File, OpenErro
         // GENERIC_READ includes READ_CONTROL, which `GetSecurityInfo` needs.
         options.read(true);
     }
+    // Identification-level impersonation only: should the path still reach a named pipe,
+    // its server cannot act as this user.
     let file = options
         .custom_flags(flags)
+        .security_qos_flags(SECURITY_IDENTIFICATION)
         .open(path)
         .map_err(OpenError::Io)?;
     let meta = file.metadata().map_err(OpenError::Io)?;

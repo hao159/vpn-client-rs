@@ -37,3 +37,12 @@ No maintained safe wrapper for Windows ACLs exists (`windows-acl` 0.3.0 was last
 - Keys inline in the TOML profile: one file, but the whole profile becomes secret and is easy to leak.
 - Keys in environment variables or CLI arguments: leak through process listings, shell history and child processes.
 - OS keychains: platform-specific; can be added later behind the same file-reference boundary.
+
+## Amendment, 2026-12-09: owners and key paths
+
+Profiles may be written by someone else, so neither a profile's author nor a writer of a parent folder is trusted. By user decision on 2026-12-09:
+
+- On unix, the profile directory, the profile file and the key files must be owned by the current user or root, so another user cannot substitute a profile of their own that passes the permission checks. The profile file is checked and read through one handle.
+- On Windows, a key path must be a drive path or relative. UNC, device and `\\?\` paths are refused before any file system call, because opening one sends the user's credentials to a remote host or lets a named-pipe server impersonate the client. Files are opened at identification-level impersonation only. Local absolute paths and `..` remain allowed on every OS.
+- A profile over 64 KiB and a key file over 127 bytes are refused.
+

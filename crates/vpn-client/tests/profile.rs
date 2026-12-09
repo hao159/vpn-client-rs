@@ -182,6 +182,44 @@ fn profile_rejects_fifo_key() {
 
 #[cfg(unix)]
 #[test]
+fn profile_rejects_fifo_profile_without_blocking() {
+    let f = Fixture::new();
+    fs::remove_file(f.path("company.toml")).expect("remove profile");
+    let status = std::process::Command::new("mkfifo")
+        .args(["-m", "644"])
+        .arg(f.path("company.toml"))
+        .status()
+        .expect("run mkfifo");
+    assert!(status.success());
+    let err = f.load_err();
+    assert!(err.to_string().contains("regular file"), "{err}");
+}
+
+#[test]
+fn profile_rejects_oversized_profile() {
+    let f = Fixture::new();
+    let padding = format!("# {}\n", "x".repeat(70 * 1024));
+    f.write_profile(&format!("{padding}{}", profile_toml("wireguard", "")));
+    let err = f.load_err();
+    assert!(err.to_string().contains("larger than"), "{err}");
+}
+
+#[test]
+fn profile_rejects_oversized_key_file() {
+    let f = Fixture::new();
+    write(
+        &f.path("company.key"),
+        &format!("{}\n{}\n", f.key, "A".repeat(200)),
+        0o600,
+    );
+    let err = f.convert().expect_err("oversized key file accepted");
+    let text = err.to_string();
+    assert!(text.contains("larger than"), "{text}");
+    assert!(!text.contains(&f.key), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
 fn profile_rejects_group_writable_dir() {
     let f = Fixture::new();
     chmod(f.dir.path(), 0o775);
@@ -401,6 +439,27 @@ mod windows_acl {
             .expect("symlink key");
         let text = f.convert().expect_err("symlinked key accepted").to_string();
         assert!(text.contains("symlink"), "{text}");
+    }
+
+    /// A key path naming a network share, a device (a named pipe) or a verbatim path is
+    /// refused before any file system call, so no credentials or impersonation leave.
+    #[test]
+    fn windows_network_and_device_key_paths_are_refused() {
+        for path in [
+            r"\\server\share\company.key",
+            r"//server/share/company.key",
+            r"\\.\pipe\company",
+            r"\\?\C:\company.key",
+            r"\\?\UNC\server\share\company.key",
+        ] {
+            let f = Fixture::new();
+            f.write_profile(&profile_toml("wireguard", "").replace(
+                r#"private_key_file = "company.key""#,
+                &format!("private_key_file = '{path}'"),
+            ));
+            let text = f.convert().expect_err(path).to_string();
+            assert!(text.contains("must be a local file path"), "{path}: {text}");
+        }
     }
 
     #[test]

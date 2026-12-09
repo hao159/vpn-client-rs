@@ -3,9 +3,12 @@
 //! A profile is `<dir>/<name>.toml`. Keys never appear inline: the private key and the
 //! optional preshared key live in their own files, referenced by path (relative paths
 //! resolve against the profile directory). Key files must be regular files, not
-//! symlinks. On unix, the profile file and directory must not be writable by group or
-//! others, and key files must have no group or other permission bits. On Windows, the
-//! same rules apply to the owner and the DACL; the `acl` module lists the exact rights.
+//! symlinks. On unix, the profile file, the profile directory and the key files must be
+//! owned by the current user or root; the profile file and directory must not be
+//! writable by group or others, and key files must have no group or other permission
+//! bits. On Windows, the same rules apply to the owner and the DACL (the `acl` module
+//! lists the exact rights), and key paths must be local: a profile written by someone
+//! else must not make the client open a network share or a named pipe.
 
 use std::path::{Path, PathBuf};
 
@@ -22,6 +25,11 @@ mod windows_acl;
 
 /// Longest accepted profile name.
 const MAX_NAME_LEN: usize = 64;
+/// Largest accepted profile file; real profiles are well under 4 KiB.
+const MAX_PROFILE_BYTES: u64 = 64 * 1024;
+/// Largest accepted key file: one 44-byte base64 key line plus whitespace.
+#[cfg(feature = "wireguard")]
+const MAX_KEY_FILE_BYTES: usize = 127;
 
 /// A loaded connection profile.
 pub struct Profile {
@@ -134,12 +142,13 @@ impl Profile {
         use vpn_wireguard::{PeerConfig, PresharedKey, PrivateKey, PublicKey, WireGuardConfig};
 
         let wg = self.wireguard;
-        let key_path = self.dir.join(&wg.private_key_file);
-        let private_key = PrivateKey::from_base64(&read_key_file(&key_path, "private_key_file")?)
-            .map_err(|_| invalid_key(&key_path))?;
+        let private_path = key_path(&self.dir, &wg.private_key_file, "private_key_file")?;
+        let private_key =
+            PrivateKey::from_base64(&read_key_file(&private_path, "private_key_file")?)
+                .map_err(|_| invalid_key(&private_path))?;
         let preshared_key = match &wg.peer.preshared_key_file {
             Some(file) => {
-                let path = self.dir.join(file);
+                let path = key_path(&self.dir, file, "preshared_key_file")?;
                 Some(
                     PresharedKey::from_base64(&read_key_file(&path, "preshared_key_file")?)
                         .map_err(|_| invalid_key(&path))?,
@@ -203,19 +212,61 @@ fn config_base() -> Option<PathBuf> {
     None
 }
 
-/// Checks the profile directory and file, then reads the file.
+/// Resolves a key path from the profile against the profile directory. On Windows only
+/// drive paths (`C:\...`, or relative) are accepted, before any file system call: a UNC
+/// path would send the user's credentials to that host, and a device path such as a
+/// named pipe would let its server impersonate the client.
+#[cfg(feature = "wireguard")]
+fn key_path(dir: &Path, file: &Path, field: &str) -> Result<PathBuf, Error> {
+    #[cfg(windows)]
+    if let Some(std::path::Component::Prefix(prefix)) = file.components().next()
+        && !matches!(prefix.kind(), std::path::Prefix::Disk(_))
+    {
+        return Err(Error::Profile(format!(
+            "{field} must be a local file path; network (\\\\server\\share), device and \\\\?\\ paths are refused"
+        )));
+    }
+    #[cfg(not(windows))]
+    let _ = field;
+    Ok(dir.join(file))
+}
+
+/// Checks the profile directory, then opens the profile file and checks that handle
+/// before reading through it.
 #[cfg(unix)]
 fn read_profile_text(dir: &Path, path: &Path) -> Result<String, Error> {
-    check_not_writable_by_others(dir)?;
-    check_not_writable_by_others(path)?;
-    std::fs::read_to_string(path).map_err(|e| io_context(e, &path.display()))
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let dir_meta = std::fs::metadata(dir).map_err(|e| io_context(e, &dir.display()))?;
+    if !dir_meta.is_dir() {
+        return Err(Error::Profile(format!(
+            "{} is not a directory",
+            dir.display()
+        )));
+    }
+    check_unix_owner_and_mode(&dir_meta, dir)?;
+    // Non-blocking, so a FIFO in place of the profile cannot stall the open.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| io_context(e, &path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| io_context(e, &path.display()))?;
+    if !meta.is_file() {
+        return Err(Error::Profile(format!(
+            "profile {} must be a regular file",
+            path.display()
+        )));
+    }
+    check_unix_owner_and_mode(&meta, path)?;
+    read_limited_profile(file, path)
 }
 
 /// Checks the profile directory and file, then reads the file through the checked handle.
 #[cfg(windows)]
 fn read_profile_text(dir: &Path, path: &Path) -> Result<String, Error> {
-    use std::io::Read;
-
     use acl::Object;
 
     let checked = |path: &Path, object| {
@@ -223,16 +274,30 @@ fn read_profile_text(dir: &Path, path: &Path) -> Result<String, Error> {
             .map_err(|e| windows_refusal(e, path, object, &path.display()))
     };
     checked(dir, Object::ProfileDir)?;
-    let mut text = String::new();
-    checked(path, Object::ProfileFile)?
-        .read_to_string(&mut text)
-        .map_err(|e| io_context(e, &path.display()))?;
-    Ok(text)
+    read_limited_profile(checked(path, Object::ProfileFile)?, path)
 }
 
 #[cfg(not(any(unix, windows)))]
 fn read_profile_text(_dir: &Path, path: &Path) -> Result<String, Error> {
-    std::fs::read_to_string(path).map_err(|e| io_context(e, &path.display()))
+    let file = std::fs::File::open(path).map_err(|e| io_context(e, &path.display()))?;
+    read_limited_profile(file, path)
+}
+
+/// Reads an opened profile, refusing one over [`MAX_PROFILE_BYTES`].
+fn read_limited_profile(file: std::fs::File, path: &Path) -> Result<String, Error> {
+    use std::io::Read;
+
+    let mut text = String::new();
+    file.take(MAX_PROFILE_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| io_context(e, &path.display()))?;
+    if text.len() as u64 > MAX_PROFILE_BYTES {
+        return Err(Error::Profile(format!(
+            "profile {} is larger than {MAX_PROFILE_BYTES} bytes",
+            path.display()
+        )));
+    }
+    Ok(text)
 }
 
 /// Turns a failed Windows check into an error that names the object, the reason and
@@ -293,11 +358,13 @@ fn windows_refusal(
     })
 }
 
+/// The profile file or directory must belong to the current user or root, and must not
+/// be writable by group or others.
 #[cfg(unix)]
-fn check_not_writable_by_others(path: &Path) -> Result<(), Error> {
+fn check_unix_owner_and_mode(meta: &std::fs::Metadata, path: &Path) -> Result<(), Error> {
     use std::os::unix::fs::PermissionsExt;
 
-    let meta = std::fs::metadata(path).map_err(|e| io_context(e, &path.display()))?;
+    check_unix_owner(meta, path)?;
     if meta.permissions().mode() & 0o022 != 0 {
         return Err(Error::Profile(format!(
             "{} must not be writable by group/others (chmod go-w)",
@@ -305,6 +372,28 @@ fn check_not_writable_by_others(path: &Path) -> Result<(), Error> {
         )));
     }
     Ok(())
+}
+
+/// Refuses a file or directory owned by anyone but the current user or root: its owner
+/// could replace it with one that passes every other check.
+#[cfg(unix)]
+fn check_unix_owner(meta: &std::fs::Metadata, path: &Path) -> Result<(), Error> {
+    use std::os::unix::fs::MetadataExt;
+
+    let owner = meta.uid();
+    if !owner_allowed(owner, rustix::process::geteuid().as_raw()) {
+        return Err(Error::Profile(format!(
+            "{} must be owned by you or root (owner uid {owner}; chown it)",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Whether a file owned by `owner` may be trusted by a process running as `euid`.
+#[cfg(any(unix, test))]
+fn owner_allowed(owner: u32, euid: u32) -> bool {
+    owner == euid || owner == 0
 }
 
 /// Prefixes an I/O error with `what` (a path or field name), keeping its kind.
@@ -348,10 +437,21 @@ fn read_key_file(path: &Path, field: &str) -> Result<zeroize::Zeroizing<String>,
     }
     // On Windows the open itself refuses reparse points and checks the owner and DACL.
     #[cfg(windows)]
-    let mut file = windows_acl::open_checked(path, acl::Object::KeyFile)
+    let file = windows_acl::open_checked(path, acl::Object::KeyFile)
         .map_err(|e| windows_refusal(e, path, acl::Object::KeyFile, &field))?;
-    #[cfg(not(windows))]
-    let mut file = std::fs::File::open(path).map_err(context)?;
+    // Non-blocking and not following links: a FIFO or symlink swapped in after the
+    // check above cannot stall or redirect the open.
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+            .open(path)
+            .map_err(context)?
+    };
+    #[cfg(not(any(unix, windows)))]
+    let file = std::fs::File::open(path).map_err(context)?;
     let meta = file.metadata().map_err(context)?;
     if !meta.is_file() {
         return Err(not_regular());
@@ -371,10 +471,33 @@ fn read_key_file(path: &Path, field: &str) -> Result<zeroize::Zeroizing<String>,
                 path.display()
             )));
         }
+        check_unix_owner(&meta, path)?;
     }
-    // One base64 key line is 44 bytes; reserving room avoids reallocations that would
-    // leave unwiped copies behind.
-    let mut raw = Zeroizing::new(String::with_capacity(128));
-    file.read_to_string(&mut raw).map_err(context)?;
+    // Reading at most one byte past the limit into a buffer reserved for it never
+    // reallocates, so no unwiped copy of the key is left behind.
+    let mut raw = Zeroizing::new(String::with_capacity(MAX_KEY_FILE_BYTES + 1));
+    file.take(MAX_KEY_FILE_BYTES as u64 + 1)
+        .read_to_string(&mut raw)
+        .map_err(context)?;
+    if raw.len() > MAX_KEY_FILE_BYTES {
+        return Err(Error::Profile(format!(
+            "key file {} is larger than {MAX_KEY_FILE_BYTES} bytes; it must hold one base64 key",
+            path.display()
+        )));
+    }
     Ok(Zeroizing::new(raw.trim().to_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::owner_allowed;
+
+    #[test]
+    fn only_the_current_user_and_root_are_trusted_owners() {
+        assert!(owner_allowed(1000, 1000));
+        assert!(owner_allowed(0, 1000));
+        assert!(owner_allowed(0, 0));
+        assert!(!owner_allowed(1001, 1000));
+        assert!(!owner_allowed(1000, 0));
+    }
 }
