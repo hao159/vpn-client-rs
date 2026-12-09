@@ -12,6 +12,11 @@
 //! With AES-CBC the body is `IV (16) | ciphertext | ICV`, the IV is random, and the ICV
 //! is the truncated HMAC of the whole message up to the ICV: encrypt then MAC. An inbound
 //! ICV is verified before anything is decrypted.
+//!
+//! An Encrypted Fragment (SKF) payload (RFC 7383 §2.5) is protected the same way. Its
+//! Fragment Number and Total Fragments fields follow the generic header and are covered
+//! like it: in the AES-GCM AAD, and by the AES-CBC ICV. Each fragment is opened, so
+//! authenticated, on its own; reassembly is the caller's.
 
 use std::fmt;
 
@@ -27,6 +32,82 @@ use crate::wire::{self, GENERIC_HEADER_LEN, HEADER_LEN, Header, Payload, WireErr
 pub(crate) const IV_LEN: usize = 8;
 /// Size of the AES-GCM-16 ICV.
 pub(crate) const ICV_LEN: usize = 16;
+
+/// One authenticated Encrypted Fragment: its position and its decrypted, unpadded
+/// plaintext, a slice of the message's inner payload chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Fragment {
+    /// 1-based position.
+    pub(crate) number: u16,
+    /// Fragments in the message, as this fragment states it.
+    pub(crate) total: u16,
+    /// The first inner payload type; meaningful in fragment 1 only.
+    pub(crate) first_inner: u8,
+    pub(crate) data: Vec<u8>,
+}
+
+/// Size of the Fragment Number and Total Fragments fields of an SKF payload.
+const FRAGMENT_FIELDS_LEN: usize = 4;
+/// Most fragments one message may be split into. A responder fragments at its path MTU
+/// (FortiGate at 1200 bytes by default), so a 64 KiB message stays far below this.
+pub(crate) const MAX_FRAGMENTS: u16 = 64;
+
+/// Collects the authenticated fragments of one message (RFC 7383 §2.6.2). The owner keeps
+/// one per awaited response and drops it with the request, so an incomplete set never
+/// outlives its exchange.
+#[derive(Debug, Default)]
+pub(crate) struct Reassembly {
+    /// Slot `n - 1` holds fragment `n`; the length is the Total Fragments in use.
+    slots: Vec<Option<Vec<u8>>>,
+    first_inner: u8,
+    bytes: usize,
+}
+
+impl Reassembly {
+    /// Adds an authenticated fragment; returns the first inner payload type and the whole
+    /// inner payload chain once every fragment is in. A Total Fragments above the one in
+    /// use starts over (the responder re-fragmented); a lower one, a duplicate, or a total
+    /// above [`MAX_FRAGMENTS`] is ignored. A set past the message size limit is dropped.
+    pub(crate) fn add(&mut self, f: Fragment) -> Option<(u8, Vec<u8>)> {
+        // `open_fragment` refuses these too; checked again so a slot index is always valid.
+        if f.number == 0 || f.number > f.total || f.total > MAX_FRAGMENTS {
+            return None;
+        }
+        let total = usize::from(f.total);
+        if total > self.slots.len() {
+            *self = Self {
+                slots: vec![None; total],
+                ..Self::default()
+            };
+        } else if total < self.slots.len() {
+            return None;
+        }
+        let slot = &mut self.slots[usize::from(f.number) - 1];
+        if slot.is_some() {
+            return None;
+        }
+        self.bytes += f.data.len();
+        if self.bytes > wire::MAX_MESSAGE_LEN {
+            *self = Self::default();
+            return None;
+        }
+        if f.number == 1 {
+            self.first_inner = f.first_inner;
+        }
+        *slot = Some(f.data);
+        if self.slots.iter().any(Option::is_none) {
+            return None;
+        }
+        let whole = std::mem::take(&mut self.slots)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .collect();
+        let first_inner = self.first_inner;
+        *self = Self::default();
+        Some((first_inner, whole))
+    }
+}
 
 /// Why an SK payload could not be produced or opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -112,18 +193,33 @@ pub(crate) fn nonce(salt: &[u8; GCM_SALT_LEN], iv: &[u8; IV_LEN]) -> Nonce {
     Nonce::assume_unique_for_key(n)
 }
 
-/// Writes the IKE header and the SK payload's generic header for a payload of
-/// `sk_len` bytes, refusing a message over the size limit.
-fn sk_headers(header: &Header, first_inner: u8, sk_len: usize) -> Result<Vec<u8>, SkError> {
+/// Writes the IKE header and the payload's headers for an SK payload of `sk_len` bytes,
+/// or an SKF payload when `fragment` gives its number and total (`sk_len` then counts
+/// those fields too); refuses a message over the size limit.
+fn sk_headers(
+    header: &Header,
+    first_inner: u8,
+    fragment: Option<(u16, u16)>,
+    sk_len: usize,
+) -> Result<Vec<u8>, SkError> {
     let total = HEADER_LEN + sk_len;
     if total > wire::MAX_MESSAGE_LEN {
         return Err(WireError::TooLarge(total).into());
     }
+    let kind = if fragment.is_some() {
+        payload_type::SKF
+    } else {
+        payload_type::SK
+    };
     let mut out = Vec::with_capacity(total);
-    header.encode_into(payload_type::SK, total, &mut out);
+    header.encode_into(kind, total, &mut out);
     out.push(first_inner);
     out.push(0);
     out.extend_from_slice(&(sk_len as u16).to_be_bytes());
+    if let Some((number, count)) = fragment {
+        out.extend_from_slice(&number.to_be_bytes());
+        out.extend_from_slice(&count.to_be_bytes());
+    }
     Ok(out)
 }
 
@@ -169,7 +265,46 @@ impl IkeSaCrypto {
     /// Encodes `inner` and returns the complete message: `header`, then one SK payload
     /// holding the encrypted payloads. With AES-GCM, uses and advances the IV counter.
     pub(crate) fn seal(&mut self, header: &Header, inner: &[Payload]) -> Result<Vec<u8>, SkError> {
-        let (first_inner, mut plaintext) = wire::encode_payloads(inner);
+        let (first_inner, plaintext) = wire::encode_payloads(inner);
+        self.seal_body(header, first_inner, None, plaintext)
+    }
+
+    /// Splits the encoded `inner` into plaintext slices of at most `chunk` bytes and seals
+    /// each as an Encrypted Fragment, as a responder that fragments does. The client never
+    /// fragments its own requests.
+    #[cfg(test)]
+    pub(crate) fn seal_fragments(
+        &mut self,
+        header: &Header,
+        inner: &[Payload],
+        chunk: usize,
+    ) -> Result<Vec<Vec<u8>>, SkError> {
+        let (first_inner, plaintext) = wire::encode_payloads(inner);
+        let pieces: Vec<&[u8]> = plaintext.chunks(chunk).collect();
+        let total = u16::try_from(pieces.len()).map_err(|_| WireError::TooLarge(pieces.len()))?;
+        pieces
+            .iter()
+            .enumerate()
+            .map(|(i, piece)| {
+                let number = i as u16 + 1;
+                let first = if number == 1 { first_inner } else { 0 };
+                self.seal_body(header, first, Some((number, total)), piece.to_vec())
+            })
+            .collect()
+    }
+
+    fn seal_body(
+        &mut self,
+        header: &Header,
+        first_inner: u8,
+        fragment: Option<(u16, u16)>,
+        mut plaintext: Vec<u8>,
+    ) -> Result<Vec<u8>, SkError> {
+        let fields = if fragment.is_some() {
+            FRAGMENT_FIELDS_LEN
+        } else {
+            0
+        };
         match &self.protection {
             Protection::Gcm(keys) => {
                 // Refuse before the counter would wrap: the last value is never used, so
@@ -179,8 +314,8 @@ impl IkeSaCrypto {
                 }
                 // AES-GCM needs no block padding; the Pad Length octet is always present.
                 plaintext.push(0);
-                let sk_len = GENERIC_HEADER_LEN + IV_LEN + plaintext.len() + ICV_LEN;
-                let mut out = sk_headers(header, first_inner, sk_len)?;
+                let sk_len = GENERIC_HEADER_LEN + fields + IV_LEN + plaintext.len() + ICV_LEN;
+                let mut out = sk_headers(header, first_inner, fragment, sk_len)?;
                 let iv = self.next_iv.to_be_bytes();
                 let tag = keys
                     .seal_key
@@ -203,8 +338,9 @@ impl IkeSaCrypto {
                 let pad = (BLOCK_LEN - (plaintext.len() + 1) % BLOCK_LEN) % BLOCK_LEN;
                 plaintext.resize(plaintext.len() + pad, 0);
                 plaintext.push(pad as u8);
-                let sk_len = GENERIC_HEADER_LEN + BLOCK_LEN + plaintext.len() + seal.tag_len();
-                let mut out = sk_headers(header, first_inner, sk_len)?;
+                let sk_len =
+                    GENERIC_HEADER_LEN + fields + BLOCK_LEN + plaintext.len() + seal.tag_len();
+                let mut out = sk_headers(header, first_inner, fragment, sk_len)?;
                 let iv = CbcHmac::iv(&SystemRandom::new()).map_err(|_| SkError::Key)?;
                 seal.encrypt(&iv, &mut plaintext)
                     .map_err(|_| SkError::Padding)?;
@@ -220,8 +356,40 @@ impl IkeSaCrypto {
     /// Verifies and decrypts a message that consists of one SK payload; returns the header
     /// and the inner payloads. A message that fails changes nothing.
     pub(crate) fn open(&self, msg: &[u8]) -> Result<(Header, Vec<Payload>), SkError> {
+        let (header, first_inner, _, inner) = self.open_body(msg, payload_type::SK)?;
+        let payloads = wire::decode_payloads(first_inner, &inner)?;
+        Ok((header, payloads))
+    }
+
+    /// Verifies and decrypts a message that consists of one Encrypted Fragment payload.
+    /// Fragment Number 0, or above Total Fragments, is malformed.
+    pub(crate) fn open_fragment(&self, msg: &[u8]) -> Result<(Header, Fragment), SkError> {
+        let (header, first_inner, fields, data) = self.open_body(msg, payload_type::SKF)?;
+        let (number, total) = fields.expect("an SKF payload has fragment fields");
+        if number == 0 || number > total {
+            return Err(WireError::Malformed("fragment number").into());
+        }
+        Ok((
+            header,
+            Fragment {
+                number,
+                total,
+                first_inner,
+                data,
+            },
+        ))
+    }
+
+    /// Opens the single payload of type `kind` (SK or SKF): the header, the first inner
+    /// payload type, an SKF payload's number and total, and the unpadded plaintext.
+    #[allow(clippy::type_complexity)]
+    fn open_body(
+        &self,
+        msg: &[u8],
+        kind: u8,
+    ) -> Result<(Header, u8, Option<(u16, u16)>, Vec<u8>), SkError> {
         let (header, first) = Header::decode(msg)?;
-        if first != payload_type::SK {
+        if first != kind {
             return Err(SkError::NotSk);
         }
         let sk = msg.get(HEADER_LEN..).ok_or(WireError::Truncated)?;
@@ -233,13 +401,19 @@ impl IkeSaCrypto {
         if sk_len != sk.len() {
             return Err(SkError::NotSk);
         }
+        let fields = if kind == payload_type::SKF {
+            Some((r.u16()?, r.u16()?))
+        } else {
+            None
+        };
+        let covered = msg.len() - r.0.len();
         let body = r.0;
         let mut plaintext = match &self.protection {
             Protection::Gcm(keys) => {
                 if body.len() < IV_LEN + 1 + ICV_LEN {
                     return Err(WireError::Truncated.into());
                 }
-                let aad = &msg[..HEADER_LEN + GENERIC_HEADER_LEN];
+                let aad = &msg[..covered];
                 let mut iv = [0u8; IV_LEN];
                 iv.copy_from_slice(&body[..IV_LEN]);
                 let mut in_out = body[IV_LEN..].to_vec();
@@ -274,8 +448,8 @@ impl IkeSaCrypto {
             .len()
             .checked_sub(pad_len)
             .ok_or(SkError::Padding)?;
-        let payloads = wire::decode_payloads(first_inner, &plaintext[..inner_len])?;
-        Ok((header, payloads))
+        plaintext.truncate(inner_len);
+        Ok((header, first_inner, fields, plaintext))
     }
 }
 
@@ -477,6 +651,129 @@ mod tests {
             }
         }
         assert!(format!("{:?}", cbc_pair(Integ::Sha256, 16).0).contains("aes-cbc-hmac"));
+    }
+
+    /// Fragment `n` of `total` carrying `data`, as `open_fragment` returns it.
+    fn piece(number: u16, total: u16, data: &[u8]) -> Fragment {
+        Fragment {
+            number,
+            total,
+            first_inner: if number == 1 { payload_type::NOTIFY } else { 0 },
+            data: data.to_vec(),
+        }
+    }
+
+    #[test]
+    fn fragments_seal_and_open_and_reassemble_in_any_order() {
+        use crate::cbc_hmac::Integ;
+        let gcm = pair();
+        let cbc = cbc_pair(Integ::Sha256, 32);
+        for (mut ours, peer) in [gcm, cbc] {
+            let big: Vec<Payload> = (0..40)
+                .map(|i| Payload::Vendor(vec![i; 50]))
+                .chain(inner())
+                .collect();
+            let mut fragments = ours.seal_fragments(&header(1), &big, 500).unwrap();
+            assert_eq!(fragments.len(), 5);
+            assert!(
+                peer.open(&fragments[0]).is_err(),
+                "an SKF is not an SK message"
+            );
+            fragments.reverse();
+            let mut r = Reassembly::default();
+            let mut done = None;
+            for (i, m) in fragments.iter().enumerate() {
+                assert_eq!(m[16], payload_type::SKF);
+                let (h, f) = peer.open_fragment(m).unwrap();
+                assert_eq!(h, header(1));
+                assert_eq!(f.total, 5);
+                done = r.add(f);
+                assert_eq!(done.is_some(), i == 4);
+            }
+            let (first, chain) = done.unwrap();
+            assert_eq!(wire::decode_payloads(first, &chain).unwrap(), big);
+        }
+    }
+
+    #[test]
+    fn a_fragment_is_authenticated_with_its_number_and_total() {
+        use crate::cbc_hmac::Integ;
+        for (mut ours, peer) in [pair(), cbc_pair(Integ::Sha384, 16)] {
+            let fragments = ours.seal_fragments(&header(1), &inner(), 4).unwrap();
+            let m = &fragments[1];
+            for i in 0..m.len() {
+                let mut forged = m.clone();
+                forged[i] ^= 0x01;
+                assert!(
+                    peer.open_fragment(&forged).is_err(),
+                    "byte {i} flipped and accepted"
+                );
+            }
+            // Fragment Number and Total Fragments sit right after the generic header.
+            let mut renumbered = m.clone();
+            renumbered[33] = 1;
+            assert!(peer.open_fragment(&renumbered).is_err());
+            assert!(ours.open_fragment(m).is_err(), "wrong direction");
+        }
+    }
+
+    #[test]
+    fn a_fragment_number_outside_its_total_is_malformed() {
+        let (mut ours, peer) = pair();
+        for (number, total) in [(0, 2), (3, 2)] {
+            let m = ours
+                .seal_body(&header(1), 0, Some((number, total)), vec![0; 8])
+                .unwrap();
+            assert_eq!(
+                peer.open_fragment(&m).unwrap_err(),
+                SkError::Wire(WireError::Malformed("fragment number"))
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_first_fragment_names_the_first_inner_payload() {
+        // A non-first fragment's Next Payload should be 0; another value is ignored.
+        let mut r = Reassembly::default();
+        let mut second = piece(2, 2, b"cd");
+        second.first_inner = payload_type::EAP;
+        assert_eq!(r.add(second), None);
+        assert_eq!(
+            r.add(piece(1, 2, b"ab")),
+            Some((payload_type::NOTIFY, b"abcd".to_vec()))
+        );
+    }
+
+    #[test]
+    fn reassembly_ignores_duplicates_and_lower_totals_and_restarts_on_higher() {
+        let mut r = Reassembly::default();
+        assert_eq!(r.add(piece(1, 2, b"ab")), None);
+        assert_eq!(r.add(piece(1, 2, b"XX")), None, "duplicate");
+        assert_eq!(r.add(piece(1, 1, b"XX")), None, "lower total");
+        // A higher total restarts: the old fragment 1 is gone.
+        assert_eq!(r.add(piece(3, 3, b"ef")), None);
+        assert_eq!(r.add(piece(2, 3, b"cd")), None);
+        assert_eq!(
+            r.add(piece(1, 3, b"ab")),
+            Some((payload_type::NOTIFY, b"abcdef".to_vec()))
+        );
+        // A completed message leaves the reassembly empty.
+        assert_eq!(r.add(piece(2, 2, b"cd")), None);
+    }
+
+    #[test]
+    fn reassembly_bounds_the_count_and_the_size() {
+        let mut r = Reassembly::default();
+        assert_eq!(r.add(piece(1, MAX_FRAGMENTS + 1, b"a")), None);
+        assert!(r.slots.is_empty(), "an oversized total allocates nothing");
+        assert_eq!(r.add(piece(0, 2, b"a")), None);
+        assert_eq!(r.add(piece(3, 2, b"a")), None);
+        assert!(r.slots.is_empty(), "a number outside its total is ignored");
+        let half = vec![0u8; wire::MAX_MESSAGE_LEN / 2 + 1];
+        assert_eq!(r.add(piece(1, 3, &half)), None);
+        assert_eq!(r.add(piece(2, 3, &half)), None);
+        assert!(r.slots.is_empty(), "a set past the size limit is dropped");
+        assert_eq!(r.add(piece(3, 3, b"c")), None, "and does not complete");
     }
 
     #[test]

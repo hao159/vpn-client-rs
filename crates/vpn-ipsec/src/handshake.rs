@@ -15,6 +15,12 @@
 //! - No EAP data leaves the client before the gateway's certificate chain, identity and
 //!   AUTH signature have verified.
 //! - After that, refusals and failed checks are final (`Rejected`).
+//!
+//! The client offers IKE fragmentation (RFC 7383) and, when the gateway agrees, accepts
+//! `IKE_AUTH` responses in Encrypted Fragments: a gateway with an RSA certificate can
+//! send a first response above common path MTUs. Each fragment is authenticated before
+//! it is kept, and a partial set is dropped with the request it answers. The client's own
+//! requests stay unfragmented, and messages after the handshake are not reassembled.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
@@ -34,7 +40,7 @@ use crate::eap::{EapError, EapPeer, EapStep, Msk};
 use crate::exchange::{ExchangeError, Exchanger, SaContext, Verdict, informational};
 use crate::keys::{self, ChildKeys, DhGroup, IkeKeys, KeyShare, Prf, Secret};
 use crate::proposal::{self, Cipher, GROUPS, IkeSuite};
-use crate::sk::IkeSaCrypto;
+use crate::sk::{IkeSaCrypto, Reassembly};
 use crate::verifier::{GatewayId, GatewayTrust, VerifiedGateway, verify_gateway};
 use crate::wire::{
     self, Configuration, Delete, Header, Identification, Notify, Payload, TrafficSelector, cfg,
@@ -231,6 +237,8 @@ pub(crate) struct InitReply {
     nr: Vec<u8>,
     ke: Vec<u8>,
     raw: Vec<u8>,
+    /// The reply carried `FRAGMENTATION_SUPPORTED`.
+    fragmentation: bool,
 }
 
 /// Everything `IKE_AUTH` needs from `IKE_SA_INIT`.
@@ -245,6 +253,8 @@ pub(crate) struct InitDone {
     /// The gateway's reply (`RealMessage2`).
     response: Vec<u8>,
     keys: IkeKeys,
+    /// Both sides support IKE fragmentation.
+    fragmentation: bool,
 }
 
 impl InitExchange {
@@ -311,6 +321,7 @@ impl InitExchange {
                 notify::SIGNATURE_HASH_ALGORITHMS,
                 SIGNATURE_HASHES.to_vec(),
             )),
+            Payload::Notify(Notify::new(notify::FRAGMENTATION_SUPPORTED, Vec::new())),
         ]);
         let header = Header {
             spi_i: self.spi_i,
@@ -430,6 +441,9 @@ impl InitExchange {
             nr: nr.clone(),
             ke: ke.clone(),
             raw: raw.to_vec(),
+            fragmentation: payloads.iter().any(
+                |p| matches!(p, Payload::Notify(n) if n.kind == notify::FRAGMENTATION_SUPPORTED),
+            ),
         })
     }
 
@@ -459,6 +473,7 @@ impl InitExchange {
             request: self.request,
             response: reply.raw,
             keys,
+            fragmentation: reply.fragmentation,
         })
     }
 }
@@ -498,6 +513,9 @@ pub(crate) struct AuthSession {
     phase: Phase,
     idr: Option<Identification>,
     msk: Option<Msk>,
+    /// Fragments of the awaited response, when fragmentation was negotiated; emptied
+    /// with every new request.
+    fragments: Option<Reassembly>,
 }
 
 impl AuthSession {
@@ -529,7 +547,9 @@ impl AuthSession {
             (&init.keys.sk_er, &init.keys.sk_ar),
         )
         .map_err(|e| VpnError::Engine(e.to_string()))?;
+        let fragments = init.fragmentation.then(Reassembly::default);
         Ok(Self {
+            fragments,
             init,
             crypto,
             next_id: 1,
@@ -562,6 +582,9 @@ impl AuthSession {
             .seal(&header, payloads)
             .map_err(|e| Failure::Final(VpnError::Engine(e.to_string())))?;
         self.next_id += 1;
+        if let Some(r) = &mut self.fragments {
+            *r = Reassembly::default();
+        }
         Ok(msg)
     }
 
@@ -605,7 +628,7 @@ impl AuthSession {
 
     /// Judges one received message.
     pub(crate) fn on_response(&mut self, msg: &[u8]) -> AuthStep {
-        let Ok((h, _)) = Header::decode(msg) else {
+        let Ok((h, first)) = Header::decode(msg) else {
             return AuthStep::Ignore;
         };
         let expected_id = self.next_id.wrapping_sub(1);
@@ -619,9 +642,27 @@ impl AuthSession {
             return AuthStep::Ignore;
         }
         // A message that fails the ICV is not from the peer holding our keys; drop it
-        // and keep waiting, as for any forged datagram.
-        let Ok((_, payloads)) = self.crypto.open(msg) else {
-            return AuthStep::Ignore;
+        // and keep waiting, as for any forged datagram. So is a fragment, before it is
+        // kept; a response is judged once its last fragment is in.
+        let payloads = if first == wire::payload_type::SKF {
+            let Some(fragments) = &mut self.fragments else {
+                return AuthStep::Ignore;
+            };
+            let Ok((_, fragment)) = self.crypto.open_fragment(msg) else {
+                return AuthStep::Ignore;
+            };
+            let Some((first_inner, chain)) = fragments.add(fragment) else {
+                return AuthStep::Ignore;
+            };
+            match wire::decode_payloads(first_inner, &chain) {
+                Ok(payloads) => payloads,
+                Err(_) => return AuthStep::Ignore,
+            }
+        } else {
+            let Ok((_, payloads)) = self.crypto.open(msg) else {
+                return AuthStep::Ignore;
+            };
+            payloads
         };
         let result = match self.phase {
             Phase::GatewayAuth => self.on_gateway_auth(&payloads),

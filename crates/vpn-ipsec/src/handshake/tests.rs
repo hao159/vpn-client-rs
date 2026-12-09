@@ -42,6 +42,23 @@ enum FirstAuth {
     SharedKey,
 }
 
+/// How the gateway sends its first IKE_AUTH response in Encrypted Fragments.
+#[derive(Clone, Copy, Default)]
+struct Fragmenting {
+    /// Plaintext bytes per fragment.
+    chunk: usize,
+    /// Send the last fragment first.
+    reversed: bool,
+    /// Send a copy of fragment 1 with one ciphertext byte flipped before the set.
+    forged_first: bool,
+    /// Leave the last fragment out of the first transmission only.
+    drop_last_once: bool,
+    /// Fragment without answering FRAGMENTATION_SUPPORTED.
+    unannounced: bool,
+    /// Fragment every IKE_AUTH response, not only the first.
+    every_response: bool,
+}
+
 /// How the in-test gateway behaves.
 #[derive(Clone, Default)]
 pub(crate) struct Behaviour {
@@ -87,6 +104,8 @@ pub(crate) struct Behaviour {
     /// FortiGate whose policy has no AES-GCM; refuse other offers with
     /// NO_PROPOSAL_CHOSEN.
     pub(crate) cbc_only: Option<Integ>,
+    /// Fragment the first IKE_AUTH response, if the client offered fragmentation.
+    fragment: Option<Fragmenting>,
 }
 
 struct Sa {
@@ -172,6 +191,13 @@ pub(crate) struct Gateway {
     hold: Option<Duration>,
     /// Until then, retransmits of the held request are ignored.
     holding_until: Option<Instant>,
+    /// The client offered FRAGMENTATION_SUPPORTED in its last IKE_SA_INIT.
+    client_fragmentation: bool,
+    /// Encrypted Fragments of the response being built, sent in place of it.
+    pending_fragments: Vec<Vec<u8>>,
+    /// Fragments sent in all, forged ones and retransmissions included.
+    pub(crate) fragments_sent: usize,
+    fragment_dropped: bool,
 }
 
 impl Gateway {
@@ -195,6 +221,10 @@ impl Gateway {
             verdict_requests: 0,
             hold: None,
             holding_until: None,
+            client_fragmentation: false,
+            pending_fragments: Vec::new(),
+            fragments_sent: 0,
+            fragment_dropped: false,
         }
     }
 
@@ -206,16 +236,32 @@ impl Gateway {
             if self.holding_until.is_some_and(|t| Instant::now() < t) {
                 return Vec::new();
             }
-            return resp.clone();
+            let resp = resp.clone();
+            self.fragments_sent += Self::count_fragments(&resp);
+            return resp;
         }
         self.distinct_requests += 1;
-        let resp = self.respond(msg);
+        let mut resp = self.respond(msg);
         self.last = Some((msg.to_vec(), resp.clone()));
         if self.b.drop_response == Some(self.distinct_requests) && !self.dropped {
             self.dropped = true;
             return Vec::new();
         }
+        if self.b.fragment.is_some_and(|f| f.drop_last_once)
+            && Self::count_fragments(&resp) > 1
+            && !self.fragment_dropped
+        {
+            self.fragment_dropped = true;
+            resp.pop();
+        }
+        self.fragments_sent += Self::count_fragments(&resp);
         resp
+    }
+
+    fn count_fragments(resp: &[Vec<u8>]) -> usize {
+        resp.iter()
+            .filter(|m| m.get(16) == Some(&payload_type::SKF))
+            .count()
     }
 
     fn respond(&mut self, msg: &[u8]) -> Vec<Vec<u8>> {
@@ -229,7 +275,9 @@ impl Gateway {
         if h.exchange == exchange::IKE_SA_INIT {
             self.init(&h, &payloads, msg)
         } else {
-            self.auth(&h, msg).into_iter().collect()
+            let mut out: Vec<Vec<u8>> = self.auth(&h, msg).into_iter().collect();
+            out.append(&mut self.pending_fragments);
+            out
         }
     }
 
@@ -333,6 +381,7 @@ impl Gateway {
             )];
         }
         self.init_count += 1;
+        self.client_fragmentation = notify_of(notify::FRAGMENTATION_SUPPORTED).is_some();
         let prf = Prf::HmacSha256;
         let share = KeyShare::generate(group, &self.rng).unwrap();
         let public = share.public_value().to_vec();
@@ -359,18 +408,21 @@ impl Gateway {
             spi: vec![],
             transforms,
         };
-        let response = Self::plain(
-            h,
-            spi_r,
-            &[
-                Payload::Sa(vec![sa]),
-                Payload::Ke {
-                    group: group.id(),
-                    data: public,
-                },
-                Payload::Nonce(nr.clone()),
-            ],
-        );
+        let mut reply = vec![
+            Payload::Sa(vec![sa]),
+            Payload::Ke {
+                group: group.id(),
+                data: public,
+            },
+            Payload::Nonce(nr.clone()),
+        ];
+        if self.client_fragmentation && self.b.fragment.is_some_and(|f| !f.unannounced) {
+            reply.push(Payload::Notify(Notify::new(
+                notify::FRAGMENTATION_SUPPORTED,
+                vec![],
+            )));
+        }
+        let response = Self::plain(h, spi_r, &reply);
         let seed = skeyseed(prf, &ni, &nr, &shared);
         let keys = derive_ike_keys(prf, cipher, &seed, &ni, &nr, &h.spi_i, &spi_r).unwrap();
         let crypto = IkeSaCrypto::for_cipher(
@@ -635,6 +687,22 @@ impl Gateway {
             flags: flags::RESPONSE,
             message_id: h.message_id,
         };
+        if let Some(f) = self.b.fragment
+            && (h.message_id == 1 || f.every_response)
+            && (self.client_fragmentation || f.unannounced)
+        {
+            let mut fragments = sa.crypto.seal_fragments(&header, &reply, f.chunk).unwrap();
+            if f.reversed {
+                fragments.reverse();
+            }
+            if f.forged_first {
+                let mut forged = fragments[0].clone();
+                *forged.last_mut().unwrap() ^= 1;
+                fragments.insert(0, forged);
+            }
+            self.pending_fragments = fragments;
+            return None;
+        }
         Some(sa.crypto.seal(&header, &reply).unwrap())
     }
 }
@@ -720,12 +788,15 @@ struct Outcome {
 
 async fn run_with(b: Behaviour, password: &str) -> Outcome {
     let ca = TestCa::new("test ca");
+    // A CBC-only gateway is reachable only with the compat offer.
+    let compat = b.cbc_only.is_some();
     let gw = Gateway::new(b, &ca);
     let (addr, task, stop) = serve(gw).await;
     let mut cfg = config(addr, ca.pem.clone());
     cfg.gateway_id = GATEWAY.into();
     cfg.eap_identity = IDENTITY.into();
     cfg.eap_password = crate::config::EapPassword::new(password.into());
+    cfg.fortigate_compat = compat;
     // The default 15 s connect timeout minus the engine's margin.
     let start = Instant::now();
     let ex = Exchanger::connect(
@@ -1056,6 +1127,89 @@ async fn silent_gateway_times_out_before_the_budget() {
     assert_eq!(Instant::now() - start, Duration::from_secs(14));
 }
 
+fn fragmenting(f: Fragmenting) -> Behaviour {
+    Behaviour {
+        fragment: Some(Fragmenting {
+            chunk: if f.chunk == 0 { 200 } else { f.chunk },
+            ..f
+        }),
+        ..Default::default()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fragmented_first_response_connects_in_any_order_past_a_forgery() {
+    for f in [
+        Fragmenting::default(),
+        Fragmenting {
+            reversed: true,
+            ..Default::default()
+        },
+        Fragmenting {
+            forged_first: true,
+            ..Default::default()
+        },
+    ] {
+        let o = run(fragmenting(f)).await;
+        o.result.unwrap();
+        assert!(o.gateway.established);
+        assert!(
+            o.gateway.fragments_sent >= 3,
+            "{}",
+            o.gateway.fragments_sent
+        );
+        assert_eq!(o.gateway.eap_seen_unauthenticated, 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn every_response_fragmented_connects_with_gcm_and_cbc() {
+    for cbc_only in [None, Some(Integ::Sha256)] {
+        let o = run(Behaviour {
+            cbc_only,
+            ..fragmenting(Fragmenting {
+                every_response: true,
+                chunk: 40,
+                ..Default::default()
+            })
+        })
+        .await;
+        let sa = o.result.unwrap();
+        assert!(o.gateway.established);
+        assert_eq!(sa.tunnel.address, ASSIGNED);
+        assert_eq!(sa.child.cipher, o.gateway.b.cipher());
+        // EAP and the final AUTH with its configuration reply came in fragments too:
+        // more than one per response.
+        assert!(o.gateway.fragments_sent > 8, "{}", o.gateway.fragments_sent);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_fragment_is_recovered_by_the_retransmission() {
+    let o = run(fragmenting(Fragmenting {
+        drop_last_once: true,
+        ..Default::default()
+    }))
+    .await;
+    o.result.unwrap();
+    // The partial set, then the whole set again for the retransmitted request.
+    let sent = o.gateway.fragments_sent;
+    assert!(sent >= 5, "{sent}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn fragments_without_negotiated_fragmentation_are_ignored() {
+    let o = run(fragmenting(Fragmenting {
+        unannounced: true,
+        ..Default::default()
+    }))
+    .await;
+    assert!(o.result.is_err());
+    assert!(!o.gateway.established);
+    assert!(o.gateway.fragments_sent > 0);
+    assert_eq!(o.gateway.eap_seen_unauthenticated, 0);
+}
+
 #[test]
 fn init_exchange_ignores_other_messages() {
     let rng = SystemRandom::new();
@@ -1074,7 +1228,22 @@ fn init_exchange_ignores_other_messages() {
             payload_type::NONCE,
             41,
             41,
+            41,
             41
+        ]
+    );
+    let notifies: Vec<u16> = payloads
+        .iter()
+        .filter_map(|p| match p {
+            Payload::Notify(n) => Some(n.kind),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        notifies[2..],
+        [
+            notify::SIGNATURE_HASH_ALGORITHMS,
+            notify::FRAGMENTATION_SUPPORTED
         ]
     );
     assert!(
