@@ -7,13 +7,17 @@
 //!   HTTP 401 with an HTML form for the form-style 2FA;
 //! - `GET /remote/saml/auth_id?id=…` trades a one-shot id for the cookie;
 //! - `GET /remote/fortisslvpn_xml` returns the `<sslvpn-tunnel>` document;
+//! - `GET /remote/sslvpn-tunnel` answers with PPP frames at once, or with HTTP when
+//!   refused;
 //! - `GET /remote/logout` ends the session.
 
 use std::collections::HashSet;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use bytes::Bytes;
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
     KeyUsagePurpose,
@@ -23,9 +27,11 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use secrecy::SecretString;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 use tokio_rustls::TlsAcceptor;
 
+use super::peer::{self, PppScript};
 use crate::config::{Auth, FortiSslConfig, Gateway as GatewayAddr};
 
 /// Name in the fixture's certificate; use it as `server_name`.
@@ -122,6 +128,10 @@ pub struct Script {
     pub login_delay: Duration,
     /// Accept TCP connections but never complete the TLS handshake.
     pub stall_handshake: bool,
+    /// Answer the tunnel request with this HTTP status instead of PPP.
+    pub tunnel_refusal: Option<u16>,
+    /// The PPP side of the tunnel.
+    pub ppp: PppScript,
 }
 
 impl Default for Script {
@@ -135,6 +145,8 @@ impl Default for Script {
             xml: DEFAULT_XML.into(),
             login_delay: Duration::ZERO,
             stall_handshake: false,
+            tunnel_refusal: None,
+            ppp: PppScript::default(),
         }
     }
 }
@@ -156,11 +168,34 @@ pub struct Counters {
     pub forms: Vec<Vec<(String, String)>>,
     /// The `User-Agent` of the last request.
     pub user_agent: Option<String>,
+    /// Tunnel requests answered with PPP.
+    pub tunnels: u32,
+    /// LCP option types of the client's first Configure-Request.
+    pub client_lcp_options: Vec<u8>,
+    /// The MRU the client's acknowledged Configure-Request carried.
+    pub client_mru: Option<u16>,
+    /// LCP option types the client rejected.
+    pub rejected_lcp_options: Vec<u8>,
+    /// LCP Terminate-Requests received.
+    pub lcp_terminates: u32,
+    /// LCP Echo-Requests received.
+    pub echo_requests: u32,
+    /// LCP Discard-Requests received.
+    pub discard_requests: u32,
+    /// Protocols the client sent a Protocol-Reject for.
+    pub protocol_rejects: Vec<u16>,
+    /// IPv4 packets received through the tunnel.
+    pub ipv4_packets: u32,
 }
+
+/// The fixture's ends of the inner-packet channel: towards the test, and from it.
+type InnerEnds = (mpsc::Sender<Bytes>, mpsc::Receiver<Bytes>);
 
 pub(super) struct Shared {
     pub(super) script: Script,
     pub(super) state: Mutex<State>,
+    inner: Mutex<Option<InnerEnds>>,
+    blackhole: AtomicBool,
 }
 
 #[derive(Default)]
@@ -185,6 +220,13 @@ impl Shared {
         cookie
     }
 
+    pub(super) fn take_inner(&self) -> Option<InnerEnds> {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+
     pub(super) fn valid(&self, cookie: Option<&str>) -> bool {
         cookie.is_some_and(|c| self.lock().cookies.contains(c))
     }
@@ -198,6 +240,7 @@ pub struct Gateway {
     pub ca_pem: String,
     shared: Arc<Shared>,
     accept: AbortHandle,
+    inner: Mutex<Option<vpn_core::NetstackPackets>>,
 }
 
 impl Drop for Gateway {
@@ -214,9 +257,13 @@ impl Gateway {
             .await
             .expect("bind fixture");
         let addr = listener.local_addr().expect("fixture address");
+        let (to_test, from_fixture) = mpsc::channel(256);
+        let (to_fixture, from_test) = mpsc::channel(256);
         let shared = Arc::new(Shared {
             script,
             state: Mutex::new(State::default()),
+            inner: Mutex::new(Some((to_test, from_test))),
+            blackhole: AtomicBool::new(false),
         });
         let acceptor = TlsAcceptor::from(tls);
         let task = tokio::spawn({
@@ -226,7 +273,8 @@ impl Gateway {
                     let shared = Arc::clone(&shared);
                     let acceptor = acceptor.clone();
                     tokio::spawn(async move {
-                        if shared.script.stall_handshake {
+                        if shared.script.stall_handshake || shared.blackhole.load(Ordering::SeqCst)
+                        {
                             // Hold the connection open without a handshake.
                             let _held = tcp;
                             std::future::pending::<()>().await;
@@ -242,7 +290,27 @@ impl Gateway {
             ca_pem,
             shared,
             accept: task.abort_handle(),
+            inner: Mutex::new(Some(vpn_core::NetstackPackets {
+                tx: to_fixture,
+                rx: from_fixture,
+            })),
         }
+    }
+
+    /// The gateway side of the inner traffic when [`PppScript::forward_inner`] is set:
+    /// `rx` receives the client's IPv4 packets and `tx` sends packets to the client,
+    /// the shape a peer network stack expects. Returns `None` after the first call.
+    pub fn inner_packets(&self) -> Option<vpn_core::NetstackPackets> {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+
+    /// From now on, new connections are accepted but never answered, as if the gateway
+    /// became unreachable. Open connections are not affected.
+    pub fn blackhole(&self) {
+        self.shared.blackhole.store(true, Ordering::SeqCst);
     }
 
     /// A snapshot of what the fixture saw.
@@ -253,6 +321,19 @@ impl Gateway {
     /// Number of live sessions.
     pub fn live_sessions(&self) -> usize {
         self.shared.lock().cookies.len()
+    }
+
+    /// Runs this gateway's PPP side on `io`, an in-memory pipe in place of an upgraded
+    /// tunnel connection. Paused-time tests need it: a paused clock jumps ahead while
+    /// real socket readiness is still in flight, but never past a pending in-memory
+    /// write.
+    #[cfg(test)]
+    pub(crate) fn spawn_ppp<S>(&self, io: S) -> tokio::task::JoinHandle<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        self.shared.lock().counters.tunnels += 1;
+        tokio::spawn(peer::run(io, Vec::new(), Arc::clone(&self.shared)))
     }
 
     /// Issues a session cookie without a login, for injected-cookie tests.
@@ -321,6 +402,8 @@ pub(super) struct Request {
     pub(super) cookie: Option<String>,
     pub(super) user_agent: Option<String>,
     pub(super) body: Vec<u8>,
+    /// Bytes that followed the request.
+    pub(super) rest: Vec<u8>,
 }
 
 /// Reads one request; `None` on a closed or malformed connection.
@@ -361,6 +444,7 @@ pub(super) async fn read_request<S: AsyncRead + Unpin>(io: &mut S) -> Option<Req
                 cookie,
                 user_agent,
                 body: buf[head..head + length].to_vec(),
+                rest: buf[head + length..].to_vec(),
             });
         }
         let n = io.read(&mut chunk).await.ok()?;
@@ -473,6 +557,16 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(mut io: S, sh
             } else {
                 let headers = ["Location: /remote/login".to_owned()];
                 respond(&mut io, "302 Found", &headers, b"").await;
+            }
+        }
+        ("GET", "/remote/sslvpn-tunnel") => {
+            if !shared.valid(req.cookie.as_deref()) {
+                respond(&mut io, "403 Forbidden", &[], b"").await;
+            } else if let Some(status) = shared.script.tunnel_refusal {
+                respond(&mut io, &format!("{status} Refused"), &[], b"").await;
+            } else {
+                shared.lock().counters.tunnels += 1;
+                peer::run(io, req.rest, Arc::clone(&shared)).await;
             }
         }
         ("GET", "/remote/logout") => {

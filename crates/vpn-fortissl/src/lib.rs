@@ -3,18 +3,24 @@
 //!
 //! The portal login ([`login`], [`saml`]) runs over a minimal HTTP/1.1 client
 //! ([`http`], [`form`]) on a verified TLS connection ([`tls`]) and yields the session
-//! cookie; the tunnel configuration comes from an XML document ([`xml`]). The wire
-//! protocol is unpublished; what this crate relies on is recorded in
-//! `docs/research/fortinet-protocol-notes.md`, and the decisions in ADR 0008.
-
-// The engine that drives the login and the configuration is not written yet; until it
-// is, only the tests reach most items.
-#![allow(dead_code)]
+//! cookie; the tunnel configuration comes from an XML document ([`xml`]). The tunnel
+//! carries PPP in 6-byte frames ([`frame`]) with hand-written LCP and IPCP ([`ppp`],
+//! [`lcp`], [`ipcp`]); the [`driver`] bridges IPv4 packets to the netstack, and the
+//! session is always logged out ([`logout`]). The wire protocol is unpublished; what
+//! this crate relies on is recorded in `docs/research/fortinet-protocol-notes.md`, and
+//! the decisions in ADR 0008.
 
 mod config;
+mod driver;
+mod engine;
 mod form;
+mod frame;
 mod http;
+mod ipcp;
+mod lcp;
 mod login;
+mod logout;
+mod ppp;
 mod saml;
 mod tls;
 mod xml;
@@ -27,3 +33,4 @@ pub mod testing;
 pub use config::{
     Auth, ClientCertificate, DEFAULT_IDLE, DEFAULT_MRU, DEFAULT_SAML_PORT, FortiSslConfig, Gateway,
 };
+pub use engine::{DEFAULT_SHUTDOWN_TIMEOUT, FortiSslEngine};

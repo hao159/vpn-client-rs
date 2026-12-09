@@ -7,5 +7,7 @@
 //! with a real FortiGate.
 
 mod gateway;
+mod peer;
 
 pub use gateway::*;
+pub use peer::*;

@@ -20,6 +20,8 @@ wireguard = ["dep:vpn-wireguard", "dep:zeroize"]
 openvpn = ["dep:vpn-openvpn"]
 # Experimental IKEv2/IPsec (EAP-MSCHAPv2, UDP-encapsulated ESP); not in `default`.
 ipsec = ["dep:vpn-ipsec"]
+# Experimental Fortinet SSL VPN tunnel mode (PPP over TLS); not in `default`.
+fortissl = ["dep:vpn-fortissl"]
 mock = ["vpn-core/mock"]
 
 [dependencies]
@@ -28,6 +30,7 @@ vpn-netstack.workspace = true
 vpn-wireguard = { workspace = true, optional = true }
 vpn-openvpn = { workspace = true, optional = true }
 vpn-ipsec = { workspace = true, optional = true }
+vpn-fortissl = { workspace = true, optional = true }
 async-trait.workspace = true
 getrandom.workspace = true
 hickory-proto.workspace = true
@@ -45,6 +48,7 @@ tempfile.workspace = true
 tokio.workspace = true
 tracing-subscriber.workspace = true
 vpn-core = { workspace = true, features = ["mock"] }
+vpn-fortissl = { workspace = true, features = ["testing"] }
 
 [[test]]
 name = "registry"
@@ -85,3 +89,7 @@ required-features = ["openvpn"]
 [[test]]
 name = "live_ipsec"
 required-features = ["ipsec"]
+
+[[test]]
+name = "fortissl_offline"
+required-features = ["fortissl"]

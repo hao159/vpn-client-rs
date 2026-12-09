@@ -35,6 +35,9 @@ pub enum ConnectConfig {
     /// An experimental userspace IKEv2/IPsec tunnel (EAP-MSCHAPv2, UDP-encapsulated ESP).
     #[cfg(feature = "ipsec")]
     Ipsec(vpn_ipsec::IpsecConfig),
+    /// An experimental userspace Fortinet SSL VPN tunnel (tunnel mode, PPP over TLS).
+    #[cfg(feature = "fortissl")]
+    FortiSsl(vpn_fortissl::FortiSslConfig),
     /// An in-process mock tunnel for tests.
     #[cfg(feature = "mock")]
     Mock(vpn_core::mock::MockEngine),
@@ -70,6 +73,17 @@ impl fmt::Debug for ConnectConfig {
                 .field("dpd_interval", &c.dpd_interval)
                 .field("eap_password", &"<redacted>")
                 .finish(),
+            #[cfg(feature = "fortissl")]
+            ConnectConfig::FortiSsl(c) => f
+                .debug_struct("ConnectConfig::FortiSsl")
+                .field("gateway", &c.gateway)
+                .field("server_name", &c.server_name)
+                .field("realm", &c.realm)
+                // `Auth`'s own Debug redacts every secret.
+                .field("auth", &c.auth)
+                .field("client_certificate", &c.client_certificate.is_some())
+                .field("mru", &c.mru)
+                .finish(),
             #[cfg(feature = "mock")]
             ConnectConfig::Mock(_) => f.write_str("ConnectConfig::Mock"),
         }
@@ -87,6 +101,8 @@ impl ConnectConfig {
             ConnectConfig::OpenVpn(_) => false,
             #[cfg(feature = "ipsec")]
             ConnectConfig::Ipsec(ref c) => c.needs_prompter(),
+            #[cfg(feature = "fortissl")]
+            ConnectConfig::FortiSsl(ref c) => c.needs_prompter(),
             #[cfg(feature = "mock")]
             ConnectConfig::Mock(ref engine) => engine.needs_prompter(),
         }
@@ -140,6 +156,13 @@ impl VpnClient {
             ConnectConfig::OpenVpn(c) => Arc::new(vpn_openvpn::OpenVpnEngine::new(c)?),
             #[cfg(feature = "ipsec")]
             ConnectConfig::Ipsec(c) => Arc::new(vpn_ipsec::IpsecEngine::new(c)?),
+            // The engine cannot see the session's options, so it is told the shutdown
+            // budget its disconnect (LCP Terminate, then logout) must fit in.
+            #[cfg(feature = "fortissl")]
+            ConnectConfig::FortiSsl(c) => Arc::new(
+                vpn_fortissl::FortiSslEngine::new(c)?
+                    .with_shutdown_timeout(options.session.shutdown_timeout),
+            ),
             #[cfg(feature = "mock")]
             ConnectConfig::Mock(engine) => Arc::new(engine),
         };
@@ -197,6 +220,13 @@ impl VpnClient {
             }
             #[cfg(feature = "ipsec")]
             ConnectConfig::Ipsec(_) => {
+                let _ = options;
+                Err(Error::Vpn(vpn_core::VpnError::Unsupported(
+                    "session rebinding is only supported for WireGuard",
+                )))
+            }
+            #[cfg(feature = "fortissl")]
+            ConnectConfig::FortiSsl(_) => {
                 let _ = options;
                 Err(Error::Vpn(vpn_core::VpnError::Unsupported(
                     "session rebinding is only supported for WireGuard",

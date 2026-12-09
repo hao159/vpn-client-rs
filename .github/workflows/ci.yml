@@ -26,6 +26,7 @@ jobs:
       - run: cargo test --workspace --all-features
       - run: cargo build -p vpn-client-rs --no-default-features --features mock
       - run: cargo build -p vpn-client-rs --no-default-features --features ipsec
+      - run: cargo build -p vpn-client-rs --no-default-features --features fortissl
 
   deny:
     runs-on: ubuntu-latest

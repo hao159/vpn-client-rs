@@ -1938,6 +1938,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "vpn-core",
+ "vpn-fortissl",
  "vpn-ipsec",
  "vpn-netstack",
  "vpn-openvpn",
