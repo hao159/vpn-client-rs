@@ -11,6 +11,7 @@ use tokio::net::UdpSocket;
 use tokio::time::Instant;
 
 use super::*;
+use crate::auth::METHOD_DIGITAL_SIGNATURE;
 use crate::config::tests::config;
 use crate::eap::test_server::EapServer;
 use crate::esp::EspSa;
@@ -76,6 +77,11 @@ pub(crate) struct Behaviour {
     /// Start EAP with Identity (false: straight to the MSCHAPv2 challenge, as strongSwan
     /// does when the EAP identity equals IDi).
     eap_identity_round: bool,
+    /// Answer the MSCHAPv2 Response only after this long, ignoring its retransmits
+    /// meanwhile, as when a RADIUS backend waits for a push approval.
+    pub(crate) hold_verdict: Option<Duration>,
+    /// Answer every IKE_SA_INIT with INVALID_KE_PAYLOAD naming this raw group number.
+    invalid_ke_raw: Option<u16>,
 }
 
 struct Sa {
@@ -101,8 +107,8 @@ pub(crate) struct Gateway {
     forger: Leaf,
     rng: SystemRandom,
     sa: Option<Sa>,
-    init_count: usize,
-    distinct_requests: usize,
+    pub(crate) init_count: usize,
+    pub(crate) distinct_requests: usize,
     last: Option<(Vec<u8>, Vec<Vec<u8>>)>,
     dropped: bool,
     /// EAP payloads received before the gateway's AUTH would have verified.
@@ -114,6 +120,12 @@ pub(crate) struct Gateway {
     esp: Option<EspSa>,
     /// The IV of every SK message the client sent, in order.
     pub(crate) client_ivs: Vec<[u8; 8]>,
+    /// Distinct MSCHAPv2 Responses received.
+    pub(crate) verdict_requests: usize,
+    /// A hold the server loop must apply to the responses just produced.
+    hold: Option<Duration>,
+    /// Until then, retransmits of the held request are ignored.
+    holding_until: Option<Instant>,
 }
 
 impl Gateway {
@@ -134,6 +146,9 @@ impl Gateway {
             deletes: 0,
             esp: None,
             client_ivs: Vec::new(),
+            verdict_requests: 0,
+            hold: None,
+            holding_until: None,
         }
     }
 
@@ -142,6 +157,9 @@ impl Gateway {
         if let Some((req, resp)) = &self.last
             && req == msg
         {
+            if self.holding_until.is_some_and(|t| Instant::now() < t) {
+                return Vec::new();
+            }
             return resp.clone();
         }
         self.distinct_requests += 1;
@@ -217,6 +235,16 @@ impl Gateway {
                 &[Payload::Notify(Notify::new(
                     notify::COOKIE,
                     b"cookie-0123456789".to_vec(),
+                ))],
+            )];
+        }
+        if let Some(raw) = self.b.invalid_ke_raw {
+            return vec![Self::plain(
+                h,
+                [0; 8],
+                &[Payload::Notify(Notify::new(
+                    notify::INVALID_KE_PAYLOAD,
+                    raw.to_be_bytes().to_vec(),
                 ))],
             )];
         }
@@ -345,6 +373,16 @@ impl Gateway {
             self.client_ivs.push(iv.try_into().unwrap());
         }
         let (_, payloads) = sa.crypto.open(raw).ok()?;
+        let mschap_response = payloads.iter().any(
+            |p| matches!(p, Payload::Eap(e) if e.len() > 5 && e[0] == 2 && e[4] == 26 && e[5] == 2),
+        );
+        if mschap_response {
+            self.verdict_requests += 1;
+            if let Some(d) = self.b.hold_verdict {
+                self.hold = Some(d);
+                self.holding_until = Some(Instant::now() + d);
+            }
+        }
         if h.exchange == exchange::INFORMATIONAL {
             if payloads.iter().any(|p| matches!(p, Payload::Delete(_))) {
                 self.deletes += 1;
@@ -564,7 +602,7 @@ pub(crate) async fn serve(
     tokio::task::JoinHandle<Gateway>,
     tokio::sync::oneshot::Sender<()>,
 ) {
-    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let socket = std::sync::Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
     let addr = socket.local_addr().unwrap();
     let (stop_tx, mut stop) = tokio::sync::oneshot::channel::<()>();
     let task = tokio::spawn(async move {
@@ -582,10 +620,26 @@ pub(crate) async fn serve(
                         }
                         continue;
                     }
-                    for resp in gw.handle(&buf[4..n]) {
-                        let mut d = vec![0u8; 4];
-                        d.extend_from_slice(&resp);
-                        let _ = socket.send_to(&d, from).await;
+                    let datagrams: Vec<Vec<u8>> = gw
+                        .handle(&buf[4..n])
+                        .into_iter()
+                        .map(|resp| [&[0u8; 4][..], &resp].concat())
+                        .collect();
+                    match gw.hold.take() {
+                        Some(delay) => {
+                            let socket = std::sync::Arc::clone(&socket);
+                            tokio::spawn(async move {
+                                tokio::time::sleep(delay).await;
+                                for d in datagrams {
+                                    let _ = socket.send_to(&d, from).await;
+                                }
+                            });
+                        }
+                        None => {
+                            for d in datagrams {
+                                let _ = socket.send_to(&d, from).await;
+                            }
+                        }
                     }
                 }
             }
@@ -1025,4 +1079,72 @@ fn unusable_assigned_addresses_are_refused() {
         let r = tunnel_params(Some(cp), Some(vec![any]), Some(vec![any]));
         assert_eq!(r.is_ok(), ok, "{address}: {r:?}");
     }
+}
+
+#[test]
+fn configuration_subnets_and_netmask_are_parsed() {
+    let any = TrafficSelector {
+        ip_protocol: 0,
+        start_port: 0,
+        end_port: 65535,
+        start: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        end: IpAddr::V4(Ipv4Addr::BROADCAST),
+    };
+    let cp = Configuration {
+        cfg_type: cfg::REPLY,
+        attributes: vec![
+            (cfg::INTERNAL_IP4_ADDRESS, ASSIGNED.octets().to_vec()),
+            (cfg::INTERNAL_IP4_NETMASK, vec![255, 255, 255, 0]),
+            (cfg::INTERNAL_IP4_SUBNET, vec![10, 20, 3, 7, 255, 255, 0, 0]),
+            // Non-contiguous: skipped.
+            (cfg::INTERNAL_IP4_SUBNET, vec![10, 30, 0, 0, 255, 0, 255, 0]),
+            // Wrong length: skipped.
+            (cfg::INTERNAL_IP4_SUBNET, vec![10, 40, 0, 0]),
+        ],
+    };
+    let params = tunnel_params(Some(cp), Some(vec![any]), Some(vec![any])).unwrap();
+    let got: Vec<String> = params.subnets.iter().map(ToString::to_string).collect();
+    let own = Ipv4Net::with_netmask(ASSIGNED, Ipv4Addr::new(255, 255, 255, 0))
+        .unwrap()
+        .trunc();
+    assert_eq!(got, ["10.20.0.0/16".to_string(), own.to_string()]);
+    // A host netmask adds nothing.
+    let cp = Configuration {
+        cfg_type: cfg::REPLY,
+        attributes: vec![
+            (cfg::INTERNAL_IP4_ADDRESS, ASSIGNED.octets().to_vec()),
+            (cfg::INTERNAL_IP4_NETMASK, vec![255; 4]),
+        ],
+    };
+    let params = tunnel_params(Some(cp), Some(vec![any]), Some(vec![any])).unwrap();
+    assert!(params.subnets.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_gateway_insisting_on_modp_2048_names_the_workaround() {
+    let o = run(Behaviour {
+        invalid_ke_raw: Some(14),
+        ..Default::default()
+    })
+    .await;
+    match o.result {
+        Err(VpnError::Handshake(why)) => {
+            assert!(
+                why.contains("group 14") && why.contains("DH group 20"),
+                "{why}"
+            );
+        }
+        other => panic!("{:?}", other.err()),
+    }
+    // Any other unusable group stays a plain timeout.
+    let o = run(Behaviour {
+        invalid_ke_raw: Some(2),
+        ..Default::default()
+    })
+    .await;
+    assert!(
+        matches!(o.result, Err(VpnError::Timeout { .. })),
+        "{:?}",
+        o.result.err()
+    );
 }

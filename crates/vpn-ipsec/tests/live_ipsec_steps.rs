@@ -40,6 +40,7 @@ fn config() -> IpsecConfig {
         ),
         mtu: DEFAULT_MTU,
         dpd_interval: DEFAULT_DPD_INTERVAL,
+        ..IpsecConfig::default()
     }
 }
 

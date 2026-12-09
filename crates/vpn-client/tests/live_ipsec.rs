@@ -65,6 +65,7 @@ async fn live_ipsec_echo() {
         // The engine's default MTU, which leaves room for ESP-in-UDP overhead.
         mtu: 1400,
         dpd_interval: Duration::from_secs(30),
+        ..IpsecConfig::default()
     };
     let mut options = ConnectOptions::default();
     options.session.reconnect = ReconnectPolicy {

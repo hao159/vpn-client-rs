@@ -82,6 +82,11 @@ impl Exchanger {
         self.deadline.instant()
     }
 
+    /// Moves the deadline `by` later, for every exchange and for the session's own wait.
+    pub(crate) fn extend_deadline(&self, by: Duration) {
+        self.deadline.extend(by);
+    }
+
     /// Sends one IKE message with the non-ESP marker.
     pub(crate) async fn send(&self, msg: &[u8]) -> io::Result<()> {
         let mut datagram = Vec::with_capacity(NON_ESP_MARKER.len() + msg.len());

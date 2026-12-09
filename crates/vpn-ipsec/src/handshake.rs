@@ -19,13 +19,16 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
+use ipnet::Ipv4Net;
 use ring::digest;
 use ring::rand::{SecureRandom, SystemRandom};
 use rustls_pki_types::UnixTime;
+use secrecy::{ExposeSecret, SecretString};
+use tokio::sync::mpsc;
 use tokio::time::Instant;
-use vpn_core::{VpnError, sanitize_text};
+use vpn_core::{SessionEvent, VpnError, sanitize_text};
 
-use crate::auth::{self, METHOD_DIGITAL_SIGNATURE, METHOD_SHARED_KEY};
+use crate::auth::{self, METHOD_SHARED_KEY};
 use crate::config::IpsecConfig;
 use crate::eap::{EapError, EapPeer, EapStep, Msk};
 use crate::exchange::{ExchangeError, Exchanger, SaContext, Verdict, informational};
@@ -53,6 +56,13 @@ const FIRST_AUTH_WAIT: Duration = Duration::from_secs(5);
 /// Longest wait for the gateway to acknowledge the DELETE sent after an authenticated
 /// failure.
 const DELETE_WAIT: Duration = Duration::from_secs(2);
+/// The IANA number of the MODP-2048 group, which is not offered.
+const MODP_2048: u16 = 14;
+/// Why a gateway that insists on MODP-2048 cannot be reached, and the fix.
+const MODP_NOTE: &str = "gateway wants KE group 14 (MODP-2048), which this client does not \
+                         offer; add DH group 20 (ECP-256) to the gateway's phase 1 proposal";
+/// How long the client waits on the MSCHAPv2 verdict before it reports a pending push.
+const PUSH_NOTICE_AFTER: Duration = Duration::from_secs(5);
 /// Longest server text kept in an error.
 const MAX_TEXT: usize = 128;
 /// `SIGNATURE_HASH_ALGORITHMS` data: SHA2-256 (2), SHA2-384 (3), SHA2-512 (4).
@@ -116,6 +126,10 @@ pub(crate) struct TunnelParams {
     pub(crate) dns: Vec<IpAddr>,
     /// The gateway's traffic selectors: networks reached through the tunnel.
     pub(crate) routes: Vec<TrafficSelector>,
+    /// Networks the configuration reply names (`INTERNAL_IP4_SUBNET`, and the network
+    /// of `INTERNAL_IP4_NETMASK`), in order, possibly none. They narrow `routes`, never
+    /// widen them.
+    pub(crate) subnets: Vec<Ipv4Net>,
 }
 
 /// A failure in one handshake attempt.
@@ -353,6 +367,7 @@ impl InitExchange {
                         }
                     }
                 }
+                _ if wanted == Some(MODP_2048) => InitEvent::Ignore(Some(MODP_NOTE.into())),
                 _ => InitEvent::Ignore(Some(format!(
                     "gateway wants KE group {wanted:?}, which cannot be used"
                 ))),
@@ -467,6 +482,7 @@ pub(crate) struct AuthSession {
     trust: GatewayTrust,
     now: UnixTime,
     eap: EapPeer,
+    compat: bool,
     inbound_spi: [u8; 4],
     phase: Phase,
     idr: Option<Identification>,
@@ -482,7 +498,16 @@ impl AuthSession {
         gateway_id: GatewayId,
         now: UnixTime,
         rng: &dyn SecureRandom,
+        otp: Option<&SecretString>,
     ) -> Result<Self, VpnError> {
+        let password = match otp {
+            Some(code) => SecretString::from(format!(
+                "{}{}",
+                config.eap_password.secret().expose_secret(),
+                code.expose_secret()
+            )),
+            None => config.eap_password.secret(),
+        };
         let crypto = IkeSaCrypto::new(&init.keys.sk_ei, &init.keys.sk_er)
             .map_err(|e| VpnError::Engine(e.to_string()))?;
         Ok(Self {
@@ -496,7 +521,8 @@ impl AuthSession {
             gateway_id,
             trust,
             now,
-            eap: EapPeer::new(config.eap_identity.clone(), config.eap_password.secret()),
+            eap: EapPeer::new(config.eap_identity.clone(), password),
+            compat: config.fortigate_compat,
             inbound_spi: inbound_spi(rng)?,
             phase: Phase::GatewayAuth,
             idr: None,
@@ -546,7 +572,9 @@ impl AuthSession {
                 cfg_type: cfg::REQUEST,
                 attributes: vec![
                     (cfg::INTERNAL_IP4_ADDRESS, Vec::new()),
+                    (cfg::INTERNAL_IP4_NETMASK, Vec::new()),
                     (cfg::INTERNAL_IP4_DNS, Vec::new()),
+                    (cfg::INTERNAL_IP4_SUBNET, Vec::new()),
                 ],
             }),
             Payload::Sa(vec![proposal::esp_offer(self.inbound_spi)]),
@@ -594,6 +622,12 @@ impl AuthSession {
     /// Whether the gateway's certificate and AUTH signature verified.
     pub(crate) fn gateway_authenticated(&self) -> bool {
         self.idr.is_some()
+    }
+
+    /// True while the next request is the MSCHAPv2 Response, whose answer a RADIUS
+    /// backend may hold for a push approval.
+    pub(crate) fn awaiting_verdict(&self) -> bool {
+        self.eap.awaiting_verdict()
     }
 
     /// The IKE SA as an INFORMATIONAL exchange needs it.
@@ -654,11 +688,6 @@ impl AuthSession {
                 let why = sanitize_text(e.to_string().as_bytes(), MAX_TEXT);
                 pre(rejected(format!("gateway certificate: {why}")))
             })?;
-        if method != METHOD_DIGITAL_SIGNATURE {
-            return Err(pre(rejected(format!(
-                "gateway AUTH method {method} is not accepted"
-            ))));
-        }
         let octets = auth::signed_octets(
             self.init.suite.prf,
             &self.init.response,
@@ -667,7 +696,7 @@ impl AuthSession {
             &idr,
         );
         gateway
-            .verify_auth(method, data, &octets)
+            .verify_auth(method, data, &octets, self.compat)
             .map_err(|e| pre(rejected(format!("gateway AUTH: {e}"))))?;
         // The gateway is authenticated from here on.
         self.idr = Some(idr);
@@ -816,15 +845,21 @@ fn tunnel_params(
 ) -> Result<TunnelParams, String> {
     let cp = cp.ok_or("gateway sent no configuration reply")?;
     let mut address = None;
+    let mut netmask = None;
     let mut dns = Vec::new();
+    let mut subnets = Vec::new();
+    let v4 = |b: &[u8]| Ipv4Addr::new(b[0], b[1], b[2], b[3]);
     for (kind, value) in &cp.attributes {
         match (*kind, value.len()) {
-            (cfg::INTERNAL_IP4_ADDRESS, 4) if address.is_none() => {
-                address = Some(Ipv4Addr::new(value[0], value[1], value[2], value[3]));
+            (cfg::INTERNAL_IP4_ADDRESS, 4) if address.is_none() => address = Some(v4(value)),
+            (cfg::INTERNAL_IP4_NETMASK, 4) if netmask.is_none() => netmask = Some(v4(value)),
+            (cfg::INTERNAL_IP4_DNS, 4) => dns.push(IpAddr::V4(v4(value))),
+            // A non-contiguous mask names no network; it is skipped, not guessed at.
+            (cfg::INTERNAL_IP4_SUBNET, 8) => {
+                if let Ok(net) = Ipv4Net::with_netmask(v4(&value[..4]), v4(&value[4..])) {
+                    subnets.push(net.trunc());
+                }
             }
-            (cfg::INTERNAL_IP4_DNS, 4) => dns.push(IpAddr::V4(Ipv4Addr::new(
-                value[0], value[1], value[2], value[3],
-            ))),
             _ => {}
         }
     }
@@ -847,11 +882,29 @@ fn tunnel_params(
         ));
     }
     let routes = tsr.ok_or("gateway sent no TSr")?;
+    // A netmask describes the network the address sits in. 255.255.255.255 (what
+    // gateways send for a point-to-point address) adds nothing.
+    if let Some(mask) = netmask
+        && let Ok(net) = Ipv4Net::with_netmask(address, mask)
+        && net.prefix_len() < 32
+    {
+        subnets.push(net.trunc());
+    }
     Ok(TunnelParams {
         address,
         dns,
         routes,
+        subnets,
     })
+}
+
+/// What the engine adds to a handshake for interactive authentication.
+#[derive(Default)]
+pub(crate) struct Interactive {
+    /// The one-time code to append to the password, prompted for this attempt.
+    pub(crate) otp: Option<SecretString>,
+    /// Where the pending-push notice goes.
+    pub(crate) events: Option<mpsc::Sender<SessionEvent>>,
 }
 
 /// Runs the handshake over `ex` until it succeeds, fails finally, or runs out of
@@ -860,6 +913,22 @@ pub(crate) async fn establish(
     config: &IpsecConfig,
     ex: &Exchanger,
     now: impl Fn() -> UnixTime,
+) -> Result<IkeSa, VpnError> {
+    establish_with(config, ex, now, Interactive::default()).await
+}
+
+/// [`establish`] with an appended one-time code and push notices.
+///
+/// The round that waits on the gateway's answer to the MSCHAPv2 Response may be held by
+/// a RADIUS backend for a push approval. With `config.push_wait`, the deadline moves by
+/// that much for the round, and a notice goes out after [`PUSH_NOTICE_AFTER`]. A
+/// timeout in that round is `Rejected` either way: the password, and any push or
+/// one-time code, was used, so a retry would ask the user again.
+pub(crate) async fn establish_with(
+    config: &IpsecConfig,
+    ex: &Exchanger,
+    now: impl Fn() -> UnixTime,
+    interactive: Interactive,
 ) -> Result<IkeSa, VpnError> {
     let rng = SystemRandom::new();
     let trust =
@@ -890,6 +959,11 @@ pub(crate) async fn establish(
                 Ok(Ok(Some(reply))) => break reply,
                 Ok(Ok(None)) => continue,
                 Ok(Err(e)) => return Err(e),
+                // Unauthenticated, so only reported once the genuine reply did not come;
+                // retryable, since the gateway's proposal may change.
+                Err(ExchangeError::Timeout) if note.as_deref() == Some(MODP_NOTE) => {
+                    return Err(VpnError::Handshake(MODP_NOTE.into()));
+                }
                 Err(e) => {
                     return Err(exchange_failure(
                         e,
@@ -908,24 +982,53 @@ pub(crate) async fn establish(
             }
             Err(Failure::Final(e)) => return Err(e),
         };
-        let mut session =
-            AuthSession::new(done, config, trust.clone(), gateway_id.clone(), now(), &rng)?;
+        let mut session = AuthSession::new(
+            done,
+            config,
+            trust.clone(),
+            gateway_id.clone(),
+            now(),
+            &rng,
+            interactive.otp.as_ref(),
+        )?;
         let mut request = match session.first_request() {
             Ok(r) => r,
             Err(Failure::Final(e) | Failure::Unauthenticated(e)) => return Err(e),
         };
+        let mut extended = false;
         loop {
+            let verdict_round = session.awaiting_verdict();
+            let push_wait = config.push_wait.filter(|_| verdict_round);
+            if let Some(wait) = push_wait
+                && !extended
+            {
+                ex.extend_deadline(wait);
+                extended = true;
+            }
             let until = if session.gateway_authenticated() {
                 ex.deadline()
             } else {
                 (Instant::now() + FIRST_AUTH_WAIT).min(ex.deadline())
             };
-            let step = ex
-                .round_trip_until(&request, until, |m| match session.on_response(m) {
-                    AuthStep::Ignore => Verdict::Ignore,
-                    other => Verdict::Done(other),
-                })
-                .await;
+            let round = ex.round_trip_until(&request, until, |m| match session.on_response(m) {
+                AuthStep::Ignore => Verdict::Ignore,
+                other => Verdict::Done(other),
+            });
+            let step = match (push_wait, &interactive.events) {
+                (Some(_), Some(events)) => {
+                    tokio::pin!(round);
+                    tokio::select! {
+                        r = &mut round => r,
+                        _ = tokio::time::sleep(PUSH_NOTICE_AFTER) => {
+                            let _ = events.try_send(SessionEvent::PushPending {
+                                message: "waiting for the sign-in approval".into(),
+                            });
+                            round.await
+                        }
+                    }
+                }
+                _ => round.await,
+            };
             match step {
                 Ok(AuthStep::Send(next)) => request = next,
                 Ok(AuthStep::Done(mut sa)) => {
@@ -944,6 +1047,12 @@ pub(crate) async fn establish(
                     return Err(e);
                 }
                 Ok(AuthStep::Ignore) => unreachable!("ignored messages keep the exchange waiting"),
+                Err(ExchangeError::Timeout) if verdict_round => {
+                    return Err(rejected(
+                        "gateway did not answer the password in time (a push approval or \
+                         one-time code may have been refused or ignored); not retrying",
+                    ));
+                }
                 Err(ExchangeError::Timeout) if !session.gateway_authenticated() => {
                     tracing::debug!("no authenticated IKE_AUTH response; restarting");
                     last = Some(VpnError::Handshake(

@@ -21,6 +21,7 @@ mod esp;
 mod exchange;
 mod handshake;
 mod keys;
+mod legacy_sig;
 mod proposal;
 mod sk;
 mod verifier;

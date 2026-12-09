@@ -116,18 +116,19 @@ fn traffic_selectors_become_routes() {
         address: ASSIGNED,
         dns: vec![],
         routes,
+        subnets: vec![],
     };
     let one = selector(Ipv4Addr::new(10, 209, 0, 1), Ipv4Addr::new(10, 209, 0, 1));
     let range = selector(Ipv4Addr::new(10, 0, 0, 0), Ipv4Addr::new(10, 0, 2, 255));
     let all = selector(Ipv4Addr::UNSPECIFIED, Ipv4Addr::BROADCAST);
-    let config = tunnel_config(&tunnel(vec![one, range]), 1400).unwrap();
+    let (config, _) = tunnel_config(&tunnel(vec![one, range]), 1400).unwrap();
     let nets: Vec<String> = config.routes.iter().map(ToString::to_string).collect();
     assert_eq!(nets, ["10.209.0.1/32", "10.0.0.0/23", "10.0.2.0/24"]);
     assert_eq!(
         config.addresses,
         vec!["10.209.0.2/32".parse::<IpNet>().unwrap()]
     );
-    let full = tunnel_config(&tunnel(vec![all]), 1400).unwrap();
+    let (full, _) = tunnel_config(&tunnel(vec![all]), 1400).unwrap();
     assert_eq!(full.routes, vec!["0.0.0.0/0".parse::<IpNet>().unwrap()]);
     let v6 = TrafficSelector {
         start: "::".parse().unwrap(),
@@ -163,4 +164,203 @@ async fn a_failure_after_the_handshake_deletes_the_ike_sa() {
     let gw = gateway.await.unwrap();
     assert!(gw.established);
     assert_eq!(gw.deletes, 1);
+}
+
+fn mfa_config(addr: std::net::SocketAddr, ca: &TestCa, password: &str) -> IpsecConfig {
+    let mut cfg = config(addr, ca.pem.clone());
+    cfg.gateway_id = GATEWAY.into();
+    cfg.eap_identity = IDENTITY.into();
+    cfg.eap_password = crate::config::EapPassword::new(password.into());
+    cfg
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_one_time_code_is_prompted_without_spending_the_connect_time_and_appended() {
+    let ca = TestCa::new("engine ca");
+    let (addr, gateway, stop) = serve(Gateway::new(Behaviour::default(), &ca)).await;
+    // The gateway's password is PASSWORD; the code supplies its tail.
+    let split = PASSWORD.len() - 4;
+    let mut cfg = mfa_config(addr, &ca, &PASSWORD[..split]);
+    cfg.otp = OtpMode::Append;
+    let (prompter, mut answers) = vpn_core::prompt_channel(1);
+    let answerer = tokio::spawn(async move {
+        let pending = answers.requests.recv().await.unwrap();
+        assert!(matches!(pending.request, PromptRequest::Otp { .. }));
+        // Far longer than the 15 s connect timeout: the prompt pauses it.
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert!(answers.answer(
+            pending.id,
+            vpn_core::PromptAnswer::Text(PASSWORD[split..].to_string().into())
+        ));
+        answers
+    });
+    let cancel = CancellationToken::new();
+    let (mut ctx, _events) = context(&cancel);
+    ctx.deadline =
+        vpn_core::ConnectDeadline::new(Duration::from_secs(15), Duration::from_secs(300));
+    ctx.prompter = Some(std::sync::Arc::new(prompter));
+    let tunnel = IpsecEngine::new(cfg).unwrap().connect(ctx).await.unwrap();
+    let _answers = answerer.await.unwrap();
+    cancel.cancel();
+    assert!(tunnel.driver.await.unwrap().is_ok());
+    stop.send(()).unwrap();
+    assert!(gateway.await.unwrap().established);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_one_time_code_without_a_prompter_fails_before_any_ike_traffic() {
+    let ca = TestCa::new("engine ca");
+    let (addr, gateway, stop) = serve(Gateway::new(Behaviour::default(), &ca)).await;
+    let mut cfg = mfa_config(addr, &ca, PASSWORD);
+    cfg.otp = OtpMode::Append;
+    let cancel = CancellationToken::new();
+    let (ctx, _events) = context(&cancel);
+    let r = IpsecEngine::new(cfg).unwrap().connect(ctx).await;
+    assert!(matches!(r, Err(VpnError::Rejected(_))), "{:?}", r.err());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    stop.send(()).unwrap();
+    assert_eq!(gateway.await.unwrap().distinct_requests, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_held_password_verdict_is_awaited_with_push_wait_and_reported_pending() {
+    let ca = TestCa::new("engine ca");
+    let mut behaviour = Behaviour::default();
+    behaviour.hold_verdict = Some(Duration::from_secs(20));
+    let (addr, gateway, stop) = serve(Gateway::new(behaviour, &ca)).await;
+    let mut cfg = mfa_config(addr, &ca, PASSWORD);
+    cfg.push_wait = Some(Duration::from_secs(30));
+    let cancel = CancellationToken::new();
+    let (ctx, mut events) = context(&cancel);
+    let started = tokio::time::Instant::now();
+    let tunnel = IpsecEngine::new(cfg).unwrap().connect(ctx).await.unwrap();
+    assert!(started.elapsed() >= Duration::from_secs(20));
+    let mut seen = Vec::new();
+    while let Ok(e) = events.try_recv() {
+        seen.push(e);
+    }
+    assert!(
+        seen.iter()
+            .any(|e| matches!(e, SessionEvent::PushPending { .. })),
+        "{seen:?}"
+    );
+    cancel.cancel();
+    assert!(tunnel.driver.await.unwrap().is_ok());
+    stop.send(()).unwrap();
+    let gw = gateway.await.unwrap();
+    assert!(gw.established);
+    assert_eq!(gw.verdict_requests, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_password_verdict_that_never_comes_is_rejected_without_a_restart() {
+    let ca = TestCa::new("engine ca");
+    let mut behaviour = Behaviour::default();
+    behaviour.hold_verdict = Some(Duration::from_secs(600));
+    let (addr, gateway, stop) = serve(Gateway::new(behaviour, &ca)).await;
+    let cfg = mfa_config(addr, &ca, PASSWORD);
+    let cancel = CancellationToken::new();
+    let (ctx, mut events) = context(&cancel);
+    let r = IpsecEngine::new(cfg).unwrap().connect(ctx).await;
+    assert!(
+        matches!(r, Err(VpnError::Rejected(ref why)) if why.contains("did not answer the password")),
+        "{:?}",
+        r.err()
+    );
+    // Without push_wait, nothing is reported as a pending push.
+    while let Ok(e) = events.try_recv() {
+        assert!(!matches!(e, SessionEvent::PushPending { .. }), "{e:?}");
+    }
+    stop.send(()).unwrap();
+    let gw = gateway.await.unwrap();
+    assert_eq!(gw.init_count, 1);
+    assert_eq!(gw.verdict_requests, 1);
+}
+
+fn net(s: &str) -> Ipv4Net {
+    s.parse().unwrap()
+}
+
+fn routes_of(config: &TunnelConfig) -> Vec<String> {
+    config.routes.iter().map(ToString::to_string).collect()
+}
+
+#[test]
+fn configuration_subnets_narrow_the_traffic_selectors() {
+    let all = selector(Ipv4Addr::UNSPECIFIED, Ipv4Addr::BROADCAST);
+    let params = |routes, subnets, dns: Vec<[u8; 4]>| TunnelParams {
+        address: ASSIGNED,
+        dns: dns.into_iter().map(|d| IpAddr::V4(d.into())).collect(),
+        routes,
+        subnets,
+    };
+    // Full tunnel: a FortiGate offering 0.0.0.0/0 both ways.
+    let (full, warnings) = tunnel_config(
+        &params(vec![all], vec![net("0.0.0.0/0")], vec![[8, 8, 8, 8]]),
+        1400,
+    )
+    .unwrap();
+    assert_eq!(routes_of(&full), ["0.0.0.0/0"]);
+    assert_eq!(full.dns, vec![IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))]);
+    assert!(warnings.is_empty());
+
+    // Split include under a full TSr: an inside DNS server is covered, an outside one
+    // gets a host route, so the resolver keeps both.
+    let (split, warnings) = tunnel_config(
+        &params(
+            vec![all],
+            vec![net("10.20.0.0/16"), net("172.16.5.0/24")],
+            vec![[10, 20, 0, 53], [192, 0, 2, 53]],
+        ),
+        1400,
+    )
+    .unwrap();
+    assert_eq!(
+        routes_of(&split),
+        ["10.20.0.0/16", "172.16.5.0/24", "192.0.2.53/32"]
+    );
+    assert_eq!(split.dns.len(), 2);
+    assert!(warnings.is_empty());
+
+    // A narrow TSr: a subnet outside it is dropped, one wider than it is cut down to it,
+    // and a DNS server outside it is dropped with a warning.
+    let tsr = selector(Ipv4Addr::new(10, 20, 0, 0), Ipv4Addr::new(10, 20, 255, 255));
+    let (narrow, warnings) = tunnel_config(
+        &params(
+            vec![tsr],
+            vec![net("10.0.0.0/8"), net("192.168.1.0/24")],
+            vec![[10, 20, 0, 53], [192, 0, 2, 53]],
+        ),
+        1400,
+    )
+    .unwrap();
+    assert_eq!(routes_of(&narrow), ["10.20.0.0/16"]);
+    assert_eq!(narrow.dns, vec![IpAddr::V4(Ipv4Addr::new(10, 20, 0, 53))]);
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].contains("192.0.2.53"), "{warnings:?}");
+
+    // Every subnet outside TSr fails closed instead of falling back to TSr.
+    assert!(matches!(
+        tunnel_config(&params(vec![tsr], vec![net("192.168.1.0/24")], vec![]), 1400),
+        Err(VpnError::Rejected(ref why)) if why.contains("outside its traffic selectors")
+    ));
+}
+
+#[test]
+fn a_kept_dns_server_is_reachable_through_the_routes() {
+    // The resolver keeps a server only if a route covers it.
+    let tsr = selector(Ipv4Addr::new(10, 20, 0, 0), Ipv4Addr::new(10, 20, 255, 255));
+    let (config, _) = tunnel_config(
+        &TunnelParams {
+            address: ASSIGNED,
+            dns: vec![IpAddr::V4(Ipv4Addr::new(10, 20, 9, 9))],
+            routes: vec![tsr],
+            subnets: vec![net("10.20.1.0/24")],
+        },
+        1400,
+    )
+    .unwrap();
+    for server in &config.dns {
+        assert!(config.routes.iter().any(|r| r.contains(server)), "{server}");
+    }
 }

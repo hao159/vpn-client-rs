@@ -429,6 +429,8 @@ pub(crate) mod cfg {
     pub(crate) const INTERNAL_IP4_DNS: u16 = 3;
     /// `INTERNAL_IP6_ADDRESS`.
     pub(crate) const INTERNAL_IP6_ADDRESS: u16 = 8;
+    /// `INTERNAL_IP4_SUBNET`: an address and a netmask, 8 bytes.
+    pub(crate) const INTERNAL_IP4_SUBNET: u16 = 13;
     /// `INTERNAL_IP6_DNS`.
     pub(crate) const INTERNAL_IP6_DNS: u16 = 10;
 }

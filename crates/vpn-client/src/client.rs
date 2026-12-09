@@ -86,7 +86,7 @@ impl ConnectConfig {
             #[cfg(feature = "openvpn")]
             ConnectConfig::OpenVpn(_) => false,
             #[cfg(feature = "ipsec")]
-            ConnectConfig::Ipsec(_) => false,
+            ConnectConfig::Ipsec(ref c) => c.needs_prompter(),
             #[cfg(feature = "mock")]
             ConnectConfig::Mock(ref engine) => engine.needs_prompter(),
         }

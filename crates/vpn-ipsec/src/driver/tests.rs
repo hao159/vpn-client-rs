@@ -181,6 +181,7 @@ async fn rig(dpd_interval: Duration) -> Rig {
             address: LOCAL,
             dns: vec![],
             routes: vec![],
+            subnets: vec![],
         },
         stats: HandshakeStats::default(),
     };
