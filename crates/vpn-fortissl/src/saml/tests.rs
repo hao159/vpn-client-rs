@@ -4,7 +4,7 @@ use vpn_core::Prompter;
 
 use super::*;
 use crate::config::Auth;
-use crate::test_support::{CONNECT_TIMEOUT, Scripted, context, drain, free_port};
+use crate::test_support::{CONNECT_TIMEOUT, Scripted, context, context_with, drain, free_port};
 use crate::testing::{Gateway, Script, browser_callback};
 
 fn head(path: &str, host: &str, dest: Option<&str>) -> Vec<u8> {
@@ -123,8 +123,14 @@ async fn the_start_url_carries_an_encoded_realm() {
     );
 }
 
-/// Runs a browser login against the fixture; `browser` acts once it sees the event.
-async fn browser_login<F, Fut>(gw: &Gateway, port: u16, browser: F) -> Result<Login, VpnError>
+/// Runs a browser login against the fixture with a `connect` timeout; `browser` acts
+/// once it sees the event.
+async fn browser_login<F, Fut>(
+    gw: &Gateway,
+    port: u16,
+    connect: Duration,
+    browser: F,
+) -> Result<Login, VpnError>
 where
     F: FnOnce(String) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
@@ -134,7 +140,7 @@ where
         paste: false,
     });
     let endpoint = Endpoint::new(&config).unwrap();
-    let (ctx, mut events, _cancel) = context(None);
+    let (ctx, mut events, _cancel) = context_with(None, connect);
     let opened = tokio::spawn(async move {
         loop {
             match events.recv().await {
@@ -157,14 +163,16 @@ where
     result
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_browser_login_after_the_connect_timeout_still_connects() {
+    // Real time: the browser answers after 3 s, past the 2 s connect timeout.
+    let connect = Duration::from_secs(2);
     let gw = Gateway::start(Script::default()).await;
     let port = free_port();
-    let started = tokio::time::Instant::now();
-    let login = browser_login(&gw, port, move |url| async move {
+    let started = std::time::Instant::now();
+    let login = browser_login(&gw, port, connect, move |url| async move {
         assert!(url.ends_with("/remote/saml/start?redirect=1"), "{url}");
-        tokio::time::sleep(CONNECT_TIMEOUT * 4).await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
         let host = format!("127.0.0.1:{port}");
         assert_eq!(
             browser_callback(port, "/?id=saml-id_0123.~", &host, Some("document")).await,
@@ -173,7 +181,7 @@ async fn a_browser_login_after_the_connect_timeout_still_connects() {
     })
     .await
     .unwrap();
-    assert!(started.elapsed() >= CONNECT_TIMEOUT * 4);
+    assert!(started.elapsed() >= Duration::from_secs(3));
     assert!(login.one_time_used && !login.injected);
     assert_eq!(gw.counters().logins, 1);
 }
@@ -182,7 +190,7 @@ async fn a_browser_login_after_the_connect_timeout_still_connects() {
 async fn refused_callbacks_leave_the_listener_open_for_the_genuine_one() {
     let gw = Gateway::start(Script::default()).await;
     let port = free_port();
-    let login = browser_login(&gw, port, move |_| async move {
+    let login = browser_login(&gw, port, CONNECT_TIMEOUT, move |_| async move {
         let host = format!("127.0.0.1:{port}");
         let call = |path: &'static str, host: String, dest: Option<&'static str>| async move {
             browser_callback(port, path, &host, dest).await

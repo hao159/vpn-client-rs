@@ -57,6 +57,20 @@ pub(crate) fn context(
     mpsc::Receiver<SessionEvent>,
     CancellationToken,
 ) {
+    context_with(prompter, CONNECT_TIMEOUT)
+}
+
+/// An engine context with a `connect` timeout, for tests that run in real time: with
+/// paused time, the clock can jump to the deadline while a loopback socket is still
+/// delivering (seen on macOS).
+pub(crate) fn context_with(
+    prompter: Option<Arc<dyn Prompter>>,
+    connect: Duration,
+) -> (
+    EngineContext,
+    mpsc::Receiver<SessionEvent>,
+    CancellationToken,
+) {
     let cancel = CancellationToken::new();
     let (events, rx) = mpsc::channel(64);
     (
@@ -64,7 +78,7 @@ pub(crate) fn context(
             cancel: cancel.clone(),
             events,
             packet_capacity: 64,
-            deadline: ConnectDeadline::new(CONNECT_TIMEOUT, Duration::from_secs(300)),
+            deadline: ConnectDeadline::new(connect, Duration::from_secs(300)),
             prompter,
         },
         rx,

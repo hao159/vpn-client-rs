@@ -5,7 +5,7 @@ use secrecy::ExposeSecret;
 use vpn_core::{OtpMode, Prompter};
 
 use super::*;
-use crate::test_support::{Scripted, context, drain};
+use crate::test_support::{CONNECT_TIMEOUT, Scripted, context, context_with, drain};
 use crate::testing::{CHALLENGE_GRP, CHALLENGE_MAGIC, Gateway, SERVER_NAME, Script, SecondFactor};
 
 /// What one login attempt produced.
@@ -16,10 +16,20 @@ struct Outcome {
 }
 
 async fn login_with(gw: &Gateway, auth: Auth, answers: Option<Arc<Scripted>>) -> Outcome {
+    login_within(gw, auth, answers, CONNECT_TIMEOUT).await
+}
+
+/// [`login_with`] with its own connect timeout.
+async fn login_within(
+    gw: &Gateway,
+    auth: Auth,
+    answers: Option<Arc<Scripted>>,
+    connect: Duration,
+) -> Outcome {
     let config = gw.config(auth);
     let endpoint = Endpoint::new(&config).unwrap();
     let prompter = answers.clone().map(|a| a as Arc<dyn Prompter>);
-    let (ctx, mut events, _cancel) = context(prompter);
+    let (ctx, mut events, _cancel) = context_with(prompter, connect);
     let portal = Portal {
         endpoint: &endpoint,
         config: &config,
@@ -197,19 +207,28 @@ async fn a_push_that_outlives_the_connect_deadline_is_rejected_not_retried() {
     );
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn an_announced_push_extends_the_connect_deadline_by_push_wait() {
-    // Approved after 40 s: past the 15 s connect deadline, within it plus push_wait.
+    // Real time. Approved after 2.5 s: past the connect deadline (2 s less the 1 s
+    // margin), within it plus push_wait.
     let gw = Gateway::start(Script {
         second_factor: SecondFactor::Push {
             approve: true,
-            delay: Duration::from_secs(40),
+            delay: Duration::from_millis(2500),
         },
         ..Script::default()
     })
     .await;
-    let out = login_with(&gw, gw.password_auth(OtpMode::None), None).await;
+    let started = std::time::Instant::now();
+    let out = login_within(
+        &gw,
+        gw.password_auth(OtpMode::None),
+        None,
+        Duration::from_secs(2),
+    )
+    .await;
     assert!(out.result.unwrap().one_time_used);
+    assert!(started.elapsed() >= Duration::from_millis(2500));
 }
 
 #[tokio::test]
