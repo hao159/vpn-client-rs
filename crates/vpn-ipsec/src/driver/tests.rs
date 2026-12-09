@@ -328,6 +328,27 @@ async fn liveness_check_runs_at_the_configured_interval_and_a_healthy_peer_keeps
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_replayed_gateway_request_does_not_postpone_the_liveness_check() {
+    let dpd = Duration::from_secs(10);
+    let mut r = rig(dpd).await;
+    let request = r.peer.request(exchange::INFORMATIONAL, &[]);
+    r.peer.send_ike(&request).await;
+    let (h, _, _) = r.peer.recv_ike(Duration::from_secs(1)).await.unwrap();
+    assert!(h.is_response());
+    // An on-path attacker replays the authentic request faster than the interval
+    // while everything else from the gateway is dropped.
+    let mut checked = false;
+    for _ in 0..6 {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        r.peer.send_ike(&request).await;
+        while let Some((h, _, _)) = r.peer.recv_ike(Duration::from_millis(100)).await {
+            checked |= !h.is_response();
+        }
+    }
+    assert!(checked, "the replays kept the liveness check from running");
+}
+
+#[tokio::test(start_paused = true)]
 async fn silent_gateway_is_declared_lost_after_the_retransmits() {
     let dpd = Duration::from_secs(10);
     let mut r = rig(dpd).await;

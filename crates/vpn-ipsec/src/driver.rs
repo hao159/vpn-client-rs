@@ -291,9 +291,10 @@ impl State {
             && *id == h.message_id
             && self.crypto.open(msg).is_ok()
         {
-            // A retransmitted request: resend our response unchanged.
+            // A retransmitted request: resend our response unchanged. It does not count
+            // as liveness: a byte-for-byte replay authenticates every time, so an
+            // on-path attacker could repeat it to hide a dead tunnel.
             let response = response.clone();
-            self.last_rx = Instant::now();
             return self.send_ike(&response).await;
         }
         if h.message_id != self.next_peer_request_id {
