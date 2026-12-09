@@ -396,12 +396,23 @@ impl VerifiedGateway {
             return Err(VerifyError::MalformedAuth);
         }
         let (alg_id, signature) = rest.split_at(len);
-        let alg = match alg_id {
-            ALG_ECDSA_SHA256 => webpki::ring::ECDSA_P256_SHA256,
-            ALG_ECDSA_SHA384 => webpki::ring::ECDSA_P384_SHA384,
+        // The hash is the responder's choice from our SIGNATURE_HASH_ALGORITHMS and need
+        // not follow the curve: try the leaf's curve, P-256 then P-384.
+        let algs = match alg_id {
+            ALG_ECDSA_SHA256 => [
+                webpki::ring::ECDSA_P256_SHA256,
+                webpki::ring::ECDSA_P384_SHA256,
+            ],
+            ALG_ECDSA_SHA384 => [
+                webpki::ring::ECDSA_P256_SHA384,
+                webpki::ring::ECDSA_P384_SHA384,
+            ],
             _ => return Err(VerifyError::SignatureAlgorithm),
         };
-        check(alg, signature)
+        match check(algs[0], signature) {
+            Err(VerifyError::SignatureAlgorithm) => check(algs[1], signature),
+            other => other,
+        }
     }
 }
 
@@ -1002,8 +1013,18 @@ pub(crate) mod tests {
                 Err(VerifyError::SignatureAlgorithm)
             );
         }
-        // ecdsa-with-SHA384 over a P-256 key.
+        // ecdsa-with-SHA384 is accepted over a P-256 key (a FortiGate signs that way), so
+        // a SHA-256 signature labelled SHA-384 fails as a signature.
         let auth = leaf.auth(ALG_ECDSA_SHA384, &ECDSA_P256_SHA256_ASN1_SIGNING, SIGNED);
+        assert_eq!(
+            verified.verify_auth(AUTH_DIGITAL_SIGNATURE, &auth, SIGNED, false),
+            Err(VerifyError::Signature)
+        );
+        // ecdsa-with-SHA512, which ring cannot verify and the client does not offer.
+        let sha512: &[u8] = &[
+            0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x04,
+        ];
+        let auth = leaf.auth(sha512, &ECDSA_P256_SHA256_ASN1_SIGNING, SIGNED);
         assert_eq!(
             verified.verify_auth(AUTH_DIGITAL_SIGNATURE, &auth, SIGNED, false),
             Err(VerifyError::SignatureAlgorithm)
@@ -1133,6 +1154,141 @@ pub(crate) mod tests {
         assert_eq!(
             verify(&ca, &certs, &dns_id()).unwrap_err(),
             VerifyError::TooManyCertificates(MAX_CERTS + 1)
+        );
+    }
+
+    /// Gateway authentication captured from a FortiGate-VM (FortiOS 7.4.14) by
+    /// `scripts/interop/m4-capture.sh`: what a stock strongSwan initiator received and
+    /// verified. Throwaway certificates, valid for three days from the capture.
+    mod fortigate {
+        use crate::testing::GatewayCapture;
+
+        pub(super) const CA_ECDSA: &str =
+            include_str!("../tests/fixtures/fortigate-7.4/ca-ecdsa.pem");
+        pub(super) const CA_RSA: &str = include_str!("../tests/fixtures/fortigate-7.4/ca-rsa.pem");
+
+        pub(super) fn capture(name: &str) -> GatewayCapture {
+            let text = match name {
+                "ecdsa-method9" => {
+                    include_str!("../tests/fixtures/fortigate-7.4/ecdsa-method9.txt")
+                }
+                "ecdsa-method14" => {
+                    include_str!("../tests/fixtures/fortigate-7.4/ecdsa-method14.txt")
+                }
+                "ecdsa-method14-sha512" => {
+                    include_str!("../tests/fixtures/fortigate-7.4/ecdsa-method14-sha512.txt")
+                }
+                "rsa-method1" => include_str!("../tests/fixtures/fortigate-7.4/rsa-method1.txt"),
+                "rsa-method14" => include_str!("../tests/fixtures/fortigate-7.4/rsa-method14.txt"),
+                "ecdsa-dn-idr" => include_str!("../tests/fixtures/fortigate-7.4/ecdsa-dn-idr.txt"),
+                other => panic!("no capture {other}"),
+            };
+            GatewayCapture::parse(text).expect("committed capture matches the schema")
+        }
+    }
+
+    /// Verifies a capture's chain at its capture time, with its own IDr.
+    fn verify_capture(c: &GatewayCapture, ca_pem: &str) -> Result<VerifiedGateway, VerifyError> {
+        let trust = GatewayTrust::from_pem(ca_pem).unwrap();
+        let id = GatewayId::parse(&c.gateway_id).unwrap();
+        let idr = Identification::new(c.idr_type, c.idr.clone());
+        verify_gateway(
+            &trust,
+            &c.certs,
+            &id,
+            &idr,
+            UnixTime::since_unix_epoch(Duration::from_secs(c.captured_at)),
+        )
+    }
+
+    use crate::testing::GatewayCapture;
+
+    #[test]
+    fn a_fortigate_ecdsa_gateway_verifies_with_classic_and_digital_signature_auth() {
+        // Under RFC 7427 the P-256 key signs with SHA-384, the first hash of FortiGate's
+        // default list that the client offers.
+        let alg_id = |c: &GatewayCapture| c.auth_data[1..=usize::from(c.auth_data[0])].to_vec();
+        assert_eq!(
+            alg_id(&fortigate::capture("ecdsa-method14")),
+            ALG_ECDSA_SHA384
+        );
+        for (name, method) in [
+            ("ecdsa-method9", AUTH_ECDSA_P256),
+            ("ecdsa-method14", AUTH_DIGITAL_SIGNATURE),
+        ] {
+            let c = fortigate::capture(name);
+            assert_eq!(c.auth_method, method, "{name}");
+            assert_eq!(c.idr_type, id_type::FQDN, "{name}");
+            // FortiGate sends the leaf, then the issuing root it holds.
+            assert_eq!(c.certs.len(), 2, "{name}");
+            let v = verify_capture(&c, fortigate::CA_ECDSA).unwrap();
+            for compat in [false, true] {
+                v.verify_auth(c.auth_method, &c.auth_data, &c.octets, compat)
+                    .unwrap_or_else(|e| panic!("{name} (compat {compat}): {e:?}"));
+            }
+            let mut forged = c.octets.clone();
+            forged[0] ^= 1;
+            assert_eq!(
+                v.verify_auth(c.auth_method, &c.auth_data, &forged, false),
+                Err(VerifyError::Signature),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_fortigate_rsa_gateway_signs_with_sha1_and_needs_compat() {
+        let c = fortigate::capture("rsa-method1");
+        assert_eq!(c.auth_method, AUTH_RSA_SHA1);
+        assert_eq!(c.certs.len(), 1, "FortiGate sends only the RSA leaf");
+        let v = verify_capture(&c, fortigate::CA_RSA).unwrap();
+        v.verify_auth(c.auth_method, &c.auth_data, &c.octets, true)
+            .unwrap();
+        assert_eq!(
+            v.verify_auth(c.auth_method, &c.auth_data, &c.octets, false),
+            Err(VerifyError::RsaNeedsCompat)
+        );
+    }
+
+    #[test]
+    fn a_fortigate_ecdsa_signature_with_sha512_is_refused() {
+        // What FortiGate sends to a client that lists SHA-512, as this one no longer does.
+        let c = fortigate::capture("ecdsa-method14-sha512");
+        let v = verify_capture(&c, fortigate::CA_ECDSA).unwrap();
+        assert_eq!(
+            v.verify_auth(c.auth_method, &c.auth_data, &c.octets, true),
+            Err(VerifyError::SignatureAlgorithm)
+        );
+    }
+
+    #[test]
+    fn a_fortigate_rsa_gateway_with_digital_signature_auth_is_refused() {
+        // RFC 7427 with an RSA key signs PKCS#1 v1.5 with SHA-2, which the verifier
+        // does not accept under method 14.
+        let c = fortigate::capture("rsa-method14");
+        assert_eq!(c.auth_method, AUTH_DIGITAL_SIGNATURE);
+        let v = verify_capture(&c, fortigate::CA_RSA).unwrap();
+        for compat in [false, true] {
+            assert_eq!(
+                v.verify_auth(c.auth_method, &c.auth_data, &c.octets, compat),
+                Err(VerifyError::SignatureAlgorithm)
+            );
+        }
+    }
+
+    #[test]
+    fn a_fortigate_default_identity_is_the_certificate_subject_dn() {
+        let c = fortigate::capture("ecdsa-dn-idr");
+        assert_eq!(c.idr_type, id_type::DER_ASN1_DN);
+        let subject = EndEntityCert::try_from(&CertificateDer::from(c.certs[0].as_slice()))
+            .map(|cert| cert.subject().to_vec())
+            .unwrap();
+        // IDr carries the DER Name, tag and length included; webpki's subject is its contents.
+        assert_eq!(&c.idr[2..], subject.as_slice());
+        // A DNS gateway identity does not match a DN IDr.
+        assert_eq!(
+            verify_capture(&c, fortigate::CA_ECDSA).unwrap_err(),
+            VerifyError::IdentityMismatch
         );
     }
 }

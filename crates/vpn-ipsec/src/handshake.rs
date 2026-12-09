@@ -65,8 +65,11 @@ const MODP_NOTE: &str = "gateway wants KE group 14 (MODP-2048), which this clien
 const PUSH_NOTICE_AFTER: Duration = Duration::from_secs(5);
 /// Longest server text kept in an error.
 const MAX_TEXT: usize = 128;
-/// `SIGNATURE_HASH_ALGORITHMS` data: SHA2-256 (2), SHA2-384 (3), SHA2-512 (4).
-const SIGNATURE_HASHES: [u8; 6] = [0, 2, 0, 3, 0, 4];
+/// `SIGNATURE_HASH_ALGORITHMS` data: SHA2-256 (2) and SHA2-384 (3), the hashes the
+/// verifier accepts with ECDSA. SHA2-512 is not offered: a responder that prefers the
+/// strongest hash, as FortiGate does, would sign with ecdsa-with-SHA512, which ring
+/// cannot verify.
+const SIGNATURE_HASHES: [u8; 4] = [0, 2, 0, 3];
 /// CERT encoding: X.509 Certificate - Signature.
 const CERT_X509_SIGNATURE: u8 = 4;
 

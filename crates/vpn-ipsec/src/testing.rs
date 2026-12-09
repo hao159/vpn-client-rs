@@ -80,9 +80,118 @@ impl Kat {
     }
 }
 
+/// One FortiGate gateway-authentication capture (`scripts/interop/m4-capture.sh`): the
+/// IKE_AUTH response that carries the gateway's AUTH, as a strongSwan oracle verified it.
+pub(crate) struct GatewayCapture {
+    pub(crate) captured_at: u64,
+    pub(crate) gateway_id: String,
+    pub(crate) auth_response_bytes: usize,
+    pub(crate) idr_type: u8,
+    pub(crate) idr: Vec<u8>,
+    pub(crate) certs: Vec<Vec<u8>>,
+    pub(crate) auth_method: u8,
+    pub(crate) auth_data: Vec<u8>,
+    pub(crate) octets: Vec<u8>,
+}
+
+/// The capture fields, in the order the extractor writes them; only `cert` repeats.
+const CAPTURE_SCHEMA: [&str; 13] = [
+    "fortios",
+    "captured_at",
+    "gateway_id",
+    "ike_proposal",
+    "init_payloads",
+    "auth_payloads",
+    "auth_response_bytes",
+    "idr_type",
+    "idr",
+    "cert",
+    "auth_method",
+    "auth_data",
+    "octets",
+];
+
+impl GatewayCapture {
+    /// Parses `key=value` lines (`#` lines are comments), with the same fixed schema as
+    /// `m4-capture-extract.py check`: no unknown key, every key once except `cert`.
+    pub(crate) fn parse(text: &str) -> Result<Self, String> {
+        let mut fields: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (n, line) in text.lines().enumerate() {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (key, value) = line
+                .split_once('=')
+                .ok_or(format!("line {}: no '='", n + 1))?;
+            if !CAPTURE_SCHEMA.contains(&key) {
+                return Err(format!("line {}: key '{key}' is not in the schema", n + 1));
+            }
+            fields.entry(key).or_default().push(value);
+        }
+        for key in CAPTURE_SCHEMA {
+            match fields.get(key).map_or(0, Vec::len) {
+                0 => return Err(format!("missing key '{key}'")),
+                1 => {}
+                _ if key == "cert" => {}
+                _ => return Err(format!("duplicate key '{key}'")),
+            }
+        }
+        let one = |k: &str| fields[k][0];
+        let number = |k: &str| -> Result<u64, String> {
+            one(k).parse().map_err(|_| format!("'{k}' is not a number"))
+        };
+        let bytes = |v: &str| -> Result<Vec<u8>, String> {
+            let lower = v
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+            if v.is_empty() || !v.len().is_multiple_of(2) || !lower {
+                return Err("value is not lowercase hex".to_string());
+            }
+            Ok(hex(v))
+        };
+        let small = |k: &str| -> Result<u8, String> {
+            u8::try_from(number(k)?).map_err(|_| format!("'{k}' is out of range"))
+        };
+        Ok(Self {
+            captured_at: number("captured_at")?,
+            gateway_id: one("gateway_id").to_string(),
+            auth_response_bytes: usize::try_from(number("auth_response_bytes")?)
+                .map_err(|_| "size out of range".to_string())?,
+            idr_type: small("idr_type")?,
+            idr: bytes(one("idr"))?,
+            certs: fields["cert"]
+                .iter()
+                .map(|c| bytes(c))
+                .collect::<Result<_, _>>()?,
+            auth_method: small("auth_method")?,
+            auth_data: bytes(one("auth_data"))?,
+            octets: bytes(one("octets"))?,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_parser_rejects_anything_outside_the_schema() {
+        let good = "fortios=7.4.14\ncaptured_at=1\ngateway_id=g\nike_proposal=p\n\
+            init_payloads=SA\nauth_payloads=IDr\nauth_response_bytes=9\nidr_type=2\nidr=67\n\
+            cert=00\ncert=01\nauth_method=9\nauth_data=00\noctets=00\n";
+        let c = GatewayCapture::parse(good).unwrap();
+        assert_eq!(c.certs, vec![vec![0], vec![1]]);
+        for bad in [
+            format!("{good}secret=00\n"),
+            format!("{good}octets=00\n"),
+            good.replace("octets=00\n", ""),
+            good.replace("idr=67", "idr=6G"),
+            good.replace("idr=67", "idr=ABCD"),
+            good.replace("auth_method=9", "auth_method=300"),
+        ] {
+            assert!(GatewayCapture::parse(&bad).is_err(), "accepted:\n{bad}");
+        }
+    }
 
     #[test]
     fn fixture_holds_only_schema_keys() {
