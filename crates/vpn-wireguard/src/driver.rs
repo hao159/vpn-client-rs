@@ -341,6 +341,13 @@ mod tests {
 
     #[test]
     fn other_io_errors_end_the_driver() {
+        #[cfg(unix)]
+        {
+            let mut count = 0;
+            let r: io::Result<()> = Err(io::Error::from_raw_os_error(libc::EPERM));
+            assert!(matches!(check_io(r, &mut count), Err(VpnError::Io(_))));
+            assert_eq!(count, 0);
+        }
         let mut count = 0;
         let r: io::Result<()> = Err(io::ErrorKind::InvalidInput.into());
         assert!(matches!(check_io(r, &mut count), Err(VpnError::Io(_))));

@@ -163,9 +163,10 @@ pub fn outbound_allowed(packet: &[u8], mtu: usize, routes: &[IpNet]) -> bool {
 /// Linux reports some ICMP destination-unreachable codes on a connected socket's receive
 /// with errnos that have no portable `ErrorKind` (protocol unreachable `ENOPROTOOPT`, host
 /// down `EHOSTDOWN`, `ENONET`); they are matched by number. ICMPv6 "administratively
-/// prohibited" and its policy-failure codes arrive as `EACCES` (`PermissionDenied`), so
-/// that is transient too: a local firewall refusing our sends then shows as a dead peer
-/// at the liveness timeout instead of failing at once.
+/// prohibited" and its policy-failure codes arrive as `EACCES`, matched by number too,
+/// so a local firewall rejecting our sends with `EACCES` shows as a dead peer at the
+/// liveness timeout instead of failing at once. `EPERM`, which only local policy
+/// (a dropping firewall rule, seccomp) produces, stays fatal.
 pub fn is_transient_udp_error(e: &std::io::Error) -> bool {
     use std::io::ErrorKind;
     matches!(
@@ -175,7 +176,6 @@ pub fn is_transient_udp_error(e: &std::io::Error) -> bool {
             | ErrorKind::HostUnreachable
             | ErrorKind::NetworkUnreachable
             | ErrorKind::NetworkDown
-            | ErrorKind::PermissionDenied
             | ErrorKind::WouldBlock
             | ErrorKind::Interrupted
     ) || e.raw_os_error().is_some_and(is_icmp_errno)
@@ -193,6 +193,7 @@ fn is_icmp_errno(code: i32) -> bool {
         libc::EHOSTDOWN,
         libc::EPROTO,
         libc::EMSGSIZE,
+        libc::EACCES,
     ]
     .contains(&code)
 }
@@ -355,8 +356,13 @@ mod tests {
         assert!(is_transient_udp_error(&Error::from_raw_os_error(
             libc::ENONET
         )));
-        assert!(is_transient_udp_error(&Error::from(
-            ErrorKind::PermissionDenied
+        #[cfg(unix)]
+        assert!(is_transient_udp_error(&Error::from_raw_os_error(
+            libc::EACCES
+        )));
+        #[cfg(unix)]
+        assert!(!is_transient_udp_error(&Error::from_raw_os_error(
+            libc::EPERM
         )));
         assert!(!is_transient_udp_error(&Error::from(
             ErrorKind::InvalidInput
