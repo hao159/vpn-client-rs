@@ -5,7 +5,9 @@
 //! after the shared inner-packet filters, LCP and IPCP to the link, and anything else
 //! gets a Protocol-Reject. Packets from the netstack go out as frames.
 //!
-//! Timers, checked before every `select!` so busy traffic cannot starve them:
+//! Timers, checked before every `select!` so busy traffic cannot starve them, and every
+//! write is bounded by the liveness window (`idle` times [`MISSED_ECHOES`]) and raced
+//! against cancellation, so a stalled connection cannot freeze them either:
 //! - after `idle` without bytes from the gateway an LCP Echo-Request goes out, and the
 //!   tunnel is lost after [`MISSED_ECHOES`] unanswered ones;
 //! - after `idle` without sending anything, an LCP Discard-Request keeps the path warm;
@@ -92,6 +94,7 @@ struct State {
     next_report: Instant,
     dropped_in: u64,
     dropped_out: u64,
+    cancel: CancellationToken,
 }
 
 impl State {
@@ -115,10 +118,24 @@ impl State {
         VpnError::TunnelLost(why)
     }
 
+    /// Writes one frame. A write the gateway does not take within the liveness window
+    /// loses the tunnel; cancellation while it waits returns `Cancelled`, and the
+    /// connection, possibly mid-frame, is not used again.
     async fn send<W: AsyncWrite + Unpin>(&mut self, w: &mut W, ppp: &[u8]) -> Result<(), VpnError> {
-        write_frame(w, ppp)
-            .await
-            .map_err(|e| VpnError::TunnelLost(format!("tunnel write: {e}")))?;
+        let stall = self.idle * MISSED_ECHOES;
+        tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => return Err(VpnError::Cancelled),
+            r = tokio::time::timeout(stall, write_frame(w, ppp)) => match r {
+                Ok(r) => r.map_err(|e| VpnError::TunnelLost(format!("tunnel write: {e}")))?,
+                Err(_) => {
+                    return Err(VpnError::TunnelLost(format!(
+                        "the gateway took no data for {}s",
+                        stall.as_secs()
+                    )));
+                }
+            },
+        }
         self.last_tx = Instant::now();
         Ok(())
     }
@@ -265,37 +282,54 @@ where
         next_report: now + REPORT_INTERVAL,
         dropped_in: 0,
         dropped_out: 0,
+        cancel: cancel.clone(),
     };
     let (mut rd, mut wr) = tokio::io::split(tls);
     let mut chunk = vec![0u8; READ_CHUNK];
-    // Frames that arrived with the end of the negotiation.
-    st.inbound(&mut wr).await?;
-    // Cancellation, or the netstack going away, ends the loop with a clean disconnect.
-    loop {
-        st.timers(&mut wr).await?;
-        let wake = st.wake();
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => break,
-            r = rd.read(&mut chunk) => {
-                let n = r.map_err(|e| VpnError::TunnelLost(format!("tunnel read: {e}")))?;
-                if n == 0 {
-                    return Err(VpnError::TunnelLost("the gateway closed the tunnel".into()));
+    let outcome = async {
+        // Frames that arrived with the end of the negotiation.
+        st.inbound(&mut wr).await?;
+        // Cancellation, or the netstack going away, ends the loop with a clean disconnect.
+        loop {
+            st.timers(&mut wr).await?;
+            let wake = st.wake();
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                r = rd.read(&mut chunk) => {
+                    let n = r.map_err(|e| VpnError::TunnelLost(format!("tunnel read: {e}")))?;
+                    if n == 0 {
+                        return Err(VpnError::TunnelLost("the gateway closed the tunnel".into()));
+                    }
+                    st.decoder.push(&chunk[..n]);
+                    st.next_echo = Instant::now() + st.idle;
+                    st.missed = 0;
+                    st.inbound(&mut wr).await?;
                 }
-                st.decoder.push(&chunk[..n]);
-                st.next_echo = Instant::now() + st.idle;
-                st.missed = 0;
-                st.inbound(&mut wr).await?;
+                p = from_netstack.recv() => match p {
+                    Some(packet) => st.outbound(&mut wr, packet).await?,
+                    None => break,
+                },
+                _ = tokio::time::sleep_until(wake) => {}
             }
-            p = from_netstack.recv() => match p {
-                Some(packet) => st.outbound(&mut wr, packet).await?,
-                None => break,
-            },
-            _ = tokio::time::sleep_until(wake) => {}
         }
+        Ok::<(), VpnError>(())
     }
-    disconnect(rd, wr, st.link, st.decoder, guard, shutdown_timeout).await;
-    Ok(())
+    .await;
+    match outcome {
+        Ok(()) => {
+            disconnect(rd, wr, st.link, st.decoder, guard, shutdown_timeout).await;
+            Ok(())
+        }
+        // Cancelled inside a stalled write: the stream may hold half a frame, so no LCP
+        // Terminate follows; dropping the guard logs out on a fresh connection.
+        Err(VpnError::Cancelled) => {
+            tracing::debug!("cancelled during a stalled write");
+            drop(guard);
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Ends the link and the gateway session within `budget`: LCP Terminate with up to

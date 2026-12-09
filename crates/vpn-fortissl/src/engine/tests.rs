@@ -429,6 +429,72 @@ async fn three_missed_echoes_lose_the_tunnel() {
     assert_eq!(gw.counters().echo_requests, 3);
 }
 
+/// Inner packets of `n` bytes from the netstack until the driver stops taking them.
+async fn flood(t: &mut Piped, n: usize) {
+    let mut packet = vec![0u8; n];
+    packet[0] = 0x45;
+    packet[2..4].copy_from_slice(&(n as u16).to_be_bytes());
+    packet[12..16].copy_from_slice(&ASSIGNED.octets());
+    packet[16..20].copy_from_slice(&INNER_PEER.octets());
+    while tokio::time::timeout(
+        Duration::from_secs(1),
+        t.packets.tx.send(Bytes::from(packet.clone())),
+    )
+    .await
+    .is_ok_and(|r| r.is_ok())
+    {}
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_write_the_gateway_never_takes_loses_the_tunnel() {
+    let gw = Gateway::start(ppp_script(PppScript {
+        stop_reading_once_open: true,
+        ..PppScript::default()
+    }))
+    .await;
+    let idle = Duration::from_secs(5);
+    let mut t = piped(&gw, idle, Timeouts::default(), injected_guard(&gw)).await;
+    let started = Instant::now();
+    flood(&mut t, 1000).await;
+    let err = t.driver.await.unwrap().unwrap_err();
+    assert!(matches!(err, VpnError::TunnelLost(_)), "{err}");
+    // The liveness window, not the OS's TCP give-up time, bounds the stall.
+    assert!(
+        started.elapsed() <= idle * (crate::driver::MISSED_ECHOES + 2),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelling_during_a_stalled_write_returns_promptly_and_logs_out() {
+    let gw = Gateway::start(ppp_script(PppScript {
+        stop_reading_once_open: true,
+        ..PppScript::default()
+    }))
+    .await;
+    let endpoint = Endpoint::new(&gw.config(gw.password_auth(OtpMode::None))).unwrap();
+    let login = Login {
+        cookie: gw.issue_cookie(),
+        injected: false,
+        one_time_used: false,
+    };
+    let mut t = piped(
+        &gw,
+        Duration::from_secs(30),
+        Timeouts::default(),
+        SessionGuard::new(&endpoint, &login),
+    )
+    .await;
+    flood(&mut t, 1000).await;
+    assert!(!t.driver.is_finished(), "the write is blocked");
+    let started = Instant::now();
+    t.cancel.cancel();
+    t.driver.await.unwrap().unwrap();
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(eventually(Duration::from_secs(5), || gw.counters().logouts == 1).await);
+}
+
 #[tokio::test(start_paused = true)]
 async fn answered_echoes_keep_a_silent_tunnel() {
     let gw = Gateway::start(Script::default()).await;
@@ -593,6 +659,35 @@ async fn a_dropped_guard_logs_out_and_an_injected_one_does_not() {
     assert!(eventually(Duration::from_secs(5), || gw.counters().logouts == 1).await);
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(gw.live_sessions(), 1);
+}
+
+#[tokio::test]
+async fn a_logout_without_budget_is_left_to_the_detached_one() {
+    let gw = Gateway::start(Script::default()).await;
+    let endpoint = Endpoint::new(&gw.config(gw.password_auth(OtpMode::None))).unwrap();
+    let login = Login {
+        cookie: gw.issue_cookie(),
+        injected: false,
+        one_time_used: false,
+    };
+    // A shutdown budget spent on LCP Terminate and close_notify leaves nothing inline.
+    assert!(
+        !SessionGuard::new(&endpoint, &login)
+            .logout_within(Duration::ZERO)
+            .await
+    );
+    assert!(eventually(Duration::from_secs(5), || gw.counters().logouts == 1).await);
+    // An abort in the middle of the inline logout hands over the same way.
+    let login = Login {
+        cookie: gw.issue_cookie(),
+        injected: false,
+        one_time_used: false,
+    };
+    let inline =
+        tokio::spawn(SessionGuard::new(&endpoint, &login).logout_within(Duration::from_secs(5)));
+    inline.abort();
+    let _ = inline.await;
+    assert!(eventually(Duration::from_secs(5), || gw.counters().logouts == 2).await);
 }
 
 #[tokio::test]

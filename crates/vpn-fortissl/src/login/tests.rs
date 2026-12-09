@@ -328,6 +328,25 @@ async fn an_expired_injected_cookie_is_rejected() {
 }
 
 #[tokio::test]
+async fn an_unreachable_gateway_with_an_injected_cookie_stays_retryable() {
+    let gw = Gateway::start(Script::default()).await;
+    let config = gw.config(Auth::Cookie(gw.issue_cookie()));
+    let endpoint = Endpoint::new(&config).unwrap();
+    let (ctx, _events, _cancel) = context(None);
+    let portal = Portal {
+        endpoint: &endpoint,
+        config: &config,
+        ctx: &ctx,
+        deadline: vpn_core::ConnectDeadline::new(Duration::from_millis(300), Duration::ZERO),
+    };
+    let login = portal.login().await.unwrap();
+    gw.blackhole();
+    let err = portal.tunnel_xml(&login).await.unwrap_err();
+    // Only a refused cookie is final; the same cookie may work on the next attempt.
+    assert!(!matches!(err, VpnError::Rejected(_)), "{err}");
+}
+
+#[tokio::test]
 async fn malformed_configuration_is_a_retryable_error_for_a_fresh_session() {
     let gw = Gateway::start(Script {
         xml: "<sslvpn-tunnel><ipv4>".into(),

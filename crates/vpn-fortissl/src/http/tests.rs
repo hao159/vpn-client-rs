@@ -156,6 +156,10 @@ fn requests_carry_the_fixed_headers_and_the_cookie() {
 }
 
 fn endpoint(port: u16) -> Endpoint {
+    endpoint_named("Gw.Example.Test", port)
+}
+
+fn endpoint_named(server_name: &str, port: u16) -> Endpoint {
     let (ca, _, _) = crate::config::tests::test_pems();
     Endpoint::new(&crate::FortiSslConfig {
         gateway: crate::Gateway {
@@ -163,7 +167,7 @@ fn endpoint(port: u16) -> Endpoint {
             port,
         },
         ca_pem: ca,
-        server_name: "Gw.Example.Test".into(),
+        server_name: server_name.into(),
         auth: crate::Auth::Password {
             username: "a".into(),
             password: SecretString::from("b".to_owned()),
@@ -211,4 +215,11 @@ fn redirects_stay_on_the_same_origin() {
         same_origin_target("https://gw.example.test:443/x", &default_port).as_deref(),
         Some("/x")
     );
+}
+
+#[test]
+fn an_ipv6_gateway_is_bracketed_with_or_without_a_port() {
+    assert_eq!(endpoint_named("::1", 443).authority, "[::1]");
+    assert_eq!(endpoint_named("::1", 8443).authority, "[::1]:8443");
+    assert_eq!(endpoint_named("192.0.2.1", 443).authority, "192.0.2.1");
 }

@@ -53,18 +53,25 @@ impl SessionGuard {
     }
 
     /// Logs out now, within `budget`. True when the gateway answered.
+    ///
+    /// The cookie stays in the guard until the gateway answered: a budget too small for
+    /// the request, a failure, or this future being dropped mid-request leaves the
+    /// logout to the guard's detached one.
     pub(crate) async fn logout_within(mut self, budget: Duration) -> bool {
-        let Some(cookie) = self.cookie.take() else {
+        let Some(cookie) = self.cookie.as_ref() else {
             return true;
         };
-        match tokio::time::timeout(budget, logout(&self.endpoint, &cookie)).await {
-            Ok(Ok(())) => true,
+        match tokio::time::timeout(budget, logout(&self.endpoint, cookie)).await {
+            Ok(Ok(())) => {
+                self.cookie = None;
+                true
+            }
             Ok(Err(e)) => {
-                tracing::debug!(error = %e, "logout failed");
+                tracing::debug!(error = %e, "logout failed; retrying detached");
                 false
             }
             Err(_) => {
-                tracing::debug!(?budget, "logout timed out");
+                tracing::debug!(?budget, "logout timed out; retrying detached");
                 false
             }
         }

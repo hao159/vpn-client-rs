@@ -54,6 +54,9 @@ pub struct PppScript {
     /// [`Gateway::inner_packets`](super::Gateway::inner_packets) instead of reflecting
     /// them back with source and destination swapped.
     pub forward_inner: bool,
+    /// Once IPCP is open, keep the connection but never read from it again, as a
+    /// gateway behind a path that silently drops traffic.
+    pub stop_reading_once_open: bool,
 }
 
 impl Default for PppScript {
@@ -69,6 +72,7 @@ impl Default for PppScript {
             send_unknown_protocol: false,
             send_oversized_frame: false,
             forward_inner: false,
+            stop_reading_once_open: false,
         }
     }
 }
@@ -420,6 +424,12 @@ pub(super) async fn run<S: AsyncRead + AsyncWrite + Unpin>(
                 return;
             }
             out.clear();
+        }
+        if peer.script.stop_reading_once_open && peer.open_actions_done {
+            // Hold both halves open, so the client's writes fill the pipe and block.
+            let _held = (rd, wr);
+            std::future::pending::<()>().await;
+            return;
         }
         tokio::select! {
             r = rd.read(&mut chunk) => match r {

@@ -91,11 +91,15 @@ impl Endpoint {
             .transpose()?;
         let server_name = ServerName::try_from(config.server_name.clone())
             .map_err(|_| VpnError::Config("server_name is not a DNS name or IP address".into()))?;
+        // An IPv6 literal is bracketed in `Host` and URLs, with or without a port.
         let authority = match (&server_name, config.gateway.port) {
-            (_, 443) => config.server_name.clone(),
+            (ServerName::IpAddress(rustls::pki_types::IpAddr::V6(_)), 443) => {
+                format!("[{}]", config.server_name)
+            }
             (ServerName::IpAddress(rustls::pki_types::IpAddr::V6(_)), port) => {
                 format!("[{}]:{port}", config.server_name)
             }
+            (_, 443) => config.server_name.clone(),
             (_, port) => format!("{}:{port}", config.server_name),
         };
         Ok(Self {

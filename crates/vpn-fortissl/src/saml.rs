@@ -9,8 +9,12 @@
 //! that rebinds a DNS name to loopback is refused), must be a top-level navigation when
 //! the browser says (`Sec-Fetch-Dest: document`), and must carry a well-formed id.
 //! Requests are bounded in size and time. The callback carries no `state` value that
-//! binds it to this login, so a local process could still plant an id that is valid on
-//! the same gateway; that residual risk is documented, not solved here.
+//! binds it to this login. While the listener waits, a local process, or any web page
+//! the user has open (by navigating the top-level window to the callback URL, which
+//! passes the checks above), could plant an id of its own on the same gateway; the first
+//! valid id wins and the client would join the attacker's session. On Windows another
+//! process of the same user can also bind the port with `SO_REUSEADDR`. These residual
+//! risks are documented, not solved here.
 
 use std::net::Ipv4Addr;
 use std::time::Duration;
@@ -33,6 +37,8 @@ pub(crate) const MAX_CALLBACK_REQUEST: usize = 8 * 1024;
 /// Time a browser connection may take to send its request.
 pub(crate) const CALLBACK_READ_TIME: Duration = Duration::from_secs(10);
 /// Most callback connections served at once.
+/// Pause after a failed accept.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 const MAX_CONNECTIONS: usize = 16;
 /// Longest SAML id accepted.
 pub(crate) const MAX_ID_LEN: usize = 256;
@@ -160,7 +166,11 @@ async fn serve(
                     }
                     connections.spawn(serve_connection(stream, port, tx.clone()));
                 }
-                Err(e) => tracing::debug!(error = %e, "saml callback accept failed"),
+                // Persistent failures (out of file descriptors) must not spin.
+                Err(e) => {
+                    tracing::debug!(error = %e, "saml callback accept failed");
+                    tokio::time::sleep(ACCEPT_BACKOFF).await;
+                }
             },
             Some(callback) = rx.recv() => {
                 let cookie = match tokio::time::timeout(try_timeout, auth_id(endpoint, &callback.id)).await {
