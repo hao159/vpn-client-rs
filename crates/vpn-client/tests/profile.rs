@@ -259,3 +259,168 @@ fn errors_never_contain_key_material() {
         }
     }
 }
+
+/// Windows ACL checks. The tests change ACLs with `icacls` and name principals by SID,
+/// so they do not depend on the system language.
+#[cfg(windows)]
+mod windows_acl {
+    use std::path::Path;
+    use std::process::Command;
+
+    use super::{Fixture, fs};
+
+    const EVERYONE: &str = "S-1-1-0";
+    const USERS: &str = "S-1-5-32-545";
+    const AUTHENTICATED_USERS: &str = "S-1-5-11";
+
+    /// Runs `icacls <path> <args>` and requires it to succeed.
+    fn icacls(path: &Path, args: &[&str]) {
+        let output = Command::new("icacls")
+            .arg(path)
+            .args(args)
+            .output()
+            .expect("run icacls");
+        assert!(
+            output.status.success(),
+            "icacls {} {args:?}: {}",
+            path.display(),
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+
+    /// Grants `rights` (icacls syntax, e.g. `R` or `(WDAC)`) to `sid`.
+    fn grant(path: &Path, sid: &str, rights: &str) {
+        icacls(path, &["/grant", &format!("*{sid}:{rights}")]);
+    }
+
+    /// Loading and converting fails, and the error names the offending SID and a fix.
+    fn assert_refused(f: &Fixture, sid: &str) {
+        let err = f.convert().expect_err("ACL accepted");
+        let text = err.to_string();
+        assert!(text.contains(sid), "{text}");
+        assert!(text.contains("icacls"), "{text}");
+    }
+
+    #[test]
+    fn windows_key_file_narrowed_to_the_current_user_is_accepted() {
+        let f = Fixture::new();
+        let user = std::env::var("USERNAME").expect("USERNAME");
+        for file in ["company.key", "company.psk"] {
+            icacls(
+                &f.path(file),
+                &["/inheritance:r", "/grant:r", &format!("{user}:F")],
+            );
+        }
+        f.convert().expect("owner-only key refused");
+    }
+
+    #[test]
+    fn windows_key_file_readable_by_everyone_is_refused() {
+        let f = Fixture::new();
+        grant(&f.path("company.key"), EVERYONE, "R");
+        assert_refused(&f, EVERYONE);
+    }
+
+    #[test]
+    fn windows_key_file_readable_by_users_is_refused() {
+        let f = Fixture::new();
+        grant(&f.path("company.key"), USERS, "R");
+        assert_refused(&f, USERS);
+    }
+
+    #[test]
+    fn windows_key_file_readable_by_authenticated_users_is_refused() {
+        let f = Fixture::new();
+        grant(&f.path("company.key"), AUTHENTICATED_USERS, "R");
+        assert_refused(&f, AUTHENTICATED_USERS);
+    }
+
+    #[test]
+    fn windows_psk_file_readable_by_users_is_refused() {
+        let f = Fixture::new();
+        grant(&f.path("company.psk"), USERS, "R");
+        assert_refused(&f, USERS);
+    }
+
+    #[test]
+    fn windows_key_file_with_foreign_write_dac_is_refused() {
+        let f = Fixture::new();
+        grant(&f.path("company.key"), USERS, "(WDAC)");
+        assert_refused(&f, USERS);
+    }
+
+    #[test]
+    fn windows_key_file_with_foreign_write_owner_is_refused() {
+        let f = Fixture::new();
+        grant(&f.path("company.key"), USERS, "(WO)");
+        assert_refused(&f, USERS);
+    }
+
+    #[test]
+    fn windows_key_file_with_foreign_delete_is_refused() {
+        let f = Fixture::new();
+        grant(&f.path("company.key"), USERS, "(D)");
+        assert_refused(&f, USERS);
+    }
+
+    #[test]
+    fn windows_profile_file_writable_by_users_is_refused() {
+        let f = Fixture::new();
+        grant(&f.path("company.toml"), USERS, "W");
+        let text = f.load_err().to_string();
+        assert!(
+            text.contains("profile file") && text.contains(USERS),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn windows_profile_dir_writable_by_users_is_refused() {
+        let f = Fixture::new();
+        grant(f.dir.path(), USERS, "W");
+        let text = f.load_err().to_string();
+        assert!(
+            text.contains("profile directory") && text.contains(USERS),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn windows_profile_readable_by_users_is_accepted() {
+        let f = Fixture::new();
+        grant(f.dir.path(), USERS, "RX");
+        grant(&f.path("company.toml"), USERS, "R");
+        f.convert().expect("readable profile refused");
+    }
+
+    #[test]
+    fn windows_symlinked_key_is_refused() {
+        let f = Fixture::new();
+        fs::rename(f.path("company.key"), f.path("real.key")).expect("rename key");
+        std::os::windows::fs::symlink_file(f.path("real.key"), f.path("company.key"))
+            .expect("symlink key");
+        let text = f.convert().expect_err("symlinked key accepted").to_string();
+        assert!(text.contains("symlink"), "{text}");
+    }
+
+    #[test]
+    fn windows_junctioned_profile_dir_is_refused() {
+        let f = Fixture::new();
+        let parent = tempfile::tempdir().expect("tempdir");
+        let junction = parent.path().join("profiles");
+        let status = Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(&junction)
+            .arg(f.dir.path())
+            .status()
+            .expect("run mklink");
+        assert!(status.success(), "mklink /J failed");
+        let err = match vpn_client::Profile::load(&junction, "company") {
+            Ok(_) => panic!("junctioned profile directory accepted"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("reparse point"), "{err}");
+    }
+}

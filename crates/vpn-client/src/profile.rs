@@ -2,9 +2,10 @@
 //!
 //! A profile is `<dir>/<name>.toml`. Keys never appear inline: the private key and the
 //! optional preshared key live in their own files, referenced by path (relative paths
-//! resolve against the profile directory). On unix, the profile file and directory must
-//! not be writable by group or others, and key files must be regular files (not
-//! symlinks) with no group or other permission bits. Windows permissions are not checked.
+//! resolve against the profile directory). Key files must be regular files, not
+//! symlinks. On unix, the profile file and directory must not be writable by group or
+//! others, and key files must have no group or other permission bits. On Windows, the
+//! same rules apply to the owner and the DACL; the `acl` module lists the exact rights.
 
 use std::path::{Path, PathBuf};
 
@@ -13,6 +14,11 @@ use serde::Deserialize;
 use crate::Error;
 #[cfg(feature = "wireguard")]
 use crate::client::ConnectConfig;
+
+#[cfg(any(windows, test))]
+mod acl;
+#[cfg(windows)]
+mod windows_acl;
 
 /// Longest accepted profile name.
 const MAX_NAME_LEN: usize = 64;
@@ -96,9 +102,7 @@ impl Profile {
             )));
         }
         let path = dir.join(format!("{name}.toml"));
-        check_not_writable_by_others(dir)?;
-        check_not_writable_by_others(&path)?;
-        let text = std::fs::read_to_string(&path).map_err(|e| io_context(e, &path.display()))?;
+        let text = read_profile_text(dir, &path)?;
         let file: ProfileFile = toml::from_str(&text).map_err(|e| {
             let span = e.span().unwrap_or(0..0);
             Error::Profile(format!(
@@ -199,6 +203,84 @@ fn config_base() -> Option<PathBuf> {
     None
 }
 
+/// Checks the profile directory and file, then reads the file.
+#[cfg(unix)]
+fn read_profile_text(dir: &Path, path: &Path) -> Result<String, Error> {
+    check_not_writable_by_others(dir)?;
+    check_not_writable_by_others(path)?;
+    std::fs::read_to_string(path).map_err(|e| io_context(e, &path.display()))
+}
+
+/// Checks the profile directory and file, then reads the file through the checked handle.
+#[cfg(windows)]
+fn read_profile_text(dir: &Path, path: &Path) -> Result<String, Error> {
+    use std::io::Read;
+
+    use acl::Object;
+
+    let checked = |path: &Path, object| {
+        windows_acl::open_checked(path, object)
+            .map_err(|e| windows_refusal(e, path, object, &path.display()))
+    };
+    checked(dir, Object::ProfileDir)?;
+    let mut text = String::new();
+    checked(path, Object::ProfileFile)?
+        .read_to_string(&mut text)
+        .map_err(|e| io_context(e, &path.display()))?;
+    Ok(text)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn read_profile_text(_dir: &Path, path: &Path) -> Result<String, Error> {
+    std::fs::read_to_string(path).map_err(|e| io_context(e, &path.display()))
+}
+
+/// Turns a failed Windows check into an error that names the object, the reason and
+/// the `icacls` fix. I/O errors name `io_what`, so a key file's path is not repeated in
+/// them.
+#[cfg(windows)]
+fn windows_refusal(
+    e: windows_acl::OpenError,
+    path: &Path,
+    object: acl::Object,
+    io_what: &dyn std::fmt::Display,
+) -> Error {
+    use acl::{Object, Refusal};
+    use windows_acl::OpenError;
+
+    let what = match object {
+        Object::KeyFile => "key file",
+        Object::ProfileFile => "profile file",
+        Object::ProfileDir => "profile directory",
+    };
+    let path = path.display();
+    Error::Profile(match e {
+        OpenError::Io(e) => return io_context(e, io_what),
+        OpenError::ReparsePoint => {
+            format!("{what} {path} must not be a symlink, junction or other reparse point")
+        }
+        OpenError::WrongType if object == Object::ProfileDir => {
+            format!("{what} {path} must be a directory")
+        }
+        OpenError::WrongType => format!("{what} {path} must be a regular file"),
+        OpenError::Refused(refusal @ Refusal::Owner(_)) => format!(
+            "{what} {path} {refusal}; it must be owned by you, SYSTEM or Administrators \
+             (icacls \"{path}\" /setowner \"%USERNAME%\")"
+        ),
+        OpenError::Refused(refusal) if object == Object::KeyFile => format!(
+            "{what} {path} {refusal}; only you, SYSTEM and Administrators may access it \
+             (icacls \"{path}\" /inheritance:r /grant:r \"%USERNAME%:F\")"
+        ),
+        OpenError::Refused(ref refusal @ Refusal::Grant { ref sid, .. }) => format!(
+            "{what} {path} {refusal}; only you, SYSTEM and Administrators may modify it \
+             (icacls \"{path}\" /remove:g *{sid})"
+        ),
+        OpenError::Refused(refusal) => {
+            format!("{what} {path} {refusal}; only you, SYSTEM and Administrators may modify it")
+        }
+    })
+}
+
 #[cfg(unix)]
 fn check_not_writable_by_others(path: &Path) -> Result<(), Error> {
     use std::os::unix::fs::PermissionsExt;
@@ -210,11 +292,6 @@ fn check_not_writable_by_others(path: &Path) -> Result<(), Error> {
             path.display()
         )));
     }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn check_not_writable_by_others(_path: &Path) -> Result<(), Error> {
     Ok(())
 }
 
@@ -257,6 +334,11 @@ fn read_key_file(path: &Path, field: &str) -> Result<zeroize::Zeroizing<String>,
     if !link.is_file() {
         return Err(not_regular());
     }
+    // On Windows the open itself refuses reparse points and checks the owner and DACL.
+    #[cfg(windows)]
+    let mut file = windows_acl::open_checked(path, acl::Object::KeyFile)
+        .map_err(|e| windows_refusal(e, path, acl::Object::KeyFile, &field))?;
+    #[cfg(not(windows))]
     let mut file = std::fs::File::open(path).map_err(context)?;
     let meta = file.metadata().map_err(context)?;
     if !meta.is_file() {

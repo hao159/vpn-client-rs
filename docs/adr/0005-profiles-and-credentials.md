@@ -12,7 +12,7 @@ The CLI and examples need named connection profiles. WireGuard profiles carry a 
 
 - A profile is a TOML file holding public metadata only: endpoint, peer public key, addresses, allowed IPs, MTU, keepalive.
 - The private key and the preshared key live in separate files referenced from the profile by path.
-- On unix, key files must have mode `0600`; a looser mode is rejected at load time.
+- On unix, key files must have mode `0600`; a looser mode is rejected at load time. Windows: see the 2026-12-09 amendment.
 - Secrets are never accepted as CLI arguments or environment variables.
 
 ## Consequences
@@ -20,6 +20,17 @@ The CLI and examples need named connection profiles. WireGuard profiles carry a 
 - Profiles can be shared, reviewed and committed without leaking keys.
 - Users manage two or three files per profile instead of one.
 - Key loading has to handle file-system races and permissions carefully; the exact checks are defined in the implementation phase.
+
+## Amendment, 2026-12-09: Windows permission checks
+
+Windows profiles get the same protection as unix ones, checked on the owner and the DACL:
+
+- Every checked object (key file, PSK file, profile file, profile directory) is opened with `FILE_FLAG_OPEN_REPARSE_POINT`, and a handle that is a reparse point (symlink, junction) is refused. Owner, DACL and type are read from that handle, and the file is read through it, so nothing can be swapped in between check and read.
+- The owner must be the current user, SYSTEM or Administrators. A NULL DACL is refused.
+- Key and PSK files: no other principal may hold any right except reading attributes, reading the ACL and `SYNCHRONIZE`. Profile file and directory: others may read, but may not hold write, append, add-file, add-subdirectory, delete-child, `DELETE`, `WRITE_DAC`, `WRITE_OWNER`, `GENERIC_WRITE` or `GENERIC_ALL`. Deny entries and inherit-only entries are ignored; entry types the check does not understand are refused.
+- An error names the object, the offending SID and an `icacls` command that fixes it. There is no bypass flag.
+
+No maintained safe wrapper for Windows ACLs exists (`windows-acl` 0.3.0 was last released on 2021-01-11 and `windows-permissions` 0.2.4 on 2021-06-29). By user decision on 2026-12-09, one `cfg(windows)` module, `crates/vpn-client/src/profile/windows_acl.rs`, calls Microsoft's `windows-sys` and is the only module allowed `unsafe`. It only reads: the owner SID and the raw DACL bytes are copied out of the descriptor, and the rules run in safe code (`acl.rs`) that is unit-tested on every OS. Because `forbid` cannot be lifted for one module, `vpn-client-rs` sets `unsafe_code = "deny"` in its manifest and `forbid`s it in `lib.rs` on every other OS; every other crate keeps the workspace `forbid`. [ADR 0009](0009-versioning-and-releases.md) records the exception as part of the release policy.
 
 ## Alternatives considered
 

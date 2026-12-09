@@ -1943,6 +1943,7 @@ dependencies = [
  "vpn-netstack",
  "vpn-openvpn",
  "vpn-wireguard",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 
