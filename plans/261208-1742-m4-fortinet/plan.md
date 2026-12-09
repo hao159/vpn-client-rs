@@ -65,7 +65,7 @@ flowchart LR
 | 2 | [ADR and protocol notes](./phase-02-adr-and-protocol-notes.md) | Done |
 | 3 | [FortiGate lab fixture](./phase-03-fortigate-lab-fixture.md) | Partial: capture on the user's FortiOS 7.4.14 trial done; live client runs need a full-encryption licence |
 | 4 | [Interactive-auth contract](./phase-04-interactive-auth-contract.md) | Done |
-| 5 | [IPsec FortiGate deltas](./phase-05-ipsec-fortigate-deltas.md) | In progress (offline and capture done; IDr DN decision, fragmentation and live smoke open) |
+| 5 | [IPsec FortiGate deltas](./phase-05-ipsec-fortigate-deltas.md) | In progress (offline, capture, IDr DN and fragmentation done; `INTERNAL_IP4_SUBNET` reply and live smoke open) |
 | 6 | [SSL VPN login and config](./phase-06-sslvpn-login-and-config.md) | Done (offline fixture) |
 | 7 | [SSL VPN tunnel and engine](./phase-07-sslvpn-tunnel-and-engine.md) | Done (offline fixture) |
 | 8 | [Live interop and docs](./phase-08-live-interop-and-docs.md) | Pending |

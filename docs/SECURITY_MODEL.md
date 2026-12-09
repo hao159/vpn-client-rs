@@ -75,7 +75,7 @@ Scope: the code in this repository at version 0.1.0 (unreleased). Every mitigati
 - OpenVPN: the hand-written server certificate verifier (`crates/vpn-openvpn/src/tls.rs`), the wire, push and key method parsers (not fuzzed), and the unauthenticated control channel.
 - IKEv2/IPsec: the gateway verifier (`crates/vpn-ipsec/src/verifier.rs`), the credential firewall in the handshake, the IKE, EAP and ESP parsers (not fuzzed), and the unproven NAT-detection forcing.
 - Fortinet SSL VPN: the HTTP, XML, frame and LCP/IPCP code (`crates/vpn-fortissl`, not fuzzed), the SAML localhost listener, and cookie handling with logout on failure.
-- IKEv2/IPsec for FortiGate: the legacy AUTH adapters (`crates/vpn-ipsec/src/legacy_sig.rs`: RSA SHA-1 and the RFC 4754 `r‖s` to DER re-encoding), the AES-CBC/HMAC encrypt-then-MAC construction (`crates/vpn-ipsec/src/cbc_hmac.rs` and its use in `sk.rs` and `esp.rs`), and the `fortigate_compat` boundary in `proposal.rs` that keeps proposal 2 out of a profile without the opt-in.
+- IKEv2/IPsec for FortiGate: the legacy AUTH adapters (`crates/vpn-ipsec/src/legacy_sig.rs`: RSA SHA-1 and the RFC 4754 `r‖s` to DER re-encoding), the AES-CBC/HMAC encrypt-then-MAC construction (`crates/vpn-ipsec/src/cbc_hmac.rs` and its use in `sk.rs` and `esp.rs`), the `fortigate_compat` boundary in `proposal.rs` that keeps proposal 2 out of a profile without the opt-in, and the RFC 7383 fragment reassembly (`Reassembly` and `open_fragment` in `sk.rs`, used in `handshake.rs`): each fragment is authenticated before it is kept, the count and total size are bounded, and a partial set is dropped with its request.
 
 ## Reporting
 
