@@ -13,7 +13,7 @@ use zeroize::Zeroizing;
 
 use crate::config::is_cookie_value;
 use crate::form::Form;
-use crate::tls::Endpoint;
+use crate::tls::{Endpoint, Tls};
 
 /// Largest response accepted: headers plus body.
 pub(crate) const MAX_RESPONSE: usize = 64 * 1024;
@@ -319,7 +319,11 @@ pub(crate) async fn read_response<R: AsyncRead + Unpin>(
 
 /// Sends one request on a new connection and reads the response.
 async fn exchange(endpoint: &Endpoint, req: &[u8]) -> Result<Response, VpnError> {
-    let mut tls = endpoint.connect().await?;
+    send(endpoint.connect().await?, req).await
+}
+
+/// Sends one request on `tls`, which the caller opened, and reads the response.
+async fn send(mut tls: Tls, req: &[u8]) -> Result<Response, VpnError> {
     tls.write_all(req).await?;
     tls.flush().await?;
     let mut buf = Vec::new();
@@ -390,6 +394,18 @@ pub(crate) async fn post_form(
 ) -> Result<Response, VpnError> {
     let req = request("POST", target, &endpoint.authority, None, Some(form), true);
     exchange(endpoint, &req).await
+}
+
+/// `POST target` with `form` on a connection the caller already opened, so a failure
+/// to reach the gateway is told apart from one after the form was sent.
+pub(crate) async fn post_form_on(
+    tls: Tls,
+    endpoint: &Endpoint,
+    target: &str,
+    form: &Form,
+) -> Result<Response, VpnError> {
+    let req = request("POST", target, &endpoint.authority, None, Some(form), true);
+    send(tls, &req).await
 }
 
 /// The request target of a redirect that stays on the gateway's origin: a path, or an

@@ -13,6 +13,11 @@ use vpn_core::{OtpMode, VpnError};
 pub const DEFAULT_MRU: u16 = 1354;
 /// Default time without traffic from the gateway after which an LCP echo is sent.
 pub const DEFAULT_IDLE: Duration = Duration::from_secs(30);
+/// Default extra time a FortiToken push may take to be approved.
+pub const DEFAULT_PUSH_WAIT: Duration = Duration::from_secs(60);
+/// Accepted `push_wait` range.
+const PUSH_WAIT_RANGE: std::ops::RangeInclusive<Duration> =
+    Duration::from_secs(5)..=Duration::from_secs(120);
 /// Conventional `saml-redirect-port` of a FortiGate.
 pub const DEFAULT_SAML_PORT: u16 = 8020;
 /// Shortest allowed liveness interval.
@@ -153,6 +158,11 @@ pub struct FortiSslConfig {
     /// After this long without traffic from the gateway, the client sends an LCP echo;
     /// three unanswered echoes end the tunnel. Default [`DEFAULT_IDLE`], 5 s to 3600 s.
     pub idle: Duration,
+    /// When the gateway answers the login with a FortiToken push, the connect deadline
+    /// is extended by this much while the user approves it. Default
+    /// [`DEFAULT_PUSH_WAIT`], 5 s to 120 s. Only a push the gateway announced extends
+    /// the deadline.
+    pub push_wait: Duration,
 }
 
 impl Default for FortiSslConfig {
@@ -166,6 +176,7 @@ impl Default for FortiSslConfig {
             client_certificate: None,
             mru: DEFAULT_MRU,
             idle: DEFAULT_IDLE,
+            push_wait: DEFAULT_PUSH_WAIT,
         }
     }
 }
@@ -219,6 +230,14 @@ impl FortiSslConfig {
             return Err(VpnError::Config(format!(
                 "idle {:?} outside {MIN_IDLE:?}..={MAX_IDLE:?}",
                 self.idle
+            )));
+        }
+        if !PUSH_WAIT_RANGE.contains(&self.push_wait) {
+            return Err(VpnError::Config(format!(
+                "push_wait {:?} outside {:?}..={:?}",
+                self.push_wait,
+                PUSH_WAIT_RANGE.start(),
+                PUSH_WAIT_RANGE.end()
             )));
         }
         Ok(())

@@ -88,6 +88,9 @@ fn unusable_fields_are_refused() {
         idle: Duration::from_secs(1),
         ..ok()
     });
+    for push_wait in [Duration::from_secs(4), Duration::from_secs(121)] {
+        refused(FortiSslConfig { push_wait, ..ok() });
+    }
     refused(config(
         &ca,
         Auth::Saml {

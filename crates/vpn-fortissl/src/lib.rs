@@ -31,6 +31,7 @@ mod test_support;
 pub mod testing;
 
 pub use config::{
-    Auth, ClientCertificate, DEFAULT_IDLE, DEFAULT_MRU, DEFAULT_SAML_PORT, FortiSslConfig, Gateway,
+    Auth, ClientCertificate, DEFAULT_IDLE, DEFAULT_MRU, DEFAULT_PUSH_WAIT, DEFAULT_SAML_PORT,
+    FortiSslConfig, Gateway,
 };
 pub use engine::{DEFAULT_SHUTDOWN_TIMEOUT, FortiSslEngine};

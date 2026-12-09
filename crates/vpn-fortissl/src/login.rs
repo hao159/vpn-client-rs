@@ -5,7 +5,11 @@
 //!   [`VpnError::Rejected`];
 //! - a network fault or a timeout is retryable, unless a one-time step (an OTP, a push
 //!   or a browser login) was already used: then every failure is `Rejected`, so the
-//!   session never asks for a second code or push;
+//!   session never asks for a second code or push. A failure to reach the gateway
+//!   before the login form is sent is retryable even with an appended code, since the
+//!   code never left the client;
+//! - a push the gateway announces extends the connect deadline by
+//!   [`FortiSslConfig::push_wait`];
 //! - a dismissed prompt is [`VpnError::Cancelled`].
 
 use std::future::Future;
@@ -176,8 +180,18 @@ impl Portal<'_> {
             .push("credential", &credential)
             .push("just_logged_in", "1");
         drop(credential);
+        // A failure to reach the gateway leaves the code unsent, so the attempt stays
+        // retryable (the next one asks for a fresh code). Once the form is on its way,
+        // a failure after a code is final.
+        let tls = bounded(&self.deadline, "login", self.endpoint.connect()).await?;
         let fail = |e: VpnError| if one_time_used { after_one_time(e) } else { e };
-        let response = self.post("login", &form).await.map_err(fail)?;
+        let response = bounded(
+            &self.deadline,
+            "login",
+            http::post_form_on(tls, self.endpoint, LOGINCHECK, &form),
+        )
+        .await
+        .map_err(fail)?;
         let login = |cookie| Login {
             cookie,
             injected: false,
@@ -251,8 +265,11 @@ impl Portal<'_> {
             form.push("magic", magic);
         }
         drop(code);
-        // A push is approved within the normal connect deadline; the gateway holds the
-        // request until the user answers or the push expires.
+        // The gateway holds a push request until the user answers or the push expires.
+        // The gateway announced the push, so the deadline grows by `push_wait`, once.
+        if push {
+            self.deadline.extend(self.config.push_wait);
+        }
         let operation = if push {
             "push approval"
         } else {

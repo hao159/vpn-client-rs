@@ -191,6 +191,49 @@ async fn a_push_that_outlives_the_connect_deadline_is_rejected_not_retried() {
     assert!(started.elapsed() < Duration::from_secs(600));
 }
 
+#[tokio::test(start_paused = true)]
+async fn an_announced_push_extends_the_connect_deadline_by_push_wait() {
+    // Approved after 40 s: past the 15 s connect deadline, within it plus push_wait.
+    let gw = Gateway::start(Script {
+        second_factor: SecondFactor::Push {
+            approve: true,
+            delay: Duration::from_secs(40),
+        },
+        ..Script::default()
+    })
+    .await;
+    let out = login_with(&gw, gw.password_auth(OtpMode::None), None).await;
+    assert!(out.result.unwrap().one_time_used);
+}
+
+#[tokio::test]
+async fn an_unreachable_gateway_before_the_code_is_sent_stays_retryable() {
+    let gw = Gateway::start(Script {
+        second_factor: SecondFactor::Appended { code: "1".into() },
+        ..Script::default()
+    })
+    .await;
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let mut config = gw.config(gw.password_auth(OtpMode::Append));
+    config.gateway.port = port;
+    let endpoint = Endpoint::new(&config).unwrap();
+    let answers = Scripted::new(&[Some("1")], Duration::ZERO);
+    let (ctx, _events, _cancel) = context(Some(answers.clone() as Arc<dyn Prompter>));
+    let portal = Portal {
+        endpoint: &endpoint,
+        config: &config,
+        ctx: &ctx,
+        deadline: ctx.deadline.with_margin(Duration::from_secs(1)),
+    };
+    let err = portal.login().await.err().unwrap();
+    // The code never left the client, so the session may retry and ask for a new one.
+    assert!(matches!(err, VpnError::Io(_)), "{err}");
+    assert_eq!(answers.asked().len(), 1);
+    assert_eq!(gw.counters().login_posts, 0);
+}
+
 #[tokio::test]
 async fn the_html_form_is_posted_back_with_the_code() {
     let gw = Gateway::start(Script {
