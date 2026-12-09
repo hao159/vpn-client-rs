@@ -32,20 +32,20 @@ pub(crate) const BUF_SIZE: usize = vpn_core::MAX_IP_PACKET + 64;
 pub(crate) fn check_io<T>(r: io::Result<T>, transient: &mut u64) -> vpn_core::Result<Option<T>> {
     match r {
         Ok(v) => Ok(Some(v)),
-        Err(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::ConnectionRefused
-                    | io::ErrorKind::ConnectionReset
-                    | io::ErrorKind::HostUnreachable
-                    | io::ErrorKind::NetworkUnreachable
-                    | io::ErrorKind::WouldBlock
-            ) =>
-        {
+        Err(e) if vpn_core::is_transient_udp_error(&e) => {
             *transient += 1;
             Ok(None)
         }
         Err(e) => Err(VpnError::Io(e)),
+    }
+}
+
+/// Sends one datagram without waiting, for the best-effort sends on the way out. A direct
+/// non-blocking syscall: tokio's `try_send` refuses without one whenever its cached
+/// readiness says not writable, which would silently drop the exit notification.
+fn send_now(socket: &UdpSocket, datagram: &[u8]) {
+    if let Err(e) = socket2::SockRef::from(socket).send(datagram) {
+        tracing::debug!(error = %e, "best-effort send on exit failed");
     }
 }
 
@@ -203,15 +203,12 @@ impl State {
 
     /// Plausible, from a routed source, addressed to us.
     fn inbound_allowed(&self, p: &[u8]) -> bool {
-        vpn_core::is_plausible_ip_packet(p, self.mtu)
-            && inner_addr(p, 12).is_some_and(|src| self.routes.iter().any(|n| n.contains(&src)))
-            && inner_addr(p, 16) == Some(self.local)
+        vpn_core::inbound_allowed(p, self.mtu, &self.routes, self.local)
     }
 
     /// Plausible and routed into the tunnel; anything else is never encrypted.
     fn outbound_allowed(&self, p: &[u8]) -> bool {
-        vpn_core::is_plausible_ip_packet(p, self.mtu)
-            && inner_addr(p, 16).is_some_and(|dst| self.routes.iter().any(|n| n.contains(&dst)))
+        vpn_core::outbound_allowed(p, self.mtu, &self.routes)
     }
 
     /// Best-effort OCC exit notification so the server frees the client slot at once
@@ -220,7 +217,7 @@ impl State {
         let mut exit = OCC_MAGIC.to_vec();
         exit.push(OCC_EXIT);
         if self.data.seal(&exit, &mut self.out).is_ok() {
-            let _ = socket.try_send(&self.out);
+            send_now(socket, &self.out);
         }
     }
 
@@ -231,16 +228,6 @@ impl State {
         }
         self.send_data(socket, p).await
     }
-}
-
-/// IPv4 source (`at = 12`) or destination (`at = 16`) address. IPv6 inner traffic is
-/// not supported by this prototype.
-fn inner_addr(p: &[u8], at: usize) -> Option<IpAddr> {
-    if p.first()? >> 4 != 4 || p.len() < 20 {
-        return None;
-    }
-    let b: [u8; 4] = p[at..at + 4].try_into().ok()?;
-    Some(IpAddr::from(b))
 }
 
 /// Runs the tunnel until cancellation, the netstack closing its channel, a fatal
@@ -295,7 +282,7 @@ pub(crate) async fn run(params: DriverParams) -> vpn_core::Result<()> {
                 // Flush what the netstack already queued (typically RSTs).
                 while let Ok(p) = from_netstack.try_recv() {
                     if st.outbound_allowed(&p) && st.data.seal(&p, &mut st.out).is_ok() {
-                        let _ = socket.try_send(&st.out);
+                        send_now(&socket, &st.out);
                     }
                 }
                 st.notify_exit(&socket);
@@ -336,30 +323,18 @@ pub(crate) async fn run(params: DriverParams) -> vpn_core::Result<()> {
 mod tests {
     use super::*;
 
-    fn v4(src: [u8; 4], dst: [u8; 4]) -> Vec<u8> {
-        let mut p = vec![0u8; 20];
-        p[0] = 0x45;
-        p[12..16].copy_from_slice(&src);
-        p[16..20].copy_from_slice(&dst);
-        p
-    }
-
-    #[test]
-    fn inner_addresses() {
-        let p = v4([10, 208, 0, 1], [10, 208, 0, 2]);
-        assert_eq!(inner_addr(&p, 12), Some(IpAddr::from([10, 208, 0, 1])));
-        assert_eq!(inner_addr(&p, 16), Some(IpAddr::from([10, 208, 0, 2])));
-        assert_eq!(inner_addr(&p[..19], 16), None);
-        let mut v6 = vec![0u8; 40];
-        v6[0] = 0x60;
-        assert_eq!(inner_addr(&v6, 16), None);
-    }
-
     #[test]
     fn transient_errors_are_counted() {
         let mut n = 0;
         let r: io::Result<()> = Err(io::ErrorKind::ConnectionRefused.into());
         assert!(matches!(check_io(r, &mut n), Ok(None)));
+        #[cfg(unix)]
+        {
+            // Protocol unreachable: an ICMP error with no portable ErrorKind.
+            let r: io::Result<()> = Err(io::Error::from_raw_os_error(libc::ENOPROTOOPT));
+            assert!(matches!(check_io(r, &mut n), Ok(None)));
+            n -= 1;
+        }
         let r: io::Result<()> = Err(io::ErrorKind::PermissionDenied.into());
         assert!(matches!(check_io(r, &mut n), Err(VpnError::Io(_))));
         assert_eq!(n, 1);

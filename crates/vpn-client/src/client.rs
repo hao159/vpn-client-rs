@@ -32,6 +32,9 @@ pub enum ConnectConfig {
     /// An experimental userspace OpenVPN tunnel (UDP, certificate authentication).
     #[cfg(feature = "openvpn")]
     OpenVpn(vpn_openvpn::OpenVpnConfig),
+    /// An experimental userspace IKEv2/IPsec tunnel (EAP-MSCHAPv2, UDP-encapsulated ESP).
+    #[cfg(feature = "ipsec")]
+    Ipsec(vpn_ipsec::IpsecConfig),
     /// An in-process mock tunnel for tests.
     #[cfg(feature = "mock")]
     Mock(vpn_core::mock::MockEngine),
@@ -56,6 +59,16 @@ impl fmt::Debug for ConnectConfig {
                 .field("verify_x509_name", &c.verify_x509_name)
                 .field("mtu", &c.mtu)
                 .field("client_key", &"<redacted>")
+                .finish(),
+            #[cfg(feature = "ipsec")]
+            ConnectConfig::Ipsec(c) => f
+                .debug_struct("ConnectConfig::Ipsec")
+                .field("gateway", &c.gateway)
+                .field("gateway_id", &c.gateway_id)
+                .field("eap_identity", &c.eap_identity)
+                .field("mtu", &c.mtu)
+                .field("dpd_interval", &c.dpd_interval)
+                .field("eap_password", &"<redacted>")
                 .finish(),
             #[cfg(feature = "mock")]
             ConnectConfig::Mock(_) => f.write_str("ConnectConfig::Mock"),
@@ -97,6 +110,8 @@ impl VpnClient {
             ConnectConfig::WireGuard(c) => Arc::new(vpn_wireguard::WireGuardEngine::new(c)?),
             #[cfg(feature = "openvpn")]
             ConnectConfig::OpenVpn(c) => Arc::new(vpn_openvpn::OpenVpnEngine::new(c)?),
+            #[cfg(feature = "ipsec")]
+            ConnectConfig::Ipsec(c) => Arc::new(vpn_ipsec::IpsecEngine::new(c)?),
             #[cfg(feature = "mock")]
             ConnectConfig::Mock(engine) => Arc::new(engine),
         };
@@ -146,6 +161,13 @@ impl VpnClient {
             }
             #[cfg(feature = "openvpn")]
             ConnectConfig::OpenVpn(_) => {
+                let _ = options;
+                Err(Error::Vpn(vpn_core::VpnError::Unsupported(
+                    "session rebinding is only supported for WireGuard",
+                )))
+            }
+            #[cfg(feature = "ipsec")]
+            ConnectConfig::Ipsec(_) => {
                 let _ = options;
                 Err(Error::Vpn(vpn_core::VpnError::Unsupported(
                     "session rebinding is only supported for WireGuard",

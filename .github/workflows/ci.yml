@@ -25,6 +25,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --workspace --all-features
       - run: cargo build -p vpn-client-rs --no-default-features --features mock
+      - run: cargo build -p vpn-client-rs --no-default-features --features ipsec
 
   deny:
     runs-on: ubuntu-latest

@@ -18,6 +18,8 @@ default = ["wireguard"]
 wireguard = ["dep:vpn-wireguard", "dep:zeroize"]
 # Experimental OpenVPN (UDP, certificate auth); not in `default`.
 openvpn = ["dep:vpn-openvpn"]
+# Experimental IKEv2/IPsec (EAP-MSCHAPv2, UDP-encapsulated ESP); not in `default`.
+ipsec = ["dep:vpn-ipsec"]
 mock = ["vpn-core/mock"]
 
 [dependencies]
@@ -25,6 +27,7 @@ vpn-core.workspace = true
 vpn-netstack.workspace = true
 vpn-wireguard = { workspace = true, optional = true }
 vpn-openvpn = { workspace = true, optional = true }
+vpn-ipsec = { workspace = true, optional = true }
 async-trait.workspace = true
 getrandom.workspace = true
 hickory-proto.workspace = true
@@ -78,3 +81,7 @@ required-features = ["wireguard"]
 [[test]]
 name = "live_openvpn"
 required-features = ["openvpn"]
+
+[[test]]
+name = "live_ipsec"
+required-features = ["ipsec"]

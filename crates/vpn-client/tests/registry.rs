@@ -9,6 +9,9 @@ fn protocols_lists_compiled_engines_in_order() {
     if cfg!(feature = "openvpn") {
         expected.push(ProtocolKind::OpenVpn);
     }
+    if cfg!(feature = "ipsec") {
+        expected.push(ProtocolKind::Ipsec);
+    }
     expected.push(ProtocolKind::Mock);
     assert_eq!(kinds, expected);
 }

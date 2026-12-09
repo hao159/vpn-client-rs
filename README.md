@@ -8,7 +8,7 @@ Experimental. Nothing is released (version 0.1.0, `publish = false`).
 
 - Linux: built and tested (offline test suite; live interop against Linux kernel WireGuard 5.15 in Docker: all 11 steps of `scripts/interop/run-matrix.sh` passed on 2026-12-07, see [the interop report](docs/reports/interop-wireguard-2026-12.md)).
 - macOS and Windows: build, Clippy and offline tests pass in CI. Live interop is unverified there, and Windows key-file permissions are not checked.
-- Protocols: WireGuard, experimental. OpenVPN is an experimental prototype behind the non-default `openvpn` feature (UDP, client certificates; handshake and TCP echo verified live against OpenVPN 2.6.23, see [the OpenVPN interop report](docs/reports/interop-openvpn-m2-2026-12.md)). IPsec/IKEv2, Fortinet, SSTP, L2TP/IPsec and AnyConnect are not started.
+- Protocols: WireGuard, experimental. OpenVPN is an experimental prototype behind the non-default `openvpn` feature (UDP, client certificates; handshake and TCP echo verified live against OpenVPN 2.6.23, see [the OpenVPN interop report](docs/reports/interop-openvpn-m2-2026-12.md)). IKEv2/IPsec is an experimental prototype behind the non-default `ipsec` feature (UDP-encapsulated ESP, gateway certificate plus EAP-MSCHAPv2; handshake and TCP echo verified live against strongSwan 6.0.1, see [the IPsec interop report](docs/reports/interop-ipsec-m3-2026-12.md)). Fortinet, SSTP, L2TP/IPsec and AnyConnect are not started.
 - Overlapping sessions, UDP, tunnel DNS and opt-in WireGuard rebinding pass [M1 Linux live interop](docs/reports/interop-wireguard-m1-2026-12.md).
 
 ## What works

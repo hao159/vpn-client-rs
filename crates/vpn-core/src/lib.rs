@@ -20,8 +20,9 @@ pub use error::{Result, VpnError};
 #[cfg(feature = "mock")]
 pub use mock::{MockBehavior, MockEngine, MockPeers};
 pub use packet::{
-    DEFAULT_PACKET_CAPACITY, EnginePackets, MAX_IP_PACKET, NetstackPackets, is_plausible_ip_packet,
-    packet_channel,
+    DEFAULT_PACKET_CAPACITY, EnginePackets, MAX_IP_PACKET, NetstackPackets, REPLAY_WINDOW,
+    ReplayWindow, inbound_allowed, ipv4_destination, ipv4_source, is_plausible_ip_packet,
+    is_transient_udp_error, outbound_allowed, packet_channel, sanitize_text,
 };
 pub use session::{GenerationHandler, ReconnectPolicy, SessionId, SessionOptions, TunnelSession};
 pub use state::{Direction, SessionEvent, SessionState};

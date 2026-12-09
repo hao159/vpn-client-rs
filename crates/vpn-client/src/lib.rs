@@ -29,8 +29,13 @@
 //! }
 //! ```
 
-#[cfg(not(any(feature = "wireguard", feature = "openvpn", feature = "mock")))]
-compile_error!("enable at least one of the `wireguard`, `openvpn` or `mock` features");
+#[cfg(not(any(
+    feature = "wireguard",
+    feature = "openvpn",
+    feature = "ipsec",
+    feature = "mock"
+)))]
+compile_error!("enable at least one of the `wireguard`, `openvpn`, `ipsec` or `mock` features");
 
 mod client;
 mod dns;
@@ -49,6 +54,8 @@ pub use vpn_core::{
     Capabilities, Direction, OperatingMode, ProtocolKind, ReconnectPolicy, SessionEvent, SessionId,
     SessionState, TunnelConfig,
 };
+#[cfg(feature = "ipsec")]
+pub use vpn_ipsec::{EapPassword, IpsecConfig};
 pub use vpn_netstack::{TcpStream, UdpSocket};
 #[cfg(feature = "openvpn")]
 pub use vpn_openvpn::{ClientKey, OpenVpnConfig};
@@ -56,13 +63,16 @@ pub use vpn_openvpn::{ClientKey, OpenVpnConfig};
 pub use vpn_wireguard::{PeerConfig, PresharedKey, PrivateKey, PublicKey, WireGuardConfig};
 
 /// Capabilities of every compiled-in protocol, in this order: WireGuard (feature
-/// `wireguard`), OpenVPN (feature `openvpn`, experimental), then Mock (feature `mock`).
+/// `wireguard`), OpenVPN (feature `openvpn`, experimental), IPsec (feature `ipsec`,
+/// experimental), then Mock (feature `mock`).
 pub fn protocols() -> Vec<Capabilities> {
     Vec::from([
         #[cfg(feature = "wireguard")]
         vpn_wireguard::WireGuardEngine::static_capabilities(),
         #[cfg(feature = "openvpn")]
         vpn_openvpn::OpenVpnEngine::static_capabilities(),
+        #[cfg(feature = "ipsec")]
+        vpn_ipsec::IpsecEngine::static_capabilities(),
         #[cfg(feature = "mock")]
         vpn_core::mock::MockEngine::static_capabilities(),
     ])

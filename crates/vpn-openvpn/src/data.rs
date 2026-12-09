@@ -7,7 +7,7 @@
 use std::time::{Duration, Instant};
 
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, Tag, UnboundKey};
-use vpn_core::VpnError;
+use vpn_core::{ReplayWindow, VpnError};
 
 use crate::control::{KEY_MATERIAL_LEN, KeyMaterial};
 use crate::wire::{DATA_V2, split_header};
@@ -28,9 +28,8 @@ const HEADER: usize = 8;
 const TAG: usize = 16;
 /// Bytes added to each plaintext.
 pub(crate) const OVERHEAD: usize = HEADER + TAG;
-/// Replay window in packets (openvpn default `replay-window 64 15`).
-const REPLAY_WINDOW: u32 = 64;
-/// Late packets are accepted only this long after a higher packet id arrived.
+/// Late packets (openvpn default `replay-window 64 15`; the 64-packet window is
+/// [`vpn_core::REPLAY_WINDOW`]) are accepted only this long after a higher packet id arrived.
 const REPLAY_TIME: Duration = Duration::from_secs(15);
 
 /// One direction's key: cipher key and implicit IV.
@@ -57,49 +56,6 @@ impl DirectionKey {
         n[..4].copy_from_slice(&packet_id.to_be_bytes());
         n[4..].copy_from_slice(&self.implicit_iv);
         Nonce::assume_unique_for_key(n)
-    }
-}
-
-/// Sliding replay window; the caller checks before decrypting and commits after.
-#[derive(Debug, Default)]
-pub(crate) struct ReplayWindow {
-    /// Highest accepted id (0 = none yet).
-    highest: u32,
-    /// Bit i set = id `highest - i` accepted.
-    bits: u64,
-    /// When `highest` was accepted.
-    highest_at: Option<Instant>,
-}
-
-impl ReplayWindow {
-    /// True when `id` may be accepted at `now`. Does not change state.
-    pub(crate) fn check(&self, id: u32, now: Instant) -> bool {
-        if id == 0 {
-            return false;
-        }
-        if id > self.highest {
-            return true;
-        }
-        let back = self.highest - id;
-        back < REPLAY_WINDOW
-            && self.bits & (1 << back) == 0
-            && self
-                .highest_at
-                .is_none_or(|t| now.duration_since(t) <= REPLAY_TIME)
-    }
-
-    /// Records `id` as accepted; call only after a successful [`ReplayWindow::check`]
-    /// and authentication.
-    pub(crate) fn commit(&mut self, id: u32, now: Instant) {
-        if id > self.highest {
-            let shift = id - self.highest;
-            self.bits = if shift >= 64 { 0 } else { self.bits << shift };
-            self.bits |= 1;
-            self.highest = id;
-            self.highest_at = Some(now);
-        } else {
-            self.bits |= 1 << (self.highest - id);
-        }
     }
 }
 
@@ -148,7 +104,7 @@ impl DataChannel {
             rx,
             peer_id: peer_id & 0x00ff_ffff,
             next_tx_id: 1,
-            replay: ReplayWindow::default(),
+            replay: ReplayWindow::new(Some(REPLAY_TIME)),
         }
     }
 
