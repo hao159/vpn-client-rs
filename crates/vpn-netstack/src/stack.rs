@@ -49,8 +49,29 @@ pub(crate) struct Shared {
 
 impl Shared {
     /// Locks the stack state; never held across `.await`.
+    ///
+    /// A panic while the lock was held (inside smoltcp, on peer input) poisons it. The
+    /// stack is then closed instead: sockets fail with [`NetStackError::Closed`] rather
+    /// than panicking in the application's tasks or in disconnect.
     pub(crate) fn lock(&self) -> MutexGuard<'_, Inner> {
-        self.inner.lock().expect("netstack state lock poisoned")
+        self.inner.lock().unwrap_or_else(|poisoned| {
+            let mut guard = poisoned.into_inner();
+            guard.close_after_failure();
+            guard
+        })
+    }
+}
+
+/// Closes the stack if its task unwinds, so waiting sockets wake with
+/// [`NetStackError::Closed`] instead of waiting forever.
+struct CloseOnUnwind<'a>(&'a Shared);
+
+impl Drop for CloseOnUnwind<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.lock().close_after_failure();
+            self.0.notify.notify_waiters();
+        }
     }
 }
 
@@ -89,6 +110,48 @@ pub(crate) struct Inner {
 }
 
 impl Inner {
+    /// Marks the stack closed, closes UDP sockets and aborts TCP sockets, waking every
+    /// task that waits on one of them.
+    fn close_sockets(&mut self) {
+        self.closed = true;
+        self.admissions_fenced = true;
+        // Close and wake UDP sockets before final TCP RST polling so smoltcp-queued
+        // UDP datagrams are discarded and pending send/recv tasks wake promptly.
+        for (handle, addr) in self.udp_sockets.drain() {
+            self.sockets.get_mut::<udp::Socket>(handle).close();
+            self.sockets.remove(handle);
+            match addr {
+                SocketAddr::V4(v4) => self.udp_ports_v4.release(v4.port()),
+                SocketAddr::V6(v6) => self.udp_ports_v6.release(v6.port()),
+            }
+        }
+        self.wake_listener_waiters();
+        for (_, socket) in self.sockets.iter_mut() {
+            if let Some(socket) = tcp::Socket::downcast_mut(socket) {
+                socket.abort();
+            }
+        }
+    }
+
+    /// Releases all socket and buffer storage; surviving stale handles check
+    /// `closed` before looking up any handle.
+    fn release_storage(&mut self) {
+        self.sockets = SocketSet::new(Vec::new());
+        self.closing.clear();
+        self.shutdown_called.clear();
+        self.peer_fin.clear();
+        self.local_ports.clear();
+        self.listeners.clear();
+    }
+
+    /// Closes the stack after a panic, without polling smoltcp again.
+    fn close_after_failure(&mut self) {
+        if !self.closed {
+            self.close_sockets();
+            self.release_storage();
+        }
+    }
+
     /// Checks the admission fence while the socket table is locked.
     pub(crate) fn admissions_closed(&self) -> bool {
         self.closed
@@ -290,6 +353,7 @@ async fn run(
     tx: mpsc::Sender<Bytes>,
     cancel: CancellationToken,
 ) {
+    let _close_on_unwind = CloseOnUnwind(&shared);
     loop {
         if cancel.is_cancelled() || rx.is_closed() || tx.is_closed() {
             break;
@@ -356,24 +420,7 @@ async fn run(
     {
         let mut guard = shared.lock();
         let inner = &mut *guard;
-        inner.closed = true;
-        inner.admissions_fenced = true;
-        // Close and wake UDP sockets before final TCP RST polling so smoltcp-queued
-        // UDP datagrams are discarded and pending send/recv tasks wake promptly.
-        for (handle, addr) in inner.udp_sockets.drain() {
-            inner.sockets.get_mut::<udp::Socket>(handle).close();
-            inner.sockets.remove(handle);
-            match addr {
-                SocketAddr::V4(v4) => inner.udp_ports_v4.release(v4.port()),
-                SocketAddr::V6(v6) => inner.udp_ports_v6.release(v6.port()),
-            }
-        }
-        inner.wake_listener_waiters();
-        for (_, socket) in inner.sockets.iter_mut() {
-            if let Some(socket) = tcp::Socket::downcast_mut(socket) {
-                socket.abort();
-            }
-        }
+        inner.close_sockets();
         let Inner {
             iface,
             device,
@@ -382,14 +429,7 @@ async fn run(
         } = inner;
         iface.poll_egress(now(), device, sockets);
         device.close();
-        // Release all socket and buffer storage immediately; surviving stale handles
-        // check `inner.closed` before looking up any handle.
-        inner.sockets = SocketSet::new(Vec::new());
-        inner.closing.clear();
-        inner.shutdown_called.clear();
-        inner.peer_fin.clear();
-        inner.local_ports.clear();
-        inner.listeners.clear();
+        inner.release_storage();
     }
     shared.notify.notify_waiters();
 }
@@ -459,5 +499,58 @@ fn refill_listeners(inner: &mut Inner) {
                 socket.listen(*port).expect("closed socket can listen");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use vpn_core::{TunnelConfig, packet_channel};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_panic_under_the_stack_lock_closes_sockets_instead_of_spreading() {
+        let config = NetStackConfig::from_tunnel(&TunnelConfig {
+            addresses: vec!["10.0.0.2/32".parse().unwrap()],
+            dns: Vec::new(),
+            mtu: 1400,
+            routes: Vec::new(),
+        });
+        let (packets, _engine) = packet_channel(64);
+        let stack = NetStack::spawn(config, packets).unwrap();
+        let socket = Arc::new(stack.udp_bind("10.0.0.2:5000".parse().unwrap()).unwrap());
+        let reader = tokio::spawn({
+            let socket = Arc::clone(&socket);
+            async move { socket.recv_from(&mut [0u8; 64]).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!reader.is_finished());
+
+        // As a smoltcp panic on peer input would, while the stack task polls.
+        let shared = Arc::clone(&stack.shared);
+        let poisoner = std::thread::spawn(move || {
+            let _guard = shared.inner.lock().unwrap();
+            panic!("simulated panic inside the stack lock");
+        });
+        assert!(poisoner.join().is_err());
+        assert!(stack.shared.inner.is_poisoned());
+
+        let sent = socket.send_to(b"x", "10.0.0.1:53".parse().unwrap()).await;
+        assert!(matches!(sent, Err(NetStackError::Closed)), "{sent:?}");
+        let received = tokio::time::timeout(Duration::from_secs(5), reader)
+            .await
+            .expect("the waiting reader woke")
+            .unwrap();
+        assert!(
+            matches!(received, Err(NetStackError::Closed)),
+            "{received:?}"
+        );
+        assert!(matches!(
+            stack.udp_bind("10.0.0.2:5001".parse().unwrap()),
+            Err(NetStackError::Closed)
+        ));
+        stack.stop().await;
     }
 }
