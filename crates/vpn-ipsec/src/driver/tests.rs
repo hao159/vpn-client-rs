@@ -302,11 +302,19 @@ async fn liveness_check_runs_at_the_configured_interval_and_a_healthy_peer_keeps
     let mut r = rig(dpd).await;
     let start = Instant::now();
     for round in 1..=3u32 {
-        let (h, payloads, _) = r
-            .peer
-            .recv_ike(Duration::from_secs(15))
-            .await
-            .expect("liveness check");
+        let (h, payloads) = loop {
+            let (h, payloads, _) = r
+                .peer
+                .recv_ike(Duration::from_secs(15))
+                .await
+                .expect("liveness check");
+            // On a slow runner the driver can retransmit the previous check before our
+            // response reaches it; that is not a new round.
+            if round > 1 && h.message_id == FIRST_DRIVER_ID + round - 2 {
+                continue;
+            }
+            break (h, payloads);
+        };
         // Received by the peer, so a slow runner can observe it late (paused time
         // auto-advances during real socket I/O); never early, and never a round late.
         let at = Instant::now() - start;
