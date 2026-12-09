@@ -23,6 +23,7 @@ fn main() -> std::io::Result<()> {
     write_all(&dir, vpn_openvpn::testing::fuzz::seeds())?;
     write_all(&dir, vpn_fortissl::testing::fuzz::seeds())?;
     write_all(&dir, vpn_wireguard::testing::fuzz::seeds())?;
+    write_all(&dir, vpn_netstack::testing::fuzz::seeds())?;
     write_all(&dir, vpn_client::testing::fuzz::seeds())?;
     Ok(())
 }

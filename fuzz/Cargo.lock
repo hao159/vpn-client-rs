@@ -1703,6 +1703,7 @@ dependencies = [
  "vpn-client-rs",
  "vpn-fortissl",
  "vpn-ipsec",
+ "vpn-netstack",
  "vpn-openvpn",
  "vpn-wireguard",
 ]

@@ -18,6 +18,7 @@ vpn-ipsec = { path = "../crates/vpn-ipsec", features = ["testing"] }
 vpn-openvpn = { path = "../crates/vpn-openvpn", features = ["testing"] }
 vpn-fortissl = { path = "../crates/vpn-fortissl", features = ["testing"] }
 vpn-wireguard = { path = "../crates/vpn-wireguard", features = ["testing"] }
+vpn-netstack = { path = "../crates/vpn-netstack", features = ["testing"] }
 vpn-client-rs = { path = "../crates/vpn-client", features = ["testing", "wireguard"] }
 
 [[example]]
@@ -172,6 +173,13 @@ bench = false
 [[bin]]
 name = "dns_answer"
 path = "fuzz_targets/dns_answer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "netstack_ingress"
+path = "fuzz_targets/netstack_ingress.rs"
 test = false
 doc = false
 bench = false

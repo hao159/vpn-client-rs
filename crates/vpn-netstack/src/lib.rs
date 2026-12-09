@@ -9,6 +9,9 @@ mod error;
 mod ports;
 mod stack;
 mod tcp;
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub mod testing;
 mod udp;
 
 pub use config::NetStackConfig;

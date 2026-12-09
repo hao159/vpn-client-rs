@@ -78,6 +78,30 @@ impl NetStack {
         remote: SocketAddr,
         abort_on_drop: bool,
     ) -> Result<TcpStream, NetStackError> {
+        let stream = self.start_connect(remote, abort_on_drop)?;
+        let config = &self.shared.config;
+        let error = match tokio::time::timeout(
+            config.connect_timeout,
+            poll_fn(|cx| stream.poll_established(cx)),
+        )
+        .await
+        {
+            Ok(Ok(())) => return Ok(stream),
+            Ok(Err(error)) => error,
+            Err(_) => NetStackError::ConnectTimeout,
+        };
+        if !abort_on_drop {
+            stream.socket_abort();
+        }
+        Err(error)
+    }
+
+    /// Admits a connecting socket to `remote` and wakes the stack task to send its SYN.
+    pub(crate) fn start_connect(
+        &self,
+        remote: SocketAddr,
+        abort_on_drop: bool,
+    ) -> Result<TcpStream, NetStackError> {
         let shared = &self.shared;
         let config = &shared.config;
         if !config
@@ -118,21 +142,7 @@ impl NetStack {
             }
         };
         shared.notify.notify_one();
-
-        let error = match tokio::time::timeout(
-            config.connect_timeout,
-            poll_fn(|cx| stream.poll_established(cx)),
-        )
-        .await
-        {
-            Ok(Ok(())) => return Ok(stream),
-            Ok(Err(error)) => error,
-            Err(_) => NetStackError::ConnectTimeout,
-        };
-        if !abort_on_drop {
-            stream.socket_abort();
-        }
-        Err(error)
+        Ok(stream)
     }
 
     /// Listens on `port` with a pool of [`LISTEN_BACKLOG`] listening sockets.
