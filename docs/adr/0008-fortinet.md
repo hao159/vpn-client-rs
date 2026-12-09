@@ -1,0 +1,100 @@
+# ADR 0008: Fortinet gateways (IKEv2 deltas, SSL VPN, interactive auth)
+
+## Status
+
+Proposed, 2026-12-08.
+
+The status moves to Accepted when one `VpnClient` session completes certificate-authenticated IKEv2 with EAP-MSCHAPv2 against a FortiOS 8.0.x FortiGate-VM and runs one verified TCP echo, or this ADR records the stop reason. The SSL VPN live test is recorded as blocked (see Consequences). Either result is added to this ADR as an amendment; the decision and its alternatives are not rewritten.
+
+## Context
+
+The roadmap's Fortinet milestone asks for FortiGate IPsec deltas, SSL VPN and SAML/MFA ([ROADMAP](../ROADMAP.md)). Two research records collected the evidence on 2026-12-08: the [Fortinet protocol surface](../../plans/reports/researcher-261208-0924-fortinet-protocols.md) and the [FortiGate test gateway](../../plans/reports/researcher-261208-0924-fortigate-lab.md). The plan is [M4 — Fortinet](../../plans/261208-1742-m4-fortinet/plan.md). The protocol details this ADR relies on are in the [Fortinet protocol notes](../research/fortinet-protocol-notes.md).
+
+- **IKEv2.** FortiGate dial-up IKEv2 differs from the [ADR 0007](0007-ipsec-rust-native.md) envelope in five places:
+  - the FortiClient wizard authenticates the gateway with a pre-shared key plus EAP, which RFC 7296 §2.16 forbids;
+  - `digital-signature-auth` (RFC 7427) is off by default, so a certificate gateway signs with the legacy AUTH methods;
+  - hand-written configurations often offer only AES-CBC with HMAC-SHA2, and pre-7.6.5 CLI tunnels default to MODP-2048;
+  - split tunnels are pushed as CP `INTERNAL_IP4_SUBNET` attributes;
+  - MFA for non-FortiClient clients works only by appending an OTP to the password or by an out-of-band push from the RADIUS backend while IKE_AUTH waits.
+- **IKEv2 SAML and in-band IKEv2 OTP** use proprietary Fortinet extensions, which Fortinet documents as FortiClient-only.
+- **SSL VPN tunnel mode** is HTTPS login, an XML configuration, then PPP with a 6-byte header over TLS. Fortinet does not publish it; the behaviour is known from openconnect (LGPL-2.1) and openfortivpn (GPL-3.0). Fortinet removed tunnel mode from every model in FortiOS 7.6.3. It survives on 7.4.x until end of support on 2028-11-11, and on 7.6.0–7.6.2 for models with more than 2 GB of RAM.
+- **Test gateway.** The FortiGate-VM permanent trial is limited to DES before FortiOS 8.0.1, and our engines negotiate only AES. FortiOS 8.0.1 and later trials drop that limit, but 8.0 has no SSL VPN tunnel mode. No full-encryption gateway at 7.6.2 or earlier is available to this project.
+- **Interactive auth.** `Capabilities::interactive_auth` is a bare flag that nothing reads. `EngineContext` carries a fixed `connect_timeout` that each engine turns into its own deadline, and the session retries every error except `Cancelled` and `Rejected` ([ADR 0004](0004-engine-contract.md)).
+
+## Decision
+
+### IPsec
+
+- **Certificates only.** The gateway authenticates with a certificate signature. PSK gateway authentication is rejected: RFC 7296 §2.16 requires a public-key signature from the responder when EAP is used, and anyone holding a group PSK could impersonate the gateway and capture MSCHAPv2 for offline cracking. The stock PSK wizard configuration is documented as unsupported; the admin sets `authmethod signature`.
+- **AUTH methods.** Next to RFC 7427 ECDSA (method 14), the verifier accepts:
+  - RFC 4754 ECDSA methods 9 (P-256/SHA-256) and 10 (P-384/SHA-384), with the fixed `r‖s` signature re-encoded as DER and verified through webpki, which enforces the curve;
+  - legacy RSA method 1 (PKCS#1 v1.5 with SHA-1), through a webpki `SignatureVerificationAlgorithm` adapter over ring's `RSA_PKCS1_2048_8192_SHA1_FOR_LEGACY_USE_ONLY`. Only with `fortigate_compat`.
+
+  Method 11 (P-521) is refused, because ring has no P-521. RFC 7427 RSA and RSA-PSS are not added: they are not FortiGate's default, and strongSwan reports a Fortinet RSA-PSS trailer-field quirk.
+- **Leaf rule.** Exactly one CERT payload must have a subjectAltName matching the configured `gateway_id` and chain to the profile CA. If none or more than one qualifies, the gateway is refused. Extra self-signed CERT payloads that are not the configured CA are ignored.
+- **`fortigate_compat`.** A per-profile opt-in, off by default, adds AES-CBC-256/128 with HMAC-SHA2-256/384/512 for IKE and ESP (offered after AES-GCM) and AUTH method 1. With it off, the offer and the INVALID_KE acceptance set are exactly M3's, so an unauthenticated INVALID_KE cannot downgrade a profile.
+  - Integrity uses `ring::hmac`, with constant-time verification of the truncated tag. No second HMAC crate is added.
+  - AES-CBC uses RustCrypto `aes` and `cbc`.
+- **MODP-2048 is deferred.** ADR 0007's rule that no crypto primitive is implemented in this repository stays, and ring has no finite-field Diffie-Hellman. FortiOS 7.6.5+ and the wizard default to groups 20 and 21. An INVALID_KE asking for group 14 is a retryable handshake error whose message names the admin workaround: add DH group 20 to the tunnel.
+- **IKE fragmentation (RFC 7383).** Receive-side reassembly is added only if the RSA-chain IKE_AUTH reply measured on the lab gateway exceeds 1280 bytes. Otherwise this ADR records the measurement and the limit.
+- **Routes.** The CP request adds `INTERNAL_IP4_NETMASK` and `INTERNAL_IP4_SUBNET`. Routes are the CP subnets intersected with the narrowed TSr, which fails closed; with no CP subnets, the TSr behaviour is unchanged. A pushed DNS server outside every route gets a host route when TSr covers it; otherwise a warning event names the dropped server.
+- **MFA.**
+  - `IpsecConfig.otp = Append` prompts for an OTP before the IKE SA is opened and sends `password ‖ otp` as the MSCHAPv2 secret. The answer is never cached across attempts.
+  - `IpsecConfig.push_wait` (5–120 s) extends the deadline of the round after the MSCHAPv2 response, which is sent only after the gateway is authenticated, so an out-of-band push can complete. A timeout in that round is `Rejected` and never retried, so the user is not pushed twice. `FIRST_AUTH_WAIT` keeps guarding the round before gateway authentication.
+- **Blocked:** IKEv2 SAML and in-band IKEv2 OTP. Both are proprietary and FortiClient-only.
+
+### SSL VPN
+
+- A new crate, `vpn-fortissl`, compiled only with a new, non-default `fortissl` feature of `vpn-client-rs`.
+- Built on `tokio-rustls` (its own `rustls::ClientConfig`: ring provider, the profile CA as the only root, standard hostname verification, TLS 1.2 and 1.3), `httparse` with hand-written requests, and `roxmltree` for the tunnel configuration. LCP and IPCP are written by hand, because `ppproto` keeps its state machines private.
+- TLS only. DTLS and the non-PPP `tun` wire mode are out of scope.
+- Login covers a password, the token challenges (OTP, FortiToken push, HTML form), SAML through a browser event and a hardened localhost callback or a pasted id, and an injected `SVPNCOOKIE`.
+- The cookie lives for one connect attempt. Every attempt that logged in also logs out, on failure as on disconnect; an injected cookie is never logged out by a failed attempt, because the caller owns it.
+- Targets FortiOS 7.4.x and 7.6.0–7.6.2. The live test is blocked for lack of a full-encryption gateway; the crate is tested offline against an in-repo protocol fixture, which proves nothing about FortiGate interop.
+
+### Interactive auth
+
+This amends the [ADR 0004](0004-engine-contract.md) engine contract; its decision is unchanged.
+
+- `vpn_core::prompt` defines `PromptRequest` (`Secret`, `Otp`), `PromptAnswer` (`Text`, `Dismissed`) and an async `Prompter` trait with a per-request `PromptId` and a `cancel` hook. `OtpMode { None, Append }` is defined once there.
+- Browser logins and push approvals are not prompts. They are new `SessionEvent` variants, `OpenBrowser { url }` and `PushPending { message }`.
+- `EngineContext.connect_timeout` is replaced by a `ConnectDeadline` handle shared by the session's outer wait and the engine. Time spent in `ctx.interactive(..)`, which includes every prompt, pauses the deadline, bounded by `SessionOptions.interactive_timeout` (default 5 minutes per attempt). Engines read the deadline through the handle on every wait.
+- `SessionOptions.prompter` routes the application's prompter. `VpnClient::connect` refuses a configuration that needs a prompter when none is set, before any attempt. A one-time answer (an OTP, a browser login, a cookie derived from them) is never replayed: each attempt prompts again, and a refusal after one was used is `Rejected`. `Dismissed` maps to `Cancelled`.
+
+### Dependencies and licenses
+
+Checked on 2026-12-08 with `cargo deny check` on a scratch workspace that added all five crates; `deny.toml` is unchanged and no exception is added.
+
+| Crate | Version | License | Transitive additions |
+| --- | --- | --- | --- |
+| `tokio-rustls` | 0.26.6 | MIT OR Apache-2.0 | none (`rustls` is already locked) |
+| `httparse` | 1.10.1 | MIT OR Apache-2.0 | none |
+| `roxmltree` | 0.21.2 | MIT OR Apache-2.0 | none |
+| `aes` | 0.9.4 | MIT OR Apache-2.0 | `cpubits` 0.1.1 (MIT OR Apache-2.0) |
+| `cbc` | 0.2.1 | MIT OR Apache-2.0 | `block-padding` 0.4.2 (MIT OR Apache-2.0) |
+
+`aes` and `cbc` share `cipher` 0.5 with `des`, already locked for EAP-MSCHAPv2.
+
+## Consequences
+
+- **Security-critical code.** The legacy AUTH adapters, the `fortigate_compat` downgrade boundary, the fragment reassembly if added, the localhost SAML listener, and cookie handling with logout on failure join the independent review list ([SECURITY_MODEL](../SECURITY_MODEL.md)).
+- **SHA-1.** AUTH method 1 signs with SHA-1. It is opt-in, applies only to the AUTH payload, and never to certificate chains, whose webpki policy is unchanged.
+- **SAML callback.** The callback carries no `state` value that binds it to this login, so a local process could fix a session id that is valid on the same gateway. The listener binds IPv4 loopback only, checks `Host` and `Sec-Fetch-Dest`, and has size and time limits.
+- **Shrinking SSL VPN target.** SSL VPN tunnel mode is gone from FortiOS 7.6.3 and 8.0, and 7.4.x reaches end of support on 2028-11-11. The engine stays experimental, offline only, until a live run exists.
+- **Incompatible FortiGate configurations:** PSK gateway authentication, MODP-only phase 1 proposals, `eap-cert-auth` or EMS serial checks, host-check posture, IKEv2 SAML and in-band IKEv2 OTP.
+- **Source compatibility.** `IpsecConfig` gains fields and a `Default`; struct literals must add `..Default::default()`. `EngineContext` and `SessionOptions` change shape (see Interactive auth).
+- **Stop conditions.** Record the reason here and stop the affected track, not the milestone, if:
+  - the 8.0.x trial does not negotiate AES with this client, even after nested virtualization is enabled;
+  - the FortiGate-VM cannot boot on the lab VM under TCG or nested KVM within the lab budget (restore failures fall back to a cold boot first);
+  - the trial license shows invalid after a restored or cold boot of the activated disk with outbound access closed (a license refusal, recorded separately from QEMU failures);
+  - FortiGate's certificate AUTH cannot be verified with ring and webpki.
+
+## Alternatives considered
+
+License statements below are a reading of license text, not legal advice. The decision does not depend on them, because the chosen path adds no license outside the allow list.
+
+- **openconnect through FFI.** It implements Fortinet SSL VPN with SAML and DTLS. Not chosen: LGPL-2.1 linking on three operating systems, a C build with GnuTLS or OpenSSL, and its own TUN-oriented I/O model.
+- **openfortivpn.** Not chosen: GPL-3.0 is incompatible with the workspace license, and it drives pppd and the OS network stack. Its behaviour is reference reading only; no code is taken.
+- **PSK gateway authentication behind an opt-in.** Not chosen: it would break RFC 7296 §2.16 and the ADR 0007 stance that gateway certificate verification is not optional.
+- **Reverse-engineering IKEv2 SAML.** Not chosen: proprietary, undocumented, with EULA and interop risk.
+- **MODP-2048 in this repository on a big-integer crate.** Deferred: it would implement a crypto primitive here, against ADR 0007, for a case that one admin setting removes.

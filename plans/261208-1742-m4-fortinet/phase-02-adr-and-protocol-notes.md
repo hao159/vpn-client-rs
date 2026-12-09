@@ -1,7 +1,7 @@
 ---
 phase: 2
 title: "ADR and protocol notes"
-status: pending
+status: done
 priority: P1
 effort: "8h"
 dependencies: [1]

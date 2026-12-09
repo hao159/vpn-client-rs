@@ -87,7 +87,7 @@ Assessment `[UNVERIFIED]`: the term mostly matches unrelated crates (ESP32 targe
 | anyconnect | 0.1.2 | 2026-12-07 | 44 |
 | xpc-sys | 1.0.0 | 2025-06-04 | 30 |
 
-Assessment `[UNVERIFIED]`: no Fortinet SSL VPN client crate appears. `anyconnect` / `anyconnect-sys` (0.1.2, very new, low downloads) relate to Cisco AnyConnect, likely as FFI; they need a license and source review before any consideration.
+Assessment: no Fortinet SSL VPN client crate appears (confirmed again on 2026-12-08; the protocol is described in the [Fortinet protocol notes](fortinet-protocol-notes.md)). `anyconnect` / `anyconnect-sys` (0.1.2, very new, low downloads) relate to Cisco AnyConnect, likely as FFI; they need a license and source review before any consideration.
 
 ## ppp
 
@@ -104,7 +104,7 @@ Assessment `[UNVERIFIED]`: no Fortinet SSL VPN client crate appears. `anyconnect
 | packet-dissector | 0.6.3 | 2026-11-08 | 1782 |
 | sidereon | 4.3.0 | 2026-12-03 | 1701 |
 
-Assessment `[UNVERIFIED]`: `ppproto` (a no-std PPP implementation used by `embassy-net-ppp`) is the closest candidate for the PPP layer of Fortinet SSL VPN; whether it covers LCP/IPCP options a Fortinet gateway negotiates is unknown. The `ppp` crate name appears unrelated to the network protocol.
+Assessment: `ppproto` 0.2.1 was read on 2026-12-08 and cannot be used for Fortinet SSL VPN: only its HDLC serial type is public, and its LCP sends ACCM and rejects MRU and Magic-Number. The `ppp` crate is unrelated to the network protocol. `vpn-fortissl` writes LCP and IPCP by hand; see the [Fortinet protocol notes](fortinet-protocol-notes.md) and [ADR 0008](../adr/0008-fortinet.md).
 
 ## sstp
 

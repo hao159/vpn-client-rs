@@ -1,7 +1,7 @@
 ---
 title: "M4 — Fortinet"
 description: "Reach FortiGate gateways: FortiGate deltas in the IKEv2/IPsec engine proven live against a FortiOS 8.0.x FortiGate-VM, a Rust-native SSL VPN tunnel-mode engine with password, OTP and SAML login, and an interactive-auth contract shared by both, with SSL VPN live interop recorded as blocked."
-status: pending
+status: in-progress
 priority: P1
 effort: 156h
 branch: feat/fortinet
@@ -61,8 +61,8 @@ flowchart LR
 
 | # | Phase | Status |
 |---|-------|--------|
-| 1 | [macOS timing tests](./phase-01-macos-timing-tests.md) | Pending |
-| 2 | [ADR and protocol notes](./phase-02-adr-and-protocol-notes.md) | Pending |
+| 1 | [macOS timing tests](./phase-01-macos-timing-tests.md) | Done |
+| 2 | [ADR and protocol notes](./phase-02-adr-and-protocol-notes.md) | Done |
 | 3 | [FortiGate lab fixture](./phase-03-fortigate-lab-fixture.md) | Pending |
 | 4 | [Interactive-auth contract](./phase-04-interactive-auth-contract.md) | Pending |
 | 5 | [IPsec FortiGate deltas](./phase-05-ipsec-fortigate-deltas.md) | Pending |
