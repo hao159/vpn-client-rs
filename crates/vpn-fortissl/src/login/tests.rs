@@ -16,17 +16,17 @@ struct Outcome {
 }
 
 async fn login_with(gw: &Gateway, auth: Auth, answers: Option<Arc<Scripted>>) -> Outcome {
-    login_within(gw, auth, answers, CONNECT_TIMEOUT).await
+    login_within(gw.config(auth), answers, CONNECT_TIMEOUT).await
 }
 
-/// [`login_with`] with its own connect timeout.
+/// Logs in with `config` and its own connect timeout. Tests whose gateway answers after a
+/// long wait use it in real time with a short timeout: with paused time, the clock can
+/// jump to the deadline while a loopback socket is still delivering (seen on macOS).
 async fn login_within(
-    gw: &Gateway,
-    auth: Auth,
+    config: crate::FortiSslConfig,
     answers: Option<Arc<Scripted>>,
     connect: Duration,
 ) -> Outcome {
-    let config = gw.config(auth);
     let endpoint = Endpoint::new(&config).unwrap();
     let prompter = answers.clone().map(|a| a as Arc<dyn Prompter>);
     let (ctx, mut events, _cancel) = context_with(prompter, connect);
@@ -181,8 +181,9 @@ async fn a_denied_push_is_rejected() {
     assert!(matches!(err, VpnError::Rejected(_)), "{err}");
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_push_that_outlives_the_connect_deadline_is_rejected_not_retried() {
+    // Real time, with a 2 s connect timeout and the shortest push_wait.
     let gw = Gateway::start(Script {
         second_factor: SecondFactor::Push {
             approve: true,
@@ -191,18 +192,23 @@ async fn a_push_that_outlives_the_connect_deadline_is_rejected_not_retried() {
         ..Script::default()
     })
     .await;
-    let started = tokio::time::Instant::now();
-    let err = login_with(&gw, gw.password_auth(OtpMode::None), None)
+    let mut config = gw.config(gw.password_auth(OtpMode::None));
+    config.push_wait = Duration::from_secs(5);
+    let started = std::time::Instant::now();
+    let err = login_within(config, None, Duration::from_secs(2))
         .await
         .result
         .unwrap_err();
     assert!(matches!(err, VpnError::Rejected(_)), "{err}");
-    // The push is not paused time: it ends at the connect deadline (15 s, less the 1 s
-    // margin) plus one push_wait (60 s), and the error names that limit.
-    assert_eq!(started.elapsed(), Duration::from_secs(74));
+    // The push is not paused time: it ends at the connect deadline (2 s, less the 1 s
+    // margin) plus one push_wait (5 s), and the error names that limit.
+    let elapsed = started.elapsed();
     assert!(
-        err.to_string()
-            .contains("push approval timed out after 75s"),
+        (Duration::from_secs(6)..Duration::from_secs(9)).contains(&elapsed),
+        "{elapsed:?}"
+    );
+    assert!(
+        err.to_string().contains("push approval timed out after 7s"),
         "{err}"
     );
 }
@@ -221,8 +227,7 @@ async fn an_announced_push_extends_the_connect_deadline_by_push_wait() {
     .await;
     let started = std::time::Instant::now();
     let out = login_within(
-        &gw,
-        gw.password_auth(OtpMode::None),
+        gw.config(gw.password_auth(OtpMode::None)),
         None,
         Duration::from_secs(2),
     )
@@ -338,7 +343,7 @@ async fn an_unreachable_gateway_is_retryable() {
     assert!(matches!(err, VpnError::Io(_)), "{err}");
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_slow_gateway_after_a_code_is_rejected() {
     let gw = Gateway::start(Script {
         second_factor: SecondFactor::Appended { code: "1".into() },
@@ -346,12 +351,18 @@ async fn a_slow_gateway_after_a_code_is_rejected() {
         ..Script::default()
     })
     .await;
+    // Real time with a 2 s connect timeout: the code is sent, then the gateway stalls.
     let answers = Scripted::new(&[Some("1")], Duration::ZERO);
-    let err = login_with(&gw, gw.password_auth(OtpMode::Append), Some(answers))
-        .await
-        .result
-        .unwrap_err();
+    let err = login_within(
+        gw.config(gw.password_auth(OtpMode::Append)),
+        Some(answers),
+        Duration::from_secs(2),
+    )
+    .await
+    .result
+    .unwrap_err();
     assert!(matches!(err, VpnError::Rejected(_)), "{err}");
+    assert_eq!(gw.counters().login_posts, 1);
 }
 
 #[tokio::test]
