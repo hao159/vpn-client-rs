@@ -81,7 +81,7 @@ pub(crate) enum VerifyError {
     /// The EKU extension contains neither serverAuth nor `id-kp-ipsecIKE`.
     #[error("gateway certificate extended key usage does not allow IKE")]
     Eku,
-    /// IDr differs from the configured gateway identity.
+    /// IDr names neither the configured gateway nor the certificate's own subject.
     #[error("gateway IDr does not match the configured gateway")]
     IdentityMismatch,
     /// The certificate does not name the configured gateway identity.
@@ -263,9 +263,10 @@ impl ExtendedKeyUsageValidator for IkeGatewayEku {
 
 /// Verifies the gateway's certificates at `now` and picks its leaf: exactly one CERT
 /// payload must chain to `trust` (the others serving as intermediates), be an end entity
-/// that passes the EKU policy, and be named `id` by its subject alternative names. `id`
-/// must also equal `idr`. Certificates that do not qualify, such as an extra self-signed
-/// root, are ignored; when none qualifies, the first certificate's failure is reported.
+/// that passes the EKU policy, and be named `id` by its subject alternative names. `idr`
+/// must name `id`, or be that certificate's own subject DN. Certificates that do not
+/// qualify, such as an extra self-signed root, are ignored; when none qualifies, the
+/// first certificate's failure is reported.
 pub(crate) fn verify_gateway(
     trust: &GatewayTrust,
     certs: &[Vec<u8>],
@@ -331,11 +332,26 @@ fn qualify_leaf(
         None,
     )
     .map_err(chain_error)?;
-    if !id.matches(idr) {
+    if !id.matches(idr) && !names_own_subject(&cert, idr) {
         return Err(VerifyError::IdentityMismatch);
     }
     cert.verify_is_valid_for_subject_name(&id.server_name()?)
         .map_err(|_| VerifyError::NameMismatch)
+}
+
+/// Whether `idr` is an `ID_DER_ASN1_DN` equal, byte for byte, to the certificate's own
+/// subject. A FortiGate sends that IDr by default. It adds no identity claim: the
+/// certificate must still be named by the configured `gateway_id` in its subject
+/// alternative names.
+fn names_own_subject(cert: &EndEntityCert<'_>, idr: &Identification) -> bool {
+    if idr.id_type != id_type::DER_ASN1_DN {
+        return false;
+    }
+    let contents = cert.subject();
+    let mut name = vec![0x30];
+    der_length(contents.len(), &mut name);
+    name.extend_from_slice(contents);
+    idr.data == name
 }
 
 fn chain_error(e: webpki::Error) -> VerifyError {
@@ -756,6 +772,66 @@ pub(crate) mod tests {
                 VerifyError::IdentityMismatch
             );
         }
+    }
+
+    /// The DER Name of a certificate's subject, as an `ID_DER_ASN1_DN` IDr carries it.
+    fn subject_idr(der: &[u8]) -> Identification {
+        let der = CertificateDer::from(der);
+        let cert = EndEntityCert::try_from(&der).unwrap();
+        let mut name = vec![0x30];
+        der_length(cert.subject().len(), &mut name);
+        name.extend_from_slice(cert.subject());
+        Identification::new(id_type::DER_ASN1_DN, name)
+    }
+
+    #[test]
+    fn a_dn_idr_must_be_the_leaf_subject_and_the_san_must_name_the_gateway() {
+        let ca = TestCa::new("ca");
+        let leaf = ca.gateway();
+        let impostor = ca.issue(Spec {
+            sans: &["other.example.com"],
+            ..Spec::default()
+        });
+        let trust = ca.trust();
+        let id = dns_id();
+        verify_gateway(
+            &trust,
+            std::slice::from_ref(&leaf.der),
+            &id,
+            &subject_idr(&leaf.der),
+            now(),
+        )
+        .unwrap();
+        // The impostor's own DN passes the IDr check, not the name check.
+        assert_eq!(
+            verify_gateway(
+                &trust,
+                std::slice::from_ref(&impostor.der),
+                &id,
+                &subject_idr(&impostor.der),
+                now()
+            )
+            .unwrap_err(),
+            VerifyError::NameMismatch
+        );
+        // The CA's DN is not the leaf's subject.
+        let ca_der = CertificateDer::pem_slice_iter(ca.pem.as_bytes())
+            .next()
+            .unwrap()
+            .unwrap()
+            .to_vec();
+        let ca_name = subject_idr(&ca_der);
+        assert_eq!(
+            verify_gateway(
+                &trust,
+                std::slice::from_ref(&leaf.der),
+                &id,
+                &ca_name,
+                now()
+            )
+            .unwrap_err(),
+            VerifyError::IdentityMismatch
+        );
     }
 
     #[test]
@@ -1277,7 +1353,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_fortigate_default_identity_is_the_certificate_subject_dn() {
+    fn a_fortigate_default_identity_the_certificate_subject_dn_is_accepted() {
         let c = fortigate::capture("ecdsa-dn-idr");
         assert_eq!(c.idr_type, id_type::DER_ASN1_DN);
         let subject = EndEntityCert::try_from(&CertificateDer::from(c.certs[0].as_slice()))
@@ -1285,9 +1361,24 @@ pub(crate) mod tests {
             .unwrap();
         // IDr carries the DER Name, tag and length included; webpki's subject is its contents.
         assert_eq!(&c.idr[2..], subject.as_slice());
-        // A DNS gateway identity does not match a DN IDr.
+        // The DN IDr is accepted because it is the leaf's own subject, and the leaf's
+        // subject alternative name is the configured gateway.
+        let v = verify_capture(&c, fortigate::CA_ECDSA).unwrap();
+        v.verify_auth(c.auth_method, &c.auth_data, &c.octets, false)
+            .unwrap();
+        // Any other DN is refused.
+        let mut other = c.idr.clone();
+        *other.last_mut().unwrap() ^= 1;
+        let trust = GatewayTrust::from_pem(fortigate::CA_ECDSA).unwrap();
         assert_eq!(
-            verify_capture(&c, fortigate::CA_ECDSA).unwrap_err(),
+            verify_gateway(
+                &trust,
+                &c.certs,
+                &GatewayId::parse(&c.gateway_id).unwrap(),
+                &Identification::new(id_type::DER_ASN1_DN, other),
+                UnixTime::since_unix_epoch(Duration::from_secs(c.captured_at)),
+            )
+            .unwrap_err(),
             VerifyError::IdentityMismatch
         );
     }
