@@ -1,7 +1,7 @@
 ---
 phase: 6
 title: "Security review passes"
-status: pending
+status: in-review
 priority: P1
 effort: "20h"
 dependencies: [2, 4]

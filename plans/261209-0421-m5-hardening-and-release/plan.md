@@ -57,12 +57,12 @@ flowchart LR
 | # | Phase | Status |
 |---|-------|--------|
 | 1 | [Release policy ADR and roadmap](./phase-01-release-policy-adr.md) | Done |
-| 2 | [Parser fuzzing in CI](./phase-02-parser-fuzzing.md) | Pending |
-| 3 | [Windows key-file ACL checks](./phase-03-windows-key-file-acl.md) | Pending |
-| 4 | [Traffic-leak audit](./phase-04-traffic-leak-audit.md) | Pending |
-| 5 | [Release-build benchmarks](./phase-05-release-benchmarks.md) | Pending |
-| 6 | [Security review passes](./phase-06-security-review.md) | Pending |
-| 7 | [Release 0.1.0](./phase-07-release-0-1-0.md) | Pending |
+| 2 | [Parser fuzzing in CI](./phase-02-parser-fuzzing.md) | In review (#11): 22 targets, 30-minute campaign clean |
+| 3 | [Windows key-file ACL checks](./phase-03-windows-key-file-acl.md) | In review (#9) |
+| 4 | [Traffic-leak audit](./phase-04-traffic-leak-audit.md) | In review (#10); live runs blocked on `VPNRS_VM` |
+| 5 | [Release-build benchmarks](./phase-05-release-benchmarks.md) | In review (#12, stacked on #11) |
+| 6 | [Security review passes](./phase-06-security-review.md) | In review (#13 and #9); human review open |
+| 7 | [Release 0.1.0](./phase-07-release-0-1-0.md) | Pending: blocked on M4 closing and user approval |
 
 Branches: one branch and one PR per phase, each from current `origin/main` (`feat/m5-<phase-slug>`), so M4's resumed live work and M5 merge in small pieces. Phases 2, 3 and 4 may run in parallel after phase 1, but they share `docs/SECURITY_MODEL.md` and `.github/workflows/ci.yml` (2 and 4), the root `Cargo.toml` and `crates/vpn-client/Cargo.toml` (2 and 3). Merge order 3 → 4 → 2: each later PR rebases and keeps every earlier SECURITY_MODEL test name (check with `git diff` that no test name disappears). Phase 2's move of `vpn-ipsec` test builders lands early to limit conflicts with M4 phase 5. Phase 2 extends the existing `testing` feature, which phases 4 and 5 reuse. <!-- Red Team: shared files -->
 

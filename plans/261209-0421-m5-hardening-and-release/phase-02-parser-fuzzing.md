@@ -1,7 +1,7 @@
 ---
 phase: 2
 title: "Parser fuzzing in CI"
-status: pending
+status: in-review
 priority: P1
 effort: "30h"
 dependencies: [1]
