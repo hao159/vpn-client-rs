@@ -256,24 +256,36 @@ fn windows_refusal(
     let path = path.display();
     Error::Profile(match e {
         OpenError::Io(e) => return io_context(e, io_what),
-        OpenError::ReparsePoint => {
-            format!("{what} {path} must not be a symlink, junction or other reparse point")
-        }
+        // OneDrive placeholders and compressed or deduplicated files are reparse points
+        // too; telling them apart from links needs more FFI than it is worth.
+        OpenError::ReparsePoint => format!(
+            "{what} {path} must not be a symlink, junction or other reparse point \
+             (cloud-synced, compressed and deduplicated files are reparse points too)"
+        ),
         OpenError::WrongType if object == Object::ProfileDir => {
             format!("{what} {path} must be a directory")
         }
         OpenError::WrongType => format!("{what} {path} must be a regular file"),
+        // The fixes are cmd.exe commands: `%USERNAME%` does not expand in PowerShell.
         OpenError::Refused(refusal @ Refusal::Owner(_)) => format!(
             "{what} {path} {refusal}; it must be owned by you, SYSTEM or Administrators \
-             (icacls \"{path}\" /setowner \"%USERNAME%\")"
+             (cmd.exe: icacls \"{path}\" /setowner \"%USERNAME%\")"
         ),
-        OpenError::Refused(refusal) if object == Object::KeyFile => format!(
-            "{what} {path} {refusal}; only you, SYSTEM and Administrators may access it \
-             (icacls \"{path}\" /inheritance:r /grant:r \"%USERNAME%:F\")"
-        ),
+        OpenError::Refused(refusal) if object == Object::KeyFile => {
+            let remove = match &refusal {
+                Refusal::Grant { sid, .. } => {
+                    format!(", then icacls \"{path}\" /remove:g *{sid}")
+                }
+                _ => String::new(),
+            };
+            format!(
+                "{what} {path} {refusal}; only you, SYSTEM and Administrators may access it \
+                 (cmd.exe: icacls \"{path}\" /inheritance:r /grant:r \"%USERNAME%:F\"{remove})"
+            )
+        }
         OpenError::Refused(ref refusal @ Refusal::Grant { ref sid, .. }) => format!(
             "{what} {path} {refusal}; only you, SYSTEM and Administrators may modify it \
-             (icacls \"{path}\" /remove:g *{sid})"
+             (cmd.exe: icacls \"{path}\" /inheritance:d, then icacls \"{path}\" /remove:g *{sid})"
         ),
         OpenError::Refused(refusal) => {
             format!("{what} {path} {refusal}; only you, SYSTEM and Administrators may modify it")
