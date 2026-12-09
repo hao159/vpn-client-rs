@@ -260,9 +260,31 @@ impl EspSa {
     }
 }
 
+/// Seals an arbitrary plaintext (inner packet, padding and trailer already appended).
+#[cfg(any(test, feature = "testing"))]
+pub(crate) fn seal_raw(sa: &mut EspSa, seq: u32, plaintext: &[u8]) -> Vec<u8> {
+    let iv = u64::from(seq).to_be_bytes();
+    let mut out = [&sa.outbound_spi[..], &seq.to_be_bytes(), &iv].concat();
+    let mut body = plaintext.to_vec();
+    let Protection::Gcm(keys) = &sa.protection else {
+        panic!("AES-GCM keys")
+    };
+    let (seal_key, seal_salt) = (&keys.seal_key, &keys.seal_salt);
+    let tag = seal_key
+        .seal_in_place_separate_tag(
+            nonce(seal_salt, &iv),
+            Aad::from(&out[..HEADER_LEN]),
+            &mut body,
+        )
+        .unwrap();
+    out.extend_from_slice(&body);
+    out.extend_from_slice(tag.as_ref());
+    out
+}
+
 /// Appends `inner`, RFC 4303 padding (1, 2, 3, …) to a multiple of `block` with the
 /// trailer, the pad length and the next header.
-fn push_plaintext(out: &mut Vec<u8>, inner: &[u8], block: usize) {
+pub(crate) fn push_plaintext(out: &mut Vec<u8>, inner: &[u8], block: usize) {
     out.extend_from_slice(inner);
     let pad = (block - (inner.len() + 2) % block) % block;
     out.extend((1..=pad).map(|i| i as u8));

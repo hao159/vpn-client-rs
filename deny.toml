@@ -5,13 +5,18 @@ all-features = true
 version = 2
 yanked = "deny"
 ignore = [
-    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 enables its AVX-512 backend only on a nightly compiler; we pin stable 1.100.1, and boringtun reaches the crate only through x25519-dalek (Montgomery ladder and serial basepoint table), which the advisory lists as unaffected. No 4.x fix exists; remove when boringtun moves to x25519-dalek 3 / curve25519-dalek >= 5.1.0." },
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 enables its AVX-512 backend only on a nightly compiler; we pin stable 1.100.1 for every shipped build (the only nightly build is the fuzz/ binaries, which are never shipped), and boringtun reaches the crate only through x25519-dalek (Montgomery ladder and serial basepoint table), which the advisory lists as unaffected. No 4.x fix exists; remove when boringtun moves to x25519-dalek 3 / curve25519-dalek >= 5.1.0." },
 ]
 
 [licenses]
 version = 2
 allow = ["MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause", "ISC", "0BSD", "Unicode-3.0", "Zlib"]
 confidence-threshold = 0.9
+# Only the fuzz/ workspace (never shipped) depends on libfuzzer-sys, which bundles LLVM's
+# libFuzzer under the NCSA licence (permissive, BSD-style). Scoped to that one crate.
+exceptions = [
+    { crate = "libfuzzer-sys", allow = ["NCSA"] },
+]
 
 [bans]
 multiple-versions = "warn"

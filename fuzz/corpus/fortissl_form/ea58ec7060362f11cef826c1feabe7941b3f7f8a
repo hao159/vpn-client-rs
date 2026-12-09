@@ -1,0 +1,1 @@
+<html><body><form action="/remote/logincheck" method="post"><input type="hidden" name="username" value="alice"><input type=hidden name=magic value="4-5&amp;6"><INPUT TYPE='hidden' NAME='reqid' VALUE='99'><input type="hidden" name="grpid" value="0,1,"><input type="password" name="credential" value=""><input type="submit" name="submit" value="Login"></form></body></html>

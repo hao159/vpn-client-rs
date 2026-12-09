@@ -1,62 +1,11 @@
 use std::time::{Duration, Instant};
 
-use zeroize::Zeroizing;
-
 use super::*;
 use crate::cbc_hmac::Integ;
-use crate::keys::ChildKeys;
-
-const CLIENT_SPI: [u8; 4] = [0xc0, 0, 0, 1];
-const GATEWAY_SPI: [u8; 4] = [0xc1, 0xc2, 0xc3, 0xc4];
-
-fn child(inbound: [u8; 4], outbound: [u8; 4], seal: u8, open: u8) -> ChildSa {
-    ChildSa {
-        inbound_spi: inbound,
-        outbound_spi: outbound,
-        cipher: Cipher::Gcm { key_len: 32 },
-        keys: ChildKeys {
-            encr_i: Zeroizing::new(vec![seal; 36]),
-            integ_i: Zeroizing::new(Vec::new()),
-            encr_r: Zeroizing::new(vec![open; 36]),
-            integ_r: Zeroizing::new(Vec::new()),
-        },
-    }
-}
-
-/// The client's SA and the gateway's mirror image of it.
-fn pair() -> (EspSa, EspSa) {
-    (
-        EspSa::new(&child(CLIENT_SPI, GATEWAY_SPI, 1, 2)).unwrap(),
-        EspSa::new(&child(GATEWAY_SPI, CLIENT_SPI, 2, 1)).unwrap(),
-    )
-}
-
-fn ipv4(len: usize) -> Vec<u8> {
-    let mut p = vec![0u8; len];
-    p[0] = 0x45;
-    p
-}
-
-/// Seals an arbitrary plaintext (inner packet, padding and trailer already appended).
-fn seal_raw(sa: &mut EspSa, seq: u32, plaintext: &[u8]) -> Vec<u8> {
-    let iv = u64::from(seq).to_be_bytes();
-    let mut out = [&sa.outbound_spi[..], &seq.to_be_bytes(), &iv].concat();
-    let mut body = plaintext.to_vec();
-    let Protection::Gcm(keys) = &sa.protection else {
-        panic!("AES-GCM keys")
-    };
-    let (seal_key, seal_salt) = (&keys.seal_key, &keys.seal_salt);
-    let tag = seal_key
-        .seal_in_place_separate_tag(
-            nonce(seal_salt, &iv),
-            Aad::from(&out[..HEADER_LEN]),
-            &mut body,
-        )
-        .unwrap();
-    out.extend_from_slice(&body);
-    out.extend_from_slice(tag.as_ref());
-    out
-}
+use crate::testing::{
+    ESP_CLIENT_SPI as CLIENT_SPI, ESP_GATEWAY_SPI as GATEWAY_SPI, esp_cbc_child as cbc_child,
+    esp_pair as pair, ipv4,
+};
 
 #[test]
 fn round_trip_with_rfc4303_padding() {
@@ -176,20 +125,6 @@ fn sequence_numbers_never_wrap() {
         client.seal(&ipv4(20), &mut out),
         Err(SealError::SequenceExhausted)
     );
-}
-
-fn cbc_child(inbound: [u8; 4], outbound: [u8; 4], seal: u8, open: u8, integ: Integ) -> ChildSa {
-    ChildSa {
-        inbound_spi: inbound,
-        outbound_spi: outbound,
-        cipher: Cipher::Cbc { key_len: 16, integ },
-        keys: ChildKeys {
-            encr_i: Zeroizing::new(vec![seal; 16]),
-            integ_i: Zeroizing::new(vec![seal ^ 0x80; integ.key_len()]),
-            encr_r: Zeroizing::new(vec![open; 16]),
-            integ_r: Zeroizing::new(vec![open ^ 0x80; integ.key_len()]),
-        },
-    }
 }
 
 #[test]

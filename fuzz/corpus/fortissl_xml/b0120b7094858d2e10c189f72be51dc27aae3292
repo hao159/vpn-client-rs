@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<sslvpn-tunnel ver="2" dtls="1">
+  <dtls-config heartbeat-interval="10" heartbeat-fail-count="10"/>
+  <tunnel-method value="ppp"/>
+  <fos platform="FGVM64" major="7" minor="4" patch="3"/>
+  <auth-ses tun-connect-without-reauth="0"/>
+  <ipv4>
+    <dns ip="10.0.0.53"/>
+    <dns ip="172.16.9.9"/>
+    <dns domain="example.internal"/>
+    <split-dns domains="corp.example" dnsserver1="10.0.0.53"/>
+    <assigned-addr ipv4="10.212.134.200"/>
+    <split-tunnel-info>
+      <addr ip="10.0.0.0" mask="255.255.0.0"/>
+      <addr ip="192.168.0.0" mask="255.255.255.0" negate="1"/>
+    </split-tunnel-info>
+  </ipv4>
+  <idle-timeout val="3600"/>
+  <auth-timeout val="18000"/>
+</sslvpn-tunnel>

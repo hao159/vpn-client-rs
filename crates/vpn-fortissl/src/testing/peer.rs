@@ -23,10 +23,10 @@ pub const DNS2: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 54);
 pub const LCP_OPT_AUTH: u8 = 3;
 /// A protocol the client does not speak (CCP).
 pub const UNKNOWN_PROTOCOL: u16 = 0x80fd;
-const LCP: u16 = 0xc021;
-const IPCP: u16 = 0x8021;
-const IPV4: u16 = 0x0021;
-const MAGIC: u32 = 0x5a5a_1234;
+pub(super) const LCP: u16 = 0xc021;
+pub(super) const IPCP: u16 = 0x8021;
+pub(super) const IPV4: u16 = 0x0021;
+pub(super) const MAGIC: u32 = 0x5a5a_1234;
 
 /// How the fixture's PPP side behaves.
 #[derive(Debug, Clone)]
@@ -77,7 +77,7 @@ impl Default for PppScript {
     }
 }
 
-fn frame(protocol: u16, info: &[u8]) -> Vec<u8> {
+pub(super) fn frame(protocol: u16, info: &[u8]) -> Vec<u8> {
     let ppp_len = 4 + info.len();
     let mut out = Vec::with_capacity(6 + ppp_len);
     out.extend_from_slice(&((ppp_len + 6) as u16).to_be_bytes());
@@ -89,7 +89,7 @@ fn frame(protocol: u16, info: &[u8]) -> Vec<u8> {
     out
 }
 
-fn ctl(protocol: u16, code: u8, id: u8, data: &[u8]) -> Vec<u8> {
+pub(super) fn ctl(protocol: u16, code: u8, id: u8, data: &[u8]) -> Vec<u8> {
     let mut info = vec![code, id];
     info.extend_from_slice(&((data.len() + 4) as u16).to_be_bytes());
     info.extend_from_slice(data);
@@ -109,7 +109,7 @@ fn options(mut data: &[u8]) -> Vec<(u8, Vec<u8>)> {
     out
 }
 
-fn encode_options(opts: &[(u8, Vec<u8>)]) -> Vec<u8> {
+pub(super) fn encode_options(opts: &[(u8, Vec<u8>)]) -> Vec<u8> {
     let mut out = Vec::new();
     for (ty, v) in opts {
         out.push(*ty);

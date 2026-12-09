@@ -10,6 +10,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Fixed-key builders and fuzz entry points over the real parsers, for the fuzz crate.
+testing = []
+
 [dependencies]
 aes.workspace = true
 async-trait.workspace = true

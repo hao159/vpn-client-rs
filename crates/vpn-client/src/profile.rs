@@ -99,7 +99,16 @@ impl Profile {
         check_not_writable_by_others(dir)?;
         check_not_writable_by_others(&path)?;
         let text = std::fs::read_to_string(&path).map_err(|e| io_context(e, &path.display()))?;
-        let file: ProfileFile = toml::from_str(&text).map_err(|e| {
+        Profile::from_text(dir, name, &text)
+    }
+
+    /// Parses and checks the text of profile `name` from `dir`, without touching the
+    /// filesystem; key files are resolved against `dir` later.
+    pub(crate) fn from_text(dir: &Path, name: &str, text: &str) -> Result<Profile, Error> {
+        // Only key files resolve against the directory, and only WireGuard has them.
+        #[cfg(not(feature = "wireguard"))]
+        let _ = dir;
+        let file: ProfileFile = toml::from_str(text).map_err(|e| {
             let span = e.span().unwrap_or(0..0);
             Error::Profile(format!(
                 "invalid profile {name}: parse error at byte {}..{}",
@@ -127,17 +136,27 @@ impl Profile {
     /// Reads the key files and builds the connect configuration.
     #[cfg(feature = "wireguard")]
     pub fn into_connect_config(self) -> Result<ConnectConfig, Error> {
+        self.connect_config_with(read_key_file)
+    }
+
+    /// Builds the connect configuration, getting each key file's text from `read_key`
+    /// (path resolved against the profile directory, field name).
+    #[cfg(feature = "wireguard")]
+    pub(crate) fn connect_config_with(
+        self,
+        mut read_key: impl FnMut(&Path, &str) -> Result<zeroize::Zeroizing<String>, Error>,
+    ) -> Result<ConnectConfig, Error> {
         use vpn_wireguard::{PeerConfig, PresharedKey, PrivateKey, PublicKey, WireGuardConfig};
 
         let wg = self.wireguard;
         let key_path = self.dir.join(&wg.private_key_file);
-        let private_key = PrivateKey::from_base64(&read_key_file(&key_path, "private_key_file")?)
+        let private_key = PrivateKey::from_base64(&read_key(&key_path, "private_key_file")?)
             .map_err(|_| invalid_key(&key_path))?;
         let preshared_key = match &wg.peer.preshared_key_file {
             Some(file) => {
                 let path = self.dir.join(file);
                 Some(
-                    PresharedKey::from_base64(&read_key_file(&path, "preshared_key_file")?)
+                    PresharedKey::from_base64(&read_key(&path, "preshared_key_file")?)
                         .map_err(|_| invalid_key(&path))?,
                 )
             }

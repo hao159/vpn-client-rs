@@ -499,6 +499,12 @@ pub(super) async fn respond<S: AsyncWrite + Unpin>(
     headers: &[String],
     body: &[u8],
 ) {
+    let _ = io.write_all(&response_bytes(status, headers, body)).await;
+    let _ = io.flush().await;
+}
+
+/// A response with `Content-Length`, as the fixture sends it.
+pub(super) fn response_bytes(status: &str, headers: &[String], body: &[u8]) -> Vec<u8> {
     let mut out = format!("HTTP/1.1 {status}\r\n");
     for h in headers {
         out.push_str(h);
@@ -507,11 +513,10 @@ pub(super) async fn respond<S: AsyncWrite + Unpin>(
     out.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
     let mut bytes = out.into_bytes();
     bytes.extend_from_slice(body);
-    let _ = io.write_all(&bytes).await;
-    let _ = io.flush().await;
+    bytes
 }
 
-fn set_cookie(cookie: &str) -> String {
+pub(super) fn set_cookie(cookie: &str) -> String {
     format!("Set-Cookie: SVPNCOOKIE={cookie}; path=/; secure; httponly")
 }
 
@@ -703,27 +708,36 @@ async fn logincheck<S: AsyncWrite + Unpin>(io: &mut S, shared: &Shared, req: &Re
         }
         SecondFactor::Token { .. } | SecondFactor::Push { .. } => {
             let push = matches!(script.second_factor, SecondFactor::Push { .. });
-            let body: Vec<String> = challenge_fields(push)
-                .into_iter()
-                .map(|(n, v)| format!("{n}={v}"))
-                .collect();
-            respond(io, "200 OK", &[], body.join(",").as_bytes()).await;
+            respond(io, "200 OK", &[], challenge_body(push).as_bytes()).await;
         }
         SecondFactor::HtmlForm { .. } => {
-            let page = format!(
-                "<html><body><form action=\"/remote/logincheck\" method=\"post\">\
-                 <input type=\"hidden\" name=\"username\" value=\"{}\">\
-                 <input type=hidden name=magic value=\"4-5&amp;6\">\
-                 <INPUT TYPE='hidden' NAME='reqid' VALUE='99'>\
-                 <input type=\"hidden\" name=\"grpid\" value=\"0,1,\">\
-                 <input type=\"password\" name=\"credential\" value=\"\">\
-                 <input type=\"submit\" name=\"submit\" value=\"Login\">\
-                 </form></body></html>",
-                script.username
-            );
+            let page = html_form_page(&script.username);
             respond(io, "401 Unauthorized", &[], page.as_bytes()).await;
         }
     }
+}
+
+/// The body of a token or push challenge.
+pub(super) fn challenge_body(push: bool) -> String {
+    let body: Vec<String> = challenge_fields(push)
+        .into_iter()
+        .map(|(n, v)| format!("{n}={v}"))
+        .collect();
+    body.join(",")
+}
+
+/// The HTML second-factor form for `username`.
+pub(super) fn html_form_page(username: &str) -> String {
+    format!(
+        "<html><body><form action=\"/remote/logincheck\" method=\"post\">\
+         <input type=\"hidden\" name=\"username\" value=\"{username}\">\
+         <input type=hidden name=magic value=\"4-5&amp;6\">\
+         <INPUT TYPE='hidden' NAME='reqid' VALUE='99'>\
+         <input type=\"hidden\" name=\"grpid\" value=\"0,1,\">\
+         <input type=\"password\" name=\"credential\" value=\"\">\
+         <input type=\"submit\" name=\"submit\" value=\"Login\">\
+         </form></body></html>"
+    )
 }
 
 /// What a fake browser sends to the SAML callback, and the status it got (`None` when
@@ -735,15 +749,25 @@ pub async fn browser_callback(
     sec_fetch_dest: Option<&str>,
 ) -> Option<u16> {
     let mut tcp = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.ok()?;
+    let req = callback_request(path_and_query, host, sec_fetch_dest);
+    tcp.write_all(req.as_bytes()).await.ok()?;
+    let mut out = Vec::new();
+    tcp.read_to_end(&mut out).await.ok()?;
+    let text = String::from_utf8_lossy(&out);
+    text.split(' ').nth(1)?.parse().ok()
+}
+
+/// The request head [`browser_callback`] sends.
+pub(super) fn callback_request(
+    path_and_query: &str,
+    host: &str,
+    sec_fetch_dest: Option<&str>,
+) -> String {
     let mut req =
         format!("GET {path_and_query} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: test-browser\r\n");
     if let Some(dest) = sec_fetch_dest {
         req.push_str(&format!("Sec-Fetch-Dest: {dest}\r\n"));
     }
     req.push_str("Connection: close\r\n\r\n");
-    tcp.write_all(req.as_bytes()).await.ok()?;
-    let mut out = Vec::new();
-    tcp.read_to_end(&mut out).await.ok()?;
-    let text = String::from_utf8_lossy(&out);
-    text.split(' ').nth(1)?.parse().ok()
+    req
 }

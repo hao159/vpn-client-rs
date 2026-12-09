@@ -23,6 +23,8 @@ ipsec = ["dep:vpn-ipsec"]
 # Experimental Fortinet SSL VPN tunnel mode (PPP over TLS); not in `default`.
 fortissl = ["dep:vpn-fortissl"]
 mock = ["vpn-core/mock"]
+# Fuzz entry points, for the fuzz crate and benchmarks.
+testing = ["vpn-wireguard?/testing"]
 
 [dependencies]
 vpn-core.workspace = true

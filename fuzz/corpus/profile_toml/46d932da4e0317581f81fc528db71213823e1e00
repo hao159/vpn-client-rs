@@ -1,0 +1,5 @@
+protocol = "wireguard"
+
+[wireguard.peer]
+public_key = "SECRETMARKERxyz"
+mtu = = 1

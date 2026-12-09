@@ -1,0 +1,88 @@
+name: Fuzz
+
+# Seed replay on pull requests that touch code and on pushes to main; time-boxed fuzzing
+# weekly and on manual dispatch. A crash fails the job and uploads nothing: the log names
+# only the target, and the maintainer reproduces it locally (CONTRIBUTING.md, "Fuzzing").
+on:
+  pull_request:
+    paths: [crates/**, fuzz/**, Cargo.toml, Cargo.lock, deny.toml, .github/workflows/fuzz.yml]
+  push:
+    branches: [main]
+  schedule:
+    - cron: "23 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  NIGHTLY: nightly-2026-12-01
+  CARGO_FUZZ_VERSION: 0.13.2
+
+jobs:
+  seeds:
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: ${{ env.NIGHTLY }}
+      - &install
+        run: cargo +$NIGHTLY install cargo-fuzz --locked --version $CARGO_FUZZ_VERSION
+      # The fuzz crate is its own workspace, so it must carry the root's smoltcp patch.
+      - name: smoltcp patch matches the root
+        run: |
+          root=$(grep -o 'rev = "[0-9a-f]*"' Cargo.toml)
+          fuzz=$(grep -o 'rev = "[0-9a-f]*"' fuzz/Cargo.toml)
+          [ -n "$root" ] && [ "$root" = "$fuzz" ] || { echo "smoltcp rev differs: root $root, fuzz $fuzz"; exit 1; }
+      - run: cargo +$NIGHTLY fuzz build
+      - name: replay the committed seeds
+        run: |
+          for t in $(cargo +$NIGHTLY fuzz list); do
+            echo "replay $t"
+            cargo +$NIGHTLY fuzz run "$t" "fuzz/corpus/$t" -- -runs=0
+          done
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+        with:
+          manifest-path: fuzz/Cargo.toml
+          command-arguments: licenses advisories sources
+
+  targets:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    outputs:
+      list: ${{ steps.list.outputs.list }}
+    steps:
+      - *checkout
+      - id: list
+        run: |
+          echo "list=$(ls fuzz/fuzz_targets | sed 's/\.rs$//' | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read().split()))')" >> "$GITHUB_OUTPUT"
+
+  fuzz:
+    needs: targets
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.targets.outputs.list) }}
+    steps:
+      - *checkout
+      - *toolchain
+      - *install
+      - run: cargo +$NIGHTLY fuzz build ${{ matrix.target }}
+      # New inputs go to an ignored directory; the committed seeds are read only. The log
+      # stays on the runner, so a crash input never reaches the public log or an artifact.
+      - name: fuzz ${{ matrix.target }} for 10 minutes
+        run: |
+          mkdir -p "target/fuzz-corpus/$TARGET"
+          if ! cargo +$NIGHTLY fuzz run "$TARGET" "target/fuzz-corpus/$TARGET" "fuzz/corpus/$TARGET" \
+              -- -max_total_time=600 > fuzz.log 2>&1; then
+            echo "::error::fuzz target $TARGET failed; reproduce locally with the same duration"
+            exit 1
+          fi
+          grep -E '^Done [0-9]+ runs' fuzz.log || true
+        env:
+          TARGET: ${{ matrix.target }}

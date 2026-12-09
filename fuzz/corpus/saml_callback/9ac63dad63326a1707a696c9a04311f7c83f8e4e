@@ -1,0 +1,5 @@
+GET /?x=1&id=z&y=2 HTTP/1.1
+Host: localhost:8020
+User-Agent: test-browser
+Connection: close
+

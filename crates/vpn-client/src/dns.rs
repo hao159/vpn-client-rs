@@ -244,7 +244,7 @@ async fn resolve_family(
     FamilyOutcome::Error(last_err)
 }
 
-enum StepOutcome {
+pub(crate) enum StepOutcome {
     Addresses(Vec<IpAddr>),
     NxDomain,
     NoData,
@@ -254,7 +254,7 @@ enum StepOutcome {
 
 /// Classifies the full RCODE first, then walks reachable `IN` CNAMEs and extracts
 /// matching `A` / `AAAA` records owned by the resolved chain tip.
-fn classify_and_extract(
+pub(crate) fn classify_and_extract(
     msg: &Message,
     current_name: &Name,
     qtype: RecordType,
@@ -383,7 +383,7 @@ fn build_query_wire(id: u16, qname: &Name, qtype: RecordType) -> Result<Vec<u8>,
 
 /// Decodes a complete DNS wire message and checks ID, QR, opcode, single echoed question,
 /// and zero trailing bytes.
-fn decode_and_validate(
+pub(crate) fn decode_and_validate(
     wire: &[u8],
     expected_id: u16,
     expected_name: &Name,

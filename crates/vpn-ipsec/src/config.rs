@@ -167,18 +167,7 @@ fn validate_rfc822(identity: &str) -> Result<(), VpnError> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-
-    /// A valid configuration for `ca_pem`; tests change single fields.
-    pub(crate) fn config(gateway: SocketAddr, ca_pem: String) -> IpsecConfig {
-        IpsecConfig {
-            gateway,
-            ca_pem,
-            gateway_id: "gw.example.test".into(),
-            eap_identity: "user@example.test".into(),
-            eap_password: EapPassword::new("not-a-real-password".into()),
-            ..IpsecConfig::default()
-        }
-    }
+    pub(crate) use crate::testing::config;
 
     #[test]
     fn push_wait_is_bounded_and_otp_needs_a_prompter() {

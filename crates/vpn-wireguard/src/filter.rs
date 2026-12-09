@@ -24,7 +24,7 @@ fn addr_at(
 }
 
 /// Source address of an IPv4 or IPv6 packet.
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 pub(crate) fn inner_src(packet: &[u8]) -> Option<IpAddr> {
     addr_at(packet, 12..16, 8..24)
 }
@@ -37,6 +37,19 @@ pub(crate) fn inner_dst(packet: &[u8]) -> Option<IpAddr> {
 /// True when `ip` is inside one of `nets`.
 pub(crate) fn allowed(nets: &[IpNet], ip: IpAddr) -> bool {
     nets.iter().any(|net| net.contains(&ip))
+}
+
+/// A decrypted packet from `src` may reach the netstack: the source is one of the peer's
+/// allowed IPs and the packet is a plausible IP packet within `mtu`.
+pub(crate) fn inbound_allowed(nets: &[IpNet], mtu: usize, src: IpAddr, packet: &[u8]) -> bool {
+    allowed(nets, src) && vpn_core::is_plausible_ip_packet(packet, mtu)
+}
+
+/// An outbound packet must be a plausible IP packet within the MTU (boringtun panics on
+/// oversized buffers) and its destination must be routed to the peer.
+pub(crate) fn outbound_allowed(nets: &[IpNet], mtu: usize, packet: &[u8]) -> bool {
+    vpn_core::is_plausible_ip_packet(packet, mtu)
+        && inner_dst(packet).is_some_and(|dst| allowed(nets, dst))
 }
 
 #[cfg(test)]
