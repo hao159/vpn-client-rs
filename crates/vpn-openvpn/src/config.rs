@@ -51,7 +51,11 @@ pub struct OpenVpnConfig {
     /// Client private key matching the first certificate of `cert_chain_pem`.
     pub client_key: ClientKey,
     /// When set, the server certificate's subject common name must equal this value
-    /// (openvpn `verify-x509-name <name> name`).
+    /// (openvpn `verify-x509-name <name> name`). Unset, as in openvpn, any server
+    /// certificate the configured CA issued is accepted, so every server that CA ever
+    /// certified can impersonate this one; set it unless the CA certifies only this
+    /// server. [`OpenVpnEngine::new`](crate::OpenVpnEngine::new) logs a warning when it
+    /// is unset.
     pub verify_x509_name: Option<String>,
     /// Tunnel MTU when the server pushes no `tun-mtu`; default [`DEFAULT_MTU`].
     pub mtu: u16,

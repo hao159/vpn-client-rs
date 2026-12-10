@@ -302,11 +302,19 @@ async fn liveness_check_runs_at_the_configured_interval_and_a_healthy_peer_keeps
     let mut r = rig(dpd).await;
     let start = Instant::now();
     for round in 1..=3u32 {
-        let (h, payloads, _) = r
-            .peer
-            .recv_ike(Duration::from_secs(15))
-            .await
-            .expect("liveness check");
+        let (h, payloads) = loop {
+            let (h, payloads, _) = r
+                .peer
+                .recv_ike(Duration::from_secs(15))
+                .await
+                .expect("liveness check");
+            // On a slow runner the driver can retransmit the previous check before our
+            // response reaches it; that is not a new round.
+            if round > 1 && h.message_id == FIRST_DRIVER_ID + round - 2 {
+                continue;
+            }
+            break (h, payloads);
+        };
         // Received by the peer, so a slow runner can observe it late (paused time
         // auto-advances during real socket I/O); never early, and never a round late.
         let at = Instant::now() - start;
@@ -325,6 +333,27 @@ async fn liveness_check_runs_at_the_configured_interval_and_a_healthy_peer_keeps
         !r.driver.is_finished(),
         "an answered liveness check keeps the tunnel"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_replayed_gateway_request_does_not_postpone_the_liveness_check() {
+    let dpd = Duration::from_secs(10);
+    let mut r = rig(dpd).await;
+    let request = r.peer.request(exchange::INFORMATIONAL, &[]);
+    r.peer.send_ike(&request).await;
+    let (h, _, _) = r.peer.recv_ike(Duration::from_secs(1)).await.unwrap();
+    assert!(h.is_response());
+    // An on-path attacker replays the authentic request faster than the interval
+    // while everything else from the gateway is dropped.
+    let mut checked = false;
+    for _ in 0..6 {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        r.peer.send_ike(&request).await;
+        while let Some((h, _, _)) = r.peer.recv_ike(Duration::from_millis(100)).await {
+            checked |= !h.is_response();
+        }
+    }
+    assert!(checked, "the replays kept the liveness check from running");
 }
 
 #[tokio::test(start_paused = true)]
@@ -541,7 +570,7 @@ fn icmp_errors_on_the_socket_are_counted_not_fatal() {
         let unreachable: io::Result<()> = Err(io::Error::from_raw_os_error(libc::ENOPROTOOPT));
         assert!(matches!(check_io(unreachable, &mut n), Ok(None)));
     }
-    let fatal: io::Result<()> = Err(io::ErrorKind::PermissionDenied.into());
+    let fatal: io::Result<()> = Err(io::ErrorKind::InvalidInput.into());
     assert!(matches!(check_io(fatal, &mut n), Err(VpnError::Io(_))));
 }
 

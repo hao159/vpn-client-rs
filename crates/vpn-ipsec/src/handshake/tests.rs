@@ -72,6 +72,9 @@ pub(crate) struct Behaviour {
     spoof_no_proposal: bool,
     /// Sign the first IKE SA's AUTH with a certificate from another CA.
     forge_first_auth: bool,
+    /// Sign the first IKE SA's AUTH with a certificate from the trusted CA that names
+    /// another server.
+    misname_first_auth: bool,
     /// What the first IKE_AUTH response carries as the gateway's AUTH.
     first_auth: FirstAuth,
     /// Answer the first IKE_AUTH request with this error notify instead (before the
@@ -170,6 +173,8 @@ pub(crate) struct Gateway {
     b: Behaviour,
     leaf: Leaf,
     forger: Leaf,
+    /// Same CA as `leaf`, issued for another server name.
+    misnamed: Leaf,
     rng: SystemRandom,
     sa: Option<Sa>,
     pub(crate) init_count: usize,
@@ -207,6 +212,7 @@ impl Gateway {
             b,
             leaf: ca.gateway(),
             forger: other.gateway(),
+            misnamed: ca.server_named("other.example"),
             rng: SystemRandom::new(),
             sa: None,
             init_count: 0,
@@ -449,7 +455,8 @@ impl Gateway {
             eap,
             idi: None,
             child_spi_i: None,
-            leaf_forged: self.b.forge_first_auth && self.init_count == 1,
+            leaf_forged: (self.b.forge_first_auth || self.b.misname_first_auth)
+                && self.init_count == 1,
             eap_requests: 0,
         });
         let mut out = Vec::new();
@@ -545,7 +552,9 @@ impl Gateway {
                 &sa.init_response
             };
             let octets = auth::signed_octets(sa.prf, octets_message, &sa.ni, &sa.keys.sk_pr, &idr);
-            let leaf = if sa.leaf_forged {
+            let leaf = if sa.leaf_forged && self.b.misname_first_auth {
+                &self.misnamed
+            } else if sa.leaf_forged {
                 &self.forger
             } else {
                 &self.leaf
@@ -833,6 +842,19 @@ fn rejected_with(o: &Outcome, needle: &str) {
     }
 }
 
+/// After every attempt failed before the gateway authenticated, the error is retryable
+/// for the session, so a forged refusal cannot end it, and it keeps the last reason.
+fn retryable_before_auth(o: &Outcome, needle: &str) {
+    match &o.result {
+        Err(VpnError::Handshake(why)) => assert!(
+            why.contains(needle) && why.contains("before the gateway authenticated"),
+            "failed for {why:?}, expected {needle:?}"
+        ),
+        Err(e) => panic!("expected a retryable Handshake({needle}), got {e:?}"),
+        Ok(_) => panic!("expected a retryable Handshake({needle}), connected"),
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn connects_and_hands_over_the_sa() {
     for identity_round in [false, true] {
@@ -903,6 +925,20 @@ async fn spoofed_refusal_does_not_stop_the_genuine_reply() {
     assert!(o.result.is_ok(), "{:?}", o.result.err());
 }
 
+/// A validly signed AUTH from a certificate the trusted CA issued for another server
+/// fails at the identity check, before any EAP response leaves.
+#[tokio::test(start_paused = true)]
+async fn a_same_ca_certificate_for_another_server_gets_no_eap_response() {
+    let o = run(Behaviour {
+        misname_first_auth: true,
+        ..Default::default()
+    })
+    .await;
+    assert!(o.result.is_ok(), "{:?}", o.result.err());
+    assert_eq!(o.gateway.init_count, 2, "one restart");
+    assert_eq!(o.gateway.eap_seen_unauthenticated, 0);
+}
+
 #[tokio::test(start_paused = true)]
 async fn forged_reply_failing_auth_is_followed_by_a_genuine_one() {
     let o = run(Behaviour {
@@ -928,7 +964,7 @@ async fn no_eap_leaves_before_the_gateway_authenticates() {
             ..Default::default()
         })
         .await;
-        rejected_with(&o, needle);
+        retryable_before_auth(&o, needle);
         assert_eq!(
             o.gateway.eap_seen_unauthenticated, 0,
             "{needle}: an EAP response was sent to an unauthenticated gateway"
@@ -942,13 +978,13 @@ async fn no_eap_leaves_before_the_gateway_authenticates() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn refusal_before_the_gateway_authenticates_restarts() {
+async fn refusal_before_the_gateway_authenticates_restarts_and_stays_retryable() {
     let o = run(Behaviour {
         first_auth_notify: Some(notify::AUTHENTICATION_FAILED),
         ..Default::default()
     })
     .await;
-    rejected_with(&o, "IKE_AUTH refused: AUTHENTICATION_FAILED");
+    retryable_before_auth(&o, "IKE_AUTH refused: AUTHENTICATION_FAILED");
     assert_eq!(o.gateway.init_count, MAX_ATTEMPTS);
     assert_eq!(o.gateway.deletes, 0);
 }

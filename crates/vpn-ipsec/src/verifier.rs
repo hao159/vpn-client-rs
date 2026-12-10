@@ -543,6 +543,14 @@ pub(crate) mod tests {
         pub(crate) fn gateway(&self) -> Leaf {
             self.issue(Spec::default())
         }
+
+        /// A valid server certificate from this CA for `name` instead of the gateway.
+        pub(crate) fn server_named(&self, name: &str) -> Leaf {
+            self.issue(Spec {
+                sans: &[name],
+                ..Spec::default()
+            })
+        }
     }
 
     fn ca_params(cn: &str) -> CertificateParams {
@@ -1035,6 +1043,48 @@ pub(crate) mod tests {
         assert_eq!(
             v1024.verify_auth(AUTH_RSA_SHA1, legacy_rsa::SIG_1024, SIGNED, true),
             Err(VerifyError::Signature)
+        );
+    }
+
+    /// The 1024-bit fixture signature is genuine: an algorithm that allows 1024-bit keys
+    /// accepts it, so the refusal above comes from the 2048-bit minimum alone.
+    #[test]
+    fn the_1024_bit_signature_is_valid_and_only_its_key_size_is_refused() {
+        #[derive(Debug)]
+        struct RsaSha1Allowing1024;
+        impl rustls_pki_types::SignatureVerificationAlgorithm for RsaSha1Allowing1024 {
+            fn verify_signature(
+                &self,
+                public_key: &[u8],
+                message: &[u8],
+                signature: &[u8],
+            ) -> Result<(), rustls_pki_types::InvalidSignature> {
+                ring::signature::UnparsedPublicKey::new(
+                    &ring::signature::RSA_PKCS1_1024_8192_SHA1_FOR_LEGACY_USE_ONLY,
+                    public_key,
+                )
+                .verify(message, signature)
+                .map_err(|_| rustls_pki_types::InvalidSignature)
+            }
+            fn public_key_alg_id(&self) -> rustls_pki_types::AlgorithmIdentifier {
+                crate::legacy_sig::RSA_PKCS1_SHA1.public_key_alg_id()
+            }
+            fn signature_alg_id(&self) -> rustls_pki_types::AlgorithmIdentifier {
+                crate::legacy_sig::RSA_PKCS1_SHA1.signature_alg_id()
+            }
+        }
+
+        let der = rustls_pki_types::CertificateDer::from(legacy_rsa::LEAF_1024);
+        let cert = EndEntityCert::try_from(&der).expect("leaf parses");
+        cert.verify_signature(&RsaSha1Allowing1024, SIGNED, legacy_rsa::SIG_1024)
+            .expect("the fixture is a valid 1024-bit signature over SIGNED");
+        assert!(
+            cert.verify_signature(
+                &crate::legacy_sig::RSA_PKCS1_SHA1,
+                SIGNED,
+                legacy_rsa::SIG_1024
+            )
+            .is_err()
         );
     }
 
