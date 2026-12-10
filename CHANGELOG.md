@@ -15,3 +15,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `vpn-cli`: `vpn-client` binary with `profiles list` and a loopback-only `proxy` subcommand.
 - ADR 0010: the CLI control daemon, its same-user trust boundary and the CLI's stability contract; ADR 0009 amended for the CLI and the `platform` helpers.
 - Research notes, ADRs 0001–0005, architecture, protocol matrix, security model, roadmap, live interop and final engineering reports, CI workflow and `cargo deny` configuration.
+
+### Changed
+
+- `vpn-client-rs`: `Session::resolve` resends a DNS query that gets no answer within its 1 s exchange, up to three tries per server and family, inside the same 5 s deadline. One lost datagram no longer drops a family from the answer; a server that never answers now fails a lookup in about 3 s instead of 1 s.
