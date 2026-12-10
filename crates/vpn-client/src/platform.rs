@@ -174,3 +174,10 @@ mod tests {
         assert!(err.to_string().contains("group/others"), "{err}");
     }
 }
+
+/// Keeps this process's standard handles out of children spawned afterwards, so a
+/// detached child does not hold a caller's pipe open. See ADR 0010.
+#[cfg(windows)]
+pub fn disinherit_std_handles() {
+    crate::profile::windows_acl::disinherit_std_handles();
+}

@@ -1,9 +1,10 @@
-//! Reads the owner and DACL of an open file or directory on Windows.
+//! Reads the owner and DACL of an open file or directory on Windows, and keeps this
+//! process's standard handles out of the children it spawns.
 //!
-//! This is the only module in the workspace allowed to use `unsafe` (ADR 0005, ADR 0009).
-//! It opens the object without following a reparse point, then reads the security
-//! descriptor of that same handle, so nothing can be swapped in between the check and
-//! the read. The rules themselves are in the safe [`acl`](super::acl) module.
+//! This is the only module in the workspace allowed to use `unsafe` (ADR 0005, ADR 0009,
+//! ADR 0010). It opens the object without following a reparse point, then reads the
+//! security descriptor of that same handle, so nothing can be swapped in between the
+//! check and the read. The rules themselves are in the safe [`acl`](super::acl) module.
 
 #![allow(unsafe_code)]
 
@@ -14,7 +15,9 @@ use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::ptr::null_mut;
 
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, LocalFree};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_SUCCESS, HANDLE, HANDLE_FLAG_INHERIT, LocalFree, SetHandleInformation,
+};
 use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
 use windows_sys::Win32::Security::{
     ACL, CreateWellKnownSid, DACL_SECURITY_INFORMATION, GetLengthSid, GetTokenInformation,
@@ -231,5 +234,32 @@ impl Drop for OwnedHandle {
         // SAFETY: the handle came from a successful `OpenProcessToken` and this guard
         // closes it exactly once.
         unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// Clears the inherit flag on this process's standard input, output and error handles.
+///
+/// `std::process::Command` creates children with handle inheritance on, so a detached
+/// child (the CLI's daemon) would otherwise hold a pipe that a caller reads to EOF,
+/// such as `$out = vpn-client connect ...`, and that caller would wait for as long as
+/// the child lives. Best effort: a handle that is absent or does not take the flag (a
+/// console) cannot keep a pipe open, so failures are ignored.
+pub(crate) fn disinherit_std_handles() {
+    use std::os::windows::io::AsRawHandle as _;
+
+    for handle in [
+        std::io::stdin().as_raw_handle(),
+        std::io::stdout().as_raw_handle(),
+        std::io::stderr().as_raw_handle(),
+    ] {
+        if handle.is_null() {
+            continue;
+        }
+        // SAFETY: `handle` is one of this process's standard handles, borrowed for the
+        // call; SetHandleInformation only changes its inherit flag and neither closes nor
+        // transfers it. An invalid handle makes the call fail, which is ignored.
+        unsafe {
+            SetHandleInformation(handle as HANDLE, HANDLE_FLAG_INHERIT, 0);
+        }
     }
 }
