@@ -58,7 +58,7 @@ fn wireguard_config(peer: &TestPeer, private_key: PrivateKey) -> ConnectConfig {
         dns: Vec::new(),
         mtu: 1420,
         peer: PeerConfig {
-            public_key: peer.public_key.clone(),
+            public_key: peer.public_key,
             preshared_key: None,
             endpoint: peer.addr.to_string(),
             allowed_ips: vec!["10.99.0.0/24".parse().expect("network")],
@@ -161,10 +161,11 @@ async fn steady_state() -> Vec<usize> {
         tcp_round_trip(&mut stream, &payload, &mut buf).await;
         if i % udp_every == 0 {
             udp.send_to(&payload, echo_addr()).await.expect("udp send");
-            let (n, _) = tokio::time::timeout(Duration::from_secs(10), udp.recv_from(&mut datagram))
-                .await
-                .expect("udp echo timed out")
-                .expect("udp echo");
+            let (n, _) =
+                tokio::time::timeout(Duration::from_secs(10), udp.recv_from(&mut datagram))
+                    .await
+                    .expect("udp echo timed out")
+                    .expect("udp echo");
             assert_eq!(n, PAYLOAD);
         }
         if i >= STEADY_WARMUP && i % STEADY_SAMPLE_EVERY == 0 {
