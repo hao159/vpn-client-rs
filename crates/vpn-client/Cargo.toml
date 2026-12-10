@@ -97,6 +97,18 @@ required-features = ["wireguard"]
 name = "multi_session"
 required-features = ["mock"]
 
+[[example]]
+name = "udp_dns"
+required-features = ["wireguard"]
+
+[[example]]
+name = "session_events"
+required-features = ["wireguard"]
+
+[[example]]
+name = "prompter"
+required-features = ["mock"]
+
 [[test]]
 name = "live_wireguard"
 required-features = ["wireguard"]
