@@ -36,6 +36,8 @@ While the version is 0.x, every minor release may break the public API. The CHAN
 | `openvpn`, `ipsec`, `fortissl` | `vpn-client-rs` | Experimental. They may change in any release, patch releases included. |
 | `mock` | `vpn-core`, `vpn-client-rs` | Test surface: no stability promise, not for production builds. |
 | `testing` | `vpn-fortissl`, and the crates the M5 fuzzing work extends it to | Test and fuzzing surface, `#[doc(hidden)]`: no stability promise, not for production builds. |
+| CLI (`vpn-cli`, binary `vpn-client`) | `vpn-cli` | Subcommands, flags, exit codes and the `status --json` schema carry the 0.x promise; human-readable output carries none. Defined by [ADR 0010](0010-cli-control-daemon.md). |
+| `platform` module, `#[doc(hidden)]` | `vpn-client-rs` | No stability promise: helpers for `vpn-cli` only ([ADR 0010](0010-cli-control-daemon.md)). |
 
 `vpn-core`, `vpn-netstack` and the engine crates (`vpn-wireguard`, `vpn-openvpn`, `vpn-ipsec`, `vpn-fortissl`) are implementation crates behind `vpn-client-rs`. An item that `vpn-client-rs` re-exports (`crates/vpn-client/src/lib.rs`) carries the promise of the feature it is re-exported under; the rest of their APIs carry no promise.
 
@@ -43,7 +45,7 @@ While the version is 0.x, every minor release may break the public API. The CHAN
 
 ### Unsafe code
 
-`unsafe_code = "forbid"` stays the workspace lint. There is one exception: a `cfg(windows)` module in `vpn-client-rs` that reads the owner and DACL of key files, profile files and profile directories through `windows-sys`. It is the only module with `#![allow(unsafe_code)]`. Because `forbid` cannot be lifted for one module, `vpn-client-rs` sets `unsafe_code = "deny"` in its manifest and forbids it in `lib.rs` on every other OS; every other crate keeps the workspace `forbid`. Every `unsafe` block carries a `// SAFETY:` comment, and it is on the [security model](../SECURITY_MODEL.md)'s list of code that needs independent review. Any other exception needs a new ADR.
+`unsafe_code = "forbid"` stays the workspace lint. There is one exception: a `cfg(windows)` module in `vpn-client-rs` that reads the owner and DACL of key files, profile files and profile directories through `windows-sys`. It is the only module with `#![allow(unsafe_code)]`. Because `forbid` cannot be lifted for one module, `vpn-client-rs` sets `unsafe_code = "deny"` in its manifest and forbids it in `lib.rs` on every other OS; every other crate keeps the workspace `forbid`. Amended by [ADR 0010](0010-cli-control-daemon.md): the module's scope also covers the Windows checks of the CLI daemon's runtime directory and secret file, and the current user's SID string, reusing its existing `unsafe` blocks; a new `unsafe` block for these needs a new ADR. Every `unsafe` block carries a `// SAFETY:` comment, and it is on the [security model](../SECURITY_MODEL.md)'s list of code that needs independent review. Any other exception needs a new ADR.
 
 ### Minimum supported Rust version
 

@@ -2,7 +2,7 @@
 
 Current state: experimental WireGuard, plus experimental OpenVPN and IKEv2/IPsec prototypes (non-default features), Mode A. See [PROTOCOL_MATRIX.md](PROTOCOL_MATRIX.md) for feature verification and platform limits.
 
-Milestones are ordered; each starts only after the previous one meets its exit criteria. None has a date. One exception: by user decision on 2026-12-09, M5 runs in parallel with M4 while M4's live steps wait for a FortiGate licence.
+Milestones are ordered; each starts only after the previous one meets its exit criteria. None has a date. Two exceptions, both by user decision on 2026-12-09: M5 runs in parallel with M4 while M4's live steps wait for a FortiGate licence, and M6 starts while M4 waits for that licence and M5's `0.1.0` tag waits for M4.
 
 ## M1 — Multi-session hardening (master prompt Phase 3)
 
@@ -42,3 +42,22 @@ Milestones are ordered; each starts only after the previous one meets its exit c
 - **Scope:** cross-platform CI green on Linux, macOS and Windows; fuzzing of the packet parsers and profile loader; traffic-leak tests; benchmarks with a release build; Windows key-file permission checks; independent security review of the items in [SECURITY_MODEL.md](SECURITY_MODEL.md); release process and versioning.
 - **Exit criteria:** CI green on all three OSes, fuzz targets running in CI, review findings addressed, `0.1.0` tagged and released on GitHub ([ADR 0009](adr/0009-versioning-and-releases.md)).
 - **Status:** in progress, started in parallel with M4 by user decision (2026-12-09) while M4 waits for a FortiGate licence. Plan: [M5 — Hardening and releases](../plans/261209-0421-m5-hardening-and-release/plan.md).
+
+## M6 — CLI, docs and profiling
+
+- **Goal:** finish the master prompt's Phase 7 items that M5 did not cover: stable CLI commands, public documentation, memory profiling and wider interoperability.
+- **Scope:**
+  - A per-user control daemon behind `connect`, `status`, `disconnect` and `proxy`, for WireGuard profiles ([ADR 0010](adr/0010-cli-control-daemon.md)).
+  - Memory profiling: heap per session, a steady-state series, a churn check and a daemon RSS row, with the leak checks in CI.
+  - Interop on the lab VM against wireguard-go and boringtun peers besides kernel WireGuard, and M5's live leak re-runs, including the daemon path.
+  - macOS and Windows clients in CI against a wireguard-go netstack peer.
+  - A Markdown guide under `docs/guide/`, and rustdoc with doctests checked in CI.
+- **Exit criteria:**
+  - ADR 0010 is Accepted, and only the same OS user can use the control channel on all three OSes, with tests for each refusal.
+  - `connect`, `status [--json]`, `disconnect` and `proxy` (through the daemon and `--foreground`) pass end-to-end tests on Linux, macOS and Windows, and a live run against the lab VM that passes the leak audit.
+  - A memory report with per-session heap, a steady-state series, a churn result and a daemon RSS row; the leak assertions run in CI.
+  - M5's live leak runs pass with their run ids recorded; the WireGuard matrix passes against kernel, wireguard-go and boringtun peers, or a step reports `N/A` with its reason.
+  - The macOS/Windows live job is green against the netstack peer.
+  - The guide covers install, profiles, CLI, library and troubleshooting; rustdoc and doctests run in CI with warnings denied.
+  - The daemon security review has every finding fixed with a test or rejected with a source, and CI is green on all three OSes.
+- **Status:** in progress. Plan: [M6 — CLI, docs and profiling](../plans/261210-0715-m6-cli-docs-profiling/plan.md).

@@ -30,6 +30,11 @@ jobs:
         run: |
           $left = Get-Process vpn-client -ErrorAction SilentlyContinue
           if ($left) { $left | Format-Table Id, ProcessName, StartTime; exit 1 }
+      # Heap leak checks under dhat (one profiler per process, so Linux only, once).
+      - if: runner.os == 'Linux'
+        run: cargo test --release -p vpn-client-rs --features testing,mock,wireguard --test memory_profile
+        env:
+          VPNRS_MEMORY_PROFILE: "1"
       - run: cargo bench --workspace --all-features --no-run
       - run: cargo build -p vpn-client-rs --no-default-features --features mock
       - run: cargo build -p vpn-client-rs --no-default-features --features ipsec

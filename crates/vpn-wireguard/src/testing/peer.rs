@@ -1,4 +1,5 @@
-//! An in-process boringtun peer with its own netstack and a TCP echo server on port 7.
+//! An in-process boringtun peer with its own netstack and TCP and UDP echo servers on
+//! port 7.
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -104,6 +105,10 @@ impl TestPeer {
         let stack = NetStack::spawn(stack_config, stack_side).expect("spawn peer netstack");
         let listener = stack.tcp_listen(7).await.expect("listen on 7");
         tokio::spawn(echo_server(listener));
+        let udp = stack
+            .udp_bind(SocketAddr::from((PEER_ADDR, 7)))
+            .expect("bind UDP 7");
+        tokio::spawn(udp_echo(udp));
 
         let keepalives_received = Arc::new(AtomicU64::new(0));
         let handle = tokio::spawn(peer_loop(
@@ -138,6 +143,14 @@ async fn echo_server(mut listener: TcpListener) {
             let (mut reader, mut writer) = tokio::io::split(stream);
             let _ = tokio::io::copy(&mut reader, &mut writer).await;
         });
+    }
+}
+
+/// Echoes every datagram back to its sender until the socket fails.
+async fn udp_echo(socket: vpn_netstack::UdpSocket) {
+    let mut buf = vec![0u8; MAX_IP_PACKET];
+    while let Ok((n, from)) = socket.recv_from(&mut buf).await {
+        let _ = socket.send_to(&buf[..n], from).await;
     }
 }
 
