@@ -37,6 +37,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -56,6 +57,9 @@ const (
 	dnsTTL        = 60
 	handshakeOK   = "HANDSHAKE ok\n"
 	pollInterval  = 100 * time.Millisecond
+	statsInterval = 10 * time.Second
+	// sendErrorLogEvery limits how often repeated send errors are logged.
+	sendErrorLogEvery = 1000
 )
 
 var (
@@ -161,7 +165,7 @@ func run() error {
 	go serveTCPEcho(tcpEcho)
 	go serveUDPEcho(udpEcho)
 	go serveDNS(dns)
-	go watchHandshake(ctx, dev, *statusFile)
+	go watchDevice(ctx, dev, *statusFile)
 
 	fmt.Println("READY")
 	<-ctx.Done()
@@ -238,11 +242,16 @@ func createFile(path, contents string) error {
 	return f.Close()
 }
 
-// watchHandshake polls the device until a peer reports a completed handshake, then
-// records it in path. The file outlives the process, so a forced stop cannot hide it.
-func watchHandshake(ctx context.Context, dev *device.Device, path string) {
+// watchDevice polls the device state. When a peer first reports a completed handshake
+// it records that in path; the file outlives the process, so a forced stop cannot hide
+// it. It also logs the peer's handshake time and byte counters whenever they change,
+// at most every statsInterval.
+func watchDevice(ctx context.Context, dev *device.Device, path string) {
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
+	recorded := false
+	var lastStats string
+	var lastLogged time.Time
 	for {
 		select {
 		case <-ctx.Done():
@@ -254,27 +263,37 @@ func watchHandshake(ctx context.Context, dev *device.Device, path string) {
 			log.Printf("read device state: %v", err)
 			continue
 		}
-		if !handshakeCompleted(state) {
-			continue
+		stats := peerStats(state)
+		if !recorded && stats["last_handshake_time_sec"] != "0" && stats["last_handshake_time_sec"] != "" {
+			if err := os.WriteFile(path, []byte(handshakeOK), 0o644); err != nil {
+				log.Printf("write status file: %v", err)
+			} else {
+				log.Print("first handshake completed")
+			}
+			recorded = true
 		}
-		if err := os.WriteFile(path, []byte(handshakeOK), 0o644); err != nil {
-			log.Printf("write status file: %v", err)
-			return
+		line := fmt.Sprintf("peer stats: last_handshake_time_sec=%s rx_bytes=%s tx_bytes=%s",
+			stats["last_handshake_time_sec"], stats["rx_bytes"], stats["tx_bytes"])
+		if line != lastStats && time.Since(lastLogged) >= statsInterval {
+			log.Print(line)
+			lastStats, lastLogged = line, time.Now()
 		}
-		log.Print("first handshake completed")
-		return
 	}
 }
 
-// handshakeCompleted reports whether the UAPI state has a non-zero
-// last_handshake_time_sec. Only that key is read: the state also holds the private key.
-func handshakeCompleted(state string) bool {
+// peerStats picks the handshake time and byte counters out of the UAPI state. Only
+// these keys are read: the state also holds the private key.
+func peerStats(state string) map[string]string {
+	stats := make(map[string]string, 3)
 	for line := range strings.Lines(state) {
-		if v, ok := strings.CutPrefix(strings.TrimSpace(line), "last_handshake_time_sec="); ok && v != "0" {
-			return true
+		key, value, ok := strings.Cut(strings.TrimSpace(line), "=")
+		switch {
+		case !ok:
+		case key == "last_handshake_time_sec", key == "rx_bytes", key == "tx_bytes":
+			stats[key] = value
 		}
 	}
-	return false
+	return stats
 }
 
 func serveTCPEcho(l net.Listener) {
@@ -384,10 +403,14 @@ func answerDNS(query []byte) ([]byte, error) {
 
 // loopbackBind is a conn.Bind on one IPv4 UDP socket bound to 127.0.0.1, so the peer
 // is reachable from this host only. wireguard-go's default bind listens on every
-// interface.
+// interface. It logs the first datagram in each direction and socket errors, which
+// wireguard-go itself reports only at its verbose level.
 type loopbackBind struct {
-	mu sync.Mutex
-	c  *net.UDPConn
+	mu         sync.Mutex
+	c          *net.UDPConn
+	received   atomic.Bool
+	sent       atomic.Bool
+	sendErrors atomic.Uint64
 }
 
 // endpoint is a peer address seen by loopbackBind.
@@ -417,7 +440,13 @@ func (b *loopbackBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 	receive := func(packets [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
 		n, from, err := c.ReadFromUDPAddrPort(packets[0])
 		if err != nil {
+			if !errors.Is(err, net.ErrClosed) {
+				log.Printf("udp receive: %v", err)
+			}
 			return 0, err
+		}
+		if !b.received.Swap(true) {
+			log.Printf("first datagram from %s", from)
 		}
 		sizes[0] = n
 		eps[0] = endpoint(netip.AddrPortFrom(from.Addr().Unmap(), from.Port()))
@@ -450,8 +479,14 @@ func (b *loopbackBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 	if c == nil {
 		return net.ErrClosed
 	}
+	if !b.sent.Swap(true) {
+		log.Printf("first datagram to %s", netip.AddrPort(dst))
+	}
 	for _, buf := range bufs {
 		if _, err := c.WriteToUDPAddrPort(buf, netip.AddrPort(dst)); err != nil {
+			if n := b.sendErrors.Add(1); n%sendErrorLogEvery == 1 {
+				log.Printf("udp send (error %d): %v", n, err)
+			}
 			return err
 		}
 	}

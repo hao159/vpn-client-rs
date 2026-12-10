@@ -83,14 +83,22 @@ jobs:
           if ($env:NEGATIVE_CONTROL -eq 'true') { $peerArgs += '-wrong-peer-key' }
           $out = Join-Path $env:PEER_DIR peer.out
           $err = Join-Path $env:PEER_DIR peer.err
-          $p = Start-Process -FilePath $env:PEER_EXE -ArgumentList $peerArgs -PassThru `
-            -RedirectStandardOutput $out -RedirectStandardError $err
-          "PEER_PID=$($p.Id)" >> $env:GITHUB_ENV
+          if ($IsWindows) {
+            $peerPid = (Start-Process -FilePath $env:PEER_EXE -ArgumentList $peerArgs -PassThru `
+              -RedirectStandardOutput $out -RedirectStandardError $err).Id
+          } else {
+            # On unix, Start-Process copies redirected output through a pipe that closes
+            # when this step ends, and the peer's next log line would then kill it with
+            # SIGPIPE. Let the shell connect the peer to the files directly.
+            $peerPid = bash -c 'out=$1 err=$2; shift 2; nohup "$@" >"$out" 2>"$err" </dev/null & echo $!' `
+              bash $out $err $env:PEER_EXE @peerArgs
+          }
+          "PEER_PID=$peerPid" >> $env:GITHUB_ENV
           $deadline = (Get-Date).AddSeconds(20)
           while (-not (Select-String -Quiet -Pattern '^READY$' -Path $out -ErrorAction SilentlyContinue)) {
-            if ($p.HasExited) {
+            if (-not (Get-Process -Id $peerPid -ErrorAction SilentlyContinue)) {
               Get-Content $err
-              throw "peer exited with code $($p.ExitCode) before READY"
+              throw 'peer exited before READY'
             }
             if ((Get-Date) -gt $deadline) {
               Get-Content $err
@@ -125,7 +133,13 @@ jobs:
       - name: Stop the peer
         if: always()
         run: |
-          if ($env:PEER_PID) { Stop-Process -Id $env:PEER_PID -ErrorAction SilentlyContinue }
+          if ($env:PEER_PID) {
+            if (Get-Process -Id $env:PEER_PID -ErrorAction SilentlyContinue) {
+              Stop-Process -Id $env:PEER_PID
+            } else {
+              Write-Output '::warning::the peer had exited before the stop step'
+            }
+          }
           if ($IsWindows) {
             Remove-NetFirewallRule -DisplayName vpnrs-netstack-peer -ErrorAction SilentlyContinue
           }
