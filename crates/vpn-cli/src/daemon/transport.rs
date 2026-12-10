@@ -257,7 +257,6 @@ mod imp {
     use std::path::Path;
     use std::time::Duration;
 
-    use interprocess::os::windows::named_pipe::tokio::PipeListenerOptionsExt as _;
     use interprocess::os::windows::named_pipe::tokio::{DuplexPipeStream, PipeListener};
     use interprocess::os::windows::named_pipe::{PipeListenerOptions, PipeMode, pipe_mode};
     use interprocess::os::windows::security_descriptor::SecurityDescriptor;
