@@ -13,4 +13,5 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `vpn-wireguard`: userspace WireGuard engine on boringtun 0.7.1 (static keys, optional preshared key, persistent keepalive, IPv4 and IPv6 inner traffic), allowed-IPs filtering in both directions, transient handling of ICMP-driven UDP errors, key types with redacted `Debug`.
 - `vpn-client-rs` (`vpn_client`): `VpnClient` and `Session` façade, `ConnectConfig` with redacted `Debug`, TOML profiles with keys in separate permission-checked files, `protocols()` registry of compiled-in engines, examples `wireguard_tcp`, `tcp_proxy` and `multi_session`.
 - `vpn-cli`: `vpn-client` binary with `profiles list` and a loopback-only `proxy` subcommand.
+- ADR 0010: the CLI control daemon, its same-user trust boundary and the CLI's stability contract; ADR 0009 amended for the CLI and the `platform` helpers.
 - Research notes, ADRs 0001–0005, architecture, protocol matrix, security model, roadmap, live interop and final engineering reports, CI workflow and `cargo deny` configuration.
