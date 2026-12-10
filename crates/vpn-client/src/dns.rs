@@ -4,6 +4,11 @@
 //! any shared cache. Encodes absolute names without search suffixes and queries `A` and
 //! `AAAA` independently across the configured ordered, deduplicated, routable unicast
 //! tunnel DNS servers on port 53.
+//!
+//! A server that does not answer within one exchange is asked again in a later round,
+//! after the other servers, up to `UDP_ROUNDS` times, so one lost datagram on a lossy
+//! tunnel path does not drop a family. Every resend is charged to the same question
+//! budget and the same overall deadline.
 
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -36,6 +41,8 @@ const MAX_CNAME_HOPS: usize = 8;
 const MAX_QUESTION_ATTEMPTS_PER_FAMILY: usize = 16;
 /// Maximum malformed, unmatched, or locally truncated UDP packets discarded in one exchange.
 const MAX_DISCARDED_UDP_PACKETS: usize = 32;
+/// Rounds over the servers that timed out: the first try and up to two resends each.
+const UDP_ROUNDS: usize = 3;
 
 /// Resolves `name` to `A` and `AAAA` addresses using only `netstack` and `tunnel_config`.
 pub(crate) async fn resolve_on_stack(
@@ -188,60 +195,98 @@ async fn resolve_family(
 ) -> FamilyOutcome {
     let mut questions_left = MAX_QUESTION_ATTEMPTS_PER_FAMILY;
     let mut last_err = DnsError::Protocol("no DNS response".into());
+    let mut pending: Vec<IpAddr> = servers.to_vec();
 
-    for &server in servers {
-        // Failover always restarts at the original queried name.
-        let mut current = orig_name.clone();
-        let mut hops = 0usize;
-        let mut visited = vec![orig_name.clone()];
-
-        loop {
-            if let Err(e) =
-                check_deadline(deadline).and_then(|()| charge_question(&mut questions_left))
-            {
-                return FamilyOutcome::Error(e);
-            }
-
-            let msg = match exchange_udp_then_tcp(
+    for _round in 0..UDP_ROUNDS {
+        let mut timed_out = Vec::new();
+        for &server in &pending {
+            match resolve_on_server(
                 netstack,
                 server,
-                &current,
+                orig_name,
                 qtype,
                 deadline,
                 &mut questions_left,
             )
             .await
             {
-                Ok(msg) => msg,
-                Err(DnsError::Net(NetStackError::Closed)) => {
-                    return FamilyOutcome::Error(DnsError::Net(NetStackError::Closed));
+                ServerOutcome::Done(outcome) => return outcome,
+                ServerOutcome::Failed(DnsError::Timeout) => {
+                    // A reply may have been lost: ask this server again next round.
+                    last_err = DnsError::Timeout;
+                    timed_out.push(server);
                 }
-                Err(e) => {
-                    last_err = e;
-                    break;
-                }
-            };
-
-            let outcome = classify_and_extract(&msg, &current, qtype, &mut visited, &mut hops);
-            if let Err(e) = check_deadline(deadline) {
-                return FamilyOutcome::Error(e);
-            }
-            match outcome {
-                StepOutcome::Addresses(addrs) => return FamilyOutcome::Addresses(addrs),
-                StepOutcome::NxDomain => return FamilyOutcome::NxDomain,
-                StepOutcome::NoData => return FamilyOutcome::NoData,
-                StepOutcome::FollowCname(next) => {
-                    current = next;
-                }
-                StepOutcome::OperationalError(e) => {
-                    last_err = e;
-                    break;
-                }
+                ServerOutcome::Failed(e) => last_err = e,
             }
         }
+        if timed_out.is_empty() {
+            break;
+        }
+        pending = timed_out;
     }
 
     FamilyOutcome::Error(last_err)
+}
+
+/// How one server attempt ended: a final outcome for the family, or a failure after
+/// which the next server (or a later round) is tried.
+enum ServerOutcome {
+    Done(FamilyOutcome),
+    Failed(DnsError),
+}
+
+/// Resolves `orig_name` on one server, following CNAMEs from the original name.
+async fn resolve_on_server(
+    netstack: &NetStack,
+    server: IpAddr,
+    orig_name: &Name,
+    qtype: RecordType,
+    deadline: Instant,
+    questions_left: &mut usize,
+) -> ServerOutcome {
+    // Failover always restarts at the original queried name.
+    let mut current = orig_name.clone();
+    let mut hops = 0usize;
+    let mut visited = vec![orig_name.clone()];
+
+    loop {
+        if let Err(e) = check_deadline(deadline).and_then(|()| charge_question(questions_left)) {
+            return ServerOutcome::Done(FamilyOutcome::Error(e));
+        }
+
+        let msg = match exchange_udp_then_tcp(
+            netstack,
+            server,
+            &current,
+            qtype,
+            deadline,
+            questions_left,
+        )
+        .await
+        {
+            Ok(msg) => msg,
+            Err(DnsError::Net(NetStackError::Closed)) => {
+                return ServerOutcome::Done(FamilyOutcome::Error(DnsError::Net(
+                    NetStackError::Closed,
+                )));
+            }
+            Err(e) => return ServerOutcome::Failed(e),
+        };
+
+        let outcome = classify_and_extract(&msg, &current, qtype, &mut visited, &mut hops);
+        if let Err(e) = check_deadline(deadline) {
+            return ServerOutcome::Done(FamilyOutcome::Error(e));
+        }
+        match outcome {
+            StepOutcome::Addresses(addrs) => {
+                return ServerOutcome::Done(FamilyOutcome::Addresses(addrs));
+            }
+            StepOutcome::NxDomain => return ServerOutcome::Done(FamilyOutcome::NxDomain),
+            StepOutcome::NoData => return ServerOutcome::Done(FamilyOutcome::NoData),
+            StepOutcome::FollowCname(next) => current = next,
+            StepOutcome::OperationalError(e) => return ServerOutcome::Failed(e),
+        }
+    }
 }
 
 pub(crate) enum StepOutcome {

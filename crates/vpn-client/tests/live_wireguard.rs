@@ -3,7 +3,7 @@
 //! Every test is ignored by default and needs `VPNRS_LIVE_PROFILE_DIR` and
 //! `VPNRS_LIVE_PROFILE` pointing at the profiles written by `scripts/interop/up.sh`.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -115,30 +115,6 @@ async fn assert_marked_echo(stream: &mut TcpStream, expected_marker: &str, paylo
     let reply = exchange_marked_line(stream, payload).await;
     let expected = format!("{expected_marker}|{payload}");
     assert_eq!(reply, expected, "unexpected peer marker or echo payload");
-}
-
-/// Lookups allowed per name before a live DNS assertion fails.
-const DNS_ATTEMPTS: usize = 3;
-
-/// Resolves `name` on `session` and asserts that it returns exactly `expected`.
-///
-/// The resolver sends one UDP query per address family, and the outer path to the lab
-/// VM drops a few percent of datagrams, so one lost reply leaves a single family or a
-/// timeout. Only those outcomes are retried; a wrong address or any other error fails
-/// at once, so cross-peer answers are still caught on the first lookup.
-async fn resolve_expecting(session: &Session, name: &str, expected: &[&str]) -> Vec<IpAddr> {
-    let expected: Vec<IpAddr> = expected.iter().map(|ip| ip.parse().unwrap()).collect();
-    for attempt in 1..=DNS_ATTEMPTS {
-        let outcome = session.resolve(name).await;
-        match &outcome {
-            Ok(addrs) if *addrs == expected => return expected,
-            Ok(addrs) if !addrs.is_empty() && addrs.iter().all(|a| expected.contains(a)) => {}
-            Err(Error::Dns(DnsError::Timeout)) => {}
-            _ => panic!("resolve {name}: expected {expected:?}, got {outcome:?}"),
-        }
-        eprintln!("resolve {name}: attempt {attempt} got {outcome:?}, expected {expected:?}");
-    }
-    panic!("resolve {name}: no complete answer in {DNS_ATTEMPTS} attempts");
 }
 
 /// Drains the session's events into a timestamped list.
@@ -796,14 +772,52 @@ async fn live_tunnel_dns() {
             .expect("connect peer-b");
 
         // Distinct per-peer answers for the exact same `.test` name over UDP.
-        let svc_a =
-            resolve_expecting(&session_a, "service.m1.test", &["10.99.0.11", "fd99::11"]).await;
-        let svc_b =
-            resolve_expecting(&session_b, "service.m1.test", &["10.99.0.12", "fd99::12"]).await;
+        let svc_a = session_a
+            .resolve("service.m1.test")
+            .await
+            .expect("resolve service.m1.test on peer-a");
+        let svc_b = session_b
+            .resolve("service.m1.test")
+            .await
+            .expect("resolve service.m1.test on peer-b");
+        assert_eq!(
+            svc_a,
+            vec![
+                "10.99.0.11".parse::<std::net::IpAddr>().unwrap(),
+                "fd99::11".parse::<std::net::IpAddr>().unwrap(),
+            ]
+        );
+        assert_eq!(
+            svc_b,
+            vec![
+                "10.99.0.12".parse::<std::net::IpAddr>().unwrap(),
+                "fd99::12".parse::<std::net::IpAddr>().unwrap(),
+            ]
+        );
 
         // Forced UDP TC=1 -> TCP fallback on both overlapping peers.
-        let tcp_a = resolve_expecting(&session_a, "tcp.m1.test", &["10.99.0.21", "fd99::21"]).await;
-        let tcp_b = resolve_expecting(&session_b, "tcp.m1.test", &["10.99.0.22", "fd99::22"]).await;
+        let tcp_a = session_a
+            .resolve("tcp.m1.test")
+            .await
+            .expect("resolve tcp.m1.test via TCP fallback on peer-a");
+        let tcp_b = session_b
+            .resolve("tcp.m1.test")
+            .await
+            .expect("resolve tcp.m1.test via TCP fallback on peer-b");
+        assert_eq!(
+            tcp_a,
+            vec![
+                "10.99.0.21".parse::<std::net::IpAddr>().unwrap(),
+                "fd99::21".parse::<std::net::IpAddr>().unwrap(),
+            ]
+        );
+        assert_eq!(
+            tcp_b,
+            vec![
+                "10.99.0.22".parse::<std::net::IpAddr>().unwrap(),
+                "fd99::22".parse::<std::net::IpAddr>().unwrap(),
+            ]
+        );
 
         // Bounded no-reply timeout (single configured server -> ~1 s exchange cap).
         let started = Instant::now();
@@ -943,7 +957,17 @@ async fn live_session_rebind() {
         }
         assert!(gen1_udp_ok, "gen1 UDP echo failed");
 
-        resolve_expecting(&session_a, "service.m1.test", &["10.99.0.11", "fd99::11"]).await;
+        let dns_gen1 = session_a
+            .resolve("service.m1.test")
+            .await
+            .expect("gen1 DNS resolve A");
+        assert_eq!(
+            dns_gen1,
+            vec![
+                "10.99.0.11".parse::<std::net::IpAddr>().unwrap(),
+                "fd99::11".parse::<std::net::IpAddr>().unwrap(),
+            ]
+        );
 
         let mut stream_b = session_b
             .tcp_connect(remote())
@@ -1086,8 +1110,28 @@ async fn live_session_rebind() {
         assert!(gen2_udp_ok, "post-rebind UDP echo failed");
         drop(fresh_udp_a);
 
-        resolve_expecting(&session_a, "service.m1.test", &["10.99.0.11", "fd99::11"]).await;
-        resolve_expecting(&session_a, "tcp.m1.test", &["10.99.0.21", "fd99::21"]).await;
+        let dns_gen2_udp = session_a
+            .resolve("service.m1.test")
+            .await
+            .expect("post-rebind UDP DNS A");
+        assert_eq!(
+            dns_gen2_udp,
+            vec![
+                "10.99.0.11".parse::<std::net::IpAddr>().unwrap(),
+                "fd99::11".parse::<std::net::IpAddr>().unwrap(),
+            ]
+        );
+        let dns_gen2_tcp = session_a
+            .resolve("tcp.m1.test")
+            .await
+            .expect("post-rebind TCP fallback DNS A");
+        assert_eq!(
+            dns_gen2_tcp,
+            vec![
+                "10.99.0.21".parse::<std::net::IpAddr>().unwrap(),
+                "fd99::21".parse::<std::net::IpAddr>().unwrap(),
+            ]
+        );
 
         // Stop continuous B traffic and verify B completed uninterrupted with zero errors.
         stop_b.store(true, std::sync::atomic::Ordering::Relaxed);
