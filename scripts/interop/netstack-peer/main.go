@@ -11,8 +11,9 @@
 //   - DNS over UDP on port 53, where desktop.test has one A record, 10.99.0.7.
 //
 // At start it generates both key pairs and writes the client profile <name>.toml and
-// its key file <name>.key into -profile-dir (directory 0700 and files 0600 on unix; on
-// Windows they inherit the directory's ACL). It never prints a key. It prints READY
+// its key file <name>.key into -profile-dir, which must not exist yet (directory 0700
+// and files 0600 on unix; on Windows a protected DACL for the current user, SYSTEM and
+// Administrators, which the files inherit). It never prints a key. It prints READY
 // once every listener is up, and writes "HANDSHAKE ok" to -status-file as soon as the
 // first handshake with the client completes. SIGINT or SIGTERM stops it.
 package main
@@ -34,7 +35,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -190,19 +190,15 @@ func newKeyPair() (keyPair, error) {
 	return kp, nil
 }
 
-// writeProfile writes <name>.key and <name>.toml into dir. Both are created fresh, so
-// an existing file (or a symlink planted in its place) makes it fail instead of
-// being followed or overwritten.
+// writeProfile creates dir and writes <name>.key and <name>.toml into it. The directory
+// and both files are created fresh, so an existing one (or a symlink planted in its
+// place) makes it fail instead of being followed or overwritten.
 func writeProfile(dir, name string, clientPrivate, peerPublic [32]byte) error {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("create profile directory: %w", err)
+	if err := os.MkdirAll(filepath.Dir(dir), 0o700); err != nil {
+		return fmt.Errorf("create parent of the profile directory: %w", err)
 	}
-	if runtime.GOOS != "windows" {
-		// MkdirAll keeps the mode of an existing directory; the client refuses one
-		// that group or others can write.
-		if err := os.Chmod(dir, 0o700); err != nil {
-			return fmt.Errorf("restrict profile directory: %w", err)
-		}
+	if err := mkdirPrivate(dir); err != nil {
+		return fmt.Errorf("create profile directory: %w", err)
 	}
 	keyFile := name + ".key"
 	if err := createFile(filepath.Join(dir, keyFile), base64.StdEncoding.EncodeToString(clientPrivate[:])+"\n"); err != nil {

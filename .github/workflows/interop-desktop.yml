@@ -176,7 +176,13 @@ jobs:
           $dir = Join-Path $env:RUNNER_TEMP native
           $profiles = Join-Path $dir profiles
           New-Item -ItemType Directory -Path $profiles | Out-Null
-          if (-not $IsWindows) { chmod 700 $profiles }
+          if ($IsWindows) {
+            # The runner temp dir lets BUILTIN\Users create entries; the client refuses that.
+            icacls $profiles /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "${env:USERNAME}:(OI)(CI)F"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          } else {
+            chmod 700 $profiles
+          }
           $peerPriv = & $env:WG genkey
           $peerPub = $peerPriv | & $env:WG pubkey
           $clientPriv = & $env:WG genkey
