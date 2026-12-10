@@ -142,9 +142,12 @@ daemon() {
     local exe dir rt dpid ppid port=15017 reply verdict
     exe="$(cli_binary)" || die "build failed for vpn-cli"
     dir="$run_dir/daemon-$profile"
-    rt="$dir/run"
-    mkdir -p "$rt"
-    chmod 700 "$run_dir" "$dir" "$rt"
+    mkdir -p "$dir"
+    chmod 700 "$run_dir" "$dir"
+    # A short private path: a Unix socket path must stay under 108 bytes.
+    rt="$(mktemp -d "${TMPDIR:-/tmp}/vpnrs-audit.XXXXXX")"
+    AUDIT_RUNTIME_DIR="$rt"
+    trap 'rm -rf "$AUDIT_RUNTIME_DIR"' EXIT
     export VPNRS_RUNTIME_DIR="$rt"
     cli() { "$exe" --profiles-dir "$profiles" "$@"; }
 
@@ -155,15 +158,21 @@ daemon() {
         [ -S "$rt/control.sock" ] && break
         sleep 0.1
     done
-    [ -S "$rt/control.sock" ] || { kill "$dpid" 2>/dev/null; die "the daemon did not start"; }
+    if [ ! -S "$rt/control.sock" ]; then
+        kill "$dpid" 2>/dev/null || true
+        tail -n 20 "$dir/daemon.out" "$rt/daemon.log" >&2 2>/dev/null || true
+        die "the daemon did not start"
+    fi
 
     if [ "$expect" = --expect-leak ]; then
         cli connect --profile "$profile" >"$dir/connect.log" 2>&1 || true
     else
         cli connect --profile "$profile" >"$dir/connect.log" 2>&1 \
-            || { cli disconnect --all --stop >/dev/null 2>&1; die "connect failed (see $dir/connect.log)"; }
-        cli proxy --profile "$profile" --listen "127.0.0.1:$port" --remote "$remote" \
-            >"$dir/proxy.out" 2>"$dir/proxy.log" &
+            || { cat "$dir/connect.log" >&2; cli disconnect --all --stop >/dev/null 2>&1; die "connect failed"; }
+        # Not through the cli function: $! must be the proxy itself, not a subshell
+        # that ignores SIGINT as a background job.
+        "$exe" --profiles-dir "$profiles" proxy --profile "$profile" --listen "127.0.0.1:$port" \
+            --remote "$remote" >"$dir/proxy.out" 2>"$dir/proxy.log" &
         ppid=$!
         for _ in $(seq 100); do
             grep -q 'listening on' "$dir/proxy.log" && break
@@ -189,6 +198,7 @@ daemon() {
     fi
     wait "$dpid" || true
 
+    echo "trace: $dir/trace"
     if [ "$expect" = --expect-leak ]; then
         if verdict="$(python3 -I "$here/check-trace.py" "$dir/trace" 2>&1)"; then
             die "negative control passed the checker ($dir/trace)"

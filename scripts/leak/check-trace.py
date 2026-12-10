@@ -88,6 +88,28 @@ def own_addresses(lines):
     return own
 
 
+def bound_addresses(lines):
+    """Local addresses this process bound explicitly with bind(): its listeners."""
+    bound = set()
+    for line in lines:
+        m = SYSCALL.match(line)
+        if m and m.group(1) == "bind":
+            bound.update((ip, port) for ip, port in sockaddrs(line) if port != 0)
+    return bound
+
+
+def answers_own_listener(line, dest, bound):
+    """True for a send on a loopback connection that one of this process's own loopback
+    listeners accepted: a reply to a local client (the CLI proxy), which never leaves
+    the host. An outgoing loopback connection has an unbound local port and fails."""
+    if not dest[0].is_loopback:
+        return False
+    for local, remote in decorated_ends(line):
+        if remote == dest and local[0].is_loopback and is_own(local, bound):
+            return True
+    return False
+
+
 def is_own(dest, own):
     ip, port = dest
     if not ip.is_loopback:
@@ -114,6 +136,7 @@ def check(lines):
                 # A hostname endpoint names no address; its lookup is judged below.
                 pass
     own = own_addresses(lines)
+    bound = bound_addresses(lines)
     reached = set()
     for line in lines[begin[0] + 1 : end[0]]:
         m = SYSCALL.match(line)
@@ -146,7 +169,7 @@ def check(lines):
                     raise Leak("DNS port contacted", line)
                 if dest in endpoints:
                     reached.add(dest)
-                elif not is_own(dest, own):
+                elif not is_own(dest, own) and not answers_own_listener(line, dest, bound):
                     raise Leak(f"destination {ip}:{port} is neither an endpoint nor own", line)
     if not endpoints:
         raise Leak("no endpoint marker", "")
@@ -200,6 +223,19 @@ def self_test():
         except Leak:
             continue
         sys.exit(f"self-test: {name} was not caught")
+    # A reply on a connection accepted by an own loopback listener is allowed; the same
+    # send from an unbound (outgoing) local port is not.
+    listen = p + 'bind(7<TCP:[1]>, {sa_family=AF_INET, sin_port=htons(15017), sin_addr=inet_addr("127.0.0.1")}, 16) = 0\n'
+    reply = lambda local: (
+        p + f'sendto(8<TCP:[127.0.0.1:{local}->127.0.0.1:36858]>, ""..., 13, MSG_NOSIGNAL, NULL, 0) = 13\n'
+    )
+    check([endpoint, own, listen, begin] + good + [reply(15017), end])
+    try:
+        check([endpoint, own, listen, begin] + good + [reply(41000), end])
+    except Leak:
+        pass
+    else:
+        sys.exit("self-test: an outgoing loopback connection was not caught")
     # A hostname endpoint names no address: its lookup is the violation reported.
     hostname = p + 'openat(AT_FDCWD</w>, "/vpnrs-audit/endpoint/peer.example:51820", O_RDONLY) = -1 ENOENT\n'
     try:
