@@ -4,7 +4,9 @@
 # snapshot, even on failure, preserving the original failing status and reporting
 # teardown and snapshot errors separately.
 #
-# usage: run-m2.sh <oracle|probe|smoke|data|echo|all|tls12|capture-compress|capture-kat|check-exact-filter <name>>
+# usage: run-m2.sh [--leak-audit] <oracle|probe|smoke|data|echo|all|tls12|capture-compress|capture-kat|check-exact-filter <name>>
+#   --leak-audit      run the echo case under strace with scripts/leak/audit.sh rules;
+#                     traces stay in the run directory
 #   oracle            stock openvpn client through the published VM port + TCP echo, then the probe
 #                     (VPNRS_M2_WRITE_FIXTURE=1 also refreshes tests/fixtures/push-reply-lab.txt)
 #   probe             runner-side HARD_RESET_CLIENT_V2 reachability probe only
@@ -75,6 +77,13 @@ cargo_case_parts() {
 # Runs one exact ignored Cargo test with the fixture exports; extra env assignments follow the log args.
 run_exact_live_test() {
     local log_file="$1" pkg="$2" args="$3" expected_name="$4"
+    # --leak-audit: the marked live test runs under strace and the shared leak rules.
+    if [ -n "${LEAK_AUDIT_TEST:-}" ] && [ "$expected_name" = "$LEAK_AUDIT_TEST" ]; then
+        VPNRS_LEAK_DIR="$RUN_DIR/leak" CARGO="$CARGO_BIN" "$REPO_ROOT/scripts/leak/audit.sh" \
+            --live "$log_file" "$pkg" "$args" "$expected_name" || return 1
+        verify_exact_test_log "$log_file" "$expected_name"
+        return
+    fi
     local extra=()
     [ -n "$args" ] && read -r -a extra <<< "$args"
     local rc=0
@@ -88,9 +97,16 @@ run_exact_live_test() {
     verify_exact_test_log "$log_file" "$expected_name"
 }
 
+# --leak-audit (first argument): run the echo case under the leak-audit rules.
+LEAK_AUDIT_TEST=""
+if [ "${1:-}" = "--leak-audit" ]; then
+    LEAK_AUDIT_TEST="live_openvpn_echo"
+    shift
+fi
+
 case_cmd="${1:-}"
 if [ -z "$case_cmd" ]; then
-    echo "usage: run-m2.sh <oracle|probe|smoke|data|echo|all|capture-compress|capture-kat|check-exact-filter <test-name>>" >&2
+    echo "usage: run-m2.sh [--leak-audit] <oracle|probe|smoke|data|echo|all|capture-compress|capture-kat|check-exact-filter <test-name>>" >&2
     exit 2
 fi
 
@@ -120,6 +136,10 @@ case "$case_cmd" in
         exit 2
         ;;
 esac
+
+if [ -n "$LEAK_AUDIT_TEST" ] && [[ " ${cargo_cases[*]} " != *" echo "* ]]; then
+    die "--leak-audit needs a case that runs echo"
+fi
 
 for c in "${cargo_cases[@]}"; do
     if ! cargo_case_parts "$c"; then
