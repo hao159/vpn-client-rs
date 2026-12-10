@@ -272,7 +272,7 @@ impl IkeSaCrypto {
     /// Splits the encoded `inner` into plaintext slices of at most `chunk` bytes and seals
     /// each as an Encrypted Fragment, as a responder that fragments does. The client never
     /// fragments its own requests.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn seal_fragments(
         &mut self,
         header: &Header,
@@ -291,6 +291,21 @@ impl IkeSaCrypto {
                 self.seal_body(header, first, Some((number, total)), piece.to_vec())
             })
             .collect()
+    }
+
+    /// Seals an already encoded inner payload chain whose first payload is `first_inner`,
+    /// as an SK payload, or as an Encrypted Fragment when `fragment` gives its number and
+    /// total, unchecked, as a responder could send them. This is the path [`Self::seal`]
+    /// and [`Self::seal_fragments`] take after encoding.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn seal_plaintext(
+        &mut self,
+        header: &Header,
+        first_inner: u8,
+        fragment: Option<(u16, u16)>,
+        plaintext: Vec<u8>,
+    ) -> Result<Vec<u8>, SkError> {
+        self.seal_body(header, first_inner, fragment, plaintext)
     }
 
     fn seal_body(
@@ -456,17 +471,10 @@ impl IkeSaCrypto {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{
+        SK_KEY_I as KEY_I, SK_KEY_R as KEY_R, sk_cbc_pair as cbc_pair, sk_pair as pair,
+    };
     use crate::wire::{Notify, exchange, flags, notify};
-
-    const KEY_I: [u8; 36] = [0x11; 36];
-    const KEY_R: [u8; 36] = [0x22; 36];
-
-    fn pair() -> (IkeSaCrypto, IkeSaCrypto) {
-        (
-            IkeSaCrypto::new(&KEY_I, &KEY_R).unwrap(),
-            IkeSaCrypto::new(&KEY_R, &KEY_I).unwrap(),
-        )
-    }
 
     fn header(message_id: u32) -> Header {
         Header {
@@ -612,16 +620,6 @@ mod tests {
         let text = format!("{ours:?}");
         assert!(text.contains("next_iv: 0"));
         assert!(!text.contains("17") && !text.contains("0x11"), "{text}");
-    }
-
-    fn cbc_pair(integ: crate::cbc_hmac::Integ, key_len: usize) -> (IkeSaCrypto, IkeSaCrypto) {
-        let cipher = Cipher::Cbc { key_len, integ };
-        let (ei, er) = (vec![0x31; key_len], vec![0x32; key_len]);
-        let (ai, ar) = (vec![0x41; integ.key_len()], vec![0x42; integ.key_len()]);
-        (
-            IkeSaCrypto::for_cipher(cipher, (&ei, &ai), (&er, &ar)).unwrap(),
-            IkeSaCrypto::for_cipher(cipher, (&er, &ar), (&ei, &ai)).unwrap(),
-        )
     }
 
     #[test]

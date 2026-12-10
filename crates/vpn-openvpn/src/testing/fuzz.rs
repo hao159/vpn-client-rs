@@ -1,0 +1,447 @@
+//! Fuzz entry points over the real parsers and state machines, plus a fixed-key
+//! data-channel handle for benchmarks.
+//!
+//! Every entry takes arbitrary bytes, ignores the result and must neither panic nor
+//! run unbounded. Keys and the clock base are fixed so a crash input reproduces.
+
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
+
+use rustls::ClientConfig;
+
+use crate::control::{ControlChannel, server_key_method_2_len};
+use crate::data::{DataChannel, OCC_EXIT, OCC_MAGIC, PING_MAGIC};
+use crate::push;
+use crate::testing::fixed_key_material;
+use crate::tls::client_config_without_certificate;
+use crate::wire::{
+    ACK_V1, CONTROL_V1, ControlPacket, HARD_RESET_CLIENT_V2, HARD_RESET_SERVER_V2, MAX_ACKS_PARSED,
+    SESSION_ID_LEN, SOFT_RESET_V1, SessionId,
+};
+
+/// Local session id of the fuzzed control channel; patched into every ACK array.
+const LOCAL_SID: SessionId = *b"fuzz-sid";
+/// Server session id used by the seeds (the unit tests' choice).
+const REMOTE_SID: SessionId = [0x42; SESSION_ID_LEN];
+/// Peer id of the fixed-key data channel.
+const PEER_ID: u32 = 7;
+/// Most datagrams one control input is split into.
+const MAX_DATAGRAMS: usize = 32;
+/// Most datagrams drained from the control channel after each input datagram.
+const MAX_TRANSMITS: usize = 64;
+
+/// Clock base captured once, so time-dependent checks see the same `now` in every run.
+fn base_instant() -> Instant {
+    static BASE: OnceLock<Instant> = OnceLock::new();
+    *BASE.get_or_init(Instant::now)
+}
+
+/// The production TLS policy with no trusted CA and no client certificate: built once.
+/// Arbitrary input cannot present a chain to any CA, so neither changes which server
+/// messages are parsed before verification fails.
+fn fuzz_client_config() -> Arc<ClientConfig> {
+    static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            client_config_without_certificate(&[], None)
+                .expect("the fixed TLS policy builds with the ring provider")
+        })
+        .clone()
+}
+
+/// Parses one control datagram (`ControlPacket::decode`).
+pub fn openvpn_packet(data: &[u8]) {
+    let _ = ControlPacket::decode(data);
+}
+
+/// Parses `data` as the text of a `PUSH_REPLY` (lossy UTF-8, as the control channel
+/// does before calling the parser).
+pub fn openvpn_push(data: &[u8]) {
+    let _ = push::parse(&String::from_utf8_lossy(data));
+}
+
+/// Runs the server key method 2 length parser on `data`; in production it sees TLS
+/// plaintext only after the handshake.
+pub fn openvpn_key_method(data: &[u8]) {
+    let _ = server_key_method_2_len(data);
+}
+
+/// Feeds a sequence of datagrams to a fresh control channel with a pinned local session
+/// id, draining its transmit queue after each.
+///
+/// Framing: each datagram is a big-endian u16 length followed by that many bytes; a
+/// missing or overlong length makes the rest of the input the last datagram. At most
+/// [`MAX_DATAGRAMS`] are fed. In every datagram whose ACK array is non-empty, the
+/// acknowledged session id is overwritten with the pinned local id, because the
+/// protocol requires that echo before anything reaches the reliability layer or TLS.
+/// Packets with an empty ACK array are left alone. The first error ends the input, as
+/// the engine would end the session.
+pub fn openvpn_control(data: &[u8]) {
+    let now = base_instant();
+    let Ok(mut channel) = ControlChannel::with_pinned_session_id(
+        fuzz_client_config(),
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        LOCAL_SID,
+    ) else {
+        return;
+    };
+    // Send the client reset first, as the engine does.
+    if !drain(&mut channel, now) {
+        return;
+    }
+    for datagram in split_datagrams(data).into_iter().take(MAX_DATAGRAMS) {
+        let mut datagram = datagram.to_vec();
+        echo_local_sid(&mut datagram);
+        if channel.handle_datagram(&datagram, now).is_err() || !drain(&mut channel, now) {
+            return;
+        }
+    }
+}
+
+/// Polls up to [`MAX_TRANSMITS`] datagrams; false when the channel failed.
+fn drain(channel: &mut ControlChannel, now: Instant) -> bool {
+    for _ in 0..MAX_TRANSMITS {
+        match channel.poll_transmit(now) {
+            Ok(Some(_)) => {}
+            Ok(None) => return true,
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+/// Splits `data` by the u16 length framing of [`openvpn_control`].
+fn split_datagrams(mut data: &[u8]) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    while !data.is_empty() {
+        let declared = match data {
+            [hi, lo, rest @ ..] => {
+                let len = usize::from(u16::from_be_bytes([*hi, *lo]));
+                (len <= rest.len()).then_some((len, rest))
+            }
+            _ => None,
+        };
+        let Some((len, rest)) = declared else {
+            out.push(data);
+            break;
+        };
+        out.push(&rest[..len]);
+        data = &rest[len..];
+    }
+    out
+}
+
+/// Overwrites the acknowledged session id of a control datagram with [`LOCAL_SID`].
+/// Layout: opcode byte, session id, ACK count, count x u32, then the acked session id.
+fn echo_local_sid(datagram: &mut [u8]) {
+    const COUNT: usize = 1 + SESSION_ID_LEN;
+    let Some(&count) = datagram.get(COUNT) else {
+        return;
+    };
+    let count = usize::from(count);
+    if count == 0 || count > MAX_ACKS_PARSED {
+        return;
+    }
+    let start = COUNT + 1 + 4 * count;
+    if let Some(sid) = datagram.get_mut(start..start + SESSION_ID_LEN) {
+        sid.copy_from_slice(&LOCAL_SID);
+    }
+}
+
+/// Opens a data-channel packet with fixed keys (AES-256-GCM, peer id 7).
+///
+/// Mode byte: even opens `data[1..]` as a received datagram; odd seals `data[1..]` as
+/// plaintext with the server's half of the same keys, then opens the result, which
+/// reaches the parsing after decryption. Empty input returns at once.
+pub fn openvpn_data_open(data: &[u8]) {
+    let Some((&mode, rest)) = data.split_first() else {
+        return;
+    };
+    let mut handle = DataChannelHandle::new();
+    if mode % 2 == 0 {
+        handle.open(rest);
+    } else {
+        let sealed = handle.seal(rest);
+        handle.open(&sealed);
+    }
+}
+
+/// Both ends of one data channel keyed from fixed material, for benchmarks: `seal`
+/// encrypts as the server, `open` decrypts as the client.
+pub struct DataChannelHandle {
+    server: DataChannel,
+    client: DataChannel,
+    now: Instant,
+}
+
+impl DataChannelHandle {
+    /// Derives both directions from the fixed key block; all key setup happens here.
+    pub fn new() -> Self {
+        let keys = fixed_key_material();
+        Self {
+            server: DataChannel::new(&keys, PEER_ID, false),
+            client: DataChannel::new(&keys, PEER_ID, true),
+            now: base_instant(),
+        }
+    }
+
+    /// Seals `plaintext` as the next server packet. Returns an empty vector once the
+    /// 32-bit packet ids are exhausted (the channel then refuses to reuse its key).
+    pub fn seal(&mut self, plaintext: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(plaintext.len() + crate::data::OVERHEAD);
+        if self.server.seal(plaintext, &mut out).is_err() {
+            out.clear();
+        }
+        out
+    }
+
+    /// Opens `packet` on the client side; true when the real open accepted it.
+    pub fn open(&mut self, packet: &[u8]) -> bool {
+        self.client.open(packet, self.now).is_ok()
+    }
+}
+
+impl Default for DataChannelHandle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Encodes one control packet.
+fn packet(
+    opcode: u8,
+    session_id: SessionId,
+    acks: &[u32],
+    message_id: Option<u32>,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    ControlPacket {
+        opcode,
+        key_id: if opcode == SOFT_RESET_V1 { 1 } else { 0 },
+        session_id,
+        acks: acks.to_vec(),
+        ack_session_id: (!acks.is_empty()).then_some(LOCAL_SID),
+        message_id,
+        payload: payload.to_vec(),
+    }
+    .encode(&mut out);
+    out
+}
+
+/// Frames datagrams for [`openvpn_control`].
+fn frame(datagrams: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for d in datagrams {
+        let len = u16::try_from(d.len()).expect("seed datagrams are short");
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(d);
+    }
+    out
+}
+
+/// (target name, input) pairs built from the crate's unit-test vectors and the
+/// captured push replies under `tests/fixtures`.
+pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
+    let mut seeds = Vec::new();
+
+    // A plaintext fatal handshake_failure alert record (control-channel unit test).
+    let alert = [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28];
+    let reset = packet(HARD_RESET_SERVER_V2, REMOTE_SID, &[0], Some(0), &[]);
+    let packets = [
+        packet(HARD_RESET_CLIENT_V2, LOCAL_SID, &[], Some(0), &[]),
+        reset.clone(),
+        packet(CONTROL_V1, LOCAL_SID, &[3, 4], Some(7), b"tls bytes"),
+        packet(ACK_V1, LOCAL_SID, &[1], None, &[]),
+        packet(SOFT_RESET_V1, REMOTE_SID, &[], Some(0), &[]),
+        packet(CONTROL_V1, REMOTE_SID, &[], Some(1), &alert),
+    ];
+    for p in &packets {
+        seeds.push(("openvpn_packet", p.clone()));
+    }
+
+    let control = [
+        vec![reset.clone()],
+        vec![
+            reset.clone(),
+            packet(CONTROL_V1, REMOTE_SID, &[], Some(1), &alert),
+        ],
+        vec![reset.clone(), reset.clone()],
+        vec![
+            reset.clone(),
+            packet(ACK_V1, REMOTE_SID, &[1], None, &[]),
+            packet(CONTROL_V1, REMOTE_SID, &[], Some(1_000), &[]),
+            packet(SOFT_RESET_V1, REMOTE_SID, &[], Some(9), &[]),
+        ],
+        vec![
+            packet(CONTROL_V1, [1; SESSION_ID_LEN], &[], Some(0), &[]),
+            packet(HARD_RESET_SERVER_V2, [2; SESSION_ID_LEN], &[], Some(0), &[]),
+            reset.clone(),
+            packet(CONTROL_V1, REMOTE_SID, &[], Some(2), &alert),
+            packet(CONTROL_V1, REMOTE_SID, &[], Some(1), &[]),
+        ],
+    ];
+    for datagrams in &control {
+        seeds.push(("openvpn_control", frame(datagrams)));
+    }
+
+    let lab = include_str!("../../tests/fixtures/push-reply-lab.txt").trim_end();
+    let stub = include_str!("../../tests/fixtures/push-reply-compress-stub-v2.txt").trim_end();
+    for reply in [
+        lab.to_owned(),
+        stub.to_owned(),
+        format!("{lab},route 192.168.7.0 255.255.255.0,route 10.9.9.9"),
+        format!("{lab},route 1.2.3.0 255.255.255.0 net_gateway,dhcp-option DNS fd00::53"),
+        format!("{lab},push-continuation 1"),
+        format!("{lab},redirect-gateway def1"),
+        "PUSH_REQUEST".to_owned(),
+    ] {
+        seeds.push(("openvpn_push", reply.into_bytes()));
+    }
+
+    let mut km = vec![0, 0, 0, 0, 2];
+    km.extend_from_slice(&[0; 64]);
+    km.extend_from_slice(&[0, 2, b'x', 0, 0, 0, 0, 0]);
+    seeds.push(("openvpn_key_method", km.clone()));
+    km.extend_from_slice(&[0, 0]);
+    seeds.push(("openvpn_key_method", km.clone()));
+    km[4] = 1;
+    seeds.push(("openvpn_key_method", km));
+
+    let mut occ = OCC_MAGIC.to_vec();
+    occ.push(OCC_EXIT);
+    for plaintext in [
+        b"hello ip packet".to_vec(),
+        b"payload".to_vec(),
+        Vec::new(),
+        PING_MAGIC.to_vec(),
+        occ,
+    ] {
+        let mut sealed = vec![0];
+        sealed.extend_from_slice(&DataChannelHandle::new().seal(&plaintext));
+        seeds.push(("openvpn_data_open", sealed));
+        let mut seal_first = vec![1];
+        seal_first.extend_from_slice(&plaintext);
+        seeds.push(("openvpn_data_open", seal_first));
+    }
+
+    seeds
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(target: &str, entry: fn(&[u8])) {
+        let seeds: Vec<Vec<u8>> = seeds()
+            .into_iter()
+            .filter(|(name, _)| *name == target)
+            .map(|(_, input)| input)
+            .collect();
+        assert!(!seeds.is_empty(), "no seeds for {target}");
+        for input in &seeds {
+            entry(input);
+        }
+        for input in [&[][..], &[0x00], &[0x01], &[0xff; 64]] {
+            entry(input);
+        }
+    }
+
+    #[test]
+    fn packet_decode_survives_seeds_and_garbage() {
+        run("openvpn_packet", openvpn_packet);
+    }
+
+    #[test]
+    fn push_parse_survives_seeds_and_garbage() {
+        run("openvpn_push", openvpn_push);
+    }
+
+    #[test]
+    fn key_method_parser_survives_seeds_and_garbage() {
+        run("openvpn_key_method", openvpn_key_method);
+    }
+
+    #[test]
+    fn control_channel_survives_seeds_and_garbage() {
+        run("openvpn_control", openvpn_control);
+    }
+
+    #[test]
+    fn data_open_survives_seeds_and_garbage() {
+        run("openvpn_data_open", openvpn_data_open);
+    }
+
+    #[test]
+    fn data_seeds_open_in_both_modes() {
+        for (_, input) in seeds().iter().filter(|(n, _)| *n == "openvpn_data_open") {
+            let mut handle = DataChannelHandle::new();
+            let accepted = if input[0] % 2 == 0 {
+                handle.open(&input[1..])
+            } else {
+                let sealed = handle.seal(&input[1..]);
+                handle.open(&sealed)
+            };
+            assert!(accepted, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn handle_round_trips_and_rejects_replay() {
+        let mut handle = DataChannelHandle::default();
+        let sealed = handle.seal(b"bench payload");
+        assert!(handle.open(&sealed));
+        assert!(!handle.open(&sealed));
+    }
+
+    #[test]
+    fn control_framing_and_session_echo() {
+        let a = packet(ACK_V1, REMOTE_SID, &[1], None, &[]);
+        let framed = frame(&[a.clone(), vec![9, 9]]);
+        let mut input = framed.clone();
+        input.extend_from_slice(&[0xff, 0xff, 1]);
+        let parts = split_datagrams(&input);
+        assert_eq!(parts, vec![&a[..], &[9, 9][..], &[0xff, 0xff, 1][..]]);
+
+        let mut foreign = a.clone();
+        foreign[14..22].copy_from_slice(&[0x11; SESSION_ID_LEN]);
+        echo_local_sid(&mut foreign);
+        assert_eq!(foreign, a);
+        assert_eq!(
+            ControlPacket::decode(&foreign).unwrap().ack_session_id,
+            Some(LOCAL_SID)
+        );
+    }
+
+    /// With the echo patched in, a seed pins the server session and its next message
+    /// reaches TLS: the plaintext alert record is processed and ends the handshake.
+    #[test]
+    fn control_seed_reaches_the_tls_feed() {
+        let alert = [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28];
+        let mut reset = packet(HARD_RESET_SERVER_V2, REMOTE_SID, &[0], Some(0), &[]);
+        reset[14..22].copy_from_slice(&[0; SESSION_ID_LEN]);
+        let input = frame(&[reset, packet(CONTROL_V1, REMOTE_SID, &[], Some(1), &alert)]);
+        let now = base_instant();
+        let mut channel = ControlChannel::with_pinned_session_id(
+            fuzz_client_config(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            LOCAL_SID,
+        )
+        .unwrap();
+        assert!(drain(&mut channel, now));
+        let mut results = Vec::new();
+        for datagram in split_datagrams(&input) {
+            let mut datagram = datagram.to_vec();
+            echo_local_sid(&mut datagram);
+            results.push(channel.handle_datagram(&datagram, now));
+        }
+        assert!(matches!(results[0], Ok(false)), "{:?}", results[0]);
+        assert!(
+            matches!(&results[1], Err(e) if e.to_string().contains("before the server was authenticated")),
+            "{:?}",
+            results[1]
+        );
+        assert_eq!(channel.drops().foreign_session, 0);
+    }
+}

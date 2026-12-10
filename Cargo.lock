@@ -2074,6 +2074,7 @@ dependencies = [
  "tracing",
  "vpn-core",
  "vpn-netstack",
+ "vpn-wireguard",
  "zeroize",
 ]
 

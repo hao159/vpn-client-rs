@@ -27,7 +27,7 @@ const INBOUND_BATCH: usize = 256;
 /// Wake-up interval when smoltcp has no timer pending.
 const IDLE_POLL: Duration = Duration::from_millis(250);
 /// Lower bound of the wake-up interval.
-const MIN_POLL: Duration = Duration::from_millis(1);
+pub(crate) const MIN_POLL: Duration = Duration::from_millis(1);
 
 /// Process-wide monotonic origin for smoltcp timestamps.
 static EPOCH: LazyLock<std::time::Instant> = LazyLock::new(std::time::Instant::now);
@@ -162,66 +162,16 @@ impl NetStack {
         admission_cancel: Option<CancellationToken>,
     ) -> Result<NetStack, NetStackError> {
         config.validate()?;
-        let counters = Arc::new(DropCounters::default());
         let run_tx = packets.tx.clone();
-        let mut device =
-            ChannelDevice::new(packets.tx, usize::from(config.mtu), Arc::clone(&counters));
-
-        let mut iface_config = Config::new(HardwareAddress::Ip);
         let mut b = [0u8; 8];
         getrandom::fill(&mut b).expect("OS RNG unavailable");
-        iface_config.random_seed = u64::from_le_bytes(b);
-        let mut iface = Interface::new(iface_config, &mut device, now());
-        iface.update_ip_addrs(|addrs| {
-            for net in &config.addresses {
-                addrs
-                    .push(IpCidr::new(net.addr().into(), net.prefix_len()))
-                    .expect("validate limits the address count");
-            }
-        });
-        for net in &config.addresses {
-            // The own address as gateway is valid for Medium::Ip: every packet leaves
-            // through the single channel.
-            match net.addr() {
-                IpAddr::V4(own_v4) => {
-                    iface
-                        .routes_mut()
-                        .add_default_ipv4_route(own_v4)
-                        .expect("route table has capacity");
-                }
-                IpAddr::V6(own_v6) => {
-                    iface
-                        .routes_mut()
-                        .add_default_ipv6_route(own_v6)
-                        .expect("route table has capacity");
-                }
-            }
-        }
-
-        let shared = Arc::new(Shared {
-            inner: Mutex::new(Inner {
-                iface,
-                sockets: SocketSet::new(Vec::new()),
-                device,
-                ports: PortAllocator::new(),
-                closing: Vec::new(),
-                shutdown_called: HashSet::new(),
-                peer_fin: HashSet::new(),
-                local_ports: HashMap::new(),
-                listeners: HashMap::new(),
-                udp_ports_v4: UdpPortTable::default(),
-                udp_ports_v6: UdpPortTable::default(),
-                udp_sockets: HashMap::new(),
-                next_listener_id: 1,
-                listener_waiters: HashMap::new(),
-                admissions_fenced: false,
-                admission_cancel,
-                closed: false,
-            }),
-            notify: Notify::new(),
-            counters,
+        let shared = new_shared(
             config,
-        });
+            packets.tx,
+            admission_cancel,
+            u64::from_le_bytes(b),
+            now(),
+        );
         let cancel = CancellationToken::new();
         let task = tokio::spawn(run(Arc::clone(&shared), packets.rx, run_tx, cancel.clone()));
         Ok(NetStack {
@@ -229,6 +179,16 @@ impl NetStack {
             cancel,
             task: AsyncMutex::new(Some(task)),
         })
+    }
+
+    /// A stack over `shared` without a task; the caller drives it with [`poll_step`].
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn without_task(shared: Arc<Shared>) -> NetStack {
+        NetStack {
+            shared,
+            cancel: CancellationToken::new(),
+            task: AsyncMutex::new(None),
+        }
     }
 
     /// Packets dropped inside the netstack (outbound: channel full/closed; inbound:
@@ -281,6 +241,73 @@ impl Drop for NetStack {
     }
 }
 
+/// Builds the interface, routes and empty socket state of a stack whose outbound packets
+/// go to `tx`. `config` must already be validated.
+pub(crate) fn new_shared(
+    config: NetStackConfig,
+    tx: mpsc::Sender<Bytes>,
+    admission_cancel: Option<CancellationToken>,
+    random_seed: u64,
+    now: Instant,
+) -> Arc<Shared> {
+    let counters = Arc::new(DropCounters::default());
+    let mut device = ChannelDevice::new(tx, usize::from(config.mtu), Arc::clone(&counters));
+
+    let mut iface_config = Config::new(HardwareAddress::Ip);
+    iface_config.random_seed = random_seed;
+    let mut iface = Interface::new(iface_config, &mut device, now);
+    iface.update_ip_addrs(|addrs| {
+        for net in &config.addresses {
+            addrs
+                .push(IpCidr::new(net.addr().into(), net.prefix_len()))
+                .expect("validate limits the address count");
+        }
+    });
+    for net in &config.addresses {
+        // The own address as gateway is valid for Medium::Ip: every packet leaves
+        // through the single channel.
+        match net.addr() {
+            IpAddr::V4(own_v4) => {
+                iface
+                    .routes_mut()
+                    .add_default_ipv4_route(own_v4)
+                    .expect("route table has capacity");
+            }
+            IpAddr::V6(own_v6) => {
+                iface
+                    .routes_mut()
+                    .add_default_ipv6_route(own_v6)
+                    .expect("route table has capacity");
+            }
+        }
+    }
+
+    Arc::new(Shared {
+        inner: Mutex::new(Inner {
+            iface,
+            sockets: SocketSet::new(Vec::new()),
+            device,
+            ports: PortAllocator::new(),
+            closing: Vec::new(),
+            shutdown_called: HashSet::new(),
+            peer_fin: HashSet::new(),
+            local_ports: HashMap::new(),
+            listeners: HashMap::new(),
+            udp_ports_v4: UdpPortTable::default(),
+            udp_ports_v6: UdpPortTable::default(),
+            udp_sockets: HashMap::new(),
+            next_listener_id: 1,
+            listener_waiters: HashMap::new(),
+            admissions_fenced: false,
+            admission_cancel,
+            closed: false,
+        }),
+        notify: Notify::new(),
+        counters,
+        config,
+    })
+}
+
 /// Stack task loop: feed inbound packets, poll smoltcp, then sleep until the next
 /// smoltcp deadline, an inbound packet, a socket notification, outbound capacity
 /// (only while the channel is full) or cancellation.
@@ -307,21 +334,7 @@ async fn run(
             if cancel.is_cancelled() || rx.is_closed() || tx.is_closed() {
                 break;
             }
-            inner.device.tx_blocked = false;
-            let now = now();
-            {
-                let Inner {
-                    iface,
-                    device,
-                    sockets,
-                    ..
-                } = &mut *inner;
-                iface.poll(now, device, sockets);
-            }
-            record_peer_fin(inner);
-            reap_closing(inner);
-            refill_listeners(inner);
-            let delay = inner.iface.poll_delay(now, &inner.sockets);
+            let delay = poll_step(inner, now());
             (delay, inner.device.tx_blocked)
         };
         let delay = delay
@@ -392,6 +405,26 @@ async fn run(
         inner.listeners.clear();
     }
     shared.notify.notify_waiters();
+}
+
+/// One stack iteration over the packets already queued in the device: polls smoltcp at
+/// `now`, then reaps released sockets and re-arms listeners. Returns smoltcp's delay
+/// until its next timer, if any.
+pub(crate) fn poll_step(inner: &mut Inner, now: Instant) -> Option<smoltcp::time::Duration> {
+    inner.device.tx_blocked = false;
+    {
+        let Inner {
+            iface,
+            device,
+            sockets,
+            ..
+        } = &mut *inner;
+        iface.poll(now, device, sockets);
+    }
+    record_peer_fin(inner);
+    reap_closing(inner);
+    refill_listeners(inner);
+    inner.iface.poll_delay(now, &inner.sockets)
 }
 
 /// Removes released sockets that reached `Closed` or `TimeWait` and frees their ports.

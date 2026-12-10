@@ -1,0 +1,6 @@
+GET /favicon.ico HTTP/1.1
+Host: 127.0.0.1:8020
+User-Agent: test-browser
+Sec-Fetch-Dest: image
+Connection: close
+

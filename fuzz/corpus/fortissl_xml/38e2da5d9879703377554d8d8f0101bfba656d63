@@ -1,0 +1,1 @@
+<sslvpn-tunnel><ipv4><assigned-addr ipv4="10.1.2.3"/><dns ip="8.8.8.8"/></ipv4></sslvpn-tunnel>

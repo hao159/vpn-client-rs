@@ -178,17 +178,8 @@ impl DataChannel {
 
 #[cfg(test)]
 mod tests {
-    use zeroize::Zeroizing;
-
     use super::*;
-
-    fn keys() -> KeyMaterial {
-        let mut k = Zeroizing::new([0u8; KEY_MATERIAL_LEN]);
-        for (i, b) in k.iter_mut().enumerate() {
-            *b = i as u8;
-        }
-        k
-    }
+    use crate::testing::fixed_key_material as keys;
 
     fn pair() -> (DataChannel, DataChannel) {
         let k = keys();

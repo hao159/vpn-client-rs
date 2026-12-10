@@ -3,3 +3,6 @@ target/
 target/interop/
 *.key
 *.psk
+fuzz/artifacts/
+fuzz/target/
+fuzz/coverage/

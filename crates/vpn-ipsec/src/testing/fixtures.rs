@@ -1,9 +1,11 @@
-//! Test helpers: hex decoding and the strongSwan known-answer fixture.
+//! The strongSwan known-answer fixture and the FortiGate gateway-authentication captures.
 
 use std::collections::BTreeMap;
 
+use super::hex;
+
 /// The committed capture from the lab (`scripts/interop/run-m3.sh kat`).
-const KAT_FIXTURE: &str = include_str!("../tests/fixtures/kat-strongswan-6.0.1.txt");
+const KAT_FIXTURE: &str = include_str!("../../tests/fixtures/kat-strongswan-6.0.1.txt");
 
 /// The only keys the fixture may hold; the same schema `m3-kat-check.py` enforces.
 const KAT_SCHEMA: [&str; 14] = [
@@ -22,16 +24,6 @@ const KAT_SCHEMA: [&str; 14] = [
     "child_enc_r",
     "msk",
 ];
-
-/// Decodes a hex string, ignoring ASCII whitespace; panics on bad input.
-pub(crate) fn hex(s: &str) -> Vec<u8> {
-    let digits: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    assert!(digits.len().is_multiple_of(2), "odd-length hex");
-    digits
-        .chunks(2)
-        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).expect("hex digit"))
-        .collect()
-}
 
 /// A parsed known-answer fixture.
 pub(crate) struct Kat(BTreeMap<String, Vec<u8>>);

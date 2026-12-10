@@ -16,8 +16,9 @@ mod reliable;
 mod tls;
 mod wire;
 
-#[cfg(test)]
-mod testing;
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub mod testing;
 
 pub use config::{ClientKey, DEFAULT_MTU, OpenVpnConfig};
 pub use engine::OpenVpnEngine;
