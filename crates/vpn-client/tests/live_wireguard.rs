@@ -450,6 +450,58 @@ async fn live_stalled_reader() {
     .expect("test timed out");
 }
 
+/// UDP echo and tunnel DNS through one peer. The defaults match the desktop netstack
+/// peer (`scripts/interop/netstack-peer`); `VPNRS_LIVE_UDP_ECHO`, `VPNRS_LIVE_DNS_NAME`
+/// and `VPNRS_LIVE_DNS_ADDR` point the test at another peer's services.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a live peer with UDP echo and tunnel DNS"]
+async fn live_single_peer_udp_dns() {
+    let (_, name) = live_profile();
+    let env_or = |var: &str, default: &str| std::env::var(var).unwrap_or_else(|_| default.into());
+    let udp_remote: SocketAddr = env_or("VPNRS_LIVE_UDP_ECHO", "10.99.0.1:7")
+        .parse()
+        .expect("VPNRS_LIVE_UDP_ECHO must be ip:port");
+    let dns_name = env_or("VPNRS_LIVE_DNS_NAME", "desktop.test");
+    let dns_addr: std::net::IpAddr = env_or("VPNRS_LIVE_DNS_ADDR", "10.99.0.7")
+        .parse()
+        .expect("VPNRS_LIVE_DNS_ADDR must be an IP address");
+
+    timeout(Duration::from_secs(60), async {
+        let (_client, session) = connect(&name).await;
+        let sock = session
+            .udp_bind("0.0.0.0:0".parse().expect("valid wildcard"))
+            .expect("udp bind");
+        let payload = b"vpn-client-rs udp echo";
+        let mut rx_buf = [0u8; 2048];
+        let mut echoed = false;
+        // UDP may lose the first datagrams while the handshake completes.
+        for _attempt in 0..5 {
+            sock.send_to(payload, udp_remote)
+                .await
+                .expect("udp send_to");
+            if let Ok(res) = timeout(Duration::from_secs(2), sock.recv_from(&mut rx_buf)).await {
+                let (n, src) = res.expect("udp recv_from");
+                assert_eq!(src, udp_remote, "udp echo source mismatch");
+                assert_eq!(&rx_buf[..n], payload, "udp echo payload mismatch");
+                echoed = true;
+                break;
+            }
+        }
+        assert!(echoed, "udp echo did not reply within 5 attempts");
+        drop(sock);
+
+        let addrs = session
+            .resolve(&dns_name)
+            .await
+            .unwrap_or_else(|e| panic!("resolve {dns_name}: {e}"));
+        assert_eq!(addrs, vec![dns_addr], "unexpected answer for {dns_name}");
+        session.disconnect().await.expect("disconnect");
+        println!("udp_remote={udp_remote} dns_name={dns_name} dns_answer={addrs:?} status=ok");
+    })
+    .await
+    .expect("live_single_peer_udp_dns timed out");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the M1 interop VM fixture"]
 async fn live_overlapping_cidrs() {
