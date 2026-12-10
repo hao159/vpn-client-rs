@@ -167,7 +167,7 @@ fn key_method_2() -> Result<Zeroizing<Vec<u8>>, VpnError> {
 
 /// Length of a complete server key method 2 message at the start of `buf`, `Ok(None)`
 /// when more bytes are needed.
-fn server_key_method_2_len(buf: &[u8]) -> Result<Option<usize>, VpnError> {
+pub(crate) fn server_key_method_2_len(buf: &[u8]) -> Result<Option<usize>, VpnError> {
     let mut r = Reader(buf);
     let Ok(head) = r.take(KM2_SERVER_HEADER) else {
         return Ok(None);
@@ -191,6 +191,25 @@ impl ControlChannel {
     pub(crate) fn new(config: Arc<ClientConfig>, server: IpAddr) -> Result<Self, VpnError> {
         let mut local_sid = [0u8; 8];
         getrandom::fill(&mut local_sid).map_err(|e| VpnError::Engine(format!("rng: {e}")))?;
+        Self::with_session_id(config, server, local_sid)
+    }
+
+    /// [`ControlChannel::new`] with a chosen local session id instead of a random one,
+    /// so a fuzzer can echo it and a crash input reproduces.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn with_pinned_session_id(
+        config: Arc<ClientConfig>,
+        server: IpAddr,
+        local_sid: SessionId,
+    ) -> Result<Self, VpnError> {
+        Self::with_session_id(config, server, local_sid)
+    }
+
+    fn with_session_id(
+        config: Arc<ClientConfig>,
+        server: IpAddr,
+        local_sid: SessionId,
+    ) -> Result<Self, VpnError> {
         let tls = ClientConnection::new(config, ServerName::IpAddress(server.into()))
             .map_err(|e| tls_error(e, false))?;
         let mut reliable = Reliable::new(local_sid);

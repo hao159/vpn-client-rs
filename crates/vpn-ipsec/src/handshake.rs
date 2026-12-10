@@ -478,6 +478,52 @@ impl InitExchange {
     }
 }
 
+/// The SPIs of [`InitDone::pinned`]: ours, then the gateway's.
+#[cfg(any(test, feature = "testing"))]
+pub(crate) const PINNED_SPIS: ([u8; 8], [u8; 8]) = ([0x1a; 8], [0x2b; 8]);
+
+#[cfg(any(test, feature = "testing"))]
+impl InitDone {
+    /// A completed `IKE_SA_INIT` for `suite` with fixed SPIs ([`PINNED_SPIS`]), nonces and
+    /// messages, whose IKE SA keys derive from `skeyseed`; `fragmentation` as if both sides
+    /// announced it. Also returns a second copy of the keys, with which a test or fuzz
+    /// responder protects its `IKE_AUTH` responses. Nothing is random, so whatever a
+    /// session built on it does with a response replays exactly.
+    pub(crate) fn pinned(
+        suite: IkeSuite,
+        skeyseed: &[u8],
+        fragmentation: bool,
+    ) -> Result<(Self, IkeKeys), keys::KeyError> {
+        let (spi_i, spi_r) = PINNED_SPIS;
+        let (ni, nr) = ([0x3c; NONCE_LEN], [0x4d; NONCE_LEN]);
+        let derive =
+            || keys::derive_ike_keys(suite.prf, suite.cipher, skeyseed, &ni, &nr, &spi_i, &spi_r);
+        let (keys, responder_keys) = (derive()?, derive()?);
+        let message = |spi_r: [u8; 8], flags: u8, nonce: &[u8]| {
+            let header = Header {
+                spi_i,
+                spi_r,
+                exchange: exchange::IKE_SA_INIT,
+                flags,
+                message_id: 0,
+            };
+            wire::encode_message(&header, &[Payload::Nonce(nonce.to_vec())])
+        };
+        let done = Self {
+            spi_i,
+            spi_r,
+            suite,
+            ni: ni.to_vec(),
+            nr: nr.to_vec(),
+            request: message([0; 8], flags::INITIATOR, &ni),
+            response: message(spi_r, flags::RESPONSE, &nr),
+            keys,
+            fragmentation,
+        };
+        Ok((done, responder_keys))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
     GatewayAuth,

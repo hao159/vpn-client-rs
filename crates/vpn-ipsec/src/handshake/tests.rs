@@ -750,7 +750,9 @@ pub(crate) async fn serve(
         let mut buf = vec![0u8; 65_536];
         loop {
             tokio::select! {
-                _ = &mut stop => return gw,
+                // Datagrams already queued (a client's last DELETE, sent before its
+                // bounded wait for the answer ran out) are handled before the stop.
+                biased;
                 r = socket.recv_from(&mut buf) => {
                     // Windows reports an ICMP port unreachable for an earlier datagram (to a
                     // client socket that has since closed) as a receive error.
@@ -783,6 +785,7 @@ pub(crate) async fn serve(
                         }
                     }
                 }
+                _ = &mut stop => return gw,
             }
         }
     });

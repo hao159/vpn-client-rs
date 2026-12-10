@@ -1,0 +1,5 @@
+HTTP/1.1 200 OK
+Set-Cookie: SVPNCOOKIE=0123456789abcdef0123456789abcdef; path=/; secure; httponly
+Content-Length: 31
+
+ret=1,redir=/remote/fortisslvpn

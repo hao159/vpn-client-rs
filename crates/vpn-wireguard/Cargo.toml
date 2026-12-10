@@ -10,6 +10,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# The loopback test peer and fuzz entry points, for tests, the fuzz crate and benchmarks.
+testing = ["dep:vpn-netstack"]
+
 [dependencies]
 vpn-core.workspace = true
 async-trait.workspace = true
@@ -24,6 +28,7 @@ thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
+vpn-netstack = { workspace = true, optional = true }
 zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]
@@ -34,4 +39,5 @@ base64.workspace = true
 getrandom.workspace = true
 socket2.workspace = true
 vpn-netstack.workspace = true
+vpn-wireguard = { path = ".", features = ["testing"] }
 tokio.workspace = true

@@ -1,0 +1,6 @@
+GET /?id=a HTTP/1.1
+Host: evil.test
+User-Agent: test-browser
+Sec-Fetch-Dest: document
+Connection: close
+

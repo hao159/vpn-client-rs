@@ -10,6 +10,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Fuzz entry points and fixed-key data-channel handles, for the fuzz and benchmark crates.
+testing = []
+
 [dependencies]
 vpn-core.workspace = true
 async-trait.workspace = true

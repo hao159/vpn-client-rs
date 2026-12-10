@@ -1,6 +1,6 @@
 # Protocol matrix
 
-Status values: `experimental` (implemented, tested, API may change), `not started` (research only, no code). A cell says only what its evidence column supports. Live evidence: [initial interop](reports/interop-wireguard-2026-12.md), [M1 interop](reports/interop-wireguard-m1-2026-12.md) [OpenVPN M2 interop](reports/interop-openvpn-m2-2026-12.md) and [IKEv2/IPsec M3 interop](reports/interop-ipsec-m3-2026-12.md). Research: [protocol landscape](research/protocol-landscape.md).
+Status values: `experimental` (implemented and tested; the API promise of each feature is set by [ADR 0009](adr/0009-versioning-and-releases.md)), `not started` (research only, no code). A cell says only what its evidence column supports. Live evidence: [initial interop](reports/interop-wireguard-2026-12.md), [M1 interop](reports/interop-wireguard-m1-2026-12.md) [OpenVPN M2 interop](reports/interop-openvpn-m2-2026-12.md) and [IKEv2/IPsec M3 interop](reports/interop-ipsec-m3-2026-12.md). Research: [protocol landscape](research/protocol-landscape.md).
 
 | Protocol | Status | Mode A (userspace) | Mode B (system) | Auth | Verified against | Evidence |
 | --- | --- | --- | --- | --- | --- | --- |

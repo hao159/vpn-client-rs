@@ -1,0 +1,15 @@
+protocol = "openvpn"
+
+[wireguard]
+private_key_file = "company.key"
+addresses = ["10.99.0.2/32"]
+dns = []
+mtu = 1420
+
+
+[wireguard.peer]
+public_key = "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM="
+preshared_key_file = "company.psk"
+endpoint = "203.0.113.10:51820"
+allowed_ips = ["10.99.0.0/24"]
+persistent_keepalive = 25

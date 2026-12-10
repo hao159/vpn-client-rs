@@ -222,15 +222,38 @@ pub(crate) fn client_config(
     key: PrivateKeyDer<'static>,
     expected_cn: Option<String>,
 ) -> Result<Arc<ClientConfig>, VpnError> {
+    build_client_config(ca, expected_cn, |b| {
+        b.with_client_auth_cert(chain, key)
+            .map_err(|e| VpnError::Config(format!("client certificate or key: {e}")))
+    })
+}
+
+/// [`client_config`] without a client certificate, for fuzzing the server-side
+/// messages without a PKI. A server that requests a certificate gets an empty one.
+#[cfg(any(test, feature = "testing"))]
+pub(crate) fn client_config_without_certificate(
+    ca: &[CertificateDer<'static>],
+    expected_cn: Option<String>,
+) -> Result<Arc<ClientConfig>, VpnError> {
+    build_client_config(ca, expected_cn, |b| Ok(b.with_no_client_auth()))
+}
+
+/// The shared policy of [`client_config`]; `client_auth` chooses the client credentials.
+fn build_client_config(
+    ca: &[CertificateDer<'static>],
+    expected_cn: Option<String>,
+    client_auth: impl FnOnce(
+        rustls::ConfigBuilder<ClientConfig, rustls::client::WantsClientCert>,
+    ) -> Result<ClientConfig, VpnError>,
+) -> Result<Arc<ClientConfig>, VpnError> {
     let provider = provider();
     let verifier = Arc::new(ServerVerifier::new(ca, expected_cn, &provider)?);
-    let mut cfg = ClientConfig::builder_with_provider(provider)
+    let builder = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
         .map_err(|e| VpnError::Config(format!("tls: {e}")))?
         .dangerous()
-        .with_custom_certificate_verifier(verifier)
-        .with_client_auth_cert(chain, key)
-        .map_err(|e| VpnError::Config(format!("client certificate or key: {e}")))?;
+        .with_custom_certificate_verifier(verifier);
+    let mut cfg = client_auth(builder)?;
     cfg.resumption = Resumption::disabled();
     cfg.require_ems = true;
     cfg.enable_sni = false;

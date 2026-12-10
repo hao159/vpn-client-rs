@@ -6,6 +6,7 @@
 //! reading of an unpublished protocol, so a passing test proves nothing about interop
 //! with a real FortiGate.
 
+pub mod fuzz;
 mod gateway;
 mod peer;
 

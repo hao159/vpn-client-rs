@@ -25,7 +25,7 @@ impl PortAllocator {
     }
 
     /// Creates an allocator whose first candidate is `start`.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn with_start(start: u16) -> Self {
         assert!(start >= FIRST, "start {start} below {FIRST}");
         Self {

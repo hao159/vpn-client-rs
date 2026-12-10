@@ -1,0 +1,1 @@
+PUSH_REPLY,dhcp-option DNS 10.208.0.1,route-gateway 10.208.0.1,topology subnet,ping 10,ping-restart 60,ifconfig 10.208.0.3 255.255.255.0,peer-id 0,cipher AES-256-GCM,protocol-flags cc-exit tls-ekm dyn-tls-crypt,tun-mtu 1500,push-continuation 1

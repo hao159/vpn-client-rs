@@ -10,6 +10,9 @@ mod driver;
 mod engine;
 mod filter;
 mod keys;
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub mod testing;
 
 pub use config::{PeerConfig, WireGuardConfig};
 pub use engine::WireGuardEngine;

@@ -1,0 +1,185 @@
+[package]
+name = "vpn-client-rs-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Its own workspace: built only with the pinned nightly in rust-toolchain.toml here.
+[workspace]
+members = ["."]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+vpn-ipsec = { path = "../crates/vpn-ipsec", features = ["testing"] }
+vpn-openvpn = { path = "../crates/vpn-openvpn", features = ["testing"] }
+vpn-fortissl = { path = "../crates/vpn-fortissl", features = ["testing"] }
+vpn-wireguard = { path = "../crates/vpn-wireguard", features = ["testing"] }
+vpn-netstack = { path = "../crates/vpn-netstack", features = ["testing"] }
+vpn-client-rs = { path = "../crates/vpn-client", features = ["testing", "wireguard"] }
+
+[[example]]
+name = "extract_seeds"
+path = "extract_seeds.rs"
+
+# A workspace of its own does not inherit the root [patch]; keep this rev equal to the
+# root's (fuzz.yml checks it).
+[patch.crates-io]
+smoltcp = { git = "https://github.com/smoltcp-rs/smoltcp", rev = "7de37764f793ad70c44096d746f9f8715496709b" }
+
+[[bin]]
+name = "ike_message"
+path = "fuzz_targets/ike_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ike_sk_open"
+path = "fuzz_targets/ike_sk_open.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ike_auth_reply"
+path = "fuzz_targets/ike_auth_reply.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ike_gateway_id"
+path = "fuzz_targets/ike_gateway_id.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "eap_mschapv2"
+path = "fuzz_targets/eap_mschapv2.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "esp_open"
+path = "fuzz_targets/esp_open.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "openvpn_packet"
+path = "fuzz_targets/openvpn_packet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "openvpn_push"
+path = "fuzz_targets/openvpn_push.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "openvpn_control"
+path = "fuzz_targets/openvpn_control.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "openvpn_key_method"
+path = "fuzz_targets/openvpn_key_method.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "openvpn_data_open"
+path = "fuzz_targets/openvpn_data_open.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fortissl_http_response"
+path = "fuzz_targets/fortissl_http_response.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fortissl_xml"
+path = "fuzz_targets/fortissl_xml.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fortissl_form"
+path = "fuzz_targets/fortissl_form.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fortissl_frames"
+path = "fuzz_targets/fortissl_frames.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ppp_control"
+path = "fuzz_targets/ppp_control.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "saml_callback"
+path = "fuzz_targets/saml_callback.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wireguard_filter"
+path = "fuzz_targets/wireguard_filter.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ip_packet_filters"
+path = "fuzz_targets/ip_packet_filters.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "profile_toml"
+path = "fuzz_targets/profile_toml.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dns_answer"
+path = "fuzz_targets/dns_answer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "netstack_ingress"
+path = "fuzz_targets/netstack_ingress.rs"
+test = false
+doc = false
+bench = false

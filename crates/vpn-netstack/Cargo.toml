@@ -10,6 +10,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# The fuzz entry points, for tests and the fuzz crate.
+testing = []
+
 [dependencies]
 vpn-core.workspace = true
 bytes.workspace = true

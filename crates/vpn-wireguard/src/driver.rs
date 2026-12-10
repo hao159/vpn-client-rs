@@ -225,8 +225,7 @@ async fn handle_datagram(
             }
             TunnResult::Done => return Ok(()),
         };
-    let accepted = filter::allowed(&state.allowed_ips, src)
-        && vpn_core::is_plausible_ip_packet(packet, state.mtu)
+    let accepted = filter::inbound_allowed(&state.allowed_ips, state.mtu, src, packet)
         && state
             .to_netstack
             .try_send(Bytes::copy_from_slice(packet))
@@ -257,11 +256,9 @@ async fn handle_outbound(
     }
 }
 
-/// An outbound packet must be a plausible IP packet within the MTU (boringtun panics on
-/// oversized buffers) and its destination must be routed to the peer.
+/// An outbound packet must pass the allowed-IPs filter for this peer.
 fn outbound_allowed(state: &DriverState, packet: &[u8]) -> bool {
-    vpn_core::is_plausible_ip_packet(packet, state.mtu)
-        && filter::inner_dst(packet).is_some_and(|dst| filter::allowed(&state.allowed_ips, dst))
+    filter::outbound_allowed(&state.allowed_ips, state.mtu, packet)
 }
 
 /// boringtun timer processing, handshake and expiry events, and drop reports.

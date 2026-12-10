@@ -32,6 +32,15 @@ fn context(
     (ctx, events_rx)
 }
 
+/// Leak-audit marker. `scripts/leak/audit.sh` traces this test with strace and applies
+/// its rules between the `session-begin` and `session-end` opens; `endpoint/<ip:port>`
+/// names the only outside destination the session may send to. The opens fail
+/// harmlessly; strace records their paths.
+fn audit(marker: &str) {
+    eprintln!("AUDIT {marker}");
+    let _ = std::fs::File::open(format!("/vpnrs-audit/{marker}"));
+}
+
 #[tokio::test(start_paused = true)]
 async fn one_packet_echoes_through_connect_and_the_packet_channel() {
     let ca = TestCa::new("engine ca");
@@ -44,6 +53,8 @@ async fn one_packet_echoes_through_connect_and_the_packet_channel() {
     assert_eq!(engine.capabilities(), IpsecEngine::static_capabilities());
     let cancel = CancellationToken::new();
     let (ctx, mut events) = context(&cancel);
+    audit(&format!("endpoint/{addr}"));
+    audit("session-begin");
     let mut tunnel = engine.connect(ctx).await.unwrap();
     assert_eq!(events.recv().await, Some(SessionEvent::HandshakeCompleted));
     assert_eq!(
@@ -78,6 +89,7 @@ async fn one_packet_echoes_through_connect_and_the_packet_channel() {
 
     cancel.cancel();
     assert!(tunnel.driver.await.unwrap().is_ok());
+    audit("session-end");
     tokio::time::sleep(Duration::from_millis(50)).await;
     stop.send(()).unwrap();
     let gw = gateway.await.unwrap();

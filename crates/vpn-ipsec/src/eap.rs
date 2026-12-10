@@ -189,7 +189,7 @@ pub(crate) struct EapPeer {
     nt_hash: Zeroizing<[u8; 16]>,
     state: State,
     rounds: usize,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     fixed_peer_challenge: Option<[u8; CHALLENGE_LEN]>,
 }
 
@@ -212,7 +212,7 @@ impl EapPeer {
             nt_hash: nt_password_hash(password.expose_secret()),
             state: State::Start,
             rounds: 0,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "testing"))]
             fixed_peer_challenge: None,
         }
     }
@@ -223,9 +223,10 @@ impl EapPeer {
         matches!(self.state, State::ResponseSent { .. })
     }
 
-    /// Uses `challenge` as the peer challenge instead of a random one.
-    #[cfg(test)]
-    fn with_peer_challenge(mut self, challenge: [u8; CHALLENGE_LEN]) -> Self {
+    /// Uses `challenge` as the peer challenge instead of a random one, so a conversation,
+    /// and any failure in it, replays exactly.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn with_peer_challenge(mut self, challenge: [u8; CHALLENGE_LEN]) -> Self {
         self.fixed_peer_challenge = Some(challenge);
         self
     }
@@ -344,7 +345,7 @@ impl EapPeer {
     }
 
     fn peer_challenge(&self) -> Result<[u8; CHALLENGE_LEN], EapError> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "testing"))]
         if let Some(challenge) = self.fixed_peer_challenge {
             return Ok(challenge);
         }
@@ -657,7 +658,7 @@ fn generate_msk(password_hash_hash: &[u8; 16], nt_response: &[u8; NT_RESPONSE_LE
 /// each request increments the Identifier, the Success request is
 /// `S=<uppercase hex> M=Welcome2strongSwan` followed by a NUL, and a wrong NT-Response
 /// draws a retriable MSCHAPv2 Failure (`E=691 R=1 C=<new challenge>`).
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 pub(crate) mod test_server {
     use super::*;
 
@@ -860,14 +861,14 @@ pub(crate) mod test_server {
 mod tests {
     use super::test_server::{EapServer, eap_packet as eap, mschapv2_packet, success_packet};
     use super::*;
-    use crate::testing::hex;
+    use crate::testing::{
+        RFC_AUTH_CHALLENGE, RFC_PASSWORD, RFC_PEER_CHALLENGE, RFC_USER, arr, hex, password,
+        rfc_peer, rfc_server,
+    };
 
     // RFC 2759 §9.2 "Hash Example" (https://www.rfc-editor.org/rfc/rfc2759.txt), which
-    // RFC 3079 §3.5.3 repeats as the initial values of its 128-bit sample.
-    const RFC_USER: &str = "User";
-    const RFC_PASSWORD: &str = "clientPass";
-    const RFC_AUTH_CHALLENGE: &str = "5B 5D 7C 7D 7B 3F 2F 3E 3C 2C 60 21 32 26 26 28";
-    const RFC_PEER_CHALLENGE: &str = "21 40 23 24 25 5E 26 2A 28 29 5F 2B 3A 33 7C 7E";
+    // RFC 3079 §3.5.3 repeats as the initial values of its 128-bit sample; the user,
+    // password and both challenges are in `crate::testing`.
     const RFC_CHALLENGE: &str = "D0 2E 43 86 BC E9 12 26";
     const RFC_PASSWORD_HASH: &str = "44 EB BA 8D 53 12 B8 D6 11 47 44 11 F5 69 89 AE";
     const RFC_NT_RESPONSE: &str =
@@ -877,23 +878,6 @@ mod tests {
     // RFC 3079 §3.5.3 "Sample 128-bit Key Derivation" (https://www.rfc-editor.org/rfc/rfc3079.txt).
     const RFC_MASTER_KEY: &str = "FD EC E3 71 7A 8C 83 8C B3 88 E5 27 AE 3C DD 31";
     const RFC_SEND_START_KEY_128: &str = "8B 7C DC 14 9B 99 3A 1B A1 18 CB 15 3F 56 DC CB";
-
-    fn arr<const N: usize>(s: &str) -> [u8; N] {
-        hex(s).try_into().expect("vector length")
-    }
-
-    fn password(s: &str) -> SecretString {
-        SecretString::from(s.to_string())
-    }
-
-    fn rfc_peer(identity: &str) -> EapPeer {
-        EapPeer::new(identity.to_string(), password(RFC_PASSWORD))
-            .with_peer_challenge(arr(RFC_PEER_CHALLENGE))
-    }
-
-    fn rfc_server(identity: &str, password: &str) -> EapServer {
-        EapServer::new(identity, password, false).with_challenge(arr(RFC_AUTH_CHALLENGE))
-    }
 
     fn respond(step: Result<EapStep, EapError>) -> Vec<u8> {
         match step {

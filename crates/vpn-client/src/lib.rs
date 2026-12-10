@@ -29,6 +29,9 @@
 //! }
 //! ```
 
+// Only the Windows ACL module may use `unsafe`; see `Cargo.toml` and ADR 0009.
+#![cfg_attr(not(windows), forbid(unsafe_code))]
+
 #[cfg(not(any(
     feature = "wireguard",
     feature = "openvpn",
@@ -46,6 +49,9 @@ mod error;
 mod profile;
 pub mod proxy;
 mod session;
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub mod testing;
 
 pub use client::{ConnectConfig, ConnectOptions, VpnClient};
 pub use error::{DnsError, Error};

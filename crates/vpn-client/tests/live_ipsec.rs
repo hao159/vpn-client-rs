@@ -16,6 +16,11 @@ use vpn_client::{
     VpnClient,
 };
 
+#[path = "support/audit.rs"]
+mod support;
+
+use support::audit;
+
 /// TCP echo service on the gateway's inner address.
 const ECHO: &str = "10.209.0.1:7";
 
@@ -74,6 +79,8 @@ async fn live_ipsec_echo() {
     };
     options.session.connect_timeout = Duration::from_secs(15);
 
+    audit(&format!("endpoint/{}", config.gateway));
+    audit("session-begin");
     let client = VpnClient::new();
     let started = Instant::now();
     let session = client
@@ -121,6 +128,7 @@ async fn live_ipsec_echo() {
 
     let state = session.watch_state();
     session.disconnect().await.expect("clean disconnect");
+    audit("session-end");
     assert_eq!(*state.borrow(), SessionState::Disconnected);
     // The DELETE on exit is fire-and-forget; give the gateway a moment before the runner
     // checks that no SA is left.
