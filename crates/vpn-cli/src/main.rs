@@ -1,9 +1,11 @@
 //! Command-line client for vpn-client-rs.
 //!
-//! Exit codes: 0 success, 1 runtime error, 2 usage or validation error.
+//! Exit codes: 0 success, 1 runtime error, 2 usage or validation error. `connect`,
+//! `status`, `disconnect` and `proxy` talk to a per-user daemon (ADR 0010).
 
 mod profiles;
 mod proxy;
+mod session_cmds;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -39,8 +41,17 @@ enum Command {
         #[command(subcommand)]
         command: ProfilesCommand,
     },
+    /// Connect a profile in the per-user daemon (started on demand)
+    Connect(session_cmds::ConnectArgs),
+    /// List the daemon's sessions
+    Status(session_cmds::StatusArgs),
+    /// Disconnect a profile, or every session
+    Disconnect(session_cmds::DisconnectArgs),
     /// Relay local loopback TCP connections to one remote address through a session
     Proxy(proxy::ProxyArgs),
+    /// Run the per-user control daemon (started on demand by other commands)
+    #[command(hide = true)]
+    Daemon,
 }
 
 #[derive(Subcommand)]
@@ -49,10 +60,26 @@ enum ProfilesCommand {
     List,
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     let cli = Cli::parse();
+    // The daemon logs to its own file and builds its runtime after taking its lock.
+    if matches!(cli.command, Command::Daemon) {
+        return vpn_cli::daemon::main(cli.verbose);
+    }
     init_logging(cli.verbose);
+    match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime.block_on(run(cli)),
+        Err(e) => {
+            eprintln!("error: tokio runtime: {e}");
+            ExitCode::from(EXIT_RUNTIME)
+        }
+    }
+}
+
+async fn run(cli: Cli) -> ExitCode {
     match cli.command {
         Command::Profiles {
             command: ProfilesCommand::List,
@@ -60,7 +87,11 @@ async fn main() -> ExitCode {
             Ok(dir) => profiles::list(&dir),
             Err(code) => code,
         },
-        Command::Proxy(args) => proxy::run(cli.profiles_dir, args).await,
+        Command::Connect(args) => session_cmds::connect(cli.profiles_dir, cli.verbose, args).await,
+        Command::Status(args) => session_cmds::status(args).await,
+        Command::Disconnect(args) => session_cmds::disconnect(cli.profiles_dir, args).await,
+        Command::Proxy(args) => proxy::run(cli.profiles_dir, cli.verbose, args).await,
+        Command::Daemon => unreachable!("handled before the runtime starts"),
     }
 }
 

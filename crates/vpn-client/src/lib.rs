@@ -46,6 +46,8 @@ compile_error!(
 mod client;
 mod dns;
 mod error;
+#[doc(hidden)]
+pub mod platform;
 mod profile;
 pub mod proxy;
 mod session;

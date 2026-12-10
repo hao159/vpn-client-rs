@@ -31,6 +31,7 @@ des = "0.9"
 # Heap profiling in the memory_profile test only; never in a shipped build.
 dhat = "0.3.3"
 httparse = "1.10"
+interprocess = { version = "2.4.11", default-features = false, features = ["tokio"] }
 hickory-proto = { version = "0.26.4", default-features = false, features = ["std"] }
 ipnet = { version = "2.12", features = ["serde"] }
 libc = "0.2"
@@ -42,6 +43,7 @@ rustls-pki-types = { version = "1.16", default-features = false, features = ["st
 rustls-webpki = { version = "0.103", default-features = false, features = ["ring", "std"] }
 secrecy = "0.10.3"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1.0.157"
 smoltcp = { version = "0.14.0", default-features = false, features = ["std", "async", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-tcp-cubic", "socket-udp"] }
 socket2 = "0.6"
 subtle = "2.6"
@@ -53,6 +55,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 tokio-util = "0.7.20"
 toml = "1.2"
 tracing = "0.1.44"
+widestring = "1.2"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 rustix = { version = "1.1", default-features = false, features = ["std", "process"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading"] }

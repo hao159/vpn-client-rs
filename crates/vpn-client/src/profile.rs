@@ -19,9 +19,9 @@ use crate::Error;
 use crate::client::ConnectConfig;
 
 #[cfg(any(windows, test))]
-mod acl;
+pub(crate) mod acl;
 #[cfg(windows)]
-mod windows_acl;
+pub(crate) mod windows_acl;
 
 /// Longest accepted profile name.
 const MAX_NAME_LEN: usize = 64;
@@ -350,7 +350,7 @@ fn read_limited_profile(file: std::fs::File, path: &Path) -> Result<String, Erro
 /// the `icacls` fix. I/O errors name `io_what`, so a key file's path is not repeated in
 /// them.
 #[cfg(windows)]
-fn windows_refusal(
+pub(crate) fn windows_refusal(
     e: windows_acl::OpenError,
     path: &Path,
     object: acl::Object,
@@ -363,6 +363,7 @@ fn windows_refusal(
         Object::KeyFile => "key file",
         Object::ProfileFile => "profile file",
         Object::ProfileDir => "profile directory",
+        Object::RuntimeDir => "runtime directory",
     };
     let path = path.display();
     Error::Profile(match e {
@@ -373,7 +374,7 @@ fn windows_refusal(
             "{what} {path} must not be a symlink, junction or other reparse point \
              (cloud-synced, compressed and deduplicated files are reparse points too)"
         ),
-        OpenError::WrongType if object == Object::ProfileDir => {
+        OpenError::WrongType if matches!(object, Object::ProfileDir | Object::RuntimeDir) => {
             format!("{what} {path} must be a directory")
         }
         OpenError::WrongType => format!("{what} {path} must be a regular file"),
@@ -382,7 +383,7 @@ fn windows_refusal(
             "{what} {path} {refusal}; it must be owned by you, SYSTEM or Administrators \
              (cmd.exe: icacls \"{path}\" /setowner \"%USERNAME%\")"
         ),
-        OpenError::Refused(refusal) if object == Object::KeyFile => {
+        OpenError::Refused(refusal) if matches!(object, Object::KeyFile | Object::RuntimeDir) => {
             let remove = match &refusal {
                 Refusal::Grant { sid, .. } => {
                     format!(", then icacls \"{path}\" /remove:g *{sid}")
@@ -423,7 +424,7 @@ fn check_unix_owner_and_mode(meta: &std::fs::Metadata, path: &Path) -> Result<()
 /// Refuses a file or directory owned by anyone but the current user or root: its owner
 /// could replace it with one that passes every other check.
 #[cfg(unix)]
-fn check_unix_owner(meta: &std::fs::Metadata, path: &Path) -> Result<(), Error> {
+pub(crate) fn check_unix_owner(meta: &std::fs::Metadata, path: &Path) -> Result<(), Error> {
     use std::os::unix::fs::MetadataExt;
 
     let owner = meta.uid();
@@ -443,7 +444,7 @@ fn owner_allowed(owner: u32, euid: u32) -> bool {
 }
 
 /// Prefixes an I/O error with `what` (a path or field name), keeping its kind.
-fn io_context(e: std::io::Error, what: &dyn std::fmt::Display) -> Error {
+pub(crate) fn io_context(e: std::io::Error, what: &dyn std::fmt::Display) -> Error {
     Error::Io(std::io::Error::new(e.kind(), format!("{what}: {e}")))
 }
 
@@ -459,17 +460,36 @@ fn invalid_key(path: &Path) -> Error {
 /// name `field`, never the path.
 #[cfg(feature = "wireguard")]
 fn read_key_file(path: &Path, field: &str) -> Result<zeroize::Zeroizing<String>, Error> {
+    use zeroize::Zeroizing;
+
+    let raw = read_private_file(path, field, "key file", MAX_KEY_FILE_BYTES)?;
+    if raw.len() > MAX_KEY_FILE_BYTES {
+        return Err(Error::Profile(format!(
+            "key file {} is larger than {MAX_KEY_FILE_BYTES} bytes; it must hold one base64 key",
+            path.display()
+        )));
+    }
+    let text = std::str::from_utf8(&raw).map_err(|_| invalid_key(path))?;
+    Ok(Zeroizing::new(text.trim().to_owned()))
+}
+
+/// Reads a regular, non-symlink file that only its owner may access (the key-file rule
+/// on each OS), returning at most `max + 1` bytes so the caller can refuse a larger
+/// file. `what` names the kind of file in refusals; I/O errors name `field`, never the
+/// path.
+pub(crate) fn read_private_file(
+    path: &Path,
+    field: &str,
+    what: &str,
+    max: usize,
+) -> Result<zeroize::Zeroizing<Vec<u8>>, Error> {
     use std::io::Read;
 
     use zeroize::Zeroizing;
 
     let context = |e| io_context(e, &field);
-    let not_regular = || {
-        Error::Profile(format!(
-            "key file {} must be a regular file",
-            path.display()
-        ))
-    };
+    let not_regular =
+        || Error::Profile(format!("{what} {} must be a regular file", path.display()));
     // Not on Windows, where every file system call on the path must go through the
     // checked open (which refuses reparse points by handle).
     #[cfg(not(windows))]
@@ -477,7 +497,7 @@ fn read_key_file(path: &Path, field: &str) -> Result<zeroize::Zeroizing<String>,
         let link = std::fs::symlink_metadata(path).map_err(context)?;
         if link.file_type().is_symlink() {
             return Err(Error::Profile(format!(
-                "key file {} must not be a symlink",
+                "{what} {} must not be a symlink",
                 path.display()
             )));
         }
@@ -519,25 +539,19 @@ fn read_key_file(path: &Path, field: &str) -> Result<zeroize::Zeroizing<String>,
 
         if meta.permissions().mode() & 0o077 != 0 {
             return Err(Error::Profile(format!(
-                "key file {} must not be readable by group/others (chmod 600)",
+                "{what} {} must not be readable by group/others (chmod 600)",
                 path.display()
             )));
         }
         check_unix_owner(&meta, path)?;
     }
     // Reading at most one byte past the limit into a buffer reserved for it never
-    // reallocates, so no unwiped copy of the key is left behind.
-    let mut raw = Zeroizing::new(String::with_capacity(MAX_KEY_FILE_BYTES + 1));
-    file.take(MAX_KEY_FILE_BYTES as u64 + 1)
-        .read_to_string(&mut raw)
+    // reallocates, so no unwiped copy of the contents is left behind.
+    let mut raw = Zeroizing::new(Vec::with_capacity(max + 1));
+    file.take(max as u64 + 1)
+        .read_to_end(&mut raw)
         .map_err(context)?;
-    if raw.len() > MAX_KEY_FILE_BYTES {
-        return Err(Error::Profile(format!(
-            "key file {} is larger than {MAX_KEY_FILE_BYTES} bytes; it must hold one base64 key",
-            path.display()
-        )));
-    }
-    Ok(Zeroizing::new(raw.trim().to_owned()))
+    Ok(raw)
 }
 
 #[cfg(test)]
