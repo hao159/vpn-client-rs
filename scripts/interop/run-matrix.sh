@@ -102,7 +102,13 @@ latest_handshake > "$VPNRS_OUT/$impl-hs-after.txt"
 soak_end=$(vm date +%s)
 echo "soak_end=$soak_end" >> "$VPNRS_OUT/$impl-hs-after.txt"
 hs_after=$(awk 'NR == 1 { print $2 }' "$VPNRS_OUT/$impl-hs-after.txt")
-age=$((soak_end - hs_after))
+if [ "$impl" = boringtun ]; then
+    # boringtun-cli's UAPI reports the time since the last handshake, not a Unix time
+    # (boringtun 0.7.1 src/device/api.rs, last_handshake_time_sec).
+    age=$hs_after
+else
+    age=$((soak_end - hs_after))
+fi
 echo "vm_handshake_age_at_soak_end_s=$age" >> "$VPNRS_OUT/$impl-hs-after.txt"
 [ "$age" -le 95 ] || fail soak "VM handshake not refreshed (age ${age} s at soak end)"
 pass soak

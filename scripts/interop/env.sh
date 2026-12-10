@@ -13,9 +13,11 @@ VPNRS_OUT="$(git rev-parse --show-toplevel)/target/interop"
 vm() { ssh -i "$VPNRS_VM_KEY" -o BatchMode=yes "$VPNRS_VM" "$@"; }
 
 # Prints tracked or untracked lines that look like a base64 WireGuard key. Skips fixed
-# test values that are not secrets: the fuzz seeds' repeated-byte keys and PEM
-# certificates under test fixtures. The run's own keys are checked exactly elsewhere.
+# test values that are not secrets: the fuzz seeds' repeated-byte keys, PEM
+# certificates under test fixtures and Go module checksums (go.sum `h1:` hashes). The
+# run's own keys are checked exactly elsewhere.
 key_shaped_strings() {
     git grep --untracked -nE '[A-Za-z0-9+/]{42}[AEIMQUYcgkosw480]=' -- crates docs scripts plans Cargo.toml \
-        ':(exclude)crates/vpn-client/src/testing/fuzz.rs' ':(exclude,glob)crates/*/tests/fixtures/**/*.pem' || true
+        ':(exclude)crates/vpn-client/src/testing/fuzz.rs' ':(exclude,glob)crates/*/tests/fixtures/**/*.pem' \
+        ':(exclude,glob)**/go.sum' || true
 }
