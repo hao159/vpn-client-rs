@@ -1,0 +1,19 @@
+# vpn-client-rs guide
+
+How to build, configure and run vpn-client-rs, and how to use it as a library. The project is experimental and unreleased; what is verified, and against which servers, is in [PROTOCOL_MATRIX](../PROTOCOL_MATRIX.md).
+
+| Page | For |
+| --- | --- |
+| [install.md](install.md) | Toolchain, building the CLI, the library as a git dependency, feature flags and their stability |
+| [profiles.md](profiles.md) | The WireGuard profile format, file-permission rules on each OS, refusal messages |
+| [cli.md](cli.md) | Every `vpn-client` subcommand and flag, exit codes, `status --json`, the per-user daemon, `proxy` safety |
+| [library.md](library.md) | Connecting from Rust: TCP, UDP, DNS, events, rebinding, interactive authentication, timeouts, many sessions |
+| [troubleshooting.md](troubleshooting.md) | Handshake timeouts, permission refusals, DNS, MTU, daemon problems, collecting logs safely |
+
+Design records live next to this guide: [ARCHITECTURE](../ARCHITECTURE.md), [SECURITY_MODEL](../SECURITY_MODEL.md) and the [ADRs](../adr/). The API reference is the rustdoc, built locally with `cargo doc --workspace --all-features --no-deps --open`.
+
+Each page ends with the commit its commands were last checked on.
+
+---
+
+Checked on Linux at commit `ff62b37`: the `cargo doc` command above (run without `--open`).

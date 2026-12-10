@@ -95,3 +95,62 @@ fn cli_foreground_proxy_rejects_non_loopback_listen() {
     assert_eq!(out.status.code(), Some(2), "{stderr}");
     assert!(stderr.contains("loopback"), "{stderr}");
 }
+
+/// Every `vpn-client ... --help` block quoted in the CLI guide must match the binary's
+/// output, and every subcommand must be quoted there.
+#[test]
+fn cli_help_matches_guide() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/guide/cli.md");
+    let guide = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+        .replace("\r\n", "\n");
+    let normalize = |text: &str| -> String {
+        text.replace("\r\n", "\n")
+            .lines()
+            .map(str::trim_end)
+            .collect::<Vec<_>>()
+            .join("\n")
+            .trim()
+            .to_owned()
+    };
+    let mut quoted = Vec::new();
+    for block in guide.split("```text\n").skip(1) {
+        let Some((body, _)) = block.split_once("```") else {
+            panic!("unterminated code block in {}", path.display());
+        };
+        let Some((command, expected)) = body.split_once('\n') else {
+            continue;
+        };
+        let Some(args) = command.strip_prefix("$ vpn-client ") else {
+            continue;
+        };
+        if !args.ends_with("--help") {
+            continue;
+        }
+        let out = vpn_client()
+            .args(args.split_whitespace())
+            .output()
+            .expect("run vpn-client");
+        assert!(out.status.success(), "vpn-client {args} failed");
+        let actual = normalize(&String::from_utf8_lossy(&out.stdout));
+        assert_eq!(
+            normalize(expected),
+            actual,
+            "docs/guide/cli.md is out of date for `vpn-client {args}`: replace the block with the binary's output (right)"
+        );
+        quoted.push(args.to_owned());
+    }
+    for args in [
+        "--help",
+        "profiles list --help",
+        "connect --help",
+        "status --help",
+        "disconnect --help",
+        "proxy --help",
+    ] {
+        assert!(
+            quoted.iter().any(|q| q == args),
+            "docs/guide/cli.md quotes no `vpn-client {args}` block"
+        );
+    }
+}

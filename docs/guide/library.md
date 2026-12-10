@@ -1,0 +1,210 @@
+# Using the library
+
+The `vpn_client` crate (package `vpn-client-rs`) opens VPN sessions inside your process. Each [`Session`](../../crates/vpn-client/src/session.rs) owns one tunnel and one userspace TCP/IP stack (smoltcp), so two sessions with the same tunnel addresses never share routes, sockets or ports, and nothing on the host changes: no TUN device, route or resolver setting ([ARCHITECTURE](../ARCHITECTURE.md)). Only connections you open through a session use its tunnel.
+
+Add the dependency as in [install.md](install.md#use-the-library). The API is async and runs on Tokio. Every snippet on this page is cut from an example under [`crates/vpn-client/examples/`](../../crates/vpn-client/examples/), which CI compiles (`cargo clippy --all-targets`); the run command is under each one. For the full API, build the rustdoc ([install.md](install.md#api-documentation)).
+
+## Connect and open a TCP stream
+
+Load a [profile](profiles.md), turn it into a `ConnectConfig` (this reads and checks the key files), and connect. `connect` returns once the tunnel is up. From [`wireguard_tcp.rs`](../../crates/vpn-client/examples/wireguard_tcp.rs):
+
+```rust
+let profile = Profile::load(&PathBuf::from(dir), name)?;
+let client = VpnClient::new();
+let session = client
+    .connect(profile.into_connect_config()?, ConnectOptions::default())
+    .await?;
+eprintln!("connected {}", session.id());
+
+let result = exchange(&session, remote).await;
+session.disconnect().await?;
+let reply = result?;
+```
+
+`tcp_connect` returns a `TcpStream` that implements Tokio's `AsyncRead` and `AsyncWrite`:
+
+```rust
+let mut stream = session.tcp_connect(remote).await?;
+stream.write_all(b"hello\n").await?;
+let mut buf = vec![0u8; 1024];
+let n = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut buf)).await??;
+buf.truncate(n);
+Ok(buf)
+```
+
+Run it: `cargo run -p vpn-client-rs --example wireguard_tcp -- <profiles-dir> <profile> <remote-addr>`. [`tcp_proxy.rs`](../../crates/vpn-client/examples/tcp_proxy.rs) relays loopback connections like `vpn-client proxy --foreground`.
+
+`disconnect` shuts down the network stack, then the tunnel. Dropping a `Session` also ends it, without waiting. `VpnClient::sessions()` lists the ids of the live sessions.
+
+## UDP and DNS through the tunnel
+
+From [`udp_dns.rs`](../../crates/vpn-client/examples/udp_dns.rs):
+
+```rust
+// Only the session's tunnel DNS servers are asked; the host resolver is never used.
+let addresses = session.resolve(name).await?;
+println!("{name}: {addresses:?}");
+
+// `0.0.0.0:0` binds the tunnel's IPv4 address and an ephemeral port.
+let socket = session.udp_bind("0.0.0.0:0".parse()?)?;
+socket.send_to(b"ping", remote).await?;
+let mut buf = [0u8; 1500];
+let (n, from) =
+    tokio::time::timeout(Duration::from_secs(5), socket.recv_from(&mut buf)).await??;
+println!("{n} bytes from {from}");
+Ok(())
+```
+
+Run it: `cargo run -p vpn-client-rs --example udp_dns -- <profiles-dir> <profile> <name> <udp-remote-addr>`.
+
+- `udp_bind` takes a local address on the tunnel: an unspecified IP (`0.0.0.0`, `::`) means the tunnel's address of that family, port 0 an ephemeral port. `send_to` and `recv_from` carry one datagram each; a datagram larger than the MTU allows is refused, not fragmented.
+- `resolve` asks only the DNS servers of the session (the profile's `dns` list, or the servers the gateway pushed), over the session's own stack. The host resolver is never used, and there is no shared cache. Servers that are not routable unicast addresses of a family the tunnel has are skipped; with none left, `resolve` fails with `DnsError::NoServers` before sending anything.
+- Names are absolute: no search domains are appended. A lookup queries A and AAAA in parallel and returns the addresses found for either. Each exchange waits at most 1 second. A server that does not answer is asked again in later rounds, up to 3 tries per server and family, all within a 5-second overall deadline, so one lost datagram does not lose a family, and a silent server fails a lookup in about 3 seconds (`DnsError::Timeout`). A truncated UDP answer is retried over TCP through the tunnel, and CNAME chains are followed. Offline tests: [`crates/vpn-client/tests/tunnel_dns.rs`](../../crates/vpn-client/tests/tunnel_dns.rs).
+- Errors are `Error::Dns(DnsError)`: `InvalidName`, `NoServers`, `NotFound` (NXDOMAIN), `NoRecords` (no A or AAAA), `Timeout`, `Protocol`, `Net`, `Io`; the enum is `#[non_exhaustive]` ([`error.rs`](../../crates/vpn-client/src/error.rs)).
+
+UDP and tunnel DNS are verified live for WireGuard on Linux ([PROTOCOL_MATRIX](../PROTOCOL_MATRIX.md#feature-matrix-wireguard)); through OpenVPN and IPsec sessions they are implemented but unverified live.
+
+## Timeouts, retries and cancellation
+
+`ConnectOptions::session` is a `vpn_core::SessionOptions` ([`session.rs`](../../crates/vpn-core/src/session.rs)):
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `connect_timeout` | 15 s | Limit for each connect attempt, not counting time spent waiting on the user. |
+| `interactive_timeout` | 300 s | Total time each attempt may spend waiting on the user (prompts and browser logins). |
+| `reconnect` | 3 attempts, backoff 0.5 s doubling up to 8 s | `ReconnectPolicy` for the initial connect (and each tunnel loss on a rebinding session). |
+| `shutdown_timeout` | 5 s | Limit for the engine to stop on disconnect; then it is aborted. |
+| `cancel` | a new token | Parent `CancellationToken`: cancelling it ends the session, also during connect. |
+| `prompter` | none | Answers interactive authentication; see below. |
+| `packet_capacity`, `event_capacity` | 1024, 64 | Bounded channel sizes. |
+
+From [`session_events.rs`](../../crates/vpn-client/examples/session_events.rs):
+
+```rust
+// Cancelling `cancel` ends the session, also while it is still connecting.
+let cancel = CancellationToken::new();
+let options = ConnectOptions {
+    session: SessionOptions {
+        connect_timeout: Duration::from_secs(10),
+        reconnect: ReconnectPolicy {
+            max_attempts: 5,
+            initial_backoff: Duration::from_secs(1),
+            max_backoff: Duration::from_secs(16),
+        },
+        cancel: cancel.clone(),
+        ..SessionOptions::default()
+    },
+};
+let ctrl_c = cancel.clone();
+tokio::spawn(async move {
+    let _ = tokio::signal::ctrl_c().await;
+    ctrl_c.cancel();
+});
+```
+
+## Events, state and rebinding
+
+The same example connects with `connect_rebinding` and follows the session:
+
+```rust
+// `connect_rebinding` replaces an expired WireGuard tunnel on the same session;
+// sockets opened before the replacement fail closed and must be reopened.
+let mut session = VpnClient::new().connect_rebinding(config, options).await?;
+let mut events = session.take_events().ok_or("events already taken")?;
+let mut state = session.watch_state();
+loop {
+    tokio::select! {
+        Some(event) = events.recv() => match event {
+            SessionEvent::HandshakeCompleted => println!("handshake completed"),
+            SessionEvent::ConnectionExpired => println!("connection expired"),
+            other => println!("event: {other:?}"),
+        },
+        changed = state.changed() => {
+            if changed.is_err() {
+                break;
+            }
+            let now = *state.borrow_and_update();
+            println!("state: {now:?}");
+        }
+        () = cancel.cancelled() => break,
+    }
+}
+println!("final state: {:?}", session.state());
+session.disconnect().await?;
+```
+
+Run it: `cargo run -p vpn-client-rs --example session_events -- <profiles-dir> <profile>`, then press Ctrl-C.
+
+- `watch_state` follows `SessionState`: `Connecting`, `Reconnecting { attempt }`, `Connected`, `Disconnecting`, `Disconnected` (ended cleanly) and `Failed`. The allowed transitions are drawn in [ARCHITECTURE](../ARCHITECTURE.md#control-path).
+- `take_events` hands out the event receiver once. `SessionEvent` reports state changes, `HandshakeCompleted`, `ConnectionExpired`, `PacketsDropped`, warnings, and, for engines that need them, `OpenBrowser { url }` and `PushPending`. The channel is bounded; events are dropped when you do not read them.
+- With plain `connect`, WireGuard handles idle expiry and re-handshakes inside the same tunnel; a tunnel that fails after `Connected` ends the session as `Failed`.
+- `connect_rebinding` (WireGuard only; other protocols return `Unsupported`) replaces an expired tunnel with a freshly authenticated one on the same `Session`. Sockets and lookups from before the replacement fail closed; open new ones. Verified live on Linux (`live_session_rebind`, [M1 interop](../reports/interop-wireguard-m1-2026-12.md)).
+
+## Interactive authentication
+
+WireGuard profiles never prompt. The experimental IPsec and Fortinet SSL VPN engines can ask for a password or one-time code; `ConnectConfig::needs_prompter()` says whether a configuration may prompt, and such a configuration is refused before any attempt when `SessionOptions::prompter` is unset. `prompt_channel` gives a `ChannelPrompter` and the receiving end. From [`prompter.rs`](../../crates/vpn-client/examples/prompter.rs), which uses the mock engine so it runs offline:
+
+```rust
+// A configuration that may prompt is refused before any attempt without a prompter.
+assert!(config.needs_prompter());
+let (prompter, mut answers) = prompt_channel(4);
+tokio::spawn(async move {
+    while let Some(pending) = answers.requests.recv().await {
+        let answer = match pending.request {
+            // A real application asks the user here.
+            PromptRequest::Secret { label } => {
+                println!("prompt: {label}");
+                PromptAnswer::Text("correct horse".to_owned().into())
+            }
+            // Dismissing ends the attempt as cancelled.
+            _ => PromptAnswer::Dismissed,
+        };
+        // False when the prompt was cancelled or answered meanwhile.
+        answers.answer(pending.id, answer);
+    }
+});
+
+let options = ConnectOptions {
+    session: SessionOptions {
+        prompter: Some(Arc::new(prompter)),
+        // Time the user may take; it does not count against `connect_timeout`.
+        interactive_timeout: Duration::from_secs(120),
+        ..SessionOptions::default()
+    },
+};
+let session = VpnClient::new().connect(config, options).await?;
+println!("connected {}", session.id());
+session.disconnect().await?;
+```
+
+Run it: `cargo run -p vpn-client-rs --features mock --example prompter`. Each prompt is asked once per attempt; a retried attempt prompts again with a new id, and a prompt still open when its attempt ends is cancelled. Answers are `SecretString`s and are not logged. You can also implement the `Prompter` trait yourself.
+
+## Many sessions
+
+One `VpnClient` holds any number of sessions, each with its own tunnel and stack. From [`multi_session.rs`](../../crates/vpn-client/examples/multi_session.rs), where two sessions with the same tunnel address reach two different peers at the same remote address:
+
+```rust
+for session in &sessions {
+    let mut stream = session.tcp_connect(peer).await?;
+    let mut banner = [0u8; 1];
+    stream.read_exact(&mut banner).await?;
+    println!("{} -> {}", session.id(), char::from(banner[0]));
+}
+for session in sessions {
+    session.disconnect().await?;
+}
+```
+
+Run it: `cargo run -p vpn-client-rs --features mock --example multi_session`. Overlapping WireGuard sessions are verified live on Linux (`live_overlapping_cidrs`, [M1 interop](../reports/interop-wireguard-m1-2026-12.md)). `Session` is `Send + Sync`: share it across tasks with an `Arc`, as `tcp_proxy.rs` does.
+
+## Other protocols
+
+`ConnectConfig` also has `OpenVpn`, `Ipsec` and `FortiSsl` variants behind the non-default features of the same names. They are experimental: they may change in any release, they have no profile format or CLI support, and their verified scope is narrow. OpenVPN (UDP, client certificates) and IKEv2/IPsec (EAP-MSCHAPv2, UDP-encapsulated ESP) passed a handshake and TCP echo against one server each on Linux; PROTOCOL_MATRIX lists Fortinet SSL VPN as not started, so treat `fortissl` as unverified. Read [PROTOCOL_MATRIX](../PROTOCOL_MATRIX.md) before you use them, and the rustdoc of `OpenVpnConfig`, `IpsecConfig` and `FortiSslConfig` for their fields. `vpn_client::protocols()` lists the capabilities of the compiled-in engines.
+
+## Errors
+
+Every call returns `vpn_client::Error` ([`error.rs`](../../crates/vpn-client/src/error.rs)): `Vpn` (the tunnel or engine failed, timed out or was rejected), `Netstack`, `Dns`, `Profile` (a profile or key file is invalid; the message never contains file contents) and `Io`. `ConnectConfig`'s `Debug` output and errors never contain key material (`connect_config_debug_redacts`, `errors_never_contain_key_material` in [`profile.rs` tests](../../crates/vpn-client/tests/profile.rs)).
+
+---
+
+Checked on Linux at commit `ff62b37`: `wireguard_tcp`, `session_events` and the UDP half of `udp_dns` were run against the in-process loopback WireGuard test peer (`TestPeer`), which serves TCP and UDP echo but no DNS, so `udp_dns` was checked up to `Error: Dns(NoServers)` without a `dns` entry and `Dns(Timeout)` with one; `prompter` and `multi_session` ran offline. The DNS timings above describe the resolver as changed in a separate pull request, not this commit.
