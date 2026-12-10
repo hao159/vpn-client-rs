@@ -9,6 +9,10 @@ here="$(cd "$(dirname "$0")" && pwd)"
 source "$here/env.sh"
 proxy_pid=""
 cleanup() {
+    if [ -n "${VPNRS_RUNTIME_DIR:-}" ]; then
+        target/debug/vpn-client disconnect --all --stop >/dev/null 2>&1 || true
+        rm -rf "$VPNRS_RUNTIME_DIR"
+    fi
     "$here/netem.sh" off || true
     [ -n "$proxy_pid" ] && kill "$proxy_pid" 2>/dev/null || true
     "$here/down.sh" || true
@@ -86,6 +90,7 @@ pass peer-up
 
 # 3. Echo, 100 MiB bulk, drop accounting and stalled reader at MTU 1420.
 live mtu1420 -- live_echo live_bulk_verified live_dropped_packets_low live_stalled_reader \
+    live_single_peer_udp_dns \
     || fail mtu1420 "live tests failed (see $(log mtu1420))"
 pass mtu1420
 
@@ -124,9 +129,25 @@ live loss1pct VPNRS_BULK_TIMEOUT_S=900 -- live_bulk_verified \
 "$here/netem.sh" off
 pass loss1pct
 
-# 8. CLI proxy, loopback only.
+# 8. CLI through the per-user daemon: connect, status, disconnect, then a loopback-only
+# proxy. The daemon gets a private runtime directory for this run.
 "$here/down.sh"
 "$here/up.sh" || fail cli-proxy "up.sh failed"
+VPNRS_RUNTIME_DIR="$(mktemp -d "${TMPDIR:-/tmp}/vpnrs-matrix.XXXXXX")"
+export VPNRS_RUNTIME_DIR
+cli() { target/debug/vpn-client --profiles-dir "$VPNRS_OUT/profiles" "$@"; }
+cli connect --profile vm > "$VPNRS_OUT/$impl-cli-connect.txt" 2>&1 \
+    || fail cli-daemon "connect failed (see $VPNRS_OUT/$impl-cli-connect.txt)"
+cli status --json > "$VPNRS_OUT/$impl-cli-status.json" || fail cli-daemon "status failed"
+python3 -I -c 'import json, sys
+s = json.load(open(sys.argv[1]))
+ok = s["schema_version"] == 1 and [(x["profile"], x["state"]) for x in s["sessions"]] == [("vm", "connected")]
+sys.exit(0 if ok else "unexpected status: " + json.dumps(s))' "$VPNRS_OUT/$impl-cli-status.json" \
+    || fail cli-daemon "status --json does not show vm connected"
+cli disconnect --profile vm > /dev/null || fail cli-daemon "disconnect failed"
+[ "$(cli status)" = "no sessions" ] || fail cli-daemon "a session remains after disconnect"
+pass cli-daemon
+# Started from the binary, not the cli function, so \$! is the proxy itself.
 target/debug/vpn-client --profiles-dir "$VPNRS_OUT/profiles" proxy --profile vm \
     --listen 127.0.0.1:15007 --remote 10.99.0.1:7 2> "$VPNRS_OUT/proxy.log" &
 proxy_pid=$!
@@ -146,6 +167,9 @@ rc=0
 wait "$proxy_pid" || rc=$?
 proxy_pid=""
 [ "$rc" -eq 0 ] || fail cli-proxy "proxy exited with $rc after SIGINT"
+cli disconnect --all --stop > /dev/null || fail cli-proxy "stopping the daemon failed"
+rm -rf "$VPNRS_RUNTIME_DIR"
+unset VPNRS_RUNTIME_DIR
 pass cli-proxy
 
 # 9. wireguard_tcp example.
