@@ -5,12 +5,9 @@ use std::num::NonZeroU16;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::Duration;
 
 use clap::Args;
 use tokio::net::TcpListener;
-use tokio::sync::Semaphore;
-use tokio::task::JoinSet;
 use vpn_client::{ConnectOptions, Profile, Session, VpnClient};
 
 use crate::{EXIT_RUNTIME, EXIT_USAGE, failure, profiles_dir};
@@ -87,12 +84,14 @@ pub(crate) async fn run(dir: Option<PathBuf>, args: ProxyArgs) -> ExitCode {
     }
 
     let session = Arc::new(session);
-    serve(
+    vpn_cli::relay::serve(
         &listener,
         &session,
         args.remote,
         args.max_connections,
-        ctrl_c,
+        async {
+            let _ = ctrl_c.await;
+        },
     )
     .await;
     drop(listener);
@@ -104,54 +103,6 @@ pub(crate) async fn run(dir: Option<PathBuf>, args: ProxyArgs) -> ExitCode {
     } else {
         ExitCode::from(EXIT_RUNTIME)
     }
-}
-
-/// Accepts and relays connections until Ctrl-C, then stops every relay task.
-async fn serve(
-    listener: &TcpListener,
-    session: &Arc<Session>,
-    remote: SocketAddr,
-    max_connections: NonZeroU16,
-    mut ctrl_c: std::pin::Pin<&mut impl Future<Output = std::io::Result<()>>>,
-) {
-    let permits = Arc::new(Semaphore::new(usize::from(max_connections.get())));
-    let mut relays = JoinSet::new();
-    loop {
-        let permit = tokio::select! {
-            _ = &mut ctrl_c => break,
-            Some(_) = relays.join_next(), if !relays.is_empty() => continue,
-            permit = Arc::clone(&permits).acquire_owned() => {
-                permit.expect("semaphore is never closed")
-            }
-        };
-        let (mut local, peer) = tokio::select! {
-            _ = &mut ctrl_c => break,
-            accepted = listener.accept() => match accepted {
-                Ok(accepted) => accepted,
-                Err(e) => {
-                    tracing::info!(error = %e, "accept failed");
-                    // Persistent errors such as EMFILE would otherwise spin.
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    continue;
-                }
-            },
-        };
-        let session = Arc::clone(session);
-        relays.spawn(async move {
-            let _permit = permit;
-            let result = match session.tcp_connect(remote).await {
-                Ok(mut tunneled) => tokio::io::copy_bidirectional(&mut local, &mut tunneled)
-                    .await
-                    .map(drop)
-                    .map_err(|e| e.to_string()),
-                Err(e) => Err(e.to_string()),
-            };
-            if let Err(error) = result {
-                tracing::info!(%peer, %error, "connection ended with an error");
-            }
-        });
-    }
-    relays.shutdown().await;
 }
 
 /// Disconnects `session`; returns false after printing the error.

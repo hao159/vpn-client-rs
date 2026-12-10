@@ -48,7 +48,8 @@ pub(crate) enum OpenError {
 pub(crate) fn open_checked(path: &Path, object: Object) -> Result<File, OpenError> {
     let mut options = std::fs::OpenOptions::new();
     let mut flags = FILE_FLAG_OPEN_REPARSE_POINT;
-    if object == Object::ProfileDir {
+    let directory = matches!(object, Object::ProfileDir | Object::RuntimeDir);
+    if directory {
         options.access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES);
         flags |= FILE_FLAG_BACKUP_SEMANTICS;
     } else {
@@ -73,7 +74,7 @@ pub(crate) fn open_checked(path: &Path, object: Object) -> Result<File, OpenErro
     }
     let right_type = match object {
         Object::KeyFile | Object::ProfileFile => meta.is_file(),
-        Object::ProfileDir => meta.is_dir(),
+        Object::ProfileDir | Object::RuntimeDir => meta.is_dir(),
     };
     if !right_type {
         return Err(OpenError::WrongType);
@@ -133,6 +134,11 @@ fn security_info(file: &File) -> io::Result<(Sid, Option<Vec<u8>>)> {
         Some(unsafe { std::slice::from_raw_parts(dacl.cast::<u8>(), size) }.to_vec())
     };
     Ok((owner, dacl))
+}
+
+/// The `S-1-...` string of the SID of the user the current process runs as.
+pub(crate) fn current_user_sid_string() -> io::Result<String> {
+    Ok(current_user_sid()?.to_string())
 }
 
 /// The SID of the user the current process runs as.

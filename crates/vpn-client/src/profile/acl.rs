@@ -58,6 +58,9 @@ pub(crate) enum Object {
     ProfileFile,
     /// The profile directory: others may list it but not add, remove or replace entries.
     ProfileDir,
+    /// The CLI daemon's runtime directory: others may neither list nor modify it, like a
+    /// key file.
+    RuntimeDir,
 }
 
 /// A security identifier in its binary form.
@@ -146,7 +149,7 @@ pub(crate) fn check(
             continue;
         }
         let reserved = match object {
-            Object::KeyFile => mask & !KEY_FILE_HARMLESS,
+            Object::KeyFile | Object::RuntimeDir => mask & !KEY_FILE_HARMLESS,
             Object::ProfileFile | Object::ProfileDir => mask & PROFILE_WRITE,
         };
         if reserved != 0 {
@@ -390,6 +393,15 @@ mod tests {
         ] {
             check_with(Object::KeyFile, allow(mask, &users())).expect_err("modifiable key");
         }
+    }
+
+    #[test]
+    fn runtime_dir_listable_by_others_is_refused() {
+        const FILE_LIST_DIRECTORY: u32 = 0x0000_0001;
+        let err = check_with(Object::RuntimeDir, allow(FILE_LIST_DIRECTORY, &users()))
+            .expect_err("listable runtime dir");
+        assert!(matches!(err, Refusal::Grant { .. }), "{err:?}");
+        check_with(Object::RuntimeDir, allow(KEY_FILE_HARMLESS, &users())).expect("accepted");
     }
 
     #[test]

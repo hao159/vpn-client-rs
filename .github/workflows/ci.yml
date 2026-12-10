@@ -24,6 +24,12 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --workspace --all-features
+      # The daemon tests start real `vpn-client daemon` processes; none may outlive them.
+      - name: No vpn-client process left behind
+        shell: pwsh
+        run: |
+          $left = Get-Process vpn-client -ErrorAction SilentlyContinue
+          if ($left) { $left | Format-Table Id, ProcessName, StartTime; exit 1 }
       # Heap leak checks under dhat (one profiler per process, so Linux only, once).
       - if: runner.os == 'Linux'
         run: cargo test --release -p vpn-client-rs --features testing,mock,wireguard --test memory_profile
