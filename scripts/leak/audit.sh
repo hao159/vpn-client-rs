@@ -11,6 +11,12 @@
 #   audit.sh --live <log> <package> "<cargo test args>" <exact-test-name>
 #                           an #[ignore] live test (run-m2.sh/run-m3.sh --leak-audit); the
 #                           test output is copied to <log>
+#   audit.sh --daemon <profiles-dir> <profile> <echo ip:port> [--expect-leak]
+#                           `vpn-client daemon` under strace with its own runtime directory
+#                           and VPNRS_AUDIT_MARKERS=1; a second process drives connect, a
+#                           proxy TCP echo, status and disconnect, and the daemon's trace is
+#                           checked. --expect-leak is the negative control: the check must
+#                           fail on port 53, a resolver socket or a resolver file
 #
 # Traces record no buffer contents (-s 0), so no key bytes. They stay under the ignored
 # target/leak/<run>/ and are never uploaded. Rules: scripts/leak/check-trace.py.
@@ -111,6 +117,91 @@ self_check() {
     return $rc
 }
 
+# Prints the path of the vpn-client binary, built in the debug profile.
+cli_binary() {
+    (cd "$root" && "${CARGO:-cargo}" build -q -p vpn-cli --message-format=json) | python3 -I -c '
+import json, sys
+exes = []
+for line in sys.stdin:
+    try:
+        msg = json.loads(line)
+    except ValueError:
+        continue
+    if msg.get("reason") == "compiler-artifact" and msg.get("executable") and msg["target"]["name"] == "vpn-client":
+        exes.append(msg["executable"])
+if len(exes) != 1:
+    sys.exit(f"expected one vpn-client binary, found {exes}")
+print(exes[0])
+'
+}
+
+# --daemon: audits the daemon's own trace while other processes drive it.
+daemon() {
+    [ $# -ge 3 ] || die "usage: audit.sh --daemon <profiles-dir> <profile> <echo ip:port> [--expect-leak]"
+    local profiles="$1" profile="$2" remote="$3" expect="${4:-}"
+    local exe dir rt dpid ppid port=15017 reply verdict
+    exe="$(cli_binary)" || die "build failed for vpn-cli"
+    dir="$run_dir/daemon-$profile"
+    rt="$dir/run"
+    mkdir -p "$rt"
+    chmod 700 "$run_dir" "$dir" "$rt"
+    export VPNRS_RUNTIME_DIR="$rt"
+    cli() { "$exe" --profiles-dir "$profiles" "$@"; }
+
+    VPNRS_AUDIT_MARKERS=1 strace "${STRACE_FLAGS[@]}" -o "$dir/trace" "$exe" daemon \
+        >"$dir/daemon.out" 2>&1 &
+    dpid=$!
+    for _ in $(seq 100); do
+        [ -S "$rt/control.sock" ] && break
+        sleep 0.1
+    done
+    [ -S "$rt/control.sock" ] || { kill "$dpid" 2>/dev/null; die "the daemon did not start"; }
+
+    if [ "$expect" = --expect-leak ]; then
+        cli connect --profile "$profile" >"$dir/connect.log" 2>&1 || true
+    else
+        cli connect --profile "$profile" >"$dir/connect.log" 2>&1 \
+            || { cli disconnect --all --stop >/dev/null 2>&1; die "connect failed (see $dir/connect.log)"; }
+        cli proxy --profile "$profile" --listen "127.0.0.1:$port" --remote "$remote" \
+            >"$dir/proxy.out" 2>"$dir/proxy.log" &
+        ppid=$!
+        for _ in $(seq 100); do
+            grep -q 'listening on' "$dir/proxy.log" && break
+            sleep 0.1
+        done
+        reply="$(printf 'daemon-audit\n' | nc -q1 127.0.0.1 "$port" || true)"
+        kill -INT "$ppid" 2>/dev/null || true
+        wait "$ppid" || true
+        cli status --json >"$dir/status.json" 2>&1 || true
+        [ "$reply" = daemon-audit ] \
+            || { cli disconnect --all --stop >/dev/null 2>&1; die "proxy echo failed (got '$reply')"; }
+        grep -q "\"profile\":\"$profile\"" "$dir/status.json" \
+            || { cli disconnect --all --stop >/dev/null 2>&1; die "status does not list $profile"; }
+    fi
+    cli disconnect --all --stop >"$dir/disconnect.log" 2>&1 || true
+    for _ in $(seq 150); do
+        kill -0 "$dpid" 2>/dev/null || break
+        sleep 0.1
+    done
+    if kill -0 "$dpid" 2>/dev/null; then
+        kill "$dpid"
+        die "the daemon did not stop"
+    fi
+    wait "$dpid" || true
+
+    if [ "$expect" = --expect-leak ]; then
+        if verdict="$(python3 -I "$here/check-trace.py" "$dir/trace" 2>&1)"; then
+            die "negative control passed the checker ($dir/trace)"
+        fi
+        case "$verdict" in
+            *"DNS port contacted"* | *"resolver socket"* | *"forbidden file"*) echo "caught daemon hostname endpoint: $verdict" ;;
+            *) die "negative control failed for another reason: $verdict" ;;
+        esac
+    else
+        python3 -I "$here/check-trace.py" "$dir/trace" && echo "PASS daemon $profile"
+    fi
+}
+
 # --live: the cargo args come as one string, as in the run-m2/run-m3 case tables.
 live() {
     [ $# -eq 4 ] || die "usage: audit.sh --live <log> <package> \"<cargo args>\" <exact-test-name>"
@@ -138,7 +229,11 @@ case "${1:-}" in
         shift
         live "$@"
         ;;
-    "" | -h | --help) sed -n '2,16p' "$0" ;;
+    --daemon)
+        shift
+        daemon "$@"
+        ;;
+    "" | -h | --help) sed -n '2,22p' "$0" ;;
     *)
         [ $# -ge 3 ] || die "usage: audit.sh <package> <lib|test-target> <exact-test-name> [cargo args...]"
         audit_one "$@"

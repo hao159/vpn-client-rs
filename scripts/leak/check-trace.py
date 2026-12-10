@@ -108,9 +108,11 @@ def check(lines):
     for line in lines:
         m = OPENAT_PATH.search(line)
         if m and m.group(1).startswith(MARKER + "endpoint/"):
-            endpoints.add(split_host_port(m.group(1)[len(MARKER + "endpoint/"):]))
-    if not endpoints:
-        raise Leak("no endpoint marker", "")
+            try:
+                endpoints.add(split_host_port(m.group(1)[len(MARKER + "endpoint/"):]))
+            except ValueError:
+                # A hostname endpoint names no address; its lookup is judged below.
+                pass
     own = own_addresses(lines)
     reached = set()
     for line in lines[begin[0] + 1 : end[0]]:
@@ -146,6 +148,8 @@ def check(lines):
                     reached.add(dest)
                 elif not is_own(dest, own):
                     raise Leak(f"destination {ip}:{port} is neither an endpoint nor own", line)
+    if not endpoints:
+        raise Leak("no endpoint marker", "")
     if not reached:
         raise Leak("no traffic to a printed endpoint inside the session", "")
     return reached
@@ -196,6 +200,15 @@ def self_test():
         except Leak:
             continue
         sys.exit(f"self-test: {name} was not caught")
+    # A hostname endpoint names no address: its lookup is the violation reported.
+    hostname = p + 'openat(AT_FDCWD</w>, "/vpnrs-audit/endpoint/peer.example:51820", O_RDONLY) = -1 ENOENT\n'
+    try:
+        check([hostname, own, begin, to("192.0.2.53", 53), end])
+    except Leak as e:
+        if "DNS port contacted" not in str(e):
+            sys.exit(f"self-test: hostname endpoint reported {e}")
+    else:
+        sys.exit("self-test: hostname endpoint lookup was not caught")
     print(f"check-trace self-test: PASS ({len(bad)} violations caught)")
 
 
