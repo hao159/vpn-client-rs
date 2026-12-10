@@ -1,7 +1,7 @@
 ---
 phase: 3
 title: "Windows key-file ACL checks"
-status: in-review
+status: done
 priority: P1
 effort: "14h"
 dependencies: [1]

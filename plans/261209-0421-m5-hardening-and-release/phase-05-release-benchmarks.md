@@ -1,7 +1,7 @@
 ---
 phase: 5
 title: "Release-build benchmarks"
-status: in-review
+status: done
 priority: P2
 effort: "12h"
 dependencies: [2]
