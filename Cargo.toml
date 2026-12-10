@@ -28,6 +28,8 @@ criterion = { version = "0.8", default-features = false, features = ["cargo_benc
 getrandom = "0.4"
 md4 = "0.11"
 des = "0.9"
+# Heap profiling in the memory_profile test only; never in a shipped build.
+dhat = "0.3.3"
 httparse = "1.10"
 hickory-proto = { version = "0.26.4", default-features = false, features = ["std"] }
 ipnet = { version = "2.12", features = ["serde"] }
