@@ -162,9 +162,8 @@ impl Profile {
 
         let wg = self.wireguard;
         let private_path = key_path(&self.dir, &wg.private_key_file, "private_key_file")?;
-        let private_key =
-            PrivateKey::from_base64(&read_key(&private_path, "private_key_file")?)
-                .map_err(|_| invalid_key(&private_path))?;
+        let private_key = PrivateKey::from_base64(&read_key(&private_path, "private_key_file")?)
+            .map_err(|_| invalid_key(&private_path))?;
         let preshared_key = match &wg.peer.preshared_key_file {
             Some(file) => {
                 let path = key_path(&self.dir, file, "preshared_key_file")?;
