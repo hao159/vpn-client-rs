@@ -612,7 +612,7 @@ fn session_key(target: &ProfileRef) -> Result<Key, Failure> {
             target.profiles_dir.display()
         )));
     }
-    let dir = std::fs::canonicalize(&target.profiles_dir).map_err(|e| {
+    let dir = transport::canonical_dir(&target.profiles_dir).map_err(|e| {
         Failure::usage(format!(
             "profiles directory {}: {e}",
             target.profiles_dir.display()
@@ -624,8 +624,8 @@ fn session_key(target: &ProfileRef) -> Result<Key, Failure> {
 /// The key for looking a profile up: the canonical directory when it still exists,
 /// else the path as given.
 fn lookup_key(target: &ProfileRef) -> Key {
-    let dir =
-        std::fs::canonicalize(&target.profiles_dir).unwrap_or_else(|_| target.profiles_dir.clone());
+    let dir = transport::canonical_dir(&target.profiles_dir)
+        .unwrap_or_else(|_| target.profiles_dir.clone());
     (dir, target.profile.clone())
 }
 
@@ -641,12 +641,8 @@ fn info(key: &Key, entry: &Entry) -> SessionInfo {
     }
 }
 
-/// The directory as users wrote it: without Windows' `\\?\` verbatim prefix.
 fn display_dir(dir: &Path) -> String {
-    let text = dir.display().to_string();
-    text.strip_prefix(r"\\?\")
-        .map(str::to_owned)
-        .unwrap_or(text)
+    dir.display().to_string()
 }
 
 fn state_name(state: SessionState) -> &'static str {
@@ -723,11 +719,5 @@ mod tests {
         for bad in ["0", "3601", "-1", "x", ""] {
             assert_eq!(parse_idle(Some(bad)), DEFAULT_IDLE, "{bad}");
         }
-    }
-
-    #[test]
-    fn verbatim_prefixes_are_hidden_from_users() {
-        assert_eq!(display_dir(Path::new(r"\\?\C:\p")), r"C:\p");
-        assert_eq!(display_dir(Path::new("/p")), "/p");
     }
 }

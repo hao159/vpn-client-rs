@@ -117,6 +117,28 @@ pub fn try_lock(path: &Path) -> io::Result<Option<File>> {
     }
 }
 
+/// `path` made absolute with every link resolved, written as users write it: on
+/// Windows a drive path keeps no `\\?\` verbatim prefix, which profile loading refuses
+/// in key-file paths. Other verbatim forms (UNC, devices) are left as they are.
+pub fn canonical_dir(path: &Path) -> io::Result<PathBuf> {
+    let canonical = std::fs::canonicalize(path)?;
+    Ok(strip_verbatim_drive(canonical))
+}
+
+fn strip_verbatim_drive(path: PathBuf) -> PathBuf {
+    let text = path.as_os_str().to_string_lossy();
+    match text.strip_prefix(r"\\?\") {
+        Some(rest)
+            if rest.len() >= 3
+                && rest.as_bytes()[0].is_ascii_alphabetic()
+                && rest[1..].starts_with(r":\") =>
+        {
+            PathBuf::from(rest)
+        }
+        _ => path,
+    }
+}
+
 /// Lock file that marks one profile as in use, shared by the daemon and
 /// `proxy --foreground`, so one WireGuard key never runs two sessions.
 pub fn profile_lock_path(runtime_dir: &Path, profiles_dir: &Path, name: &str) -> PathBuf {
@@ -332,7 +354,7 @@ pub use imp::{ClientStream, Listener, ServerStream, bind, connect, remove_endpoi
 #[cfg(windows)]
 pub fn pipe_name(dir: &Path) -> io::Result<String> {
     let sid = vpn_client::platform::current_user_sid_string()?;
-    let canonical = std::fs::canonicalize(dir)?;
+    let canonical = canonical_dir(dir)?;
     let hash = short_hash(canonical.as_os_str().as_encoded_bytes());
     Ok(format!(r"\\.\pipe\vpn-client-{sid}-{hash}"))
 }
@@ -340,6 +362,21 @@ pub fn pipe_name(dir: &Path) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verbatim_drive_paths_lose_their_prefix_and_others_keep_it() {
+        let strip = |p: &str| strip_verbatim_drive(PathBuf::from(p));
+        assert_eq!(
+            strip(r"\\?\C:\Users\a\profiles"),
+            PathBuf::from(r"C:\Users\a\profiles")
+        );
+        assert_eq!(
+            strip(r"\\?\UNC\server\share"),
+            PathBuf::from(r"\\?\UNC\server\share")
+        );
+        assert_eq!(strip(r"\\?\Volume{x}\p"), PathBuf::from(r"\\?\Volume{x}\p"));
+        assert_eq!(strip("/home/a/profiles"), PathBuf::from("/home/a/profiles"));
+    }
 
     #[test]
     fn only_the_same_uid_may_connect() {
