@@ -62,9 +62,15 @@ async fn attached(dir: Option<PathBuf>, verbose: u8, args: ProxyArgs) -> ExitCod
         (Ok(run), Ok(target), Ok(spawn)) => (run, target, spawn),
         (Err(code), ..) | (_, Err(code), _) | (.., Err(code)) => return code,
     };
-    // Registered before the listener is announced, so an early Ctrl-C is not lost.
+    // `ctrl_c` registers its handler on first poll: poll it once now, before the listener
+    // is announced, so a Ctrl-C after the announcement is never lost.
     let ctrl_c = tokio::signal::ctrl_c();
     tokio::pin!(ctrl_c);
+    tokio::select! {
+        biased;
+        _ = &mut ctrl_c => return ExitCode::SUCCESS,
+        () = std::future::ready(()) => {}
+    }
     let mut stream = match control::open_or_spawn(&run, &spawn).await {
         Ok(stream) => stream,
         Err(ControlError::Identity(message)) => {
