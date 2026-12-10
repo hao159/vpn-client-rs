@@ -7,8 +7,15 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
-[lints]
-workspace = true
+# The workspace lints, except `unsafe_code`: `forbid` cannot be lifted for one module,
+# so this crate denies it, `lib.rs` forbids it outside Windows, and only
+# `src/profile/windows_acl.rs` allows it (ADR 0009).
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
 
 [lib]
 name = "vpn_client"
@@ -42,6 +49,13 @@ tokio-util.workspace = true
 toml.workspace = true
 tracing.workspace = true
 zeroize = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+rustix.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
