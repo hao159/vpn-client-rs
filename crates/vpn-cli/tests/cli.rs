@@ -132,7 +132,10 @@ fn cli_help_matches_guide() {
             .output()
             .expect("run vpn-client");
         assert!(out.status.success(), "vpn-client {args} failed");
-        let actual = normalize(&String::from_utf8_lossy(&out.stdout));
+        // clap names the binary after argv[0], which ends in `.exe` on Windows; the guide
+        // uses the unix name.
+        let actual = normalize(&String::from_utf8_lossy(&out.stdout))
+            .replace("vpn-client.exe", "vpn-client");
         assert_eq!(
             normalize(expected),
             actual,

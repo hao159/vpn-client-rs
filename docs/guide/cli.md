@@ -60,7 +60,7 @@ Options:
   -V, --version              Print version
 ```
 
-`--profiles-dir` and `-v` work before or after the subcommand. The default profiles directory is listed in [profiles.md](profiles.md#where-profiles-live). Without `-v`, only warnings and errors reach stderr; `RUST_LOG` overrides the level.
+On Windows the usage lines name the binary `vpn-client.exe`. `--profiles-dir` and `-v` work before or after the subcommand. The default profiles directory is listed in [profiles.md](profiles.md#where-profiles-live). Without `-v`, only warnings and errors reach stderr; `RUST_LOG` overrides the level.
 
 ## `profiles list`
 
