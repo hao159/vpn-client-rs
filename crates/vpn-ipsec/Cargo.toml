@@ -37,9 +37,15 @@ vpn-core.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 rcgen.workspace = true
 time.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 libc.workspace = true
+
+[[bench]]
+name = "esp"
+harness = false
+required-features = ["testing"]

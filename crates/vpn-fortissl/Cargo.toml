@@ -32,5 +32,11 @@ tracing.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 rcgen.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+
+[[bench]]
+name = "framing"
+harness = false
+required-features = ["testing"]
