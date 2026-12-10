@@ -71,10 +71,13 @@ jobs:
           New-NetFirewallRule -DisplayName vpnrs-netstack-peer -Direction Inbound
           -Protocol UDP -LocalPort 51820 -Program $env:PEER_EXE -Action Allow | Out-Null
 
-      - name: Start the peer
-        id: peer
+      # One step: on windows-2025 a peer started in its own step was gone, without a
+      # log line, by the time the next step ran.
+      - name: Start the peer and run the live tests
+        timeout-minutes: 15
         env:
           NEGATIVE_CONTROL: ${{ inputs.negative_control }}
+          VPNRS_LIVE_PROFILE: desktop
         run: |
           $peerArgs = @(
             '-profile-dir', (Join-Path $env:PEER_DIR profiles),
@@ -88,7 +91,7 @@ jobs:
               -RedirectStandardOutput $out -RedirectStandardError $err).Id
           } else {
             # On unix, Start-Process copies redirected output through a pipe that closes
-            # when this step ends, and the peer's next log line would then kill it with
+            # when pwsh exits, and the peer's next log line would then kill it with
             # SIGPIPE. Let the shell connect the peer to the files directly.
             $peerPid = bash -c 'out=$1 err=$2; shift 2; nohup "$@" >"$out" 2>"$err" </dev/null & echo $!' `
               bash $out $err $env:PEER_EXE @peerArgs
@@ -108,11 +111,6 @@ jobs:
           }
           Write-Output 'peer READY on 127.0.0.1:51820'
 
-      - name: Run the live tests
-        timeout-minutes: 15
-        env:
-          VPNRS_LIVE_PROFILE: desktop
-        run: |
           $env:VPNRS_LIVE_PROFILE_DIR = Join-Path $env:PEER_DIR profiles
           cargo test -p vpn-client-rs --test live_wireguard -- --ignored --exact --test-threads=1 live_echo live_dropped_packets_low live_stalled_reader live_single_peer_udp_dns
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -120,7 +118,7 @@ jobs:
       # Runs even when the tests fail, so a negative control also shows the missing
       # handshake. The peer writes the file itself, so stopping it cannot hide it.
       - name: Check the handshake status file
-        if: always() && steps.peer.outcome == 'success'
+        if: always() && env.PEER_PID != ''
         run: |
           $status = Join-Path $env:PEER_DIR handshake.txt
           if (-not (Test-Path -LiteralPath $status)) {
@@ -137,7 +135,7 @@ jobs:
             if (Get-Process -Id $env:PEER_PID -ErrorAction SilentlyContinue) {
               Stop-Process -Id $env:PEER_PID
             } else {
-              Write-Output '::warning::the peer had exited before the stop step'
+              Write-Output 'the peer had already exited'
             }
           }
           if ($IsWindows) {
@@ -236,6 +234,14 @@ jobs:
               Start-Sleep -Milliseconds 500
             }
           }
+
+      # The echo server starts in the test step, like the netstack peer, so it lives
+      # for the whole test on Windows.
+      - name: Run live_echo against the native peer
+        timeout-minutes: 5
+        env:
+          VPNRS_LIVE_PROFILE: desktop
+        run: |
           $echo = @'
           import socket, threading
           s = socket.socket()
@@ -252,18 +258,16 @@ jobs:
           '@
           $script = Join-Path $env:NATIVE_DIR echo.py
           $echo | Set-Content -Encoding ascii -LiteralPath $script
-          $python = $IsWindows ? 'python' : 'python3'
-          $p = Start-Process -FilePath $python -ArgumentList $script -PassThru `
-            -RedirectStandardError (Join-Path $env:NATIVE_DIR echo.err)
-          "ECHO_PID=$($p.Id)" >> $env:GITHUB_ENV
-          Start-Sleep -Seconds 2
-          if ($p.HasExited) { Get-Content (Join-Path $env:NATIVE_DIR echo.err); throw 'echo server exited' }
+          $echoErr = Join-Path $env:NATIVE_DIR echo.err
+          if ($IsMacOS) {
+            # macOS reserves ports below 1024 on a specific address for root.
+            bash -c 'sudo nohup python3 "$1" >/dev/null 2>"$2" </dev/null &' bash $script $echoErr
+          } else {
+            Start-Process -FilePath python -ArgumentList $script -RedirectStandardError $echoErr
+          }
+          Start-Sleep -Seconds 3
+          if ((Get-Item -LiteralPath $echoErr).Length -gt 0) { Get-Content $echoErr; throw 'echo server failed' }
 
-      - name: Run live_echo against the native peer
-        timeout-minutes: 5
-        env:
-          VPNRS_LIVE_PROFILE: desktop
-        run: |
           $env:VPNRS_LIVE_PROFILE_DIR = Join-Path $env:NATIVE_DIR profiles
           cargo test -p vpn-client-rs --test live_wireguard -- --ignored --exact live_echo
           $code = $LASTEXITCODE
@@ -273,11 +277,15 @@ jobs:
       - name: Tear the native peer down
         if: always()
         run: |
-          if ($env:ECHO_PID) { Stop-Process -Id $env:ECHO_PID -ErrorAction SilentlyContinue }
           if ($env:NATIVE_DIR) {
+            $script = Join-Path $env:NATIVE_DIR echo.py
             if ($IsMacOS) {
+              sudo pkill -f $script
               sudo env "PATH=$env:PATH" wg-quick down (Join-Path $env:NATIVE_DIR vpnrs.conf)
             } else {
+              Get-CimInstance Win32_Process -Filter "Name = 'python.exe'" |
+                Where-Object CommandLine -like "*$script*" |
+                ForEach-Object { Stop-Process -Id $_.ProcessId -ErrorAction SilentlyContinue }
               & 'C:\Program Files\WireGuard\wireguard.exe' /uninstalltunnelservice vpnrs
               Remove-NetFirewallRule -DisplayName vpnrs-native-peer, vpnrs-native-wg -ErrorAction SilentlyContinue
             }
