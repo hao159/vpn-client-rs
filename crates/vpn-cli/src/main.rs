@@ -41,6 +41,9 @@ enum Command {
     },
     /// Relay local loopback TCP connections to one remote address through a session
     Proxy(proxy::ProxyArgs),
+    /// Run the per-user control daemon (started on demand by other commands)
+    #[command(hide = true)]
+    Daemon,
 }
 
 #[derive(Subcommand)]
@@ -49,10 +52,26 @@ enum ProfilesCommand {
     List,
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     let cli = Cli::parse();
+    // The daemon logs to its own file and builds its runtime after taking its lock.
+    if matches!(cli.command, Command::Daemon) {
+        return vpn_cli::daemon::main(cli.verbose);
+    }
     init_logging(cli.verbose);
+    match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime.block_on(run(cli)),
+        Err(e) => {
+            eprintln!("error: tokio runtime: {e}");
+            ExitCode::from(EXIT_RUNTIME)
+        }
+    }
+}
+
+async fn run(cli: Cli) -> ExitCode {
     match cli.command {
         Command::Profiles {
             command: ProfilesCommand::List,
@@ -61,6 +80,7 @@ async fn main() -> ExitCode {
             Err(code) => code,
         },
         Command::Proxy(args) => proxy::run(cli.profiles_dir, args).await,
+        Command::Daemon => unreachable!("handled before the runtime starts"),
     }
 }
 

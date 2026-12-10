@@ -188,12 +188,18 @@ async fn peer_loop(
             biased;
             r = socket.recv_from(&mut inb) => {
                 let Ok((n, from)) = r else { continue };
-                let client_addr = *client.get_or_insert(from);
+                let client_addr = from;
                 let datagram = &inb[..n];
                 if n == 32 && datagram[0] == 4 {
                     keepalives_received.fetch_add(1, Ordering::Relaxed);
                 }
-                match tunn.decapsulate(Some(client_addr.ip()), datagram, &mut out) {
+                let result = tunn.decapsulate(Some(client_addr.ip()), datagram, &mut out);
+                // Like WireGuard, follow the client to the address of its latest
+                // authenticated datagram, so a new session from another port is answered.
+                if !matches!(result, TunnResult::Err(_)) {
+                    client = Some(from);
+                }
+                match result {
                     TunnResult::WriteToNetwork(b) => {
                         let _ = socket.send_to(b, client_addr).await;
                         while let TunnResult::WriteToNetwork(b) =
