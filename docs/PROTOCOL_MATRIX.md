@@ -33,7 +33,7 @@ WireGuard interop has been checked against one peer implementation only (Linux k
 | Backpressure with a stalled reader | verified | `live_stalled_reader`: a stalled stream did not block 30 echo round trips on a second stream |
 | Proxy CLI | verified | `cli-proxy` step: loopback-only listener, `nc` round trip, SIGINT exit 0; offline `cli_rejects_non_loopback_listen` |
 | Host network untouched | verified | `host-unchanged` step: routes, addresses, links, `/etc/resolv.conf` and tun devices identical before and after; client non-root |
-| macOS / Windows | partial | M1 build, Clippy and offline tests pass in CI; live interop is unverified ([M1 report](reports/interop-wireguard-m1-2026-12.md)) |
+| macOS / Windows | live: TCP, UDP, DNS against a wireguard-go netstack peer on the same runner (loopback) | `live_echo`, `live_dropped_packets_low`, `live_stalled_reader` and `live_single_peer_udp_dns` pass, and the peer's handshake status file is checked, on macos-26 and windows-2025 ([interop-desktop run 48540613579](https://github.com/hao159/vpn-client-rs/actions/runs/48540613579)); a wrong peer key fails the job. Loopback does not exercise a real network path, NAT or MTU. Build, Clippy and offline tests pass in CI ([M1 report](reports/interop-wireguard-m1-2026-12.md)) |
 
 ## Feature matrix (IPsec/IKEv2)
 

@@ -1,0 +1,293 @@
+name: Desktop interop
+
+# Live WireGuard interop on macOS and Windows. Hosted runners cannot reach the lab VM,
+# so the peer is wireguard-go on a userspace netstack (scripts/interop/netstack-peer)
+# on the same runner, reached over loopback. It needs no driver, docker or sudo.
+
+on:
+  pull_request:
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "scripts/interop/netstack-peer/**"
+      - ".github/workflows/interop-desktop.yml"
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      negative_control:
+        description: "Write an unrelated peer public key into the profile; the netstack job must then fail"
+        type: boolean
+        default: false
+      native_spike:
+        description: "Also run the non-blocking native-peer spike (wg-quick on macOS, WireGuard for Windows)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  netstack-peer:
+    name: netstack peer (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, windows-2025]
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.100.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: scripts/interop/netstack-peer/go.mod
+          cache-dependency-path: scripts/interop/netstack-peer/go.sum
+
+      - name: Build the peer
+        working-directory: scripts/interop/netstack-peer
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP netstack-peer
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          $exe = Join-Path $dir ($IsWindows ? 'netstack-peer.exe' : 'netstack-peer')
+          go build -trimpath -o $exe .
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "PEER_DIR=$dir" >> $env:GITHUB_ENV
+          "PEER_EXE=$exe" >> $env:GITHUB_ENV
+
+      - name: Build the live tests
+        timeout-minutes: 25
+        run: cargo test -p vpn-client-rs --test live_wireguard --no-run
+
+      - name: Allow the peer's WireGuard port through the firewall
+        if: runner.os == 'Windows'
+        run: >
+          New-NetFirewallRule -DisplayName vpnrs-netstack-peer -Direction Inbound
+          -Protocol UDP -LocalPort 51820 -Program $env:PEER_EXE -Action Allow | Out-Null
+
+      # One step: on windows-2025 a peer started in its own step was gone, without a
+      # log line, by the time the next step ran.
+      - name: Start the peer and run the live tests
+        timeout-minutes: 15
+        env:
+          NEGATIVE_CONTROL: ${{ inputs.negative_control }}
+          VPNRS_LIVE_PROFILE: desktop
+        run: |
+          $peerArgs = @(
+            '-profile-dir', (Join-Path $env:PEER_DIR profiles),
+            '-status-file', (Join-Path $env:PEER_DIR handshake.txt)
+          )
+          if ($env:NEGATIVE_CONTROL -eq 'true') { $peerArgs += '-wrong-peer-key' }
+          $out = Join-Path $env:PEER_DIR peer.out
+          $err = Join-Path $env:PEER_DIR peer.err
+          if ($IsWindows) {
+            $peerPid = (Start-Process -FilePath $env:PEER_EXE -ArgumentList $peerArgs -PassThru `
+              -RedirectStandardOutput $out -RedirectStandardError $err).Id
+          } else {
+            # On unix, Start-Process copies redirected output through a pipe that closes
+            # when pwsh exits, and the peer's next log line would then kill it with
+            # SIGPIPE. Let the shell connect the peer to the files directly.
+            $peerPid = bash -c 'out=$1 err=$2; shift 2; nohup "$@" >"$out" 2>"$err" </dev/null & echo $!' `
+              bash $out $err $env:PEER_EXE @peerArgs
+          }
+          "PEER_PID=$peerPid" >> $env:GITHUB_ENV
+          $deadline = (Get-Date).AddSeconds(20)
+          while (-not (Select-String -Quiet -Pattern '^READY$' -Path $out -ErrorAction SilentlyContinue)) {
+            if (-not (Get-Process -Id $peerPid -ErrorAction SilentlyContinue)) {
+              Get-Content $err
+              throw 'peer exited before READY'
+            }
+            if ((Get-Date) -gt $deadline) {
+              Get-Content $err
+              throw 'peer was not READY within 20 s'
+            }
+            Start-Sleep -Milliseconds 200
+          }
+          Write-Output 'peer READY on 127.0.0.1:51820'
+
+          $env:VPNRS_LIVE_PROFILE_DIR = Join-Path $env:PEER_DIR profiles
+          cargo test -p vpn-client-rs --test live_wireguard -- --ignored --exact --test-threads=1 live_echo live_dropped_packets_low live_stalled_reader live_single_peer_udp_dns
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      # Runs even when the tests fail, so a negative control also shows the missing
+      # handshake. The peer writes the file itself, so stopping it cannot hide it.
+      - name: Check the handshake status file
+        if: always() && env.PEER_PID != ''
+        run: |
+          $status = Join-Path $env:PEER_DIR handshake.txt
+          if (-not (Test-Path -LiteralPath $status)) {
+            throw 'no handshake status file: the peer never completed a handshake'
+          }
+          $text = Get-Content -Raw -LiteralPath $status
+          if ($text -ne "HANDSHAKE ok`n") { throw "unexpected handshake status: $text" }
+          Write-Output 'peer reports HANDSHAKE ok'
+
+      - name: Stop the peer
+        if: always()
+        run: |
+          if ($env:PEER_PID) {
+            if (Get-Process -Id $env:PEER_PID -ErrorAction SilentlyContinue) {
+              Stop-Process -Id $env:PEER_PID
+            } else {
+              Write-Output 'the peer had already exited'
+            }
+          }
+          if ($IsWindows) {
+            Remove-NetFirewallRule -DisplayName vpnrs-netstack-peer -ErrorAction SilentlyContinue
+          }
+          # The peer logs no keys.
+          foreach ($log in 'peer.out', 'peer.err') {
+            $path = Join-Path "$env:PEER_DIR" $log
+            if (Test-Path -LiteralPath $path) { Write-Output "--- $log"; Get-Content -LiteralPath $path }
+          }
+
+  # Non-blocking spike: can a native WireGuard peer (wg-quick with wireguard-go on macOS,
+  # the WireGuard for Windows tunnel service) run on a hosted runner? Manual runs only.
+  native-peer-spike:
+    name: native peer spike (${{ matrix.os }})
+    if: github.event_name == 'workflow_dispatch' && inputs.native_spike
+    runs-on: ${{ matrix.os }}
+    continue-on-error: true
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, windows-2025]
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.100.1
+      - name: Build the live tests
+        timeout-minutes: 25
+        run: cargo test -p vpn-client-rs --test live_wireguard --no-run
+
+      - name: Install WireGuard
+        run: |
+          if ($IsMacOS) {
+            brew install wireguard-tools
+            $wg = (Get-Command wg).Source
+          } else {
+            choco install wireguard -y --no-progress
+            $wg = 'C:\Program Files\WireGuard\wg.exe'
+          }
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "WG=$wg" >> $env:GITHUB_ENV
+
+      - name: Write the peer config and client profile
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP native
+          $profiles = Join-Path $dir profiles
+          New-Item -ItemType Directory -Path $profiles | Out-Null
+          if ($IsWindows) {
+            # The runner temp dir lets BUILTIN\Users create entries; the client refuses that.
+            icacls $profiles /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "${env:USERNAME}:(OI)(CI)F"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          } else {
+            chmod 700 $profiles
+          }
+          $peerPriv = & $env:WG genkey
+          $peerPub = $peerPriv | & $env:WG pubkey
+          $clientPriv = & $env:WG genkey
+          $clientPub = $clientPriv | & $env:WG pubkey
+          $conf = Join-Path $dir vpnrs.conf
+          @(
+            '[Interface]', "PrivateKey = $peerPriv", 'ListenPort = 51820', 'Address = 10.99.0.1/24',
+            '[Peer]', "PublicKey = $clientPub", 'AllowedIPs = 10.99.0.2/32'
+          ) | Set-Content -Encoding ascii -LiteralPath $conf
+          $key = Join-Path $profiles desktop.key
+          $clientPriv | Set-Content -Encoding ascii -LiteralPath $key
+          if (-not $IsWindows) { chmod 600 $key $conf }
+          @(
+            'protocol = "wireguard"', '[wireguard]', 'private_key_file = "desktop.key"',
+            'addresses = ["10.99.0.2/32"]', 'dns = ["10.99.0.1"]', '[wireguard.peer]',
+            "public_key = `"$peerPub`"", 'endpoint = "127.0.0.1:51820"',
+            'allowed_ips = ["10.99.0.0/24"]', 'persistent_keepalive = 25'
+          ) | Set-Content -Encoding ascii -LiteralPath (Join-Path $profiles desktop.toml)
+          "NATIVE_DIR=$dir" >> $env:GITHUB_ENV
+
+      - name: Bring the native peer up
+        run: |
+          $conf = Join-Path $env:NATIVE_DIR vpnrs.conf
+          if ($IsMacOS) {
+            sudo env "PATH=$env:PATH" wg-quick up $conf
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          } else {
+            & 'C:\Program Files\WireGuard\wireguard.exe' /installtunnelservice $conf
+            New-NetFirewallRule -DisplayName vpnrs-native-peer -Direction Inbound -Protocol Any `
+              -LocalAddress 10.99.0.1 -Action Allow | Out-Null
+            New-NetFirewallRule -DisplayName vpnrs-native-wg -Direction Inbound -Protocol UDP `
+              -LocalPort 51820 -Action Allow | Out-Null
+            $deadline = (Get-Date).AddSeconds(30)
+            while (-not (Get-NetIPAddress -IPAddress 10.99.0.1 -ErrorAction SilentlyContinue |
+                Where-Object AddressState -eq Preferred)) {
+              if ((Get-Date) -gt $deadline) { throw '10.99.0.1 was not Preferred within 30 s' }
+              Start-Sleep -Milliseconds 500
+            }
+          }
+
+      # The echo server starts in the test step, like the netstack peer, so it lives
+      # for the whole test on Windows.
+      - name: Run live_echo against the native peer
+        timeout-minutes: 5
+        env:
+          VPNRS_LIVE_PROFILE: desktop
+        run: |
+          $echo = @'
+          import socket, threading
+          s = socket.socket()
+          s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+          s.bind(("10.99.0.1", 7))
+          s.listen()
+          def serve(c):
+              with c:
+                  while data := c.recv(65536):
+                      c.sendall(data)
+          while True:
+              c, _ = s.accept()
+              threading.Thread(target=serve, args=(c,), daemon=True).start()
+          '@
+          $script = Join-Path $env:NATIVE_DIR echo.py
+          $echo | Set-Content -Encoding ascii -LiteralPath $script
+          $echoErr = Join-Path $env:NATIVE_DIR echo.err
+          if ($IsMacOS) {
+            # macOS reserves ports below 1024 on a specific address for root.
+            bash -c 'sudo nohup python3 "$1" >/dev/null 2>"$2" </dev/null &' bash $script $echoErr
+          } else {
+            Start-Process -FilePath python -ArgumentList $script -RedirectStandardError $echoErr
+          }
+          Start-Sleep -Seconds 3
+          if ((Get-Item -LiteralPath $echoErr).Length -gt 0) { Get-Content $echoErr; throw 'echo server failed' }
+
+          $env:VPNRS_LIVE_PROFILE_DIR = Join-Path $env:NATIVE_DIR profiles
+          cargo test -p vpn-client-rs --test live_wireguard -- --ignored --exact live_echo
+          $code = $LASTEXITCODE
+          if ($IsMacOS) { sudo env "PATH=$env:PATH" wg show all latest-handshakes } else { & $env:WG show vpnrs latest-handshakes }
+          exit $code
+
+      - name: Tear the native peer down
+        if: always()
+        run: |
+          if ($env:NATIVE_DIR) {
+            $script = Join-Path $env:NATIVE_DIR echo.py
+            if ($IsMacOS) {
+              sudo pkill -f $script
+              sudo env "PATH=$env:PATH" wg-quick down (Join-Path $env:NATIVE_DIR vpnrs.conf)
+            } else {
+              Get-CimInstance Win32_Process -Filter "Name = 'python.exe'" |
+                Where-Object CommandLine -like "*$script*" |
+                ForEach-Object { Stop-Process -Id $_.ProcessId -ErrorAction SilentlyContinue }
+              & 'C:\Program Files\WireGuard\wireguard.exe' /uninstalltunnelservice vpnrs
+              Remove-NetFirewallRule -DisplayName vpnrs-native-peer, vpnrs-native-wg -ErrorAction SilentlyContinue
+            }
+          }
+          exit 0

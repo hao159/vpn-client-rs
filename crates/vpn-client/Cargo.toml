@@ -60,7 +60,9 @@ rustix.workspace = true
 windows-sys.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
 criterion.workspace = true
+dhat.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 tracing-subscriber.workspace = true
@@ -110,6 +112,13 @@ required-features = ["ipsec"]
 [[test]]
 name = "fortissl_offline"
 required-features = ["fortissl"]
+
+# Heap profile under dhat's global allocator; one profiler per process, so it has its
+# own harness and does nothing unless VPNRS_MEMORY_PROFILE=1.
+[[test]]
+name = "memory_profile"
+harness = false
+required-features = ["testing", "mock", "wireguard"]
 
 [[bench]]
 name = "session_throughput"
