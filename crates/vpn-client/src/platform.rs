@@ -6,7 +6,7 @@
 use std::path::Path;
 
 use crate::Error;
-use crate::profile::{io_context, read_private_file};
+use crate::profile::read_private_file;
 
 /// Checks the daemon's runtime directory before anything in it is trusted.
 ///
@@ -19,6 +19,8 @@ pub fn check_runtime_dir(path: &Path) -> Result<(), Error> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+
+        use crate::profile::io_context;
 
         let meta = std::fs::symlink_metadata(path).map_err(|e| io_context(e, &path.display()))?;
         let euid = rustix::process::geteuid().as_raw();
