@@ -16,6 +16,11 @@ use vpn_client::{
     SessionEvent, SessionState, TcpStream, VpnClient,
 };
 
+#[path = "support/audit.rs"]
+mod support;
+
+use support::audit;
+
 /// Echo service inside the tunnel.
 const REMOTE: &str = "10.99.0.1:7";
 /// Size of one bulk write/compare chunk; a multiple of 8 so the pattern stays aligned.
@@ -696,13 +701,21 @@ async fn live_tunnel_dns() {
     let _run_id = std::env::var("VPNRS_M1_RUN_ID").expect("set VPNRS_M1_RUN_ID");
 
     timeout(Duration::from_secs(60), async {
+        let config_a = load_live_config(&dir, "peer-a");
+        let config_b = load_live_config(&dir, "peer-b");
+        for config in [&config_a, &config_b] {
+            if let ConnectConfig::WireGuard(wg) = config {
+                audit(&format!("endpoint/{}", wg.peer.endpoint));
+            }
+        }
+        audit("session-begin");
         let client = VpnClient::new();
         let session_a = client
-            .connect(load_live_config(&dir, "peer-a"), ConnectOptions::default())
+            .connect(config_a, ConnectOptions::default())
             .await
             .expect("connect peer-a");
         let session_b = client
-            .connect(load_live_config(&dir, "peer-b"), ConnectOptions::default())
+            .connect(config_b, ConnectOptions::default())
             .await
             .expect("connect peer-b");
 
@@ -772,6 +785,7 @@ async fn live_tunnel_dns() {
 
         session_a.disconnect().await.expect("disconnect peer-a");
         session_b.disconnect().await.expect("disconnect peer-b");
+        audit("session-end");
         println!(
             "svc_a={svc_a:?} svc_b={svc_b:?} tcp_a={tcp_a:?} tcp_b={tcp_b:?} noreply_s={:.2}",
             noreply_elapsed.as_secs_f64()

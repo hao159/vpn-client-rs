@@ -5,7 +5,9 @@
 # teardown and snapshot errors separately. The fixture compares the VM's IPsec kernel
 # modules before up, after charon starts, and after down.
 #
-# usage: run-m3.sh <oracle|probe|kat|rollback <step>|smoke|retry|data|echo|all|all-lab|check-exact-filter <name>>
+# usage: run-m3.sh [--leak-audit] <oracle|probe|kat|rollback <step>|smoke|retry|data|echo|all|all-lab|check-exact-filter <name>>
+#   --leak-audit     run the echo case under strace with scripts/leak/audit.sh rules;
+#                    traces stay in the run directory
 #   oracle           stock strongSwan client through the published VM port, TCP echo,
 #                    userspace-ESP proof, then the probe
 #   probe            runner-side IKE_SA_INIT reachability probe only
@@ -47,9 +49,16 @@ cargo_case_parts() {
         || fx_die "malformed CARGO_CASES entry for '$1': '$spec'"
 }
 
+# --leak-audit (first argument): run the echo case under the leak-audit rules.
+LEAK_AUDIT_TEST=""
+if [ "${1:-}" = "--leak-audit" ]; then
+    LEAK_AUDIT_TEST="live_ipsec_echo"
+    shift
+fi
+
 case_cmd="${1:-}"
 if [ -z "$case_cmd" ]; then
-    echo "usage: run-m3.sh <oracle|probe|kat|rollback <step>|smoke|retry|data|echo|all|check-exact-filter <test-name>>" >&2
+    echo "usage: run-m3.sh [--leak-audit] <oracle|probe|kat|rollback <step>|smoke|retry|data|echo|all|check-exact-filter <test-name>>" >&2
     exit 2
 fi
 
@@ -89,9 +98,13 @@ case "$case_cmd" in
         ;;
 esac
 
+if [ -n "$LEAK_AUDIT_TEST" ] && [ "$case_cmd" != all ] && [[ " ${cargo_cases[*]} " != *" echo "* ]]; then
+    fx_die "--leak-audit needs a case that runs echo"
+fi
+
 # `all` needs two fixtures: the retry case needs the retry variant's gateway.
 if [ "$case_cmd" = "all" ]; then
-    "$0" all-lab || exit $?
+    "$0" ${LEAK_AUDIT_TEST:+--leak-audit} all-lab || exit $?
     "$0" retry || exit $?
     echo "run-m3: case 'all' passed (lab fixture: oracle, probe, smoke, data, echo; retry fixture: retry)"
     exit 0

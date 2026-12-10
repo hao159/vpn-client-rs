@@ -84,13 +84,25 @@ fn collect_events(session: &mut TunnelSession) -> Events {
     events
 }
 
-/// Starts a default peer, connects a client to it and spawns the client netstack.
+/// Leak-audit marker. `scripts/leak/audit.sh` traces a test with strace and applies its
+/// rules between the `session-begin` and `session-end` opens; `endpoint/<ip:port>` names
+/// the only outside destination the session may send to. The opens fail harmlessly;
+/// strace records their paths.
+fn audit(marker: &str) {
+    eprintln!("AUDIT {marker}");
+    let _ = std::fs::File::open(format!("/vpnrs-audit/{marker}"));
+}
+
+/// Starts a default peer, connects a client to it and spawns the client netstack. Marks
+/// the start of an audited session.
 async fn connected(
     persistent_keepalive: Option<u16>,
 ) -> (TestPeer, PublicKey, TunnelSession, Events, NetStack) {
     let private_key = PrivateKey::generate();
     let client_public = private_key.public_key();
     let peer = TestPeer::start(client_public).await;
+    audit(&format!("endpoint/{}", peer.addr));
+    audit("session-begin");
     let config = client_config(
         private_key,
         peer.public_key,
@@ -250,6 +262,7 @@ async fn disconnect_is_clean() {
             .await
             .expect("disconnect within 2 s")
             .expect("disconnect ok");
+        audit("session-end");
         timeout(Duration::from_secs(1), netstack.shutdown())
             .await
             .expect("netstack shutdown within 1 s");
@@ -450,6 +463,63 @@ async fn peer_initiated_exchange_confirms_only_default_connect() {
                 session.disconnect().await.unwrap();
             }
         }
+    })
+    .await;
+}
+
+/// Runs an audited session that does `leak` while it is up. Each `leak_control_*` test
+/// breaks one rule family of `scripts/leak/check-trace.py`, so `audit.sh --self-check`
+/// fails if the checker ever stops catching it.
+async fn leaking_session(leak: impl Future<Output = ()>) {
+    within(LIMIT, async {
+        let (_peer, _, session, _events, netstack) = connected(None).await;
+        let mut stream = netstack.tcp_connect(ECHO).await.expect("tcp connect");
+        echo(&mut stream, b"leak").await;
+        leak.await;
+        session.disconnect().await.expect("disconnect ok");
+        audit("session-end");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "negative control for scripts/leak/audit.sh --self-check"]
+async fn leak_control_direct_udp_to_an_inner_address() {
+    // A UDP connect names the destination without putting a packet on the host network.
+    leaking_session(async {
+        let socket = UdpSocket::bind("0.0.0.0:0").await.expect("bind");
+        let _ = socket.connect((PEER_ADDR, 7)).await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "negative control for scripts/leak/audit.sh --self-check"]
+async fn leak_control_host_dns_lookup() {
+    leaking_session(async {
+        let _ = tokio::net::lookup_host("example.invalid:80").await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "negative control for scripts/leak/audit.sh --self-check"]
+async fn leak_control_tun_device_open() {
+    leaking_session(async {
+        let _ = std::fs::File::open("/dev/net/tun");
+    })
+    .await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "negative control for scripts/leak/audit.sh --self-check"]
+async fn leak_control_routing_socket() {
+    use socket2::{Domain, Protocol, Socket, Type};
+
+    // AF_NETLINK (16) with NETLINK_ROUTE (0): the socket route changes go through.
+    leaking_session(async {
+        let _ = Socket::new(Domain::from(16), Type::RAW, Some(Protocol::from(0)));
     })
     .await;
 }
