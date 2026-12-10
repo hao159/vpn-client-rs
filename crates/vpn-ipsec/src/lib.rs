@@ -2,10 +2,10 @@
 //! EAP-MSCHAPv2 client authentication and ECDSA gateway certificates, and AES-GCM ESP
 //! over UDP port 4500, in userspace.
 //!
-//! This crate holds the IKE message codec ([`wire`]), the fixed proposal and its
-//! selection check ([`proposal`]), the key schedule ([`keys`]), SK payload protection
-//! ([`sk`]), gateway verification ([`verifier`]), the EAP-MSCHAPv2 peer ([`eap`]) and the
-//! handshake ([`handshake`]) over a UDP exchange loop ([`exchange`]). The scope and its
+//! This crate holds the IKE message codec (`wire`), the fixed proposal and its
+//! selection check (`proposal`), the key schedule (`keys`), SK payload protection
+//! (`sk`), gateway verification (`verifier`), the EAP-MSCHAPv2 peer (`eap`) and the
+//! handshake (`handshake`) over a UDP exchange loop (`exchange`). The scope and its
 //! limits are recorded in ADR 0007.
 //!
 //! FortiGate gateways (ADR 0008) add RFC 4754 ECDSA AUTH, configuration subnets, an

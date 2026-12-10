@@ -96,7 +96,7 @@ pub struct EstablishedTunnel {
 /// Raw [`TunnelSession::connect`](crate::TunnelSession::connect) applies retry/backoff to
 /// the initial connect only. Managed rebinding sessions
 /// ([`TunnelSession::connect_managed`](crate::TunnelSession::connect_managed)) invoke
-/// `connect` again after a typed [`VpnError::TunnelLost`](crate::VpnError::TunnelLost)
+/// `connect` again after a typed [`VpnError::TunnelLost`]
 /// exit to establish a fresh generation.
 #[async_trait::async_trait]
 pub trait VpnEngine: Send + Sync + 'static {
