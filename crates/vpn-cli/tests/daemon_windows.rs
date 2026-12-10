@@ -15,16 +15,6 @@ use support::*;
 use vpn_cli::daemon::protocol::{Request, Response};
 use vpn_cli::daemon::transport;
 
-/// The SID of every entry of an SDDL DACL string such as `D:P(A;;FA;;;S-1-5-..)(A;;FA;;;SY)`.
-fn dacl_sids(sddl: &str) -> Vec<String> {
-    sddl.split('(')
-        .skip(1)
-        .filter_map(|ace| ace.split(')').next())
-        .filter_map(|ace| ace.rsplit(';').next())
-        .map(str::to_owned)
-        .collect()
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn the_control_pipe_grants_only_the_user_and_system() {
     let run = private_dir();
@@ -35,34 +25,48 @@ async fn the_control_pipe_grants_only_the_user_and_system() {
     ));
     let name = transport::pipe_name(run.path()).expect("pipe name");
     let short = name.trim_start_matches(r"\\.\pipe\");
+    // Full SIDs, not SDDL aliases: SDDL writes the built-in Administrator (the hosted
+    // runner's user) as `LA`.
     let script = format!(
         "$c = New-Object System.IO.Pipes.NamedPipeClientStream('.', '{short}', \
          [System.IO.Pipes.PipeDirection]::InOut); $c.Connect(5000); \
-         $c.GetAccessControl().GetSecurityDescriptorSddlForm('Access'); $c.Dispose()"
+         $acl = $c.GetAccessControl(); \
+         'protected=' + $acl.AreAccessRulesProtected; \
+         foreach ($r in $acl.GetAccessRules($true, $true, \
+           [System.Security.Principal.SecurityIdentifier])) \
+         {{ 'rule=' + $r.AccessControlType + ' ' + $r.IdentityReference.Value }}; \
+         $c.Dispose()"
     );
     let out = Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .output()
         .expect("run powershell");
-    let sddl = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
     assert!(
-        out.status.success() && sddl.starts_with("D:"),
-        "{sddl} {}",
+        out.status.success(),
+        "{text} {}",
         String::from_utf8_lossy(&out.stderr)
     );
     let user = vpn_client::platform::current_user_sid_string().expect("sid");
-    let sids = dacl_sids(&sddl);
-    assert!(!sids.is_empty(), "{sddl}");
-    for sid in &sids {
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    assert!(
+        lines.contains(&"protected=True"),
+        "the DACL must be protected: {text}"
+    );
+    let rules: Vec<&str> = lines
+        .iter()
+        .filter_map(|l| l.strip_prefix("rule="))
+        .collect();
+    assert!(
+        rules.contains(&format!("Allow {user}").as_str()),
+        "no grant to the user: {text}"
+    );
+    for rule in &rules {
         assert!(
-            sid == &user || sid == "SY",
-            "unexpected grant to {sid}: {sddl}"
+            *rule == format!("Allow {user}") || *rule == "Allow S-1-5-18",
+            "unexpected rule {rule}: {text}"
         );
     }
-    assert!(
-        sddl.starts_with("D:P"),
-        "the DACL must be protected: {sddl}"
-    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -123,12 +127,4 @@ fn the_default_runtime_directory_passes_the_rule() {
         dir.display()
     );
     transport::prepare_runtime_dir(&dir).expect("LOCALAPPDATA runtime dir refused");
-}
-
-#[test]
-fn sddl_entries_are_split_by_sid() {
-    assert_eq!(
-        dacl_sids("D:P(A;;FA;;;S-1-5-21-1)(A;;FA;;;SY)"),
-        ["S-1-5-21-1", "SY"]
-    );
 }
