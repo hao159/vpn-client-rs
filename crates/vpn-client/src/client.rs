@@ -107,6 +107,51 @@ impl ConnectConfig {
             ConnectConfig::Mock(ref engine) => engine.needs_prompter(),
         }
     }
+
+    /// True when [`VpnClient::connect_rebinding`] accepts this configuration: WireGuard,
+    /// OpenVPN and IPsec. Fortinet SSL VPN and the mock engine connect only through
+    /// [`VpnClient::connect`].
+    pub fn supports_rebinding(&self) -> bool {
+        match *self {
+            #[cfg(feature = "wireguard")]
+            ConnectConfig::WireGuard(_) => true,
+            #[cfg(feature = "openvpn")]
+            ConnectConfig::OpenVpn(_) => true,
+            #[cfg(feature = "ipsec")]
+            ConnectConfig::Ipsec(_) => true,
+            #[cfg(feature = "fortissl")]
+            ConnectConfig::FortiSsl(_) => false,
+            #[cfg(feature = "mock")]
+            ConnectConfig::Mock(_) => false,
+        }
+    }
+}
+
+/// The engine [`VpnClient::connect_rebinding`] runs for `config`.
+fn rebinding_engine(config: ConnectConfig) -> Result<Arc<dyn VpnEngine>, Error> {
+    match config {
+        #[cfg(feature = "wireguard")]
+        ConnectConfig::WireGuard(c) => {
+            Ok(Arc::new(vpn_wireguard::WireGuardEngine::new_rebinding(c)?))
+        }
+        // Both drivers already end a lost tunnel with `TunnelLost`; the engines need no
+        // rebinding mode.
+        #[cfg(feature = "openvpn")]
+        ConnectConfig::OpenVpn(c) => Ok(Arc::new(vpn_openvpn::OpenVpnEngine::new(c)?)),
+        #[cfg(feature = "ipsec")]
+        ConnectConfig::Ipsec(c) => Ok(Arc::new(vpn_ipsec::IpsecEngine::new(c)?)),
+        #[cfg(feature = "fortissl")]
+        ConnectConfig::FortiSsl(_) => Err(rebinding_unsupported()),
+        #[cfg(feature = "mock")]
+        ConnectConfig::Mock(_) => Err(rebinding_unsupported()),
+    }
+}
+
+#[cfg(any(feature = "fortissl", feature = "mock"))]
+fn rebinding_unsupported() -> Error {
+    Error::Vpn(vpn_core::VpnError::Unsupported(
+        "session rebinding is supported for WireGuard, OpenVPN and IPsec only",
+    ))
 }
 
 /// Refuses a configuration that needs a prompter when none is set, before any attempt.
@@ -192,57 +237,33 @@ impl VpnClient {
         ))
     }
 
-    /// Establishes a WireGuard tunnel with automatic bounded session rebinding on the
-    /// same [`Session`].
+    /// Establishes a tunnel with automatic bounded session rebinding on the same
+    /// [`Session`]. Accepts WireGuard, OpenVPN and IPsec configurations
+    /// ([`ConnectConfig::supports_rebinding`]); others fail with
+    /// [`VpnError::Unsupported`](vpn_core::VpnError::Unsupported).
     ///
-    /// On WireGuard connection expiry, old sockets and in-flight DNS lookups fail closed,
-    /// the old stack is retired, and a fresh authenticated tunnel and stack are published
-    /// if the negotiated [`TunnelConfig`](vpn_core::TunnelConfig) matches.
+    /// When the established tunnel is lost (WireGuard connection expiry; OpenVPN
+    /// `ping-restart` or a server exit notification; IPsec liveness failure or a gateway
+    /// that deletes the IKE or child SA), old sockets and in-flight DNS lookups fail
+    /// closed, the old stack is retired, and the session reconnects through
+    /// [`SessionState::Reconnecting`](vpn_core::SessionState::Reconnecting) under the
+    /// same retry policy as the first connect. The new tunnel and stack are published
+    /// only if the negotiated [`TunnelConfig`](vpn_core::TunnelConfig) (addresses,
+    /// routes, DNS, MTU) matches the first one; otherwise the session ends
+    /// [`SessionState::Failed`](vpn_core::SessionState::Failed) with a
+    /// [`SessionEvent::Warning`](vpn_core::SessionEvent::Warning) saying the
+    /// configuration changed. A reconnect that prompts the user, and whose prompt is
+    /// dismissed, also ends `Failed` with a warning.
     pub async fn connect_rebinding(
         &self,
         config: ConnectConfig,
         options: ConnectOptions,
     ) -> Result<Session, Error> {
         check_prompter(&config, &options)?;
-        match config {
-            #[cfg(feature = "wireguard")]
-            ConnectConfig::WireGuard(c) => {
-                let engine: Arc<dyn VpnEngine> =
-                    Arc::new(vpn_wireguard::WireGuardEngine::new_rebinding(c)?);
-                self.connect_managed_engine(engine, options).await
-            }
-            #[cfg(feature = "openvpn")]
-            ConnectConfig::OpenVpn(_) => {
-                let _ = options;
-                Err(Error::Vpn(vpn_core::VpnError::Unsupported(
-                    "session rebinding is only supported for WireGuard",
-                )))
-            }
-            #[cfg(feature = "ipsec")]
-            ConnectConfig::Ipsec(_) => {
-                let _ = options;
-                Err(Error::Vpn(vpn_core::VpnError::Unsupported(
-                    "session rebinding is only supported for WireGuard",
-                )))
-            }
-            #[cfg(feature = "fortissl")]
-            ConnectConfig::FortiSsl(_) => {
-                let _ = options;
-                Err(Error::Vpn(vpn_core::VpnError::Unsupported(
-                    "session rebinding is only supported for WireGuard",
-                )))
-            }
-            #[cfg(feature = "mock")]
-            ConnectConfig::Mock(_) => {
-                let _ = options;
-                Err(Error::Vpn(vpn_core::VpnError::Unsupported(
-                    "session rebinding is only supported for WireGuard",
-                )))
-            }
-        }
+        let engine = rebinding_engine(config)?;
+        self.connect_managed_engine(engine, options).await
     }
 
-    #[cfg_attr(not(any(feature = "wireguard", test)), allow(dead_code))]
     async fn connect_managed_engine(
         &self,
         engine: Arc<dyn VpnEngine>,
@@ -1365,9 +1386,11 @@ mod tests {
             tunnel: base_tunnel(),
             prompts: vec![],
         });
+        let config = ConnectConfig::Mock(mock_engine);
+        assert!(!config.supports_rebinding());
         let client = VpnClient::new();
         let res = client
-            .connect_rebinding(ConnectConfig::Mock(mock_engine), ConnectOptions::default())
+            .connect_rebinding(config, ConnectOptions::default())
             .await;
         assert!(matches!(
             res,

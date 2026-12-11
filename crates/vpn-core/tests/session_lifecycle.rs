@@ -5,14 +5,15 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use tokio::sync::mpsc::error::{TryRecvError, TrySendError};
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::AbortHandle;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use vpn_core::{
     Capabilities, EngineContext, EstablishedTunnel, GenerationHandler, MockBehavior, MockEngine,
-    NetstackPackets, ReconnectPolicy, Result, SessionEvent, SessionOptions, SessionState,
-    TunnelConfig, TunnelSession, VpnEngine, VpnError, packet_channel,
+    NetstackPackets, PromptAnswer, PromptId, PromptRequest, Prompter, ReconnectPolicy, Result,
+    SessionEvent, SessionOptions, SessionState, TunnelConfig, TunnelSession, VpnEngine, VpnError,
+    packet_channel,
 };
 
 const LIMIT: Duration = Duration::from_secs(5);
@@ -501,4 +502,203 @@ async fn managed_shutdown_cancels_pending_install_and_retires_candidate() {
     assert!(handler.staged_packets.lock().unwrap().is_none());
     assert!(engine.driver_cancelled());
     assert!(engine.driver_finished());
+}
+
+/// The mock engine, with prompts at every attempt, whose established tunnel ends with
+/// `TunnelLost` when the test notifies `lose`.
+struct LosingMock {
+    inner: MockEngine,
+    _peers: vpn_core::MockPeers,
+    lose: Arc<Notify>,
+}
+
+impl LosingMock {
+    fn new(prompts: Vec<PromptRequest>) -> Arc<Self> {
+        let (inner, peers) = MockEngine::new(MockBehavior {
+            fail_first: 0,
+            connect_delay: Duration::ZERO,
+            tunnel: tunnel(),
+            prompts,
+        });
+        Arc::new(Self {
+            inner,
+            _peers: peers,
+            lose: Arc::new(Notify::new()),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl VpnEngine for LosingMock {
+    fn capabilities(&self) -> Capabilities {
+        MockEngine::static_capabilities()
+    }
+
+    async fn connect(&self, ctx: EngineContext) -> Result<EstablishedTunnel> {
+        let cancel = ctx.cancel.clone();
+        let mut tunnel = self.inner.connect(ctx).await?;
+        let mut inner_driver = tunnel.driver;
+        let lose = Arc::clone(&self.lose);
+        tunnel.driver = tokio::spawn(async move {
+            tokio::select! {
+                r = &mut inner_driver => r.unwrap_or(Ok(())),
+                () = lose.notified() => {
+                    cancel.cancel();
+                    let _ = inner_driver.await;
+                    Err(VpnError::TunnelLost("test lost the tunnel".into()))
+                }
+            }
+        });
+        Ok(tunnel)
+    }
+}
+
+/// Answers the first `answered` prompts; then dismisses each prompt, or never answers
+/// it when `hold` is set.
+struct FirstOnlyPrompter {
+    answered: usize,
+    hold: bool,
+    asked: Mutex<usize>,
+}
+
+impl FirstOnlyPrompter {
+    fn new(answered: usize, hold: bool) -> Self {
+        Self {
+            answered,
+            hold,
+            asked: Mutex::new(0),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Prompter for FirstOnlyPrompter {
+    async fn prompt(&self, _id: PromptId, _request: PromptRequest) -> PromptAnswer {
+        let n = {
+            let mut asked = self.asked.lock().unwrap();
+            *asked += 1;
+            *asked
+        };
+        if n <= self.answered {
+            PromptAnswer::Text("123456".to_owned().into())
+        } else if self.hold {
+            std::future::pending().await
+        } else {
+            PromptAnswer::Dismissed
+        }
+    }
+
+    fn cancel(&self, _id: PromptId) {}
+}
+
+/// Keeps the installed generation's packets, as a session's stack would.
+#[derive(Default)]
+struct KeepPackets(Mutex<Option<NetstackPackets>>);
+
+#[async_trait::async_trait]
+impl GenerationHandler for KeepPackets {
+    async fn install(&self, _config: &TunnelConfig, packets: NetstackPackets) -> Result<()> {
+        *self.0.lock().unwrap() = Some(packets);
+        Ok(())
+    }
+
+    async fn retire(&self) {
+        self.0.lock().unwrap().take();
+    }
+}
+
+fn otp() -> PromptRequest {
+    PromptRequest::Otp {
+        message: "Enter the code".into(),
+    }
+}
+
+async fn connect_losing(engine: &Arc<LosingMock>, prompter: FirstOnlyPrompter) -> TunnelSession {
+    let opts = SessionOptions {
+        prompter: Some(Arc::new(prompter)),
+        reconnect: fast_policy(3),
+        ..SessionOptions::default()
+    };
+    timeout(
+        LIMIT,
+        TunnelSession::connect_managed(
+            Arc::clone(engine) as Arc<dyn VpnEngine>,
+            opts,
+            Arc::new(KeepPackets::default()),
+        ),
+    )
+    .await
+    .expect("connect_managed hung")
+    .expect("connect_managed ok")
+}
+
+async fn wait_for(rx: &mut watch::Receiver<SessionState>, want: SessionState) {
+    timeout(LIMIT, rx.wait_for(|s| *s == want))
+        .await
+        .unwrap_or_else(|_| panic!("never reached {want:?}"))
+        .expect("state sender dropped");
+}
+
+#[tokio::test]
+async fn a_rebind_whose_prompt_is_dismissed_fails_with_the_reason() {
+    let engine = LosingMock::new(vec![otp()]);
+    let mut session = connect_losing(&engine, FirstOnlyPrompter::new(1, false)).await;
+    let mut events = session.take_events().unwrap();
+    let mut rx = session.watch_state();
+    drain(&mut events);
+
+    engine.lose.notify_one();
+    wait_for(&mut rx, SessionState::Failed).await;
+    let seen = drain(&mut events);
+    assert!(
+        seen.contains(&SessionEvent::StateChanged(SessionState::Reconnecting {
+            attempt: 0
+        })),
+        "{seen:?}"
+    );
+    assert!(
+        seen.iter().any(|e| matches!(
+            e,
+            SessionEvent::Warning(w) if w.contains("a prompt was dismissed")
+        )),
+        "{seen:?}"
+    );
+    // A dismissed prompt is not retried.
+    assert_eq!(engine.inner.attempts(), 2);
+    timeout(LIMIT, session.disconnect())
+        .await
+        .expect("disconnect hung")
+        .unwrap();
+    assert_eq!(*rx.borrow(), SessionState::Disconnected);
+}
+
+#[tokio::test]
+async fn shutdown_during_a_rebind_prompt_still_disconnects() {
+    let engine = LosingMock::new(vec![otp()]);
+    let mut session = connect_losing(&engine, FirstOnlyPrompter::new(1, true)).await;
+    let mut events = session.take_events().unwrap();
+    let rx = session.watch_state();
+
+    engine.lose.notify_one();
+    timeout(LIMIT, async {
+        while engine.inner.attempts() < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the rebind never prompted");
+    timeout(LIMIT, session.disconnect())
+        .await
+        .expect("disconnect hung")
+        .unwrap();
+    assert_eq!(*rx.borrow(), SessionState::Disconnected);
+    let seen = drain(&mut events);
+    assert!(
+        !seen.contains(&SessionEvent::StateChanged(SessionState::Failed)),
+        "{seen:?}"
+    );
+    assert!(
+        !seen.iter().any(|e| matches!(e, SessionEvent::Warning(_))),
+        "{seen:?}"
+    );
 }

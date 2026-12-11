@@ -34,8 +34,8 @@
 //! - [`Profile`] loads a WireGuard profile and its permission-checked key files into a
 //!   [`ConnectConfig`]; other protocols build their `ConnectConfig` variant directly.
 //! - [`VpnClient::connect`] establishes the tunnel and returns a [`Session`];
-//!   [`VpnClient::connect_rebinding`] also replaces an expired WireGuard tunnel on the
-//!   same session. [`ConnectOptions`] carries timeouts, retries, cancellation and the
+//!   [`VpnClient::connect_rebinding`] also replaces a lost WireGuard, OpenVPN or IPsec
+//!   tunnel on the same session. [`ConnectOptions`] carries timeouts, retries, cancellation and the
 //!   [`Prompter`] for interactive authentication.
 //! - A [`Session`] opens [`TcpStream`]s and [`UdpSocket`]s through its tunnel, resolves
 //!   names with its own DNS servers ([`Session::resolve`]), and reports

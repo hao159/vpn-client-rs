@@ -412,3 +412,220 @@ async fn inbound_and_outbound_filters() {
     cancel.cancel();
     t.driver.await.unwrap().unwrap();
 }
+
+/// One client connection of [`spawn_reconnecting_server`].
+struct Connection {
+    server: TestServer,
+    data: Option<DataChannel>,
+}
+
+/// A server that accepts a new connection from each client address, pushing `pushes[n]`
+/// to the n-th one (the last entry to any later one), and echoes data packets. Each
+/// notification of the returned `Notify` sends the exit notification to the newest
+/// connection, which ends that tunnel.
+async fn spawn_reconnecting_server(
+    pki: &Pki,
+    pushes: Vec<String>,
+) -> (SocketAddr, Arc<tokio::sync::Notify>, Arc<Mutex<u32>>) {
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    let config = pki.server_config(&[&TLS13], None);
+    let exit = Arc::new(tokio::sync::Notify::new());
+    let accepted = Arc::new(Mutex::new(0u32));
+    let (exit_rx, count) = (exit.clone(), accepted.clone());
+    tokio::spawn(async move {
+        let mut connections: Vec<(SocketAddr, Connection)> = Vec::new();
+        let mut buf = vec![0u8; 70_000];
+        let mut out = Vec::new();
+        loop {
+            let (n, from) = tokio::select! {
+                r = socket.recv_from(&mut buf) => r.unwrap(),
+                () = exit_rx.notified() => {
+                    if let Some((to, conn)) = connections.last_mut()
+                        && let Some(dc) = conn.data.as_mut()
+                    {
+                        let mut occ = crate::data::OCC_MAGIC.to_vec();
+                        occ.push(OCC_EXIT);
+                        dc.seal(&occ, &mut out).unwrap();
+                        socket.send_to(&out, *to).await.unwrap();
+                    }
+                    continue;
+                }
+                () = tokio::time::sleep(Duration::from_millis(50)) => {
+                    for (to, conn) in &mut connections {
+                        while let Some(d) = conn.server.poll_transmit(std::time::Instant::now()) {
+                            let _ = socket.send_to(&d, *to).await;
+                        }
+                    }
+                    continue;
+                }
+            };
+            let index = match connections.iter().position(|(a, _)| *a == from) {
+                Some(i) => i,
+                None => {
+                    let mut server = TestServer::new(config.clone());
+                    server.push_reply = pushes[connections.len().min(pushes.len() - 1)].clone();
+                    connections.push((from, Connection { server, data: None }));
+                    *count.lock().unwrap() += 1;
+                    connections.len() - 1
+                }
+            };
+            let conn = &mut connections[index].1;
+            let d = &buf[..n];
+            if crate::wire::is_data(crate::wire::opcode(d).unwrap()) {
+                let Some(dc) = conn.data.as_mut() else {
+                    continue;
+                };
+                if let Ok(Inbound::Packet(mut p)) = dc.open(d, std::time::Instant::now()) {
+                    swap_addresses(&mut p);
+                    dc.seal(&p, &mut out).unwrap();
+                    socket.send_to(&out, from).await.unwrap();
+                }
+            } else {
+                conn.server.handle(d).unwrap();
+                if conn.data.is_none()
+                    && let Some(k) = &conn.server.keys
+                {
+                    conn.data = Some(DataChannel::new(k, 3, false));
+                }
+            }
+            while let Some(d) = conn.server.poll_transmit(std::time::Instant::now()) {
+                socket.send_to(&d, from).await.unwrap();
+            }
+        }
+    });
+    (addr, exit, accepted)
+}
+
+/// Hands each installed tunnel generation's packet channel to the test, as a session
+/// installs each generation's stack.
+struct Generations(mpsc::UnboundedSender<vpn_core::NetstackPackets>);
+
+#[async_trait::async_trait]
+impl vpn_core::GenerationHandler for Generations {
+    async fn install(
+        &self,
+        _config: &TunnelConfig,
+        packets: vpn_core::NetstackPackets,
+    ) -> vpn_core::Result<()> {
+        self.0
+            .send(packets)
+            .map_err(|_| VpnError::Engine("test stopped".into()))
+    }
+
+    async fn retire(&self) {}
+}
+
+async fn connect_managed(
+    pki: &Pki,
+    addr: SocketAddr,
+) -> (
+    vpn_core::TunnelSession,
+    mpsc::UnboundedReceiver<vpn_core::NetstackPackets>,
+) {
+    let (tx, generations) = mpsc::unbounded_channel();
+    let session = vpn_core::TunnelSession::connect_managed(
+        Arc::new(engine(pki, addr)),
+        vpn_core::SessionOptions::default(),
+        Arc::new(Generations(tx)),
+    )
+    .await
+    .unwrap();
+    (session, generations)
+}
+
+async fn echo(packets: &mut vpn_core::NetstackPackets, me: [u8; 4]) {
+    let p = ip(me, SERVER, 60);
+    packets.tx.send(p.into()).await.unwrap();
+    let back = tokio::time::timeout(Duration::from_secs(5), packets.rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&back[12..16], SERVER);
+    assert_eq!(&back[16..20], me);
+}
+
+fn drain_events(rx: &mut mpsc::Receiver<SessionEvent>) -> Vec<SessionEvent> {
+    let mut seen = Vec::new();
+    while let Ok(e) = rx.try_recv() {
+        seen.push(e);
+    }
+    seen
+}
+
+#[tokio::test]
+async fn a_lost_tunnel_rebinds_with_a_new_generation() {
+    let pki = Pki::new();
+    let (addr, exit, accepted) = spawn_reconnecting_server(&pki, vec![PUSH_REPLY.into()]).await;
+    let (mut session, mut generations) = connect_managed(&pki, addr).await;
+    let mut events = session.take_events().unwrap();
+    let mut first = generations.recv().await.unwrap();
+    echo(&mut first, ME).await;
+
+    // The server's exit notification ends the first tunnel; the session reconnects.
+    exit.notify_one();
+    let mut second = tokio::time::timeout(Duration::from_secs(10), generations.recv())
+        .await
+        .expect("no second generation")
+        .unwrap();
+    let mut state = session.watch_state();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        state.wait_for(|s| *s == vpn_core::SessionState::Connected),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let seen = drain_events(&mut events);
+    assert!(
+        seen.contains(&SessionEvent::StateChanged(
+            vpn_core::SessionState::Reconnecting { attempt: 0 }
+        )),
+        "{seen:?}"
+    );
+    // The first generation's channel is closed in both directions.
+    assert!(first.tx.send(ip(ME, SERVER, 40).into()).await.is_err());
+    assert!(first.rx.recv().await.is_none());
+    echo(&mut second, ME).await;
+    assert_eq!(
+        *accepted.lock().unwrap(),
+        2,
+        "one connection per generation"
+    );
+    session.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_rebind_with_another_address_fails_the_session() {
+    let pki = Pki::new();
+    let moved = PUSH_REPLY.replace("ifconfig 10.208.0.2", "ifconfig 10.208.0.3");
+    let (addr, exit, accepted) =
+        spawn_reconnecting_server(&pki, vec![PUSH_REPLY.into(), moved]).await;
+    let (mut session, mut generations) = connect_managed(&pki, addr).await;
+    let mut events = session.take_events().unwrap();
+    let _first = generations.recv().await.unwrap();
+
+    exit.notify_one();
+    let mut state = session.watch_state();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        state.wait_for(|s| *s == vpn_core::SessionState::Failed),
+    )
+    .await
+    .expect("the session did not fail")
+    .unwrap();
+    let seen = drain_events(&mut events);
+    assert!(
+        seen.iter().any(|e| matches!(
+            e,
+            SessionEvent::Warning(w) if w.contains("negotiated tunnel configuration changed")
+        )),
+        "{seen:?}"
+    );
+    assert!(
+        generations.try_recv().is_err(),
+        "the mismatched tunnel was installed"
+    );
+    assert_eq!(*accepted.lock().unwrap(), 2);
+    session.disconnect().await.unwrap();
+}
