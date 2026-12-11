@@ -4,9 +4,11 @@
 # snapshot, even on failure, preserving the original failing status and reporting
 # teardown and snapshot errors separately.
 #
-# usage: run-m2.sh [--leak-audit] <oracle|probe|smoke|data|echo|all|tls12|capture-compress|capture-kat|check-exact-filter <name>>
-#   --leak-audit      run the echo case under strace with scripts/leak/audit.sh rules;
-#                     traces stay in the run directory
+# usage: run-m2.sh [--leak-audit] <oracle|probe|smoke|data|echo|all|tls12|capture-compress|capture-kat|cli|check-exact-filter <name>>
+#   --leak-audit      run the case's audited test under strace with scripts/leak/audit.sh
+#                     rules: echo (live_openvpn_echo), or reneg (live_reneg_soak, so every
+#                     renegotiation of the soak is inside one audited tunnel); traces stay in
+#                     the run directory
 #   oracle            stock openvpn client through the published VM port + TCP echo, then the probe
 #                     (VPNRS_M2_WRITE_FIXTURE=1 also refreshes tests/fixtures/push-reply-lab.txt)
 #   probe             runner-side HARD_RESET_CLIENT_V2 reachability probe only
@@ -26,6 +28,10 @@
 #   tran-window       the oracle, then the same dropped renegotiation against a server with
 #                     tran-window 30, under a rebinding session: when the server retires the
 #                     old key, the session must reconnect on a fresh tunnel and echo again
+#   cli               the auth variant through the vpn-client CLI (cli-live.sh openvpn):
+#                     profiles import of a .ovpn, connect with the password typed into the
+#                     relayed prompt on a pseudo-terminal, status --json, proxy, disconnect,
+#                     then audit.sh --daemon and its negative control
 # For manual Cargo runs, use m2-fixture.sh up / down instead.
 set -euo pipefail
 
@@ -124,16 +130,18 @@ run_exact_live_test() {
     verify_exact_test_log "$log_file" "$expected_name"
 }
 
-# --leak-audit (first argument): run the echo case under the leak-audit rules.
+# --leak-audit (first argument): run the case's audited test under the leak-audit rules.
+declare -A LEAK_AUDIT_CASES=([echo]=live_openvpn_echo [reneg]=live_reneg_soak)
+LEAK_AUDIT=0
 LEAK_AUDIT_TEST=""
 if [ "${1:-}" = "--leak-audit" ]; then
-    LEAK_AUDIT_TEST="live_openvpn_echo"
+    LEAK_AUDIT=1
     shift
 fi
 
 case_cmd="${1:-}"
 if [ -z "$case_cmd" ]; then
-    echo "usage: run-m2.sh [--leak-audit] <oracle|probe|smoke|data|echo|all|tls12|capture-compress|capture-kat|reneg|reneg-ignore|tran-window|reneg-client|auth|auth-token|tls-crypt|tls-auth|failover|failover-blackhole|dns|check-exact-filter <test-name>>" >&2
+    echo "usage: run-m2.sh [--leak-audit] <oracle|probe|smoke|data|echo|all|tls12|capture-compress|capture-kat|cli|reneg|reneg-ignore|tran-window|reneg-client|auth|auth-token|tls-crypt|tls-auth|failover|failover-blackhole|dns|check-exact-filter <test-name>>" >&2
     exit 2
 fi
 
@@ -163,14 +171,18 @@ case "$case_cmd" in
         ;;
     reneg-ignore) variant="reneg"; run_prefix="${VARIANT_PREFIX[$case_cmd]}"; cargo_cases=(reneg-ignore) ;;
     tran-window) variant="tran-window"; run_prefix="${VARIANT_PREFIX[$case_cmd]}"; cargo_cases=(tran-window) ;;
+    cli) variant="auth"; run_prefix="m2cli" ;;
     *)
         echo "run-m2: unsupported case '$case_cmd'" >&2
         exit 2
         ;;
 esac
 
-if [ -n "$LEAK_AUDIT_TEST" ] && [[ " ${cargo_cases[*]} " != *" echo "* ]]; then
-    die "--leak-audit needs a case that runs echo"
+if [ "$LEAK_AUDIT" = 1 ]; then
+    for c in "${cargo_cases[@]}"; do
+        LEAK_AUDIT_TEST="${LEAK_AUDIT_CASES[$c]:-$LEAK_AUDIT_TEST}"
+    done
+    [ -n "$LEAK_AUDIT_TEST" ] || die "--leak-audit needs a case that runs echo or reneg"
 fi
 # The tunnel-DNS case proves that no lookup leaves through the host: always audited.
 if [ "$case_cmd" = dns ]; then
@@ -258,6 +270,9 @@ for c in "${cargo_cases[@]}"; do
     [ -n "$case_args" ] && read -r -a extra <<< "$case_args"
     "$CARGO_BIN" test -p "$case_pkg" "${extra[@]}" --no-run
 done
+if [ "$case_cmd" = cli ]; then
+    "$CARGO_BIN" build -p vpn-cli
+fi
 
 "$here/host-snapshot.sh" "$RUN_DIR/before.txt"
 before_taken=1
@@ -585,6 +600,22 @@ case "$case_cmd" in
         run_oracle
         run_probe
         run_tran_window
+        ;;
+    cli)
+        run_oracle
+        run_probe
+        verified_before="$("$here/m2-fixture.sh" evidence auth-count)"
+        # The prompted connect and the daemon audit each connect once with the run's
+        # password (the negative control never reaches the server): two vpnrs-proto
+        # connections and two verify-script runs.
+        CLI_SUMMARY="$SUMMARY" CARGO="$CARGO_BIN" "$here/cli-live.sh" openvpn "$RUN_DIR/cli"
+        verified="$(( $("$here/m2-fixture.sh" evidence auth-count) - verified_before ))"
+        echo "cli-evidence: the verify script ran $verified time(s) for the CLI (want 2)" | tee -a "$SUMMARY"
+        [ "$verified" -eq 2 ] || die "cli: the verify script ran $verified time(s), want 2"
+        expect_count cli '\[vpnrs-proto\] Peer Connection Initiated' -ge 2
+        [ "$(server_log_count 'Authenticate/Decrypt packet error|AEAD Decrypt error|bad packet ID|replay')" -eq 0 ] \
+            || die "server log shows data-channel errors"
+        echo "cli-server-log: PASS" | tee -a "$SUMMARY"
         ;;
     capture-compress)
         rc=0
