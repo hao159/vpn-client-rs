@@ -122,20 +122,29 @@ live idle -- live_idle_545s || fail idle "live_idle_545s failed (see $(log idle)
 pass idle
 fi
 
-# 6. 100 MiB bulk at MTU 1280.
+# 6. 100 MiB bulk at MTU 1360: the lab path carries 1420-byte packets, so MTU 1360
+# (1420 minus 60 bytes of WireGuard over IPv4) is the largest whose outer datagrams pass
+# unfragmented. Compared with the MTU 1420 step it shows each peer's cost of
+# fragmentation.
+"$here/down.sh"
+VPNRS_MTU=1360 "$here/up.sh" || fail mtu1360 "up.sh at MTU 1360 failed"
+live mtu1360 -- live_bulk_verified || fail mtu1360 "live_bulk_verified failed (see $(log mtu1360))"
+pass mtu1360
+
+# 7. 100 MiB bulk at MTU 1280.
 "$here/down.sh"
 VPNRS_MTU=1280 "$here/up.sh" || fail mtu1280 "up.sh at MTU 1280 failed"
 live mtu1280 -- live_bulk_verified || fail mtu1280 "live_bulk_verified failed (see $(log mtu1280))"
 pass mtu1280
 
-# 7. 100 MiB bulk under 1% loss on the peer's egress, MTU 1280.
+# 8. 100 MiB bulk under 1% loss on the peer's egress, MTU 1280.
 "$here/netem.sh" on || fail loss1pct "netem on failed"
 live loss1pct VPNRS_BULK_TIMEOUT_S=900 -- live_bulk_verified \
     || fail loss1pct "live_bulk_verified failed (see $(log loss1pct))"
 "$here/netem.sh" off
 pass loss1pct
 
-# 8. CLI through the per-user daemon: connect, status, disconnect, then a loopback-only
+# 9. CLI through the per-user daemon: connect, status, disconnect, then a loopback-only
 # proxy. The daemon gets a private runtime directory for this run.
 "$here/down.sh"
 "$here/up.sh" || fail cli-proxy "up.sh failed"
@@ -178,7 +187,7 @@ rm -rf "$VPNRS_RUNTIME_DIR"
 unset VPNRS_RUNTIME_DIR
 pass cli-proxy
 
-# 9. wireguard_tcp example.
+# 10. wireguard_tcp example.
 cargo run -p vpn-client-rs --example wireguard_tcp -- "$VPNRS_OUT/profiles" vm 10.99.0.1:7 \
     > "$VPNRS_OUT/example.out" 2> "$VPNRS_OUT/example.err" \
     || fail example "wireguard_tcp exited non-zero (see $VPNRS_OUT/example.err)"
@@ -193,7 +202,7 @@ git grep --untracked -F -f "$VPNRS_OUT/profiles/vm.key" >/dev/null || rc=$?
 [ "$rc" -eq 1 ] || fail leak-check "client key found in the tree (git grep exit $rc)"
 pass leak-check
 
-# 10. Host snapshot after; the dev host network must be unchanged.
+# 11. Host snapshot after; the dev host network must be unchanged.
 "$here/host-snapshot.sh" "$VPNRS_OUT/after.txt" || fail host-unchanged "snapshot failed"
 diff "$VPNRS_OUT/before.txt" "$VPNRS_OUT/after.txt" > "$VPNRS_OUT/snapshot.diff" \
     || fail host-unchanged "host network changed (see $VPNRS_OUT/snapshot.diff)"
