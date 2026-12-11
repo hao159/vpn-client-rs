@@ -16,8 +16,10 @@ testing = []
 
 [dependencies]
 vpn-core.workspace = true
+aes.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
+ctr.workspace = true
 getrandom.workspace = true
 ipnet.workspace = true
 ring.workspace = true

@@ -21,7 +21,7 @@ Authenticate every control packet with a pre-shared static key (tls-auth) or aut
   - Each packet carries the opcode/key id byte and the session id, then packet id and time (8 bytes) and an HMAC-SHA256 tag (32 bytes). The rest is AES-256-CTR, with the IV taken from the tag.
   - One packet-id counter per direction, starting at 1 and kept across renegotiations; ACK-only packets use it too.
   - Test vectors: `test_pkt.c:76-118` and `test_tls_crypt.c:257-321` (both reproduced by the researcher).
-- tls-auth: the same static key file with `key-direction 1`, an HMAC (digest from `auth`, default SHA1) plus packet id and time, and no encryption. The byte layout of the HMAC input and the key slice used for each direction are `[UNVERIFIED]`; step 1 confirms them against `ssl_pkt.c`/`tls_crypt.c` and an OpenVPN unit-test vector before any code is written.
+- tls-auth: the same static key file with `key-direction 1`, an HMAC (digest from `auth`, default SHA1) plus packet id and time, and no encryption. Step 1 confirmed the layout against 2.6.23 `ssl_pkt.c:60-243` and `crypto.c:247-277`, `505-523` and `1506-1532`, and the `client_reset_v2_tls_auth` vector of `test_pkt.c`: the wire is `op | session id | hmac | packet id | time | rest`, the HMAC covers `packet id | time | op | session id | rest`, its key is the first digest-length bytes of the HMAC key, and with `key-direction 1` the client sends with `keys[1]` and receives with `keys[0]` (recorded in `control_auth.rs`).
 - Do not advertise IV_PROTO bit 9 (dynamic tls-crypt); the client sends bits 1 and 3 only.
 - New dependency: `ctr` 0.10 (MIT OR Apache-2.0); `aes` 0.9 is already in the workspace (vpn-ipsec). HMAC comes from ring.
 
