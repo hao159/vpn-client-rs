@@ -1,7 +1,7 @@
 ---
 phase: 6
 title: "IPsec rekey as responder"
-status: pending
+status: completed
 priority: P1
 effort: "20h"
 dependencies: [2]

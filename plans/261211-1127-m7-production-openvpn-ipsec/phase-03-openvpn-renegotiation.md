@@ -1,7 +1,7 @@
 ---
 phase: 3
 title: "OpenVPN renegotiation"
-status: pending
+status: completed
 priority: P1
 effort: "16h"
 dependencies: [2]
