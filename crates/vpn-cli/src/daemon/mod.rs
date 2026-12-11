@@ -35,6 +35,8 @@ pub const IDLE_ENV: &str = "VPNRS_DAEMON_IDLE_SECS";
 pub const DEFAULT_IDLE: Duration = Duration::from_secs(60);
 /// How often the daemon checks that its runtime directory and endpoint still exist.
 const ENDPOINT_CHECK: Duration = Duration::from_secs(5);
+/// How long a stopping daemon waits for requests still running.
+const IN_FLIGHT_DRAIN: Duration = Duration::from_secs(5);
 /// How long a disconnect waits for relays to release the session before dropping it.
 const RELEASE_WAIT: Duration = Duration::from_secs(5);
 
@@ -192,10 +194,31 @@ async fn serve(dir: PathBuf, idle: Duration) -> Result<(), String> {
     tracing::info!(reason, "daemon stopping");
     daemon.shutdown.cancel();
     drop(listener);
+    // Requests still running end on the shutdown token; wait for them, so no session is
+    // added after the table is drained.
+    let drained = wait_until(IN_FLIGHT_DRAIN, || {
+        daemon.in_flight.load(Ordering::SeqCst) == 0
+    })
+    .await;
+    if !drained {
+        tracing::warn!("requests still running at shutdown");
+    }
     daemon.disconnect_all().await;
     remove_own_files(&dir, true);
     tracing::info!("daemon stopped");
     Ok(())
+}
+
+/// Polls `done` until it holds or `limit` passes; returns its last value.
+async fn wait_until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let start = Instant::now();
+    while !done() {
+        if start.elapsed() >= limit {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    true
 }
 
 /// Whether the runtime directory's pid file names this process. Every daemon writes
@@ -284,7 +307,25 @@ struct Daemon {
     /// Serializes connects of one profile name, so concurrent connects make one session.
     name_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     attached: AtomicUsize,
+    /// Requests read and not yet answered; the daemon is not idle while one runs.
+    in_flight: AtomicUsize,
     shutdown: CancellationToken,
+}
+
+/// Counts one request in [`Daemon::in_flight`] until dropped.
+struct InFlight(Arc<Daemon>);
+
+impl InFlight {
+    fn new(daemon: &Arc<Daemon>) -> Self {
+        daemon.in_flight.fetch_add(1, Ordering::SeqCst);
+        InFlight(Arc::clone(daemon))
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.in_flight.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -299,12 +340,15 @@ impl Daemon {
             sessions: Mutex::new(HashMap::new()),
             name_locks: Mutex::new(HashMap::new()),
             attached: AtomicUsize::new(0),
+            in_flight: AtomicUsize::new(0),
             shutdown: CancellationToken::new(),
         })
     }
 
     fn is_idle(&self) -> bool {
-        lock(&self.sessions).is_empty() && self.attached.load(Ordering::SeqCst) == 0
+        lock(&self.sessions).is_empty()
+            && self.attached.load(Ordering::SeqCst) == 0
+            && self.in_flight.load(Ordering::SeqCst) == 0
     }
 
     /// Authenticates to the client, then serves one request.
@@ -326,6 +370,7 @@ impl Daemon {
                 return;
             }
         };
+        let _in_flight = InFlight::new(&self);
         let response = match request {
             Request::Connect { target } => match self.connect(&target, true).await {
                 Ok((session, already)) => Response::Connected { session, already },
@@ -401,14 +446,19 @@ impl Daemon {
             audit_marker(&format!("endpoint/{}", wg.peer.endpoint));
         }
         audit_marker("session-begin");
-        let session = self
-            .client
-            .connect(config, ConnectOptions::default())
-            .await
-            .map_err(|e| {
+        // A stopping daemon abandons the attempt instead of adding a session after it
+        // has drained its table.
+        let connected = tokio::select! {
+            connected = self.client.connect(config, ConnectOptions::default()) => connected,
+            () = self.shutdown.cancelled() => {
                 audit_marker("session-end");
-                Failure::from_client(&e)
-            })?;
+                return Err(Failure::runtime("the daemon is stopping"));
+            }
+        };
+        let session = connected.map_err(|e| {
+            audit_marker("session-end");
+            Failure::from_client(&e)
+        })?;
         tracing::info!(profile = %key.1, session = %session.id(), "session connected");
         let info = self.insert(key, session, profile_lock, pin);
         Ok((info, false))

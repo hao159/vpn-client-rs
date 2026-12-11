@@ -164,6 +164,52 @@ async fn an_idle_daemon_exits_after_its_timeout() {
     assert!(daemon_pid(run.path()).is_none(), "pid file left behind");
 }
 
+/// A connect still running keeps the daemon from idling out, and a shutdown ends the
+/// attempt promptly instead of adding a session after the table is drained.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_in_flight_connect_keeps_the_daemon_from_idling_out() {
+    let run = private_dir();
+    let profiles = private_dir();
+    let _silent = silent_profile(profiles.path(), "slow");
+    let mut guard = DaemonGuard::new(run.path());
+    let spawn = spawn_with(&[("VPNRS_DAEMON_IDLE_SECS", "1")]);
+    let request = Request::Connect {
+        target: target(profiles.path(), "slow"),
+    };
+    let dir = run.path().to_owned();
+    let pending = {
+        let spawn = spawn.clone();
+        tokio::spawn(async move { ask(&dir, &spawn, &request).await })
+    };
+    assert!(
+        wait_for(START, || daemon_pid(run.path()).is_some()).await,
+        "daemon did not start"
+    );
+    let pid = guard.record_pid().expect("pid");
+
+    // Three times the idle timeout, with the handshake still unanswered.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(process_alive(pid), "the daemon idled out during a connect");
+    assert!(!pending.is_finished(), "the connect ended early");
+
+    let stopped = ask(run.path(), &spawn, &Request::Shutdown).await;
+    assert!(matches!(stopped, Response::ShuttingDown), "{stopped:?}");
+    let answer = tokio::time::timeout(Duration::from_secs(10), pending)
+        .await
+        .expect("the connect outlived the shutdown")
+        .expect("join");
+    match answer {
+        Response::Error { message, .. } => {
+            assert!(message.contains("the daemon is stopping"), "{message}");
+        }
+        other => panic!("a session was made during shutdown: {other:?}"),
+    }
+    assert!(
+        wait_for(START, || !process_alive(pid)).await,
+        "the daemon did not stop"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_daemon_exits_when_its_runtime_directory_is_deleted() {
     let run = private_dir();
