@@ -257,7 +257,10 @@ pub(crate) fn disinherit_std_handles() {
         }
         // SAFETY: `handle` is one of this process's standard handles, borrowed for the
         // call; SetHandleInformation only changes its inherit flag and neither closes nor
-        // transfers it. An invalid handle makes the call fail, which is ignored.
+        // transfers it. std's `AsRawHandle` for the standard streams turns
+        // INVALID_HANDLE_VALUE, which is also the current-process pseudo-handle, into
+        // null, and null is skipped above, so the call never acts on the process itself.
+        // Any other failure is ignored.
         unsafe {
             SetHandleInformation(handle as HANDLE, HANDLE_FLAG_INHERIT, 0);
         }

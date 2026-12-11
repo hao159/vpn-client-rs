@@ -22,7 +22,7 @@ use crate::{EXIT_RUNTIME, EXIT_USAGE, failure, profiles_dir};
 #[derive(Args)]
 pub(crate) struct ProxyArgs {
     /// Profile name
-    #[arg(long, value_name = "NAME")]
+    #[arg(long, value_name = "NAME", value_parser = crate::profile_name)]
     profile: String,
     /// Local loopback address to listen on
     #[arg(long, value_name = "SOCKETADDR")]

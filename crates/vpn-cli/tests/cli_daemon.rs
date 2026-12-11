@@ -359,6 +359,51 @@ async fn one_profile_never_runs_in_the_daemon_and_a_foreground_proxy_at_once() {
 }
 
 #[test]
+fn connect_refuses_a_traversing_profile_name_before_starting_the_daemon() {
+    let run = private_dir();
+    let profiles = private_dir();
+    for args in [
+        &["connect", "--profile", "../x"][..],
+        &["disconnect", "--profile", "../x"],
+        &[
+            "proxy",
+            "--profile",
+            "a/b",
+            "--listen",
+            "127.0.0.1:0",
+            "--remote",
+            "10.0.0.1:7",
+        ],
+        &[
+            "proxy",
+            "--foreground",
+            "--profile",
+            "..",
+            "--listen",
+            "127.0.0.1:0",
+            "--remote",
+            "10.0.0.1:7",
+        ],
+    ] {
+        let out = cli(run.path(), profiles.path())
+            .args(args)
+            .output()
+            .expect("run vpn-client");
+        assert_exit(&out, 2);
+        assert!(
+            text(&out.stderr).contains("invalid profile name"),
+            "{}",
+            text(&out.stderr)
+        );
+    }
+    let entries = std::fs::read_dir(run.path()).expect("read").count();
+    assert_eq!(
+        entries, 0,
+        "a bad profile name reached the runtime directory"
+    );
+}
+
+#[test]
 fn usage_errors_exit_2_before_any_daemon_contact() {
     let run = private_dir();
     let profiles = private_dir();

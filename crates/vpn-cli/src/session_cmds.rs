@@ -20,7 +20,7 @@ pub(crate) const STATUS_SCHEMA_VERSION: u32 = 1;
 #[derive(Args)]
 pub(crate) struct ConnectArgs {
     /// Profile name
-    #[arg(long, value_name = "NAME")]
+    #[arg(long, value_name = "NAME", value_parser = crate::profile_name)]
     profile: String,
 }
 
@@ -37,7 +37,7 @@ pub(crate) struct StatusArgs {
 #[command(group(ArgGroup::new("target").required(true).args(["profile", "all"])))]
 pub(crate) struct DisconnectArgs {
     /// Profile name
-    #[arg(long, value_name = "NAME")]
+    #[arg(long, value_name = "NAME", value_parser = crate::profile_name)]
     profile: Option<String>,
     /// Disconnect every session
     #[arg(long)]

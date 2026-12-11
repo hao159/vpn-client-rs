@@ -117,7 +117,7 @@ async fn serve(dir: PathBuf, idle: Duration) -> Result<(), String> {
     // older daemon whose directory was replaced sees the change before it can remove
     // anything of this one's.
     let pid_path = dir.join(transport::PID_FILE);
-    std::fs::write(&pid_path, std::process::id().to_string())
+    write_private(&pid_path, std::process::id().to_string().as_bytes())
         .map_err(|e| format!("{}: {e}", pid_path.display()))?;
     let secret = match auth::write_secret(&dir) {
         Ok(secret) => Arc::new(secret),
@@ -207,6 +207,21 @@ async fn serve(dir: PathBuf, idle: Duration) -> Result<(), String> {
     remove_own_files(&dir, true);
     tracing::info!("daemon stopped");
     Ok(())
+}
+
+/// Writes `bytes` to `path`, creating it readable and writable by the owner only on
+/// unix, like every other file in the runtime directory.
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    options.open(path)?.write_all(bytes)
 }
 
 /// Polls `done` until it holds or `limit` passes; returns its last value.
@@ -730,6 +745,8 @@ async fn watch_session(
 
 /// The key of a request's profile: the canonical directory must exist.
 fn session_key(target: &ProfileRef) -> Result<Key, Failure> {
+    // Before any lock file or name lock exists for the name.
+    vpn_client::platform::check_profile_name(&target.profile).map_err(Failure::usage)?;
     if !target.profiles_dir.is_absolute() {
         return Err(Failure::usage(format!(
             "profiles directory {} is not absolute",

@@ -38,6 +38,15 @@ async fn daemon_starts_on_demand_and_proves_its_identity() {
     let response = ask(run.path(), &spawn_with(&[]), &Request::Status).await;
     assert!(sessions(response).is_empty());
     assert!(guard.record_pid().is_some(), "daemon wrote no pid file");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(run.path().join(transport::PID_FILE))
+            .expect("pid file")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "pid file mode {mode:o}");
+    }
     // A second client finds the same daemon instead of starting another.
     let pid = guard.record_pid();
     control::open(run.path())
@@ -109,6 +118,33 @@ async fn the_same_name_from_another_profiles_dir_is_refused() {
         }
         other => panic!("expected a refusal, got {other:?}"),
     }
+}
+
+/// A request naming a profile outside the profiles directory is a usage error, and the
+/// daemon leaves no lock file for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_daemon_refuses_a_traversing_profile_name_without_a_lock_file() {
+    let run = private_dir();
+    let profiles = private_dir();
+    let _guard = DaemonGuard::new(run.path());
+    let request = Request::Connect {
+        target: target(profiles.path(), "../x"),
+    };
+    match ask(run.path(), &spawn_with(&[]), &request).await {
+        Response::Error { class, message } => {
+            assert_eq!(class, ErrorClass::Usage);
+            assert!(message.contains("invalid profile name"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+    let locks = std::fs::read_dir(run.path())
+        .expect("read")
+        .filter(|e| {
+            e.as_ref()
+                .is_ok_and(|e| e.file_name().to_string_lossy().starts_with("profile-"))
+        })
+        .count();
+    assert_eq!(locks, 0, "a lock file was left for a refused name");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -208,6 +244,33 @@ async fn an_in_flight_connect_keeps_the_daemon_from_idling_out() {
         wait_for(START, || !process_alive(pid)).await,
         "the daemon did not stop"
     );
+}
+
+/// A daemon that cannot bind its endpoint exits with an error and leaves neither its
+/// secret nor its pid file behind. Unix only: a directory where the socket goes makes
+/// the bind fail.
+#[cfg(unix)]
+#[test]
+fn a_daemon_that_cannot_bind_leaves_no_secret_or_pid_file() {
+    let run = private_dir();
+    let blocker = run.path().join(transport::SOCKET_FILE);
+    std::fs::create_dir(&blocker).expect("mkdir");
+    std::fs::write(blocker.join("keep"), b"").expect("write");
+    let out = std::process::Command::new(exe())
+        .arg("daemon")
+        .env(transport::RUNTIME_DIR_ENV, run.path())
+        .output()
+        .expect("run daemon");
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("cannot listen on"),
+        "{out:?}"
+    );
+    assert!(
+        !auth::secret_path(run.path()).exists(),
+        "secret left behind"
+    );
+    assert!(daemon_pid(run.path()).is_none(), "pid file left behind");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -112,6 +112,13 @@ fn init_logging(verbose: u8) {
 }
 
 /// `--profiles-dir`, else the platform default; prints the error and returns exit 2 when neither exists.
+/// clap parser for `--profile`: refuses a name the profile loader would refuse, so a
+/// bad name is a usage error before any daemon contact.
+fn profile_name(name: &str) -> Result<String, String> {
+    vpn_client::platform::check_profile_name(name)?;
+    Ok(name.to_owned())
+}
+
 fn profiles_dir(dir: Option<PathBuf>) -> Result<PathBuf, ExitCode> {
     dir.or_else(Profile::default_dir).ok_or_else(|| {
         eprintln!(

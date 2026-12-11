@@ -95,6 +95,12 @@ pub fn read_secret_file(path: &Path, max: usize) -> Result<zeroize::Zeroizing<Ve
     Ok(raw)
 }
 
+/// Refuses a profile name that [`Profile::load`](crate::Profile::load) would refuse, with
+/// the same message, so the CLI can reject it before contacting the daemon.
+pub fn check_profile_name(name: &str) -> Result<(), String> {
+    crate::profile::check_name(name)
+}
+
 /// The `S-1-...` string of the current user's SID.
 #[cfg(windows)]
 pub fn current_user_sid_string() -> std::io::Result<String> {
