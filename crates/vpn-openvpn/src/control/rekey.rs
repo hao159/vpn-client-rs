@@ -97,6 +97,12 @@ pub(super) struct Rekey {
     reneg_at: Option<Instant>,
     /// Pending timed send-key switch.
     switch_at: Option<(u8, Instant)>,
+    /// No client-started renegotiation before this, after a failed one: holds back the
+    /// packet-id trigger as well as the timer.
+    not_before: Option<Instant>,
+    /// Key id and end of life of a lame duck whose control state was dropped after an
+    /// exchange failure; its data keys stay until then.
+    lame_duck_data: Option<(u8, Instant)>,
     events: VecDeque<KeyEvent>,
 }
 
@@ -107,6 +113,8 @@ impl Rekey {
             next_key_id: 1,
             reneg_at: None,
             switch_at: None,
+            not_before: None,
+            lame_duck_data: None,
             events: VecDeque::new(),
         }
     }
@@ -124,8 +132,12 @@ impl ControlChannel {
     }
 
     /// Starts a renegotiation now, for the data channel's packet-id trigger. Does
-    /// nothing while one runs or before the session is established.
+    /// nothing while one runs, before the session is established, or within one
+    /// `hand-window` of a failed attempt.
     pub(crate) fn request_renegotiation(&mut self, now: Instant) -> Result<(), VpnError> {
+        if self.rekey.not_before.is_some_and(|t| now < t) {
+            return Ok(());
+        }
         self.open_slot(now)
     }
 
@@ -150,11 +162,17 @@ impl ControlChannel {
                 .events
                 .push_back(KeyEvent::Retire { key_id: old.key_id });
         }
+        if let Some((key_id, at)) = self.rekey.lame_duck_data
+            && at <= now
+        {
+            self.rekey.lame_duck_data = None;
+            self.rekey.events.push_back(KeyEvent::Retire { key_id });
+        }
         let hand_window = self.rekey.timers.hand_window;
         if self
             .pending
             .as_ref()
-            .is_some_and(|s| s.opened + hand_window <= now)
+            .is_some_and(|s| after(s.opened, hand_window).is_some_and(|t| t <= now))
         {
             self.fail_renegotiation(
                 now,
@@ -182,7 +200,10 @@ impl ControlChannel {
         [
             self.rekey.switch_at.map(|(_, t)| t),
             self.lame_duck.as_ref().and_then(|s| s.must_die),
-            self.pending.as_ref().map(|s| s.opened + hand_window),
+            self.rekey.lame_duck_data.map(|(_, t)| t),
+            self.pending
+                .as_ref()
+                .and_then(|s| after(s.opened, hand_window)),
             self.current.must_die,
             self.rekey.reneg_at,
         ]
@@ -221,8 +242,9 @@ impl ControlChannel {
         )?;
         self.rekey.next_key_id = next_key_id(key_id);
         self.rekey.reneg_at = None;
-        let tran_window = self.rekey.timers.tran_window;
-        self.current.must_die.get_or_insert(now + tran_window);
+        if self.current.must_die.is_none() {
+            self.current.must_die = after(now, self.rekey.timers.tran_window);
+        }
         self.pending = Some(slot);
         tracing::debug!(key_id, "openvpn renegotiation started");
         Ok(())
@@ -231,7 +253,7 @@ impl ControlChannel {
     /// Key id 0 is established: arm the client timer.
     pub(super) fn on_first_key(&mut self, now: Instant) {
         self.current.established_at = Some(now);
-        self.rekey.reneg_at = self.rekey.timers.reneg.map(|r| now + r);
+        self.rekey.reneg_at = self.rekey.timers.reneg.and_then(|r| after(now, r));
     }
 
     /// Makes a renegotiation whose keys are exported the current key, and the current
@@ -253,32 +275,44 @@ impl ControlChannel {
         };
         new.established_at = Some(now);
         let key_id = new.key_id;
-        let switch = new.opened + self.rekey.timers.switch_delay();
+        let switch = after(new.opened, self.rekey.timers.switch_delay());
         if let Some(old) = self.lame_duck.take() {
             self.rekey
                 .events
                 .push_back(KeyEvent::Retire { key_id: old.key_id });
         }
+        if let Some((old, _)) = self.rekey.lame_duck_data.take() {
+            self.rekey
+                .events
+                .push_back(KeyEvent::Retire { key_id: old });
+        }
         let mut old = std::mem::replace(&mut self.current, new);
-        let tran_window = self.rekey.timers.tran_window;
-        old.must_die.get_or_insert(now + tran_window);
+        if old.must_die.is_none() {
+            old.must_die = after(now, self.rekey.timers.tran_window);
+        }
         self.lame_duck = Some(old);
         self.rekey.events.push_back(KeyEvent::Install {
             key_id,
             keys: Box::new(keys),
         });
-        if switch <= now {
-            self.rekey.switch_at = None;
-            self.rekey.events.push_back(KeyEvent::Switch { key_id });
-        } else {
-            self.rekey.switch_at = Some((key_id, switch));
+        match switch {
+            Some(t) if t > now => self.rekey.switch_at = Some((key_id, t)),
+            _ => {
+                self.rekey.switch_at = None;
+                self.rekey.events.push_back(KeyEvent::Switch { key_id });
+            }
         }
-        self.rekey.reneg_at = self.rekey.timers.reneg.map(|r| now + r);
+        self.rekey.not_before = None;
+        self.rekey.reneg_at = self.rekey.timers.reneg.and_then(|r| after(now, r));
         tracing::debug!(key_id, "openvpn renegotiation completed");
     }
 
-    /// Drops the running renegotiation; the current key stays in use. The client retries
-    /// at its next trigger, no earlier than one `hand-window` from now.
+    /// Drops the running renegotiation; the current key stays in use.
+    ///
+    /// The client retries at the earlier of its `reneg-sec` timer and one `hand-window`
+    /// before the current key's end of life, but no earlier than one `hand-window` from
+    /// now; neither does the packet-id trigger. So a retry comes before the key expires
+    /// even with the client timer disabled or longer than `tran-window`.
     pub(super) fn fail_renegotiation(&mut self, now: Instant, reason: &dyn Display) {
         let Some(slot) = self.pending.take() else {
             return;
@@ -287,19 +321,53 @@ impl ControlChannel {
             // The server never answered, so it still expects this key id.
             self.rekey.next_key_id = slot.key_id;
         }
-        let retry = now + self.rekey.timers.hand_window;
-        let established = self.current.established_at;
-        self.rekey.reneg_at = self
+        let hand_window = self.rekey.timers.hand_window;
+        let timer = self
             .rekey
             .timers
             .reneg
-            .map(|r| established.map_or(retry, |t| (t + r).max(retry)));
+            .zip(self.current.established_at)
+            .and_then(|(r, t)| after(t, r));
+        let before_expiry = self
+            .current
+            .must_die
+            .and_then(|t| t.checked_sub(hand_window));
+        let earliest = after(now, hand_window);
+        self.rekey.not_before = earliest;
+        self.rekey.reneg_at = match (timer.into_iter().chain(before_expiry).min(), earliest) {
+            (Some(t), Some(e)) => Some(t.max(e)),
+            (t, e) => t.or(e),
+        };
         tracing::warn!(
             key_id = slot.key_id,
             %reason,
             "openvpn renegotiation failed; the current key stays in use"
         );
     }
+}
+
+impl ControlChannel {
+    /// Drops the lame duck's control state after its exchange failed (control packets
+    /// are unauthenticated, so garbage on a replaced key must not end the tunnel). Its
+    /// data keys keep opening inbound packets until its end of life; later control
+    /// packets on its key id are dropped as unknown.
+    pub(super) fn drop_lame_duck_control(&mut self, now: Instant, reason: &dyn Display) {
+        let Some(old) = self.lame_duck.take() else {
+            return;
+        };
+        self.drops.lame_duck_failed += 1;
+        self.rekey.lame_duck_data = Some((old.key_id, old.must_die.unwrap_or(now)));
+        tracing::debug!(
+            key_id = old.key_id,
+            %reason,
+            "openvpn lame-duck control exchange failed; its data keys stay until they expire"
+        );
+    }
+}
+
+/// `t + d`, or `None` past the end of the clock: a deadline that never comes.
+fn after(t: Instant, d: Duration) -> Option<Instant> {
+    t.checked_add(d)
 }
 
 /// Key ids of the live slots, for tests.

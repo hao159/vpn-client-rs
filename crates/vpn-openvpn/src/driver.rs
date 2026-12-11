@@ -342,6 +342,7 @@ pub(crate) async fn run(params: DriverParams) -> vpn_core::Result<()> {
         control_foreign = drops.foreign_session,
         control_out_of_window = drops.out_of_window,
         control_unknown_key = drops.unknown_key,
+        control_lame_duck_failed = drops.lame_duck_failed,
         ok = result.is_ok(),
         "openvpn driver stopped"
     );

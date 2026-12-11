@@ -13,6 +13,8 @@ use vpn_core::VpnError;
 pub const DEFAULT_MTU: u16 = 1400;
 /// Default client renegotiation interval: openvpn's `reneg-sec` default.
 pub const DEFAULT_RENEG_SEC: Duration = Duration::from_secs(3600);
+/// Largest accepted `reneg_sec`, as in openvpn's 32-bit option.
+const MAX_RENEG_SEC: Duration = Duration::from_secs(u32::MAX as u64);
 
 /// PEM-encoded client private key. Held in a [`secrecy::SecretBox`] that is zeroized
 /// on drop and never printed. Zeroization is partial: rustls and ring keep their own
@@ -67,8 +69,8 @@ pub struct OpenVpnConfig {
     /// establishment of each data channel key: when it passes, the client starts a
     /// renegotiation unless the server already did. Default [`DEFAULT_RENEG_SEC`];
     /// [`Duration::ZERO`] disables the client timer and leaves renegotiation to the
-    /// server and the packet-id limit. Whole seconds as in openvpn: a non-zero value
-    /// below one second is refused.
+    /// server and the packet-id limit. Whole seconds as in openvpn, at most
+    /// `u32::MAX`: a value with a sub-second fraction, or a larger one, is refused.
     pub reneg_sec: Duration,
 }
 
@@ -84,10 +86,11 @@ impl OpenVpnConfig {
                 self.mtu
             )));
         }
-        if !self.reneg_sec.is_zero() && self.reneg_sec < Duration::from_secs(1) {
+        if self.reneg_sec.subsec_nanos() != 0 || self.reneg_sec > MAX_RENEG_SEC {
             return Err(VpnError::Config(format!(
-                "reneg_sec {:?} is below one second; use zero to disable",
-                self.reneg_sec
+                "reneg_sec {:?} must be whole seconds, at most {} s; zero disables",
+                self.reneg_sec,
+                MAX_RENEG_SEC.as_secs()
             )));
         }
         Ok(())
@@ -130,7 +133,7 @@ mod tests {
     }
 
     #[test]
-    fn sub_second_reneg_sec_is_refused() {
+    fn reneg_sec_must_be_whole_seconds_within_u32() {
         let pki = crate::testing::Pki::new();
         let mut cfg = OpenVpnConfig {
             remote: "127.0.0.1:1194".parse().unwrap(),
@@ -141,8 +144,24 @@ mod tests {
             mtu: DEFAULT_MTU,
             reneg_sec: Duration::from_millis(500),
         };
-        assert!(matches!(cfg.validate(), Err(VpnError::Config(m)) if m.contains("reneg_sec")));
-        for ok in [Duration::ZERO, Duration::from_secs(1), DEFAULT_RENEG_SEC] {
+        for bad in [
+            Duration::from_millis(500),
+            Duration::from_millis(1500),
+            MAX_RENEG_SEC + Duration::from_secs(1),
+            Duration::MAX,
+        ] {
+            cfg.reneg_sec = bad;
+            assert!(
+                matches!(cfg.validate(), Err(VpnError::Config(m)) if m.contains("reneg_sec")),
+                "{bad:?}"
+            );
+        }
+        for ok in [
+            Duration::ZERO,
+            Duration::from_secs(1),
+            DEFAULT_RENEG_SEC,
+            MAX_RENEG_SEC,
+        ] {
             cfg.reneg_sec = ok;
             cfg.validate().unwrap();
         }

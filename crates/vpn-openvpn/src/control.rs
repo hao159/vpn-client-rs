@@ -33,8 +33,6 @@ use crate::wire::{
 
 mod rekey;
 
-#[cfg(test)]
-pub(crate) use rekey::next_key_id;
 pub(crate) use rekey::{KeyEvent, RekeyTimers};
 
 /// Size of the TLS-EKM output: 2 x (cipher 64 + hmac 64).
@@ -98,6 +96,9 @@ pub(crate) struct ControlDrops {
     pub(crate) out_of_window: u64,
     /// Packets for a key id with no slot, including soft resets with an unexpected key id.
     pub(crate) unknown_key: u64,
+    /// Lame ducks whose control exchange failed: their control state was dropped while
+    /// their data keys stay until their end of life.
+    pub(crate) lame_duck_failed: u64,
 }
 
 /// Why processing a key slot failed.
@@ -653,6 +654,10 @@ impl ControlChannel {
             self.open_slot(now)?;
         }
         let pending = self.pending.as_ref().is_some_and(|s| s.key_id == p.key_id);
+        let lame_duck = self
+            .lame_duck
+            .as_ref()
+            .is_some_and(|s| s.key_id == p.key_id);
         let was_established = self.is_established();
         let Some(slot) = find_slot(
             &mut self.current,
@@ -684,6 +689,10 @@ impl ControlChannel {
             }
             Err(SlotError::Exchange(e)) if pending => {
                 self.fail_renegotiation(now, &e);
+                Ok(false)
+            }
+            Err(SlotError::Exchange(e)) if lame_duck => {
+                self.drop_lame_duck_control(now, &e);
                 Ok(false)
             }
             Err(SlotError::Server(e) | SlotError::Exchange(e)) => Err(e),

@@ -111,6 +111,11 @@ pub(crate) struct TestServer {
     /// Silently drop every packet of a key id other than 0, as a server that never
     /// answers a renegotiation.
     pub(crate) ignore_renegotiation: bool,
+    /// On the client's first renegotiation packet, reset the session: from then on every
+    /// control packet of the old session is refused (dropped), and nothing more is sent.
+    /// Data keys are the caller's and keep working.
+    pub(crate) reset_on_renegotiation: bool,
+    session_reset: bool,
 }
 
 impl TestServer {
@@ -129,6 +134,8 @@ impl TestServer {
             keys: None,
             renegotiated: Vec::new(),
             ignore_renegotiation: false,
+            reset_on_renegotiation: false,
+            session_reset: false,
         }
     }
 
@@ -139,7 +146,9 @@ impl TestServer {
 
     fn open_slot(&mut self) -> u8 {
         let key_id = self.next_key_id;
-        self.next_key_id = crate::control::next_key_id(key_id);
+        // openvpn `ssl.c` `key_state_soft_reset`, written out here rather than shared
+        // with the client so a wrong wrap on either side shows up as a mismatch.
+        self.next_key_id = if key_id == 7 { 1 } else { key_id + 1 };
         let mut slot = ServerSlot::new(&self.config, self.sid, key_id);
         if let Some(c) = self.client_sid {
             slot.reliable.set_remote_session(c);
@@ -187,6 +196,16 @@ impl TestServer {
         }
         if Some(p.session_id) != self.client_sid {
             return Err("unexpected client session".into());
+        }
+        if self.session_reset {
+            return Ok(());
+        }
+        if p.key_id != 0 && self.reset_on_renegotiation {
+            // As openvpn 2.6 after a failed renegotiation: the session is re-initialised
+            // and the old session id refused on the control channel, while the old data
+            // key lives on as a lame duck.
+            self.session_reset = true;
+            return Ok(());
         }
         if p.key_id != 0 && self.ignore_renegotiation {
             return Ok(());
@@ -237,6 +256,9 @@ impl TestServer {
     }
 
     pub(crate) fn poll_transmit(&mut self, now: Instant) -> Option<Vec<u8>> {
+        if self.session_reset {
+            return None;
+        }
         self.slots.iter_mut().find_map(|s| {
             s.reliable.poll_transmit(now).map(|p| {
                 let mut out = Vec::new();

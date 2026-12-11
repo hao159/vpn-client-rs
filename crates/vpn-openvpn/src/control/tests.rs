@@ -779,3 +779,139 @@ fn renegotiation_over_tls12_replaces_the_key() {
     assert_eq!(key_events(&mut c, &s), [("install", 1)]);
     assert_eq!(c.current_key_id(), 1);
 }
+
+/// A server-started renegotiation that the server then abandons: its soft reset reaches
+/// the client, nothing else on that key does.
+fn abandoned_server_renegotiation(timers: RekeyTimers) -> (ControlChannel, TestServer, Instant) {
+    let (mut c, mut s, t0) = established_with(timers);
+    s.ignore_renegotiation = true;
+    let start = t0 + 10 * SEC;
+    c.handle_datagram(&soft_reset(s.sid, 1, 0), start).unwrap();
+    exchange(&mut c, &mut s, start).unwrap();
+    assert_eq!(c.pending_key_id(), Some(1));
+    exchange(&mut c, &mut s, start + HAND_WINDOW).unwrap();
+    assert_eq!(c.pending_key_id(), None, "failed after hand-window");
+    (c, s, start)
+}
+
+/// With the client timer disabled, or longer than tran-window, a failed renegotiation
+/// is still retried once, one hand-window before the key expires.
+#[test]
+fn failed_renegotiation_is_retried_before_the_key_expires() {
+    for reneg_sec in [Duration::ZERO, 7200 * SEC] {
+        let (mut c, mut s, start) = abandoned_server_renegotiation(RekeyTimers::new(reneg_sec));
+        let retry = start + TRAN_WINDOW - HAND_WINDOW;
+        assert_eq!(c.next_timeout(), Some(retry), "{reneg_sec:?}");
+        exchange(&mut c, &mut s, retry - SEC).unwrap();
+        assert_eq!(c.pending_key_id(), None, "{reneg_sec:?}");
+        exchange(&mut c, &mut s, retry).unwrap();
+        // The server answered key 1 with its soft reset, so the next key id is 2.
+        assert_eq!(c.pending_key_id(), Some(2), "{reneg_sec:?}");
+        let err = exchange(&mut c, &mut s, start + TRAN_WINDOW).unwrap_err();
+        assert!(matches!(err, VpnError::TunnelLost(_)), "{err:?}");
+    }
+}
+
+/// A server that answers the retry saves the tunnel.
+#[test]
+fn retry_before_expiry_can_replace_the_key() {
+    let (mut c, mut s, start) = abandoned_server_renegotiation(no_client_timer());
+    s.ignore_renegotiation = false;
+    // Move the test server past key id 1, as a server whose key 1 failed would be; the
+    // client drops that stale soft reset as an unexpected key id.
+    assert_eq!(s.start_renegotiation(), 1);
+    exchange(&mut c, &mut s, start + TRAN_WINDOW - HAND_WINDOW).unwrap();
+    let events = key_events(&mut c, &s);
+    assert!(events.contains(&("install", 2)), "{events:?}");
+    // A hand-window later sending moves to key 2, and the first key reaches its end.
+    exchange(&mut c, &mut s, start + TRAN_WINDOW).unwrap();
+    assert_eq!(key_events(&mut c, &s), [("switch", 2), ("retire", 0)]);
+    assert!(c.is_established());
+}
+
+/// After a failed attempt the packet-id trigger waits one hand-window too.
+#[test]
+fn packet_id_trigger_respects_the_retry_backoff() {
+    let (mut c, mut s, t0) = established_with(no_client_timer());
+    s.ignore_renegotiation = true;
+    c.request_renegotiation(t0).unwrap();
+    exchange(&mut c, &mut s, t0).unwrap();
+    exchange(&mut c, &mut s, t0 + HAND_WINDOW).unwrap();
+    assert_eq!(c.pending_key_id(), None);
+    c.request_renegotiation(t0 + HAND_WINDOW + SEC).unwrap();
+    assert_eq!(c.pending_key_id(), None, "held back");
+    c.request_renegotiation(t0 + 2 * HAND_WINDOW).unwrap();
+    assert_eq!(c.pending_key_id(), Some(1));
+}
+
+/// Garbage on the lame duck's key ends only the lame duck's control exchange; its data
+/// keys stay until its end of life and the tunnel stays up.
+#[test]
+fn garbage_on_the_lame_duck_does_not_end_the_tunnel() {
+    let (mut c, mut s, t0) = established_with(no_client_timer());
+    s.start_renegotiation();
+    exchange(&mut c, &mut s, t0).unwrap();
+    assert_eq!(key_events(&mut c, &s), [("install", 1)]);
+    let next = u32::try_from(c.lame_duck.as_ref().unwrap().delivered).unwrap();
+    // An application-data record that cannot decrypt.
+    let record = [0x17, 0x03, 0x03, 0x00, 0x05, 1, 2, 3, 4, 5];
+    let mut d = Vec::new();
+    ControlPacket {
+        opcode: CONTROL_V1,
+        key_id: 0,
+        session_id: s.sid,
+        acks: Vec::new(),
+        ack_session_id: None,
+        message_id: Some(next),
+        payload: record.to_vec(),
+    }
+    .encode(&mut d);
+    assert!(!c.handle_datagram(&d, t0 + SEC).unwrap());
+    assert_eq!(c.drops().lame_duck_failed, 1);
+    assert_eq!((c.current_key_id(), c.lame_duck_key_id()), (1, None));
+    assert!(c.is_established());
+    // Later packets on that key id are dropped; its data keys go at the end of life.
+    assert!(!c.handle_datagram(&d, t0 + 2 * SEC).unwrap());
+    assert_eq!(c.drops().unknown_key, 1);
+    exchange(&mut c, &mut s, t0 + TRAN_WINDOW - SEC).unwrap();
+    assert_eq!(key_events(&mut c, &s), [("switch", 1)]);
+    exchange(&mut c, &mut s, t0 + TRAN_WINDOW).unwrap();
+    assert_eq!(key_events(&mut c, &s), [("retire", 0)]);
+}
+
+/// The same garbage on the current key stays fatal.
+#[test]
+fn garbage_on_the_current_key_stays_fatal() {
+    let (mut c, s, t0) = established_with(no_client_timer());
+    let next = u32::try_from(c.current.delivered).unwrap();
+    let mut d = Vec::new();
+    ControlPacket {
+        opcode: CONTROL_V1,
+        key_id: 0,
+        session_id: s.sid,
+        acks: Vec::new(),
+        ack_session_id: None,
+        message_id: Some(next),
+        payload: vec![0x17, 0x03, 0x03, 0x00, 0x05, 1, 2, 3, 4, 5],
+    }
+    .encode(&mut d);
+    assert!(c.handle_datagram(&d, t0).is_err());
+}
+
+/// Timers too large for the clock never fire instead of panicking.
+#[test]
+fn timers_beyond_the_clock_never_fire() {
+    let timers = RekeyTimers {
+        reneg: Some(Duration::MAX),
+        hand_window: HAND_WINDOW,
+        tran_window: Duration::MAX,
+    };
+    let (mut c, mut s, t0) = established_with(timers);
+    assert_eq!(c.next_timeout(), None);
+    s.start_renegotiation();
+    exchange(&mut c, &mut s, t0).unwrap();
+    assert_eq!(key_events(&mut c, &s), [("install", 1)]);
+    exchange(&mut c, &mut s, t0 + 100 * TRAN_WINDOW).unwrap();
+    assert_eq!(key_events(&mut c, &s), [("switch", 1)]);
+    assert_eq!(c.lame_duck_key_id(), Some(0));
+}
