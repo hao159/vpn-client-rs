@@ -16,7 +16,7 @@ use crate::handshake::{ChildSa, HandshakeStats, TunnelParams};
 use crate::keys::{self, ChildKeys, DhGroup, KeyShare, Prf};
 use crate::testing::in_flight::Link;
 use crate::testing::{any_ipv4, child_rekey_request, ike_rekey_request};
-use crate::wire::{Notify, Proposal};
+use crate::wire::{Notify, Proposal, transform_type};
 
 /// A rekey time long enough for a test to answer late, and the expiry after it.
 const LIFETIME: Duration = Duration::from_secs(100);
@@ -390,12 +390,18 @@ impl Peer {
             panic!("a CHILD SA rekey request: {payloads:?}")
         };
         let number = if pfs { 1 } else { 2 };
-        let proposal = req
+        let mut proposal = req
             .proposals
             .iter()
             .find(|p| p.number == number)
             .expect("offered")
             .clone();
+        // A gateway answers with one transform of each type: of the offered groups, the
+        // one of the KEi payload.
+        let kei_group = req.ke.as_ref().map(|ke| ke.group);
+        proposal
+            .transforms
+            .retain(|t| t.kind != transform_type::KE || Some(t.id) == kei_group);
         let client_spi: [u8; 4] = proposal.spi.as_slice().try_into().unwrap();
         self.rekeys += 1;
         let gateway_spi = [0xd8, 0, 0, self.rekeys];
@@ -1548,6 +1554,41 @@ async fn a_gateway_that_deletes_the_new_child_sa_keeps_the_old_one() {
     let answer = r.peer.delete_old_child().await;
     assert!(deletes_esp(&answer.payloads, CLIENT_SPI));
     assert!(!r.driver.is_finished());
+}
+
+/// strongSwan 6.0.1 answers a rekey response it cannot install, outside a collision, by
+/// deleting its new SA and the SA it rekeyed in one DELETE and then creating a fresh
+/// CHILD SA (`child_rekey.c`: `handle_local_failure`, `build_i_delete_both_recreate`).
+/// With both SAs gone the tunnel ends, and a rebinding session reconnects.
+#[tokio::test(start_paused = true)]
+async fn a_gateway_that_deletes_the_new_and_the_old_child_sa_ends_the_tunnel() {
+    let mut r = rig(IDLE).await;
+    let answer = r.peer.rekey_child(Some(DhGroup::Ecp256)).await;
+    let (proposal, _, _) = reply_parts(&answer.payloads);
+    let new_client_spi: [u8; 4] = proposal.spi.as_slice().try_into().unwrap();
+    let old = r
+        .peer
+        .old_esp
+        .as_ref()
+        .expect("the rekeyed SA")
+        .inbound_spi();
+    let both = vec![r.peer.esp.inbound_spi().to_vec(), old.to_vec()];
+    let answer = r
+        .peer
+        .ask(
+            exchange::INFORMATIONAL,
+            &[Payload::Delete(Delete {
+                protocol: protocol::ESP,
+                spis: both,
+            })],
+        )
+        .await;
+    let [Payload::Delete(Delete { protocol, spis })] = answer.payloads.as_slice() else {
+        panic!("one DELETE in the answer: {:?}", answer.payloads);
+    };
+    assert_eq!(*protocol, protocol::ESP);
+    assert!(spis.contains(&new_client_spi.to_vec()) && spis.contains(&CLIENT_SPI.to_vec()));
+    lost_with(finished(r.driver).await, "gateway deleted the child SA");
 }
 
 #[tokio::test(start_paused = true)]

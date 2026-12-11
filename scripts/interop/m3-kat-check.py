@@ -9,7 +9,14 @@ Run with `python3 -I`. Subcommands:
   extract <gw-log> <oracle-sas> <out> parse a raw `ike 4, chd 4` gateway log plus the
                                      oracle's `swanctl --list-sas` output, check that the
                                      pinned AEAD suite was negotiated, and write the KAT file
-  check <kat-file>                   validate a KAT file against the fixed schema
+  extract-rekey <gw-log> <marks> <gw-sas> <out>
+                                     the same for the kat-rekey variant: <marks> holds the
+                                     gateway log line count after each step (oracle-up,
+                                     pfs-up, child-rekey, pfs-rekey, ike-rekey), each step's
+                                     dumps are read from its own slice, and <gw-sas> is the
+                                     gateway's `swanctl --list-sas` after the IKE SA rekey
+  check <kat-file>                   validate a KAT file against the fixed schema (the
+                                     first-handshake or the rekey schema, by its keys)
   values <kat-file>                  print every KAT value, one per line (for leak checks)
   assert-clean <log>...              fail if a sanitized log still holds hex-dump-shaped data
   selftest                           sanitizer and parser self-test on dump lines in the
@@ -49,8 +56,20 @@ SCHEMA = {
     "child_enc_r": "encryption responder key",
     "msk": None,
 }
+# Rekey KAT schema (kat-rekey variant), in file order. sk_d is the oracle IKE SA's SK_d,
+# which seeds the CHILD SA rekey (child_*) and, as the old SK_d, the IKE SA rekey
+# (ike_*). pfs_* is a CHILD SA rekey with an ECP-256 key exchange on a second IKE SA.
+REKEY_SCHEMA = [
+    "sk_d", "child_ni", "child_nr", "child_enc_i", "child_enc_r",
+    "pfs_sk_d", "pfs_ke_secret", "pfs_ni", "pfs_nr", "pfs_enc_i", "pfs_enc_r",
+    "ike_ke_secret", "ike_ni", "ike_nr", "ike_spi_i", "ike_spi_r", "ike_skeyseed",
+    "ike_sk_d", "ike_sk_ei", "ike_sk_er", "ike_sk_pi", "ike_sk_pr",
+]
+REKEY_STEPS = ["oracle-up", "pfs-up", "child-rekey", "pfs-rekey", "ike-rekey"]
 PINNED_IKE = "IKE:AES_GCM_16_256/PRF_HMAC_SHA2_256/ECP_256"
 PINNED_ESP = "ESP:AES_GCM_16_256/NO_EXT_SEQ"
+PINNED_ESP_PFS = "ESP:AES_GCM_16_256/ECP_256/NO_EXT_SEQ"
+NONCE_LEN = 32
 KEY_LINE_RE = re.compile(r"^([a-z_]+)=([0-9a-f]+)$")
 
 
@@ -150,8 +169,102 @@ def cmd_extract(gw_log, oracle_sas, out_path):
     print(f"m3-kat-check: wrote {len(SCHEMA)} KAT values to {out_path}")
 
 
+def read_marks(path):
+    """Returns {step: line count} for the kat-rekey steps, in order and increasing."""
+    marks = {}
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            name, count = line.split()
+            marks[name] = int(count)
+    if list(marks) != REKEY_STEPS:
+        die(f"marks {list(marks)} are not the steps {REKEY_STEPS}")
+    counts = list(marks.values())
+    if counts != sorted(counts) or len(set(counts)) != len(counts):
+        die(f"mark line counts {counts} do not increase")
+    return marks
+
+
+def split_nonces(label, data, secret_len=0):
+    """Splits [secret |] Ni | Nr into its parts; both strongSwan peers send 32-byte nonces."""
+    if len(data) != secret_len + 2 * NONCE_LEN:
+        die(f"'{label}' has {len(data)} bytes, expected {secret_len} + 2 x {NONCE_LEN}")
+    rest = data[secret_len:]
+    return data[:secret_len], rest[:NONCE_LEN], rest[NONCE_LEN:]
+
+
+def cmd_extract_rekey(gw_log, marks_path, gw_sas, out_path):
+    with open(gw_log, encoding="utf-8", errors="replace") as f:
+        lines = f.readlines()
+    marks = read_marks(marks_path)
+    slices, start = {}, 0
+    for step, end in marks.items():
+        if end > len(lines):
+            die(f"mark {step}={end} is past the end of the log ({len(lines)} lines)")
+        slices[step] = lines[start:end]
+        start = end
+    text = {k: "".join(v) for k, v in slices.items()}
+    dumps = {k: parse_dumps(v) for k, v in slices.items()}
+    for step, pinned in (("oracle-up", PINNED_IKE), ("oracle-up", PINNED_ESP),
+                         ("pfs-up", PINNED_IKE), ("child-rekey", PINNED_ESP),
+                         ("pfs-rekey", PINNED_ESP_PFS), ("ike-rekey", PINNED_IKE)):
+        if f"selected proposal: {pinned}" not in text[step]:
+            die(f"step {step}: the gateway did not select {pinned}")
+    for step, pattern in (("child-rekey", r"rekeyed CHILD_SA net\{\d+\}"),
+                          ("pfs-rekey", r"rekeyed CHILD_SA net\{\d+\}"),
+                          ("ike-rekey", r"IKE_SA rw-oracle\[\d+\] rekeyed between")):
+        if len(re.findall(pattern, text[step])) != 1:
+            die(f"step {step}: expected exactly one /{pattern}/ line")
+    kat = {}
+    kat["sk_d"] = single(dumps["oracle-up"], "Sk_d secret")
+    kat["pfs_sk_d"] = single(dumps["pfs-up"], "Sk_d secret")
+
+    if any(l == "key exchange secret" for l, _ in dumps["child-rekey"]):
+        die("step child-rekey: the CHILD SA rekey ran a key exchange")
+    _, kat["child_ni"], kat["child_nr"] = split_nonces("seed", single(dumps["child-rekey"], "seed"))
+    kat["child_enc_i"] = single(dumps["child-rekey"], "encryption initiator key")
+    kat["child_enc_r"] = single(dumps["child-rekey"], "encryption responder key")
+
+    kat["pfs_ke_secret"] = single(dumps["pfs-rekey"], "key exchange secret")
+    secret, kat["pfs_ni"], kat["pfs_nr"] = split_nonces(
+        "seed", single(dumps["pfs-rekey"], "seed"), len(kat["pfs_ke_secret"]))
+    if secret != kat["pfs_ke_secret"]:
+        die("step pfs-rekey: the seed does not start with the key exchange secret")
+    kat["pfs_enc_i"] = single(dumps["pfs-rekey"], "encryption initiator key")
+    kat["pfs_enc_r"] = single(dumps["pfs-rekey"], "encryption responder key")
+
+    ike = dumps["ike-rekey"]
+    kat["ike_ke_secret"] = single(ike, "key exchange secret")
+    _, kat["ike_ni"], kat["ike_nr"] = split_nonces("nonces", single(ike, "nonces"))
+    kat["ike_skeyseed"] = single(ike, "SKEYSEED")
+    for key, label in (("ike_sk_d", "Sk_d secret"), ("ike_sk_ei", "Sk_ei secret"),
+                       ("ike_sk_er", "Sk_er secret"), ("ike_sk_pi", "Sk_pi secret"),
+                       ("ike_sk_pr", "Sk_pr secret")):
+        kat[key] = single(ike, label)
+    with open(gw_sas, encoding="utf-8", errors="replace") as f:
+        spis = re.findall(r"\b([0-9a-f]{16})_i\*? ([0-9a-f]{16})_r\b", f.read())
+    if len(spis) != 1:
+        die(f"expected one IKE SA in the gateway's list after the rekey, found {len(spis)}")
+    kat["ike_spi_i"], kat["ike_spi_r"] = (bytes.fromhex(x) for x in spis[0])
+    for key in ("child_enc_i", "child_enc_r", "pfs_enc_i", "pfs_enc_r", "ike_sk_ei", "ike_sk_er"):
+        if len(kat[key]) != 36:
+            die(f"{key} should be an AES-256-GCM key and salt (36 bytes), got {len(kat[key])}")
+    with open(out_path, "w", encoding="utf-8") as f:
+        f.write("# Ephemeral rekey values from one stock strongSwan 6.0.1 lab run: a stock strongSwan\n"
+                "# client, the gateway at ike 4, chd 4 rekeying a CHILD SA without and with an ECP-256\n"
+                "# key exchange and an IKE SA. The gateway, its keys and the sessions were torn down\n"
+                "# after capture; no value here authenticates anything. Written by\n"
+                "# scripts/interop/m3-kat-check.py extract-rekey.\n")
+        f.write(f"# suite: {PINNED_IKE} {PINNED_ESP} {PINNED_ESP_PFS}\n")
+        for key in REKEY_SCHEMA:
+            f.write(f"{key}={kat[key].hex()}\n")
+    check(out_path)
+    print(f"m3-kat-check: wrote {len(REKEY_SCHEMA)} rekey KAT values to {out_path}")
+
+
 def check(path):
+    """Validates a KAT file; the first key picks the schema (rekey files start with sk_d)."""
     seen = {}
+    schema = None
     with open(path, encoding="utf-8") as f:
         for n, line in enumerate(f, 1):
             line = line.rstrip("\n")
@@ -161,14 +274,16 @@ def check(path):
             if not m:
                 die(f"{path}:{n}: not a 'key=lowercase-hex' line")
             key = m.group(1)
-            if key not in SCHEMA:
+            if schema is None:
+                schema = REKEY_SCHEMA if key == REKEY_SCHEMA[0] else list(SCHEMA)
+            if key not in schema:
                 die(f"{path}:{n}: key '{key}' is not in the KAT schema")
             if key in seen:
                 die(f"{path}:{n}: duplicate key '{key}'")
             if len(m.group(2)) % 2:
                 die(f"{path}:{n}: odd-length hex")
             seen[key] = m.group(2)
-    missing = [k for k in SCHEMA if k not in seen]
+    missing = [k for k in (schema or SCHEMA) if k not in seen]
     if missing:
         die(f"{path}: missing keys {missing}")
     return seen
@@ -219,6 +334,9 @@ def cmd_selftest():
 
     # The independent shape check catches a row the prefix regex would miss.
     assert DUMP_SHAPE_RE.search("custom-prefix    0: 30 31 32 33 34 35 36 37  01234567")
+    # Nonce split and rekey schema detection.
+    secret, ni, nr = split_nonces("seed", bytes(8) + bytes(range(64)), 8)
+    assert (secret, ni, nr) == (bytes(8), bytes(range(32)), bytes(range(32, 64)))
     print("m3-kat-check: selftest passed")
 
 
@@ -230,6 +348,8 @@ def main(argv):
         cmd_sanitize(argv[2])
     elif cmd == "extract" and len(argv) == 5:
         cmd_extract(argv[2], argv[3], argv[4])
+    elif cmd == "extract-rekey" and len(argv) == 6:
+        cmd_extract_rekey(argv[2], argv[3], argv[4], argv[5])
     elif cmd == "check" and len(argv) == 3:
         check(argv[2])
         print(f"m3-kat-check: {argv[2]} matches the KAT schema")

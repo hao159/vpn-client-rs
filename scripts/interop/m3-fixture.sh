@@ -6,20 +6,25 @@
 # containers and networks labelled with this run's vpnrs.m3.run label; refuses to start
 # on any name or label conflict. Never changes the runner's network state.
 #
-# usage: m3-fixture.sh <up|oracle|probe|server-log|sas <eap-id>|ipsec0|env|down> [run-id]
+# usage: m3-fixture.sh <up|oracle|probe|server-log|sas <eap-id>|ipsec0|env|user-env <user>|dns-stats|down> [run-id]
 #   up [run-id]     throwaway PKI, EAP passwords and gateway; prints VPNRS_IPSEC_* exports
 #   oracle          stock strongSwan client through the published VM port, TCP echo,
-#                   userspace-ESP proof; in the kat variant also writes kat.txt
+#                   userspace-ESP proof; in the kat variant also writes kat.txt, and in
+#                   the kat-rekey variant has the gateway rekey a CHILD SA without and with
+#                   a key exchange and an IKE SA, then writes kat-rekey.txt
 #   probe           runner-side IKE_SA_INIT reachability probe
 #   server-log      writes the sanitized gateway log to $RUN_DIR/server.log
 #   sas <eap-id>    prints the number of gateway IKE SAs for that remote identity
 #   ipsec0          prints the gateway's ipsec0 rx+tx packet count (userspace ESP)
 #   env             prints the VPNRS_IPSEC_* exports for a running fixture
+#   user-env <user> prints the identity exports (EAP id, password file, address) of one
+#                   USERS entry, to be sourced after env
+#   dns-stats       prints the gateway DNS responder's query counts (JSON)
 #   down [run-id]   leak check, then removes everything labelled with the run and deletes
 #                   local keys, passwords and raw logs
 #
 # Environment: VPNRS_VM (required), VPNRS_M3_RUN_ID, VPNRS_M3_RUN_DIR,
-# VPNRS_M3_VARIANT=lab|kat|retry (default lab),
+# VPNRS_M3_VARIANT=lab|kat|kat-rekey|retry (default lab),
 # VPNRS_M3_FAIL_AFTER_STEP=pki|network|gateway|secrets (failure injection for rollback tests).
 #
 # m3-seccomp.json is Docker's default profile (moby/profiles a0fa70805f74,
@@ -57,6 +62,8 @@ EXPORTS_FILE="$RUN_DIR/ipsec-exports.sh"
 SECRETS_LIST="$RUN_DIR/secret-values.txt"
 KAT_FILE="$RUN_DIR/kat.txt"
 KAT_FIXTURE_PATH="crates/vpn-ipsec/tests/fixtures/kat-strongswan-6.0.1.txt"
+KAT_REKEY_FILE="$RUN_DIR/kat-rekey.txt"
+KAT_REKEY_FIXTURE_PATH="crates/vpn-ipsec/tests/fixtures/kat-rekey-strongswan-6.0.1.txt"
 NET_NAME="vpnrs-m3-${RUN_ID}-net"
 GATEWAY="vpnrs-m3-${RUN_ID}-gw"
 ORACLE="vpnrs-m3-${RUN_ID}-oracle"
@@ -64,9 +71,15 @@ RUN_LABEL="vpnrs.m3.run=${RUN_ID}"
 TUN_NET="10.209.0.0/24"
 GW_INNER_IP="10.209.0.1"
 GW_ID="vpnrs-m3-gw.test"
-USERS=(proto oracle retry)
+# One gateway connection, address and password per user (m3-swanctl.conf).
+USERS=(proto oracle retry rekey rekey-pfs client-rekey client-rekey-pfs reauth dns)
 IMAGE="debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0"
 PACKAGES="strongswan-charon strongswan-swanctl libcharon-extra-plugins libcharon-extauth-plugins socat iproute2"
+# The gateway also runs the tunnel DNS responder (m1-dns-peer.py).
+GW_PACKAGES="$PACKAGES python3"
+# Tunnel DNS answers: documentation addresses, so no real host can be reached by mistake.
+DNS_A="192.0.2.53"
+DNS_AAAA="2001:db8::53"
 REQUIRED_PLUGINS="eap-mschapv2 eap-identity kernel-libipsec kernel-netlink openssl"
 RETRY_IKE_PROPOSALS="aes256gcm16-prfsha256-prfsha384-ecp384-x25519"
 MODULE_RE='^(xfrm[a-z_0-9]*|esp4|esp6|ah4|ah6|af_key|ipcomp|ipcomp6|xfrm4_tunnel|xfrm6_tunnel|ip_vti|ip6_vti) '
@@ -78,6 +91,13 @@ user_addr() {
         proto) echo 10.209.0.2 ;;
         oracle) echo 10.209.0.3 ;;
         retry) echo 10.209.0.4 ;;
+        rekey) echo 10.209.0.5 ;;
+        rekey-pfs) echo 10.209.0.6 ;;
+        client-rekey) echo 10.209.0.7 ;;
+        client-rekey-pfs) echo 10.209.0.8 ;;
+        reauth) echo 10.209.0.9 ;;
+        dns) echo 10.209.0.10 ;;
+        *) return 1 ;;
     esac
 }
 
@@ -167,6 +187,28 @@ check_charon_backend() {
     printf '%s\n' "${loaded#*\] }" > "$RUN_DIR/${cname##*-}-plugins.txt"
 }
 
+# Waits for a file inside a container: wait_for_file <container> <path> <tries>.
+wait_for_file() {
+    vm "i=0; until docker exec '$1' test -s '$2'; do
+            i=\$((i + 1)); [ \$i -lt $3 ] || exit 1; sleep 0.2
+        done"
+}
+
+# Prints the number of lines in the gateway's charon log.
+gateway_log_lines() {
+    vm "docker exec '${GATEWAY}' sh -c 'wc -l < /var/log/charon.log'" | tr -d ' '
+}
+
+# Waits until the gateway log holds more than <count> lines matching <regex>:
+# wait_for_count <regex> <count> <tries>.
+wait_for_count() {
+    vm "i=0; while :; do
+            n=\$(docker exec '${GATEWAY}' grep -cE '$1' /var/log/charon.log || true)
+            [ \"\$n\" -gt $2 ] && exit 0
+            i=\$((i + 1)); [ \$i -lt $3 ] || exit 1; sleep 0.2
+        done"
+}
+
 ipsec0_packets() {
     vm "docker exec '$1' sh -c 'echo \$(( \$(cat /sys/class/net/ipsec0/statistics/rx_packets) + \$(cat /sys/class/net/ipsec0/statistics/tx_packets) ))'"
 }
@@ -246,9 +288,10 @@ fetch_server_log() {
         rm -f "$tmp" "$RUN_DIR/server.log"
         return 1
     }
-    if [ "${variant:-lab}" != "kat" ]; then
-        rm -f "$tmp"
-    fi
+    case "${variant:-lab}" in
+        kat|kat-rekey) ;;
+        *) rm -f "$tmp" ;;
+    esac
 }
 
 write_exports() {
@@ -264,6 +307,10 @@ write_exports() {
         printf 'export VPNRS_IPSEC_EXPECTED_ADDR=%q\n' "$(user_addr "$user")/32"
         printf 'export VPNRS_IPSEC_MARKER=%q\n' "VPNRS-M3:${RUN_ID}:$(fx_rand_hex 6)"
         printf 'export VPNRS_IPSEC_SERVER_LOG=%q\n' "$RUN_DIR/server.log"
+        printf 'export VPNRS_IPSEC_UDP_ECHO=%q\n' "${GW_INNER_IP}:7"
+        printf 'export VPNRS_IPSEC_DNS_NAME=%q\n' "$dns_name"
+        printf 'export VPNRS_IPSEC_DNS_A=%q\n' "$DNS_A"
+        printf 'export VPNRS_IPSEC_DNS_AAAA=%q\n' "$DNS_AAAA"
     } > "$EXPORTS_FILE"
     chmod 600 "$EXPORTS_FILE"
 }
@@ -287,21 +334,24 @@ remove_owned_resources() {
     else
         rc=1
     fi
-    if [ -f "$KAT_FILE" ]; then
+    local kat_pair kat_file kat_fixture kat_kind
+    for kat_pair in "kat:$KAT_FILE:$KAT_FIXTURE_PATH" "kat-rekey:$KAT_REKEY_FILE:$KAT_REKEY_FIXTURE_PATH"; do
+        IFS=: read -r kat_kind kat_file kat_fixture <<< "$kat_pair"
+        [ -f "$kat_file" ] || continue
         local kat_values="$RUN_DIR/kat-values.txt"
-        python3 -I "$here/m3-kat-check.py" values "$KAT_FILE" > "$kat_values" || rc=1
-        if [ -f "$REPO_ROOT/$KAT_FIXTURE_PATH" ]; then
-            python3 -I "$here/m3-kat-check.py" check "$REPO_ROOT/$KAT_FIXTURE_PATH" >/dev/null || rc=1
+        python3 -I "$here/m3-kat-check.py" values "$kat_file" > "$kat_values" || rc=1
+        if [ -f "$REPO_ROOT/$kat_fixture" ]; then
+            python3 -I "$here/m3-kat-check.py" check "$REPO_ROOT/$kat_fixture" >/dev/null || rc=1
         fi
-        check_tree_for_values "$kat_values" "$KAT_FIXTURE_PATH" || rc=1
+        check_tree_for_values "$kat_values" "$kat_fixture" || rc=1
         if [ -f "$RUN_DIR/server.log" ] && grep -q -F -f "$kat_values" "$RUN_DIR/server.log"; then
-            echo "${FX_TAG}: KAT values present in the sanitized gateway log" >&2
+            echo "${FX_TAG}: ${kat_kind} values present in the sanitized gateway log" >&2
             rc=1
         fi
         rm -f "$kat_values"
-    fi
+    done
 
-    rm -f "$PKI_DIR"/*.key "$RUN_DIR"/eap-*.pass "$RUN_DIR"/*secrets*.conf "$RUN_DIR/server-raw.log" "$SECRETS_LIST" 2>/dev/null || rc=1
+    rm -f "$PKI_DIR"/*.key "$RUN_DIR"/eap-*.pass "$RUN_DIR"/*secrets*.conf "$RUN_DIR"/server-raw*.log "$SECRETS_LIST" 2>/dev/null || rc=1
     remove_labelled_resources || rc=1
     if [ -f "$RUN_DIR/modules-before.txt" ]; then
         module_checkpoint after-down
@@ -310,7 +360,7 @@ remove_owned_resources() {
 
     local rem_local=""
     if [ -d "$RUN_DIR" ]; then
-        rem_local="$(find "$RUN_DIR" \( -name '*.key' -o -name '*.pass' -o -name 'server-raw.log' -o -name '*secrets*.conf' -o -name 'secret-values.txt' \) -print 2>/dev/null || true)"
+        rem_local="$(find "$RUN_DIR" \( -name '*.key' -o -name '*.pass' -o -name 'server-raw*.log' -o -name '*secrets*.conf' -o -name 'secret-values.txt' \) -print 2>/dev/null || true)"
     fi
     mkdir -p "$RUN_DIR" 2>/dev/null || true
     {
@@ -333,7 +383,7 @@ remove_owned_resources() {
 
 cmd_up() {
     variant="${VPNRS_M3_VARIANT:-lab}"
-    case "$variant" in lab|kat|retry) ;; *) fx_die "unknown VPNRS_M3_VARIANT '$variant' (lab, kat, retry)" ;; esac
+    case "$variant" in lab|kat|kat-rekey|retry) ;; *) fx_die "unknown VPNRS_M3_VARIANT '$variant' (lab, kat, kat-rekey, retry)" ;; esac
     created_any=0
     setup_ok=0
     on_exit() {
@@ -396,7 +446,7 @@ for s in sys.argv[2].split():
     gw_port="$(published_port "$GATEWAY" 4500/udp)"
     inject_failure gateway
 
-    apt_install "$GATEWAY" "$PACKAGES"
+    apt_install "$GATEWAY" "$GW_PACKAGES"
     check_plugins "$GATEWAY"
     local sw_version
     sw_version="$(vm "docker exec '${GATEWAY}' dpkg-query -W -f '\${Version}' strongswan-charon")" || fx_die "cannot read the strongSwan version"
@@ -408,7 +458,7 @@ for s in sys.argv[2].split():
     local levels="            ike = 2\n            cfg = 2\n            chd = 2\n            net = 1\n            knl = 1"
     local charon_extra="" ike_proposals="default"
     case "$variant" in
-        kat) levels="            ike = 4\n            cfg = 2\n            chd = 4\n            enc = 3\n            net = 3\n            knl = 1" ;;
+        kat|kat-rekey) levels="            ike = 4\n            cfg = 2\n            chd = 4\n            enc = 3\n            net = 3\n            knl = 1" ;;
         # cookie_threshold counts half-open IKE SAs (receiver.c), so the first request on
         # an idle gateway never draws a COOKIE. up leaves one half-open SA from a probe,
         # kept for half_open_timeout, so the client's first IKE_SA_INIT does.
@@ -442,6 +492,18 @@ for s in sys.argv[2].split():
     vm "i=0; until [ \"\$(docker exec '${GATEWAY}' sh -c 'echo self-check | socat -T2 - TCP:${GW_INNER_IP}:7' 2>/dev/null)\" = self-check ]; do
             i=\$((i + 1)); [ \$i -lt 25 ] || exit 1; sleep 0.2
         done" || fx_die "TCP echo self-check on ${GW_INNER_IP}:7 failed inside ${GATEWAY}"
+    vm "docker exec -d '${GATEWAY}' socat UDP-LISTEN:7,bind=${GW_INNER_IP},reuseaddr,fork EXEC:cat" \
+        || fx_die "cannot start UDP echo inside ${GATEWAY}"
+    vm "i=0; until [ \"\$(docker exec '${GATEWAY}' sh -c 'echo self-check | socat -T2 - UDP:${GW_INNER_IP}:7' 2>/dev/null)\" = self-check ]; do
+            i=\$((i + 1)); [ \$i -lt 25 ] || exit 1; sleep 0.2
+        done" || fx_die "UDP echo self-check on ${GW_INNER_IP}:7 failed inside ${GATEWAY}"
+    # A name unique to the run, so no other resolver can know it.
+    dns_name="svc-$(fx_rand_hex 4).m3.test"
+    vm "docker exec -i '${GATEWAY}' sh -c 'cat > /usr/local/bin/m1-dns-peer.py && chmod 755 /usr/local/bin/m1-dns-peer.py'" \
+        < "$here/m1-dns-peer.py" || fx_die "cannot copy the DNS responder into ${GATEWAY}"
+    vm "docker exec -d '${GATEWAY}' python3 /usr/local/bin/m1-dns-peer.py --bind ${GW_INNER_IP} --port 53 --stats-file /var/log/m3-dns-stats.json --service-name '${dns_name}' --service-ipv4 ${DNS_A} --service-ipv6 ${DNS_AAAA} --tcp-name tcp.m3.test --tcp-ipv4 ${DNS_A} --noreply-name noreply.m3.test" \
+        || fx_die "cannot start the DNS responder inside ${GATEWAY}"
+    wait_for_file "$GATEWAY" /var/log/m3-dns-stats.json 25 || fx_die "the DNS responder in ${GATEWAY} did not start"
 
     {
         printf 'run_id=%q\n' "$RUN_ID"
@@ -454,6 +516,7 @@ for s in sys.argv[2].split():
         printf 'network=%q\n' "$NET_NAME"
         printf 'network_subnets=%q\n' "$subnets"
         printf 'gateway_plugins=%q\n' "$(cat "$RUN_DIR/gw-plugins.txt")"
+        printf 'dns_name=%q\n' "$dns_name"
     } > "$STATE_FILE"
     chmod 600 "$STATE_FILE"
     write_exports
@@ -485,14 +548,44 @@ oracle_steps() {
     check_plugins "$ORACLE"
 
     local proposals="default" esp="default"
-    if [ "$variant" = "kat" ]; then
-        proposals="aes256gcm16-prfsha256-ecp256"
-        esp="aes256gcm16"
-    fi
-    local conf="$RUN_DIR/oracle-swanctl.conf" oid
+    case "$variant" in
+        kat|kat-rekey)
+            proposals="aes256gcm16-prfsha256-ecp256"
+            esp="aes256gcm16"
+            ;;
+    esac
+    local conf="$RUN_DIR/oracle-swanctl.conf" oid pfs_conn=""
     oid="$(eap_id oracle)"
+    if [ "$variant" = "kat-rekey" ]; then
+        # The gateway's rw-rekey-pfs connection: the same IKE suite, ECP-256 in CHILD rekeys.
+        pfs_conn="    pfs {
+        version = 2
+        remote_addrs = ${vm_ip}
+        remote_port = ${gw_port}
+        local_port = 4500
+        encap = yes
+        vips = 0.0.0.0
+        proposals = ${proposals}
+        local {
+            auth = eap-mschapv2
+            id = $(eap_id rekey-pfs)
+            eap_id = $(eap_id rekey-pfs)
+        }
+        remote {
+            auth = pubkey
+            id = ${GW_ID}
+        }
+        children {
+            net {
+                remote_ts = ${GW_INNER_IP}/32
+                esp_proposals = aes256gcm16-ecp256
+            }
+        }
+    }"
+    fi
     cat > "$conf" <<EOF
 connections {
+${pfs_conn}
     oracle {
         version = 2
         remote_addrs = ${vm_ip}
@@ -522,7 +615,11 @@ include conf.d/*.conf
 EOF
     render_strongswan_conf "$RUN_DIR/oracle-strongswan.conf" "$(printf '            ike = 2\n            cfg = 2\n            chd = 2')" "" \
         || fx_die "cannot render the oracle's strongswan.conf"
-    write_secrets_conf "$RUN_DIR/oracle-secrets.conf" oracle
+    if [ "$variant" = "kat-rekey" ]; then
+        write_secrets_conf "$RUN_DIR/oracle-secrets.conf" oracle rekey-pfs
+    else
+        write_secrets_conf "$RUN_DIR/oracle-secrets.conf" oracle
+    fi
     feed_file "$ORACLE" "$RUN_DIR/oracle-strongswan.conf" /etc/strongswan.conf
     feed_file "$ORACLE" "$conf" /etc/swanctl/swanctl.conf
     feed_file "$ORACLE" "$PKI_DIR/ca.crt" /etc/swanctl/x509ca/ca.crt
@@ -566,30 +663,108 @@ EOF
     grep -E 'selected proposal|established' "$RUN_DIR/oracle.log" | sed -E 's/^[0-9]{2}\[[A-Z]{3}\] //' | sort -u | head -n 6 \
         | sed 's/^/oracle-log: /' || true
 
+    if [ "$variant" = "kat-rekey" ]; then
+        kat_rekey_steps
+    fi
+
     vm "docker exec '${ORACLE}' swanctl --terminate --ike oracle --timeout 10" >/dev/null 2>&1 \
         || echo "${FX_TAG}: oracle terminate reported an error" >&2
+
+    if [ "$variant" = "kat-rekey" ]; then
+        fetch_server_log || fx_die "cannot fetch the level-4 gateway log"
+        python3 -I "$here/m3-kat-check.py" extract-rekey "$RUN_DIR/server-raw.log" "$RUN_DIR/kat-rekey-marks.txt" \
+            "$RUN_DIR/kat-rekey-sas.txt" "$KAT_REKEY_FILE" || fx_die "rekey KAT extraction failed"
+        chmod 600 "$KAT_REKEY_FILE" || fx_die "cannot restrict ${KAT_REKEY_FILE}"
+        assert_kat_clean "$KAT_REKEY_FILE"
+        rm -f "$RUN_DIR/server-raw.log"
+        echo "kat-rekey: ${KAT_REKEY_FILE} written; sanitized logs hold no KAT value and no run secret"
+    fi
 
     if [ "$variant" = "kat" ]; then
         fetch_server_log || fx_die "cannot fetch the level-4 gateway log"
         python3 -I "$here/m3-kat-check.py" extract "$RUN_DIR/server-raw.log" "$RUN_DIR/oracle-sas.txt" "$KAT_FILE" \
             || fx_die "KAT extraction failed"
         chmod 600 "$KAT_FILE" || fx_die "cannot restrict ${KAT_FILE}"
-        local kat_values="$RUN_DIR/kat-values.txt"
-        python3 -I "$here/m3-kat-check.py" values "$KAT_FILE" > "$kat_values" && [ -s "$kat_values" ] \
-            || fx_die "cannot list the KAT values"
-        python3 -I "$here/m3-kat-check.py" assert-clean "$RUN_DIR/server.log" "$RUN_DIR/oracle.log" \
-            || fx_die "a hex dump row survived sanitizing"
-        if grep -q -F -f "$kat_values" "$RUN_DIR/server.log" "$RUN_DIR/oracle.log"; then
-            rm -f "$kat_values"
-            fx_die "KAT values survived sanitizing"
-        fi
-        if grep -q -F -f <(grep -v '^[[:space:]]*$' "$SECRETS_LIST") "$RUN_DIR/server.log" "$RUN_DIR/oracle.log"; then
-            rm -f "$kat_values"
-            fx_die "a run secret survived sanitizing"
-        fi
-        rm -f "$kat_values" "$RUN_DIR/server-raw.log"
+        assert_kat_clean "$KAT_FILE"
+        rm -f "$RUN_DIR/server-raw.log"
         echo "kat: ${KAT_FILE} written; sanitized logs hold no KAT value and no run secret"
     fi
+}
+
+# Fails unless the sanitized gateway and oracle logs hold no hex dump row, no value of
+# the given KAT file and no run secret: assert_kat_clean <kat-file>.
+assert_kat_clean() {
+    local kat_values="$RUN_DIR/kat-values.txt"
+    python3 -I "$here/m3-kat-check.py" values "$1" > "$kat_values" && [ -s "$kat_values" ] \
+        || fx_die "cannot list the KAT values of $1"
+    python3 -I "$here/m3-kat-check.py" assert-clean "$RUN_DIR/server.log" "$RUN_DIR/oracle.log" \
+        || fx_die "a hex dump row survived sanitizing"
+    if grep -q -F -f "$kat_values" "$RUN_DIR/server.log" "$RUN_DIR/oracle.log"; then
+        rm -f "$kat_values"
+        fx_die "KAT values survived sanitizing"
+    fi
+    if grep -q -F -f <(grep -v '^[[:space:]]*$' "$SECRETS_LIST") "$RUN_DIR/server.log" "$RUN_DIR/oracle.log"; then
+        rm -f "$kat_values"
+        fx_die "a run secret survived sanitizing"
+    fi
+    rm -f "$kat_values"
+}
+
+# Prints how many gateway log lines match an extended regex.
+gateway_count() {
+    vm "docker exec '${GATEWAY}' grep -cE '$1' /var/log/charon.log || true"
+}
+
+# Prints the unique id of the gateway's CHILD SA 'net' under an IKE SA name.
+gateway_child_id() {
+    vm "docker exec '${GATEWAY}' swanctl --list-sas --ike '$1'" | sed -nE 's/^ *net: #([0-9]+),.*/\1/p' | head -n 1
+}
+
+# In the kat-rekey variant: with the oracle's IKE SA up, brings up a second oracle IKE SA
+# on rw-rekey-pfs, then has the gateway rekey, one at a time, the oracle's CHILD SA (no
+# key exchange), the pfs CHILD SA (ECP-256 key exchange) and the oracle's IKE SA. The
+# gateway log line count after each step goes to kat-rekey-marks.txt, so
+# m3-kat-check.py extract-rekey reads each step's dumps from its own slice.
+kat_rekey_steps() {
+    local marks="$RUN_DIR/kat-rekey-marks.txt" n id
+    : > "$marks"
+    printf 'oracle-up %s\n' "$(gateway_log_lines)" >> "$marks"
+
+    vm "docker exec '${ORACLE}' swanctl --initiate --ike pfs --child net --timeout 20" > "$RUN_DIR/oracle-pfs-initiate.txt" 2>&1 \
+        || { sanitize < "$RUN_DIR/oracle-pfs-initiate.txt" | tail -n 25 >&2; fx_die "oracle swanctl --initiate pfs failed"; }
+    wait_for_count "CHILD_SA net\{[0-9]+\} established" 1 50 || fx_die "the pfs CHILD SA did not come up"
+    vm "docker exec '${GATEWAY}' grep -qE \"IKE_SA rw-rekey-pfs\\[[0-9]+\\] established\" /var/log/charon.log" \
+        || fx_die "the oracle's pfs connection was not served by rw-rekey-pfs"
+    printf 'pfs-up %s\n' "$(gateway_log_lines)" >> "$marks"
+
+    local step conn
+    for step in child-rekey:rw-oracle pfs-rekey:rw-rekey-pfs; do
+        conn="${step#*:}"
+        id="$(gateway_child_id "$conn")"
+        [ -n "$id" ] || fx_die "no CHILD SA under ${conn} on the gateway"
+        n="$(gateway_count 'rekeyed CHILD_SA')"
+        vm "docker exec '${GATEWAY}' swanctl --rekey --child-id '${id}'" >/dev/null \
+            || fx_die "gateway swanctl --rekey --child-id ${id} failed"
+        wait_for_count 'rekeyed CHILD_SA' "$n" 50 || fx_die "the gateway did not rekey CHILD SA ${id} of ${conn}"
+        wait_for_count "closing CHILD_SA net\{${id}\}" 0 50 || fx_die "the gateway did not close the rekeyed CHILD SA ${id}"
+        printf '%s %s\n' "${step%%:*}" "$(gateway_log_lines)" >> "$marks"
+    done
+
+    n="$(gateway_count 'IKE_SA rw-oracle\[[0-9]+\] rekeyed between')"
+    vm "docker exec '${GATEWAY}' swanctl --rekey --ike rw-oracle" >/dev/null || fx_die "gateway swanctl --rekey --ike rw-oracle failed"
+    wait_for_count 'IKE_SA rw-oracle\[[0-9]+\] rekeyed between' "$n" 50 || fx_die "the gateway did not rekey the oracle's IKE SA"
+    # The old IKE SA goes once its DELETE is answered; only the new one is listed then.
+    vm "i=0; until [ \"\$(docker exec '${GATEWAY}' swanctl --list-sas --ike rw-oracle | grep -c '^rw-oracle: #')\" = 1 ]; do
+            i=\$((i + 1)); [ \$i -lt 50 ] || exit 1; sleep 0.2
+        done" || fx_die "the gateway kept two rw-oracle IKE SAs after the rekey"
+    printf 'ike-rekey %s\n' "$(gateway_log_lines)" >> "$marks"
+    vm "docker exec '${GATEWAY}' swanctl --list-sas --ike rw-oracle" > "$RUN_DIR/kat-rekey-sas.txt" \
+        || fx_die "cannot list the gateway's rw-oracle SAs"
+    grep -E 'rekeyed CHILD_SA|rekeyed between|selected proposal' <(sanitize < <(vm "docker exec '${GATEWAY}' cat /var/log/charon.log")) \
+        | sed -E 's/^[^]]*\] //' | sed 's/^/kat-rekey-log: /' | tail -n 12 || true
+
+    vm "docker exec '${ORACLE}' swanctl --terminate --ike pfs --timeout 10" >/dev/null 2>&1 \
+        || echo "${FX_TAG}: oracle terminate of pfs reported an error" >&2
 }
 
 cmd_oracle() {
@@ -605,11 +780,15 @@ cmd_oracle() {
     vm "cid=\$(docker ps -a -q --filter 'label=${RUN_LABEL}' --filter 'label=vpnrs.m3.role=oracle'); if [ -n \"\$cid\" ]; then docker rm -f \$cid >/dev/null; fi; [ -z \"\$(docker ps -a -q --filter 'label=${RUN_LABEL}' --filter 'label=vpnrs.m3.role=oracle')\" ]" \
         || { echo "${FX_TAG}: oracle container ${ORACLE} could not be removed" >&2; rc=1; }
     rm -f "$(pass_file oracle)"
-    left="$(sas_count "$(eap_id oracle)" 25)" || left="?"
-    if [ "$left" != "0" ]; then
-        echo "${FX_TAG}: gateway still holds ${left} IKE SA(s) for the oracle after terminate" >&2
-        rc=1
-    fi
+    local oracle_users=(oracle) u
+    [ "$variant" = "kat-rekey" ] && oracle_users+=(rekey-pfs)
+    for u in "${oracle_users[@]}"; do
+        left="$(sas_count "$(eap_id "$u")" 25)" || left="?"
+        if [ "$left" != "0" ]; then
+            echo "${FX_TAG}: gateway still holds ${left} IKE SA(s) for the oracle's ${u} identity after terminate" >&2
+            rc=1
+        fi
+    done
     [ "$rc" -eq 0 ] && echo "oracle: container removed; its password deleted; no gateway SA left for it"
     return "$rc"
 }
@@ -711,6 +890,21 @@ cmd_env() {
     cat "$EXPORTS_FILE"
 }
 
+cmd_user_env() {
+    local user="${2:-}" addr
+    [ -n "$user" ] || fx_die "usage: m3-fixture.sh user-env <user>"
+    addr="$(user_addr "$user")" || fx_die "unknown user '${user}' (one of: ${USERS[*]})"
+    [ -f "$(pass_file "$user")" ] || fx_die "no password file for ${user}; run 'm3-fixture.sh up' first"
+    printf 'export VPNRS_IPSEC_EAP_ID=%q\n' "$(eap_id "$user")"
+    printf 'export VPNRS_IPSEC_PASSWORD_FILE=%q\n' "$(pass_file "$user")"
+    printf 'export VPNRS_IPSEC_EXPECTED_ADDR=%q\n' "${addr}/32"
+}
+
+cmd_dns_stats() {
+    load_state
+    vm "docker exec '${GATEWAY}' cat /var/log/m3-dns-stats.json" || fx_die "cannot read the DNS responder's counts"
+}
+
 cmd_down() {
     remove_owned_resources
     echo "m3-fixture down: run=${RUN_ID} removed; no owned containers, networks or local secrets remain"
@@ -724,9 +918,11 @@ case "$cmd" in
     sas) cmd_sas "$@" ;;
     ipsec0) cmd_ipsec0 ;;
     env) cmd_env ;;
+    user-env) cmd_user_env "$@" ;;
+    dns-stats) cmd_dns_stats ;;
     down) cmd_down ;;
     *)
-        echo "usage: m3-fixture.sh <up [run-id]|oracle|probe|server-log|sas <eap-id>|env|down [run-id]>" >&2
+        echo "usage: m3-fixture.sh <up [run-id]|oracle|probe|server-log|sas <eap-id>|ipsec0|env|user-env <user>|dns-stats|down [run-id]>" >&2
         exit 2
         ;;
 esac

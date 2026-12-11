@@ -5,7 +5,7 @@
 # teardown and snapshot errors separately. The fixture compares the VM's IPsec kernel
 # modules before up, after charon starts, and after down.
 #
-# usage: run-m3.sh [--leak-audit] <oracle|probe|kat|rollback <step>|smoke|retry|data|echo|all|all-lab|check-exact-filter <name>>
+# usage: run-m3.sh [--leak-audit] <oracle|probe|kat|kat-rekey|rollback <step>|<cargo case>|all|all-lab|all-long|check-exact-filter <name>>
 #   --leak-audit     run the echo case under strace with scripts/leak/audit.sh rules;
 #                    traces stay in the run directory
 #   oracle           stock strongSwan client through the published VM port, TCP echo,
@@ -14,11 +14,20 @@
 #   kat              oracle pinned to aes256gcm16-prfsha256-ecp256 with a level-4 gateway log;
 #                    writes kat.txt to the run directory (VPNRS_M3_WRITE_FIXTURE=1 also copies it
 #                    to crates/vpn-ipsec/tests/fixtures/kat-strongswan-6.0.1.txt)
+#   kat-rekey        oracle (plus a second oracle IKE SA on rw-rekey-pfs) with a level-4
+#                    gateway log; the gateway rekeys a CHILD SA without and with ECP-256
+#                    and an IKE SA, and kat-rekey.txt goes to the run directory
+#                    (VPNRS_M3_WRITE_FIXTURE=1 also copies it to
+#                    crates/vpn-ipsec/tests/fixtures/kat-rekey-strongswan-6.0.1.txt)
 #   rollback <step>  fixture up with an injected failure after pki|network|gateway|secrets;
 #                    passes when up fails and nothing the run owns remains
-#   smoke|retry|data|echo  probe, then one exact Cargo test (see CARGO_CASES)
-#   all              all-lab, then retry on a second (retry-variant) fixture
+#   <cargo case>     probe, then one exact Cargo test as the case's own EAP user (see
+#                    CARGO_CASES): smoke, retry, data, echo, child-rekey, ike-rekey,
+#                    rekey-pfs, client-rekey, client-rekey-pfs, reauth, udp-dns
+#   all              all-lab and all-long, then retry on a second (retry-variant) fixture
 #   all-lab          oracle, probe, smoke, data, echo on one lab fixture
+#   all-long         probe, then the rekey, reauthentication and UDP/DNS cases (60-105 s
+#                    each) on one lab fixture
 # For manual Cargo runs, use m3-fixture.sh up / down instead.
 set -euo pipefail
 
@@ -28,16 +37,26 @@ CARGO_BIN="${CARGO:-$(command -v cargo 2>/dev/null || echo "$HOME/.cargo/bin/car
 FX_TAG="run-m3"
 source "$here/lib-fixture.sh"
 KAT_FIXTURE="$REPO_ROOT/crates/vpn-ipsec/tests/fixtures/kat-strongswan-6.0.1.txt"
+KAT_REKEY_FIXTURE="$REPO_ROOT/crates/vpn-ipsec/tests/fixtures/kat-rekey-strongswan-6.0.1.txt"
 
 # Cargo case table: case -> "<package>|<extra cargo test args>|<exact test name>|<eap user>".
-# An empty entry means the case is not wired yet and the runner exits 2 before
-# creating any VM resource.
+# The test runs as that fixture user (its EAP identity, password and pool address), so
+# it lands on the user's gateway connection, rw-<user>. An empty entry means the case is
+# not wired yet and the runner exits 2 before creating any VM resource.
 declare -A CARGO_CASES=(
     [smoke]="vpn-ipsec|--test live_ipsec_steps|live_ipsec_handshake|proto"
     [retry]="vpn-ipsec|--test live_ipsec_steps|live_ipsec_retry|retry"
     [data]="vpn-ipsec|--test live_ipsec_steps|live_ipsec_data|proto"
     [echo]="vpn-client-rs|--features ipsec --test live_ipsec|live_ipsec_echo|proto"
+    [child-rekey]="vpn-ipsec|--test live_ipsec_steps|live_child_rekey|rekey"
+    [ike-rekey]="vpn-ipsec|--test live_ipsec_steps|live_ike_rekey|rekey"
+    [rekey-pfs]="vpn-ipsec|--test live_ipsec_steps|live_rekey_pfs|rekey-pfs"
+    [client-rekey]="vpn-ipsec|--features testing --test live_ipsec_steps|live_client_rekey|client-rekey"
+    [client-rekey-pfs]="vpn-ipsec|--features testing --test live_ipsec_steps|live_client_rekey_pfs|client-rekey-pfs"
+    [reauth]="vpn-client-rs|--features ipsec --test live_ipsec|live_reauth_rebind|reauth"
+    [udp-dns]="vpn-client-rs|--features ipsec --test live_ipsec|live_ipsec_udp_dns|dns"
 )
+LONG_CASES=(child-rekey ike-rekey rekey-pfs client-rekey client-rekey-pfs reauth udp-dns)
 
 fx_refuse_root
 
@@ -58,7 +77,7 @@ fi
 
 case_cmd="${1:-}"
 if [ -z "$case_cmd" ]; then
-    echo "usage: run-m3.sh [--leak-audit] <oracle|probe|kat|rollback <step>|smoke|retry|data|echo|all|check-exact-filter <test-name>>" >&2
+    echo "usage: run-m3.sh [--leak-audit] <oracle|probe|kat|kat-rekey|rollback <step>|<cargo case>|all|all-lab|all-long|check-exact-filter <test-name>>" >&2
     exit 2
 fi
 
@@ -80,6 +99,7 @@ fail_step=""
 case "$case_cmd" in
     oracle|probe) ;;
     kat) variant="kat"; run_prefix="m3kat" ;;
+    kat-rekey) variant="kat-rekey"; run_prefix="m3katr" ;;
     rollback)
         fail_step="${2:-}"
         case "$fail_step" in
@@ -88,10 +108,13 @@ case "$case_cmd" in
         esac
         run_prefix="m3rb"
         ;;
-    smoke|data|echo) cargo_cases=("$case_cmd") ;;
+    smoke|data|echo|child-rekey|ike-rekey|rekey-pfs|client-rekey|client-rekey-pfs|reauth|udp-dns)
+        cargo_cases=("$case_cmd")
+        ;;
     retry) variant="retry"; run_prefix="m3rt"; cargo_cases=(retry) ;;
     all) ;;
     all-lab) cargo_cases=(smoke data echo) ;;
+    all-long) cargo_cases=("${LONG_CASES[@]}") ;;
     *)
         echo "run-m3: unsupported case '$case_cmd'" >&2
         exit 2
@@ -105,8 +128,9 @@ fi
 # `all` needs two fixtures: the retry case needs the retry variant's gateway.
 if [ "$case_cmd" = "all" ]; then
     "$0" ${LEAK_AUDIT_TEST:+--leak-audit} all-lab || exit $?
+    "$0" all-long || exit $?
     "$0" retry || exit $?
-    echo "run-m3: case 'all' passed (lab fixture: oracle, probe, smoke, data, echo; retry fixture: retry)"
+    echo "run-m3: case 'all' passed (lab fixtures: oracle, probe, smoke, data, echo; ${LONG_CASES[*]}; retry fixture: retry)"
     exit 0
 fi
 
@@ -245,20 +269,32 @@ run_probe() {
 
 run_cargo_case() {
     cargo_case_parts "$1"
-    local id="vpnrs-${case_user}@vpnrs-m3.test" leftover
+    local id="vpnrs-${case_user}@vpnrs-m3.test" leftover user_env log_from
     leftover="$("$here/m3-fixture.sh" sas "$id")"
     [ "$leftover" = "0" ] || fx_die "LAB DEFECT: gateway still holds ${leftover} IKE SA(s) for ${id} before case $1"
-    local esp_before esp_after
+    user_env="$("$here/m3-fixture.sh" user-env "$case_user")"
+    "$here/m3-fixture.sh" server-log >/dev/null
+    log_from=$(( $(wc -l < "$RUN_DIR/server.log") + 1 ))
+    local esp_before esp_after started
     esp_before="$("$here/m3-fixture.sh" ipsec0)"
-    run_exact_live_test "$RUN_DIR/$1.log" "$case_pkg" "$case_args" "$case_name"
+    started="$(date -u +%H:%M:%S)"
+    (
+        eval "$user_env"
+        run_exact_live_test "$RUN_DIR/$1.log" "$case_pkg" "$case_args" "$case_name"
+    )
     esp_after="$("$here/m3-fixture.sh" ipsec0)"
-    echo "$1-test: PASS ($case_name)" | tee -a "$SUMMARY"
+    echo "$1-test: PASS ($case_name as ${case_user}, started ${started}Z, ended $(date -u +%H:%M:%S)Z)" | tee -a "$SUMMARY"
     # libtest prints a test's output after "test <name> ... " on the same line.
-    grep -oE '(established in|handshake [0-9]+ ms|icmp echo|tcp echo).*' "$RUN_DIR/$1.log" \
+    grep -oE '(established in|handshake [0-9]+ ms|icmp echo|tcp echo|udp echo ok|dns ok|echo soak|driver: [0-9]+ x |reauthentication:|[0-9]+ s: (Reconnecting|Connecting|Connected)).*' "$RUN_DIR/$1.log" \
         | sed "s/^/$1-evidence: /" | tee -a "$SUMMARY" || true
     "$here/m3-fixture.sh" server-log >/dev/null
-    check_gateway_log "$1" "$id"
-    if [ "$1" = "data" ] || [ "$1" = "echo" ]; then
+    # This case's own part of the gateway log; earlier cases share the gateway.
+    tail -n "+${log_from}" "$RUN_DIR/server.log" > "$RUN_DIR/$1-server.log"
+    check_gateway_log "$1" "$id" "$RUN_DIR/$1-server.log"
+    if [ "$1" = "udp-dns" ]; then
+        check_dns_stats
+    fi
+    if [ "$1" != "smoke" ] && [ "$1" != "retry" ]; then
         [ "$esp_after" -gt "$esp_before" ] \
             || fx_die "gateway ipsec0 counters did not grow across case $1 (${esp_before} -> ${esp_after})"
         echo "$1-userspace-esp: PASS (gateway ipsec0 packets ${esp_before} -> ${esp_after})" | tee -a "$SUMMARY"
@@ -268,31 +304,78 @@ run_cargo_case() {
     echo "$1-sas-after: PASS (none left for ${id})" | tee -a "$SUMMARY"
 }
 
-# Asserts that the gateway's own log shows what the client claimed: the IKE and CHILD
-# SAs, the virtual IP, the client's DELETE and, for retry, the COOKIE and INVALID_KE.
+# Asserts that the gateway's own log (this case's slice) shows what the client claimed:
+# the IKE and CHILD SAs, the virtual IP, the client's DELETE and, per case, the COOKIE
+# and INVALID_KE, the rekeys, the PFS groups and AUTH_LIFETIME, each at least the given
+# number of times; and that no rekey failed and no SA expired.
 check_gateway_log() {
-    local c="$1" id="$2" log="$RUN_DIR/server.log" conn addr pattern
+    local c="$1" id="$2" log="$3" conn addr spec min pattern n
     conn="rw-${case_user}"
-    # shellcheck disable=SC1091
-    addr="$(source "$RUN_DIR/ipsec-exports.sh"; printf '%s' "${VPNRS_IPSEC_EXPECTED_ADDR%/*}")"
-    local patterns=(
-        "IKE_SA ${conn}\\[[0-9]+\\] established"
-        "CHILD_SA net\\{[0-9]+\\} established"
-        "assigning virtual IP ${addr//./\\.} to peer '${id}'"
-        "received DELETE for IKE_SA ${conn}\\["
+    addr="$(eval "$("$here/m3-fixture.sh" user-env "$case_user")"; printf '%s' "${VPNRS_IPSEC_EXPECTED_ADDR%/*}")"
+    local rekeyed_child="rekeyed CHILD_SA net\\{[0-9]+\\} with SPIs"
+    local rekeyed_ike="IKE_SA ${conn}\\[[0-9]+\\] rekeyed between"
+    local specs=(
+        "1|IKE_SA ${conn}\\[[0-9]+\\] established"
+        "1|CHILD_SA net\\{[0-9]+\\} established"
+        "1|assigning virtual IP ${addr//./\\.} to peer '${id}'"
+        "1|received DELETE for IKE_SA ${conn}\\["
     )
-    [ "$c" = "retry" ] && patterns+=("N\\(COOKIE\\)" "requesting ECP_384")
-    for pattern in "${patterns[@]}"; do
-        grep -qE "$pattern" "$log" || fx_die "gateway log lacks /${pattern}/ for case $c"
+    case "$c" in
+        retry) specs+=("1|N\\(COOKIE\\)" "1|requesting ECP_384") ;;
+        child-rekey) specs+=("2|${rekeyed_child}") ;;
+        ike-rekey) specs+=("1|${rekeyed_ike}" "3|${rekeyed_child}") ;;
+        rekey-pfs) specs+=("2|${rekeyed_child}" "2|selected proposal: ESP:AES_GCM_16_256/ECP_256/NO_EXT_SEQ") ;;
+        client-rekey) specs+=("3|${rekeyed_child}" "2|${rekeyed_ike}") ;;
+        client-rekey-pfs)
+            specs+=("3|${rekeyed_child}" "2|${rekeyed_ike}"
+                "3|key exchange method ECP_256 unacceptable, requesting ECP_384"
+                "3|selected proposal: ESP:AES_GCM_16_256/ECP_384/NO_EXT_SEQ")
+            ;;
+        reauth)
+            specs+=("2|IKE_SA ${conn}\\[[0-9]+\\] established"
+                "2|generating IKE_AUTH response [0-9]+ \\[.*N\\(AUTH_LFT\\)"
+                "2|received DELETE for IKE_SA ${conn}\\[")
+            ;;
+    esac
+    for spec in "${specs[@]}"; do
+        min="${spec%%|*}"
+        pattern="${spec#*|}"
+        n="$(grep -cE "$pattern" "$log" || true)"
+        [ "$n" -ge "$min" ] || fx_die "gateway log has ${n} x /${pattern}/ for case $c, expected at least ${min}"
+        if [ "$min" -gt 1 ]; then
+            echo "$c-gateway-count: ${n} x /${pattern}/ (at least ${min})" | tee -a "$SUMMARY"
+        fi
     done
+    if grep -E 'CHILD_SA rekeying failed|IKE_SA rekeying failed|no acceptable proposal found|closing expired CHILD_SA|did not reauthenticate' "$log" >&2; then
+        fx_die "gateway log shows a failed rekey, an expired SA or a missed reauthentication for case $c"
+    fi
     # libipsec reports ESP failures (ICV, decryption, replay) on its ESP lines.
     if grep -iE 'esp.*(fail|replay|invalid)' "$log" >&2; then
         fx_die "gateway log shows ESP errors for case $c"
     fi
-    echo "$c-gateway-log: PASS (${#patterns[@]} expected lines)" | tee -a "$SUMMARY"
+    echo "$c-gateway-log: PASS (${#specs[@]} expected lines)" | tee -a "$SUMMARY"
     # Evidence for the report: what the gateway negotiated, from its sanitized log.
-    grep -E 'selected proposal|EAP method [A-Z_0-9]+ succeeded|authentication of .+ successful|NAT|UDP encap|CHILD_SA net\{[0-9]+\} established' "$log" \
+    grep -E 'selected proposal|EAP method [A-Z_0-9]+ succeeded|authentication of .+ successful|NAT|UDP encap|CHILD_SA net\{[0-9]+\} established|unacceptable, requesting|scheduling reauthentication' "$log" \
         | sed -E 's/^[^]]*\] //' | sort -u | sed "s/^/$c-gateway: /" | tee -a "$SUMMARY" || true
+}
+
+# The tunnel DNS responder saw the test's A and AAAA queries for the run's own name, over
+# UDP to the gateway's inner address, which only the tunnel reaches.
+check_dns_stats() {
+    local stats="$RUN_DIR/udp-dns-stats.json"
+    "$here/m3-fixture.sh" dns-stats > "$stats"
+    python3 -I -c '
+import json, sys
+stats = json.load(open(sys.argv[1]))
+name = sys.argv[2].rstrip(".") + "."
+counts = []
+for qtype, label in ((1, "A"), (28, "AAAA")):
+    n = stats["names"].get(f"udp:{name}:{qtype}", 0)
+    if n < 1:
+        sys.exit(f"the tunnel DNS responder saw no {label} query for {name}: {stats}")
+    counts.append(f"{label} x{n}")
+print(f"udp-dns-responder: {name} " + ", ".join(counts) + " over UDP via the tunnel")
+' "$stats" "$VPNRS_IPSEC_DNS_NAME" | tee -a "$SUMMARY"
 }
 
 case "$case_cmd" in
@@ -313,7 +396,23 @@ case "$case_cmd" in
             echo "fixture-file: ${KAT_FIXTURE#"$REPO_ROOT"/} updated" | tee -a "$SUMMARY"
         fi
         ;;
-    smoke|data|echo|retry)
+    kat-rekey)
+        run_oracle
+        python3 -I "$here/m3-kat-check.py" check "$RUN_DIR/kat-rekey.txt" | tee -a "$SUMMARY"
+        if [ "${VPNRS_M3_WRITE_FIXTURE:-0}" = "1" ]; then
+            mkdir -p "$(dirname "$KAT_REKEY_FIXTURE")"
+            cp "$RUN_DIR/kat-rekey.txt" "$KAT_REKEY_FIXTURE"
+            chmod 644 "$KAT_REKEY_FIXTURE"
+            echo "fixture-file: ${KAT_REKEY_FIXTURE#"$REPO_ROOT"/} updated" | tee -a "$SUMMARY"
+        fi
+        ;;
+    all-long)
+        run_probe
+        for c in "${cargo_cases[@]}"; do
+            run_cargo_case "$c"
+        done
+        ;;
+    smoke|data|echo|retry|child-rekey|ike-rekey|rekey-pfs|client-rekey|client-rekey-pfs|reauth|udp-dns)
         run_probe
         run_cargo_case "$case_cmd"
         ;;
