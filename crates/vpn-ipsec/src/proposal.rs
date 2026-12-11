@@ -625,13 +625,25 @@ pub(crate) fn select_ike_rekey(
 }
 
 /// Our CHILD SA rekey offer, carrying our new inbound SPI: proposal 1 is `cipher` with a
-/// key exchange in `group`, proposal 2 the same cipher without one. A gateway that wants
-/// PFS takes the first, one without a group in its policy the second (strongSwan treats
-/// the group of an ESP proposal as optional), so one request suits both.
+/// key exchange, proposal 2 the same cipher without one. A gateway that wants PFS takes
+/// the first, one without a group in its policy the second (strongSwan treats the group
+/// of an ESP proposal as optional), so one request suits both.
+///
+/// Proposal 1 lists `group`, the group of our KEi, first and then every other group we
+/// support. A gateway whose PFS policy names another of them then answers
+/// `INVALID_KE_PAYLOAD` with that group and the request is sent again in it (RFC 7296
+/// §1.3.1); offering `group` alone would draw `NO_PROPOSAL_CHOSEN`, and the CHILD SA
+/// could never be rekeyed.
 pub(crate) fn child_rekey_offer(our_spi: [u8; 4], cipher: Cipher, group: DhGroup) -> Vec<Proposal> {
     let esn = plain(transform_type::ESN, ESN_NONE);
     let mut with_ke = cipher_transforms(cipher);
-    with_ke.extend([plain(transform_type::KE, group.id()), esn]);
+    let others = GROUPS.into_iter().filter(|g| *g != group);
+    with_ke.extend(
+        std::iter::once(group)
+            .chain(others)
+            .map(|g| plain(transform_type::KE, g.id())),
+    );
+    with_ke.push(esn);
     let mut without = cipher_transforms(cipher);
     without.push(esn);
     vec![
@@ -1395,6 +1407,34 @@ mod tests {
         let mut lowest = esp_reply(vec![gcm(256), esn()]);
         lowest[0].spi = vec![0, 0, 1, 0];
         assert!(select_esp_m3(&lowest).is_ok());
+    }
+
+    /// A gateway whose PFS policy wants another group than our KEi's must find that group
+    /// in our offer, so it can answer INVALID_KE_PAYLOAD instead of NO_PROPOSAL_CHOSEN
+    /// (strongSwan 6.0.1 with an ECP-384-only ESP policy did the latter while the offer
+    /// held the IKE SA's ECP-256 alone).
+    #[test]
+    fn the_child_rekey_offer_lists_every_group_with_the_key_share_group_first() {
+        for group in GROUPS {
+            let offer = child_rekey_offer([0xc7, 0, 0, 1], GCM256, group);
+            let offered: Vec<u16> = offer[0]
+                .transforms
+                .iter()
+                .filter(|t| t.kind == transform_type::KE)
+                .map(|t| t.id)
+                .collect();
+            assert_eq!(offered.len(), GROUPS.len(), "{group:?}");
+            assert_eq!(offered[0], group.id(), "the KEi group leads");
+            for g in GROUPS {
+                assert!(offered.contains(&g.id()), "{g:?} offered");
+            }
+            // Our own responder logic, given a KE payload in another offered group,
+            // would accept it as offered; the gateway's answer to a share in a group it
+            // does not want names one of these groups.
+            let other = GROUPS.into_iter().find(|g| *g != group).unwrap();
+            let choice = select_child_rekey(&offer, GCM256, false, Some(other.id())).unwrap();
+            assert_eq!(choice.group, Some(other));
+        }
     }
 
     /// Our CHILD SA rekey offer, and the gateway's choice of either proposal checked

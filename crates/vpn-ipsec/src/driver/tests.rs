@@ -16,7 +16,7 @@ use crate::handshake::{ChildSa, HandshakeStats, TunnelParams};
 use crate::keys::{self, ChildKeys, DhGroup, KeyShare, Prf};
 use crate::testing::in_flight::Link;
 use crate::testing::{any_ipv4, child_rekey_request, ike_rekey_request};
-use crate::wire::{Notify, Proposal};
+use crate::wire::{Notify, Proposal, transform_type};
 
 /// A rekey time long enough for a test to answer late, and the expiry after it.
 const LIFETIME: Duration = Duration::from_secs(100);
@@ -390,12 +390,18 @@ impl Peer {
             panic!("a CHILD SA rekey request: {payloads:?}")
         };
         let number = if pfs { 1 } else { 2 };
-        let proposal = req
+        let mut proposal = req
             .proposals
             .iter()
             .find(|p| p.number == number)
             .expect("offered")
             .clone();
+        // A gateway answers with one transform of each type: of the offered groups, the
+        // one of the KEi payload.
+        let kei_group = req.ke.as_ref().map(|ke| ke.group);
+        proposal
+            .transforms
+            .retain(|t| t.kind != transform_type::KE || Some(t.id) == kei_group);
         let client_spi: [u8; 4] = proposal.spi.as_slice().try_into().unwrap();
         self.rekeys += 1;
         let gateway_spi = [0xd8, 0, 0, self.rekeys];
