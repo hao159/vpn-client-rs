@@ -1556,6 +1556,41 @@ async fn a_gateway_that_deletes_the_new_child_sa_keeps_the_old_one() {
     assert!(!r.driver.is_finished());
 }
 
+/// strongSwan 6.0.1 answers a rekey response it cannot install, outside a collision, by
+/// deleting its new SA and the SA it rekeyed in one DELETE and then creating a fresh
+/// CHILD SA (`child_rekey.c`: `handle_local_failure`, `build_i_delete_both_recreate`).
+/// With both SAs gone the tunnel ends, and a rebinding session reconnects.
+#[tokio::test(start_paused = true)]
+async fn a_gateway_that_deletes_the_new_and_the_old_child_sa_ends_the_tunnel() {
+    let mut r = rig(IDLE).await;
+    let answer = r.peer.rekey_child(Some(DhGroup::Ecp256)).await;
+    let (proposal, _, _) = reply_parts(&answer.payloads);
+    let new_client_spi: [u8; 4] = proposal.spi.as_slice().try_into().unwrap();
+    let old = r
+        .peer
+        .old_esp
+        .as_ref()
+        .expect("the rekeyed SA")
+        .inbound_spi();
+    let both = vec![r.peer.esp.inbound_spi().to_vec(), old.to_vec()];
+    let answer = r
+        .peer
+        .ask(
+            exchange::INFORMATIONAL,
+            &[Payload::Delete(Delete {
+                protocol: protocol::ESP,
+                spis: both,
+            })],
+        )
+        .await;
+    let [Payload::Delete(Delete { protocol, spis })] = answer.payloads.as_slice() else {
+        panic!("one DELETE in the answer: {:?}", answer.payloads);
+    };
+    assert_eq!(*protocol, protocol::ESP);
+    assert!(spis.contains(&new_client_spi.to_vec()) && spis.contains(&CLIENT_SPI.to_vec()));
+    lost_with(finished(r.driver).await, "gateway deleted the child SA");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_rejected_ike_rekey_rolls_back_to_the_old_ike_sa() {
     // The gateway goes on with the old IKE SA with a CHILD SA rekey, or with a liveness
