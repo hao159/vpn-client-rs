@@ -90,7 +90,6 @@ async fn one_packet_echoes_through_connect_and_the_packet_channel() {
     cancel.cancel();
     assert!(tunnel.driver.await.unwrap().is_ok());
     audit("session-end");
-    tokio::time::sleep(Duration::from_millis(50)).await;
     stop.send(()).unwrap();
     let gw = gateway.await.unwrap();
     assert_eq!(gw.deletes, 1, "the DELETE on exit reached the gateway");
@@ -128,6 +127,7 @@ fn traffic_selectors_become_routes() {
         address: ASSIGNED,
         dns: vec![],
         routes,
+        local_selectors: vec![],
         subnets: vec![],
     };
     let one = selector(Ipv4Addr::new(10, 209, 0, 1), Ipv4Addr::new(10, 209, 0, 1));
@@ -171,7 +171,6 @@ async fn a_failure_after_the_handshake_deletes_the_ike_sa() {
         "{:?}",
         r.err()
     );
-    tokio::time::sleep(Duration::from_millis(50)).await;
     stop.send(()).unwrap();
     let gw = gateway.await.unwrap();
     assert!(gw.established);
@@ -229,7 +228,6 @@ async fn a_one_time_code_without_a_prompter_fails_before_any_ike_traffic() {
     let (ctx, _events) = context(&cancel);
     let r = IpsecEngine::new(cfg).unwrap().connect(ctx).await;
     assert!(matches!(r, Err(VpnError::Rejected(_))), "{:?}", r.err());
-    tokio::time::sleep(Duration::from_millis(50)).await;
     stop.send(()).unwrap();
     assert_eq!(gateway.await.unwrap().distinct_requests, 0);
 }
@@ -305,6 +303,7 @@ fn configuration_subnets_narrow_the_traffic_selectors() {
         address: ASSIGNED,
         dns: dns.into_iter().map(|d| IpAddr::V4(d.into())).collect(),
         routes,
+        local_selectors: vec![],
         subnets,
     };
     // Full tunnel: a FortiGate offering 0.0.0.0/0 both ways.
@@ -368,6 +367,7 @@ fn a_kept_dns_server_is_reachable_through_the_routes() {
             address: ASSIGNED,
             dns: vec![IpAddr::V4(Ipv4Addr::new(10, 20, 9, 9))],
             routes: vec![tsr],
+            local_selectors: vec![],
             subnets: vec![net("10.20.1.0/24")],
         },
         1400,
@@ -521,7 +521,6 @@ async fn a_lost_tunnel_rebinds_with_a_new_generation() {
     icmp_echo(&mut second, ASSIGNED).await;
 
     session.disconnect().await.unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
     stop.send(()).unwrap();
     let gw = gateway.await.unwrap();
     assert_eq!(gw.init_count, 2, "one IKE SA per generation");
@@ -558,8 +557,111 @@ async fn a_rebind_with_another_address_fails_the_session() {
         "the mismatched tunnel was installed"
     );
     session.disconnect().await.unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
     stop.send(()).unwrap();
     let gw = gateway.await.unwrap();
     assert_eq!(gw.init_count, 2);
+}
+
+/// A gateway `AUTH_LIFETIME` ends the first tunnel at 90 % of it; the session rebinds with
+/// a fresh handshake before the gateway would delete the IKE SA, and the first IKE SA is
+/// deleted on the way out.
+#[tokio::test(start_paused = true)]
+async fn the_gateway_authentication_lifetime_rebinds_before_it_ends() {
+    let mut behaviour = Behaviour::default();
+    behaviour.auth_lifetime_first_sa = Some(100);
+    let start = Instant::now();
+    let (mut session, mut generations, gateway, stop) = connect_losing_session(behaviour).await;
+    let mut events = session.take_events().unwrap();
+    let mut first = generations.recv().await.unwrap();
+    icmp_echo(&mut first, ASSIGNED).await;
+
+    let mut second = generations.recv().await.unwrap();
+    let rebound = start.elapsed();
+    assert!(
+        rebound >= Duration::from_secs(90) && rebound < Duration::from_secs(100),
+        "{rebound:?}"
+    );
+    let mut state = session.watch_state();
+    state
+        .wait_for(|s| *s == vpn_core::SessionState::Connected)
+        .await
+        .unwrap();
+    let mut seen = Vec::new();
+    while let Ok(e) = events.try_recv() {
+        seen.push(e);
+    }
+    assert!(
+        seen.contains(&SessionEvent::StateChanged(
+            vpn_core::SessionState::Reconnecting { attempt: 0 }
+        )),
+        "{seen:?}"
+    );
+    icmp_echo(&mut second, ASSIGNED).await;
+    // The second IKE SA carries no lifetime: no third generation.
+    tokio::time::sleep(Duration::from_secs(200)).await;
+    assert!(generations.try_recv().is_err());
+
+    session.disconnect().await.unwrap();
+    stop.send(()).unwrap();
+    let gw = gateway.await.unwrap();
+    assert_eq!(gw.init_count, 2, "one IKE SA per generation");
+    assert_eq!(
+        gw.deletes, 2,
+        "the first IKE SA was deleted before the rebind"
+    );
+}
+
+/// The test hook reaches the driver: with a 30 s CHILD SA lifetime the client starts a
+/// rekey, which this gateway leaves unanswered.
+#[cfg(feature = "testing")]
+#[tokio::test(start_paused = true)]
+async fn test_lifetimes_shorten_the_rekey_time() {
+    let ca = TestCa::new("engine ca");
+    let (addr, gateway, stop) = serve(Gateway::new(Behaviour::default(), &ca)).await;
+    let engine = IpsecEngine::new(mfa_config(addr, &ca, PASSWORD))
+        .unwrap()
+        .with_test_lifetimes(Duration::from_secs(30), Duration::from_secs(3600))
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let (ctx, _events) = context(&cancel);
+    let tunnel = engine.connect(ctx).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(25)).await;
+    assert!(!tunnel.driver.is_finished());
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    cancel.cancel();
+    assert!(tunnel.driver.await.unwrap().is_ok());
+    stop.send(()).unwrap();
+    let gw = gateway.await.unwrap();
+    assert!(gw.create_child_requests >= 1, "no CHILD SA rekey request");
+}
+
+/// The test hook refuses a lifetime under a second, and one too long for the clock
+/// neither panics nor rekeys.
+#[cfg(feature = "testing")]
+#[tokio::test(start_paused = true)]
+async fn test_lifetimes_refuse_zero_and_survive_the_longest() {
+    let ca = TestCa::new("engine ca");
+    let (addr, gateway, stop) = serve(Gateway::new(Behaviour::default(), &ca)).await;
+    let second = Duration::from_secs(1);
+    for (child, ike) in [(Duration::ZERO, second), (second, Duration::ZERO)] {
+        assert!(matches!(
+            IpsecEngine::new(mfa_config(addr, &ca, PASSWORD))
+                .unwrap()
+                .with_test_lifetimes(child, ike),
+            Err(VpnError::Config(_))
+        ));
+    }
+    let engine = IpsecEngine::new(mfa_config(addr, &ca, PASSWORD))
+        .unwrap()
+        .with_test_lifetimes(Duration::MAX, Duration::MAX)
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let (ctx, _events) = context(&cancel);
+    let tunnel = engine.connect(ctx).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert!(!tunnel.driver.is_finished());
+    cancel.cancel();
+    assert!(tunnel.driver.await.unwrap().is_ok());
+    stop.send(()).unwrap();
+    assert_eq!(gateway.await.unwrap().create_child_requests, 0);
 }

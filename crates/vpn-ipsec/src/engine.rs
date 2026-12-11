@@ -1,12 +1,32 @@
 //! [`vpn_core::VpnEngine`] implementation for IKEv2/IPsec with UDP-encapsulated ESP.
 //!
 //! An established tunnel's driver ends with [`VpnError::TunnelLost`] when the gateway
-//! stops answering the liveness check, deletes the IKE SA or the child SA, starts a
-//! rekey the client cannot answer, or when an SA's protection fails (sequence numbers
-//! exhausted). A session from `TunnelSession::connect_managed` (the client's
+//! stops answering a request, deletes the IKE SA or the child SA in use, when an SA
+//! expires or exhausts its sequence numbers without a successful rekey, or when the
+//! gateway's authentication lifetime is nearly over. A session from `TunnelSession::connect_managed` (the client's
 //! `connect_rebinding`) reconnects through the same engine after any of these, with a
 //! new IKE SA; every other driver error ends the session. The engine keeps no state
 //! between attempts, so one constructor serves both kinds of session.
+//!
+//! The rekey lifetimes can be shortened only with the `testing` feature. Without it,
+//! `with_test_lifetimes` does not exist (this example must not compile); with it, the
+//! same code builds.
+#![cfg_attr(
+    not(feature = "testing"),
+    doc = "```compile_fail\n\
+           let engine = vpn_ipsec::IpsecEngine::new(vpn_ipsec::IpsecConfig::default()).unwrap();\n\
+           let second = std::time::Duration::from_secs(1);\n\
+           let _ = engine.with_test_lifetimes(second, second);\n\
+           ```"
+)]
+#![cfg_attr(
+    feature = "testing",
+    doc = "```no_run\n\
+           let engine = vpn_ipsec::IpsecEngine::new(vpn_ipsec::IpsecConfig::default()).unwrap();\n\
+           let second = std::time::Duration::from_secs(1);\n\
+           let _ = engine.with_test_lifetimes(second, second);\n\
+           ```"
+)]
 
 use std::net::IpAddr;
 use std::time::Duration;
@@ -19,7 +39,7 @@ use vpn_core::{
 };
 
 use crate::config::IpsecConfig;
-use crate::driver::{self, BUF_SIZE, DriverParams};
+use crate::driver::{self, BUF_SIZE, DriverParams, Lifetimes};
 use crate::esp::{ESP_OVERHEAD, EspSa};
 use crate::exchange::Exchanger;
 use crate::handshake::{IkeSa, Interactive, TunnelParams, establish_with};
@@ -30,8 +50,12 @@ use crate::wire::TrafficSelector;
 pub(crate) const CONNECT_MARGIN: Duration = Duration::from_secs(1);
 
 /// Userspace IKEv2/IPsec client engine for one gateway (experimental).
+///
+/// The client rekeys its CHILD SA after 72 min ± 3 min or 2^31 outbound packets, and its
+/// IKE SA after 4.5 h ± 10 min. These lifetimes are fixed.
 pub struct IpsecEngine {
     config: IpsecConfig,
+    lifetimes: Lifetimes,
 }
 
 impl std::fmt::Debug for IpsecEngine {
@@ -46,7 +70,30 @@ impl IpsecEngine {
     /// Validates `config`.
     pub fn new(config: IpsecConfig) -> Result<Self, VpnError> {
         config.validate()?;
-        Ok(Self { config })
+        Ok(Self {
+            config,
+            lifetimes: Lifetimes::default(),
+        })
+    }
+
+    /// Rekeys the CHILD SA after `child` and the IKE SA after `ike`, without jitter, for
+    /// tests against a lab gateway. Not a stable API; production lifetimes are fixed.
+    ///
+    /// Each lifetime must be at least one second; a shorter one is a
+    /// [`VpnError::Config`]. A lifetime too long for the clock never comes due.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn with_test_lifetimes(self, child: Duration, ike: Duration) -> Result<Self, VpnError> {
+        const MIN: Duration = Duration::from_secs(1);
+        if child < MIN || ike < MIN {
+            return Err(VpnError::Config(
+                "test lifetimes must be at least one second".into(),
+            ));
+        }
+        Ok(Self {
+            lifetimes: Lifetimes::fixed(child, ike),
+            ..self
+        })
     }
 
     /// Capabilities of every IPsec engine; needs no instance.
@@ -228,6 +275,7 @@ impl VpnEngine for IpsecEngine {
             local,
             mtu: usize::from(config.mtu),
             dpd_interval: self.config.dpd_interval,
+            lifetimes: self.lifetimes,
             events: ctx.events.clone(),
             cancel: ctx.cancel.clone(),
         }));
