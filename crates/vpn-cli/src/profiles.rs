@@ -180,7 +180,7 @@ mod import {
         })?;
         // The checks above looked at the path; this one looks at what was opened.
         let meta = file.metadata().map_err(io_error)?;
-        if !meta.is_file() || is_reparse_point(&meta) {
+        if !meta.is_file() {
             return Err(Error::Profile(format!(
                 "{what}: {} is not a regular file",
                 path.display()
@@ -232,39 +232,31 @@ mod import {
         Ok(std::fs::File::from(fd))
     }
 
-    /// Opens `base/rel` without following a reparse point at its last component; the
+    /// Opens `base/rel` without following a reparse point at its last component, and
+    /// refuses the handle when it is one (a symlink or junction opened as itself); the
     /// components before it were checked by the caller.
     #[cfg(windows)]
     fn open_below(base: &Path, rel: &Path) -> Result<std::fs::File, Refusal> {
-        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+        };
 
-        std::fs::OpenOptions::new()
+        let file = std::fs::OpenOptions::new()
             .read(true)
-            .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(base.join(rel))
-            .map_err(Refusal::Io)
+            .map_err(Refusal::Io)?;
+        let meta = file.metadata().map_err(Refusal::Io)?;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(Refusal::Symlink);
+        }
+        Ok(file)
     }
 
     #[cfg(not(any(unix, windows)))]
     fn open_below(base: &Path, rel: &Path) -> Result<std::fs::File, Refusal> {
         std::fs::File::open(base.join(rel)).map_err(Refusal::Io)
-    }
-
-    /// Whether an opened file is a reparse point (a symlink or junction opened as
-    /// itself); never on unix, where the open refused symlinks.
-    fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            meta.file_attributes()
-                & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
-                != 0
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = meta;
-            false
-        }
     }
 
     /// The contents of `path`, or `None` when it holds more than `limit` bytes.

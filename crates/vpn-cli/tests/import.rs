@@ -464,14 +464,11 @@ fn hidden_files_and_auth_files_below_the_directory_are_never_read() {
 #[test]
 fn a_fifo_is_refused_without_blocking() {
     let (setup, first) = Setup::m2_with("auth-user-pass creds\nverify-x509-name vpn name\n");
-    rustix::fs::mknodat(
-        rustix::fs::CWD,
-        setup.src.path().join("creds"),
-        rustix::fs::FileType::Fifo,
-        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
-        0,
-    )
-    .expect("mkfifo");
+    let status = Command::new("mkfifo")
+        .arg(setup.src.path().join("creds"))
+        .status()
+        .expect("run mkfifo");
+    assert!(status.success(), "mkfifo failed");
     let out = setup.import("m2-client.ovpn", &[]);
     assert_refused(&setup, &out, first, "is not a regular file");
 }
