@@ -38,6 +38,15 @@ async fn daemon_starts_on_demand_and_proves_its_identity() {
     let response = ask(run.path(), &spawn_with(&[]), &Request::Status).await;
     assert!(sessions(response).is_empty());
     assert!(guard.record_pid().is_some(), "daemon wrote no pid file");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(run.path().join(transport::PID_FILE))
+            .expect("pid file")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "pid file mode {mode:o}");
+    }
     // A second client finds the same daemon instead of starting another.
     let pid = guard.record_pid();
     control::open(run.path())
@@ -111,6 +120,33 @@ async fn the_same_name_from_another_profiles_dir_is_refused() {
     }
 }
 
+/// A request naming a profile outside the profiles directory is a usage error, and the
+/// daemon leaves no lock file for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_daemon_refuses_a_traversing_profile_name_without_a_lock_file() {
+    let run = private_dir();
+    let profiles = private_dir();
+    let _guard = DaemonGuard::new(run.path());
+    let request = Request::Connect {
+        target: target(profiles.path(), "../x"),
+    };
+    match ask(run.path(), &spawn_with(&[]), &request).await {
+        Response::Error { class, message } => {
+            assert_eq!(class, ErrorClass::Usage);
+            assert!(message.contains("invalid profile name"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+    let locks = std::fs::read_dir(run.path())
+        .expect("read")
+        .filter(|e| {
+            e.as_ref()
+                .is_ok_and(|e| e.file_name().to_string_lossy().starts_with("profile-"))
+        })
+        .count();
+    assert_eq!(locks, 0, "a lock file was left for a refused name");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn disconnect_removes_the_session_and_a_second_disconnect_says_not_connected() {
     let run = private_dir();
@@ -164,6 +200,79 @@ async fn an_idle_daemon_exits_after_its_timeout() {
     assert!(daemon_pid(run.path()).is_none(), "pid file left behind");
 }
 
+/// A connect still running keeps the daemon from idling out, and a shutdown ends the
+/// attempt promptly instead of adding a session after the table is drained.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_in_flight_connect_keeps_the_daemon_from_idling_out() {
+    let run = private_dir();
+    let profiles = private_dir();
+    let _silent = silent_profile(profiles.path(), "slow");
+    let mut guard = DaemonGuard::new(run.path());
+    let spawn = spawn_with(&[("VPNRS_DAEMON_IDLE_SECS", "1")]);
+    let request = Request::Connect {
+        target: target(profiles.path(), "slow"),
+    };
+    let dir = run.path().to_owned();
+    let pending = {
+        let spawn = spawn.clone();
+        tokio::spawn(async move { ask(&dir, &spawn, &request).await })
+    };
+    assert!(
+        wait_for(START, || daemon_pid(run.path()).is_some()).await,
+        "daemon did not start"
+    );
+    let pid = guard.record_pid().expect("pid");
+
+    // Three times the idle timeout, with the handshake still unanswered.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(process_alive(pid), "the daemon idled out during a connect");
+    assert!(!pending.is_finished(), "the connect ended early");
+
+    let stopped = ask(run.path(), &spawn, &Request::Shutdown).await;
+    assert!(matches!(stopped, Response::ShuttingDown), "{stopped:?}");
+    let answer = tokio::time::timeout(Duration::from_secs(10), pending)
+        .await
+        .expect("the connect outlived the shutdown")
+        .expect("join");
+    match answer {
+        Response::Error { message, .. } => {
+            assert!(message.contains("the daemon is stopping"), "{message}");
+        }
+        other => panic!("a session was made during shutdown: {other:?}"),
+    }
+    assert!(
+        wait_for(START, || !process_alive(pid)).await,
+        "the daemon did not stop"
+    );
+}
+
+/// A daemon that cannot bind its endpoint exits with an error and leaves neither its
+/// secret nor its pid file behind. Unix only: a directory where the socket goes makes
+/// the bind fail.
+#[cfg(unix)]
+#[test]
+fn a_daemon_that_cannot_bind_leaves_no_secret_or_pid_file() {
+    let run = private_dir();
+    let blocker = run.path().join(transport::SOCKET_FILE);
+    std::fs::create_dir(&blocker).expect("mkdir");
+    std::fs::write(blocker.join("keep"), b"").expect("write");
+    let out = std::process::Command::new(exe())
+        .arg("daemon")
+        .env(transport::RUNTIME_DIR_ENV, run.path())
+        .output()
+        .expect("run daemon");
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("cannot listen on"),
+        "{out:?}"
+    );
+    assert!(
+        !auth::secret_path(run.path()).exists(),
+        "secret left behind"
+    );
+    assert!(daemon_pid(run.path()).is_none(), "pid file left behind");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_daemon_exits_when_its_runtime_directory_is_deleted() {
     let run = private_dir();
@@ -176,6 +285,59 @@ async fn the_daemon_exits_when_its_runtime_directory_is_deleted() {
         wait_for(Duration::from_secs(15), || !process_alive(pid)).await,
         "daemon outlived its runtime directory"
     );
+}
+
+/// A daemon whose runtime directory is deleted and recreated, with a new daemon in it,
+/// exits within its endpoint check and drops its session, and leaves the new daemon's
+/// socket, secret and pid file in place. The profile it held then connects once through
+/// the new daemon. Unix only: on Windows the new daemon cannot take the pipe name while
+/// the old one holds it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_daemon_whose_runtime_directory_is_recreated_exits_and_leaves_the_new_endpoint_alone() {
+    let run = private_dir();
+    let profiles = private_dir();
+    let _peer = peer_profile(profiles.path(), "corp").await;
+    let dir = run.path().join("run");
+    let mut guard = DaemonGuard::new(&dir);
+    let spawn = spawn_with(&[("VPNRS_DAEMON_IDLE_SECS", "120")]);
+    let connect = Request::Connect {
+        target: target(profiles.path(), "corp"),
+    };
+    connected(ask(&dir, &spawn, &connect).await);
+    let old = guard.record_pid().expect("old pid");
+
+    std::fs::remove_dir_all(&dir).expect("delete runtime dir");
+    sessions(ask(&dir, &spawn, &Request::Status).await);
+    let new = guard.record_pid().expect("new pid");
+    assert_ne!(old, new, "the old daemon answered in the new directory");
+
+    assert!(
+        wait_for(Duration::from_secs(15), || !process_alive(old)).await,
+        "the old daemon outlived the replacement of its directory"
+    );
+    assert!(process_alive(new), "the new daemon stopped");
+    assert_eq!(
+        daemon_pid(&dir),
+        Some(new),
+        "the new daemon's pid file was removed"
+    );
+    assert!(
+        dir.join(transport::SOCKET_FILE).exists(),
+        "the new socket was removed"
+    );
+    assert!(
+        auth::secret_path(&dir).exists(),
+        "the new secret was removed"
+    );
+
+    let (_, already) = connected(ask(&dir, &spawn, &connect).await);
+    assert!(
+        !already,
+        "the old daemon's session was reported by the new one"
+    );
+    let listed = sessions(ask(&dir, &spawn, &Request::Status).await);
+    assert_eq!(listed.len(), 1, "{listed:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

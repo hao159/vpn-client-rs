@@ -234,6 +234,20 @@ fn profile_rejects_bad_name() {
 }
 
 #[test]
+fn profile_load_refuses_a_name_that_escapes_the_directory() {
+    // A loadable `company.toml` sits one level above the directory asked for.
+    let f = Fixture::new();
+    let inner = f.path("inner");
+    fs::create_dir(&inner).expect("mkdir");
+    chmod(&inner, 0o755);
+    let err = match Profile::load(&inner, "../company") {
+        Ok(_) => panic!("a profile outside the directory loaded"),
+        Err(e) => e,
+    };
+    assert!(err.to_string().contains("invalid profile name"), "{err}");
+}
+
+#[test]
 fn profile_rejects_unsupported_protocol() {
     let f = Fixture::new();
     f.write_profile(&profile_toml("openvpn", ""));

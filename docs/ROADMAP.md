@@ -60,4 +60,4 @@ Milestones are ordered; each starts only after the previous one meets its exit c
   - The macOS/Windows live job is green against the netstack peer.
   - The guide covers install, profiles, CLI, library and troubleshooting; rustdoc and doctests run in CI with warnings denied.
   - The daemon security review has every finding fixed with a test or rejected with a source, and CI is green on all three OSes.
-- **Status:** in progress. Plan: [M6 — CLI, docs and profiling](../plans/261210-0715-m6-cli-docs-profiling/plan.md).
+- **Status:** completed 2026-12-10. Plan: [M6 — CLI, docs and profiling](../plans/261210-0715-m6-cli-docs-profiling/plan.md). Evidence: [ADR 0010](adr/0010-cli-control-daemon.md) (Accepted, with its Result), [M6 interop](reports/interop-wireguard-m6-2026-12.md), [leak audit live results](reports/leak-audit-0.1.0.md#live-results), [memory profile](reports/memory-profile-0.1.0.md), the [user guide](guide/README.md), and the [daemon security review](../plans/reports/security-review-261209-m6-daemon.md) with its dispositions in the [security model](SECURITY_MODEL.md#control-daemon).

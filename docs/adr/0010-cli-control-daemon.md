@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed, 2026-12-10. It becomes Accepted when the M6 security review of the daemon closes ([M6 plan](../../plans/261210-0715-m6-cli-docs-profiling/plan.md)).
+Accepted, 2026-12-10, after the M6 security review of the daemon closed ([review](../../plans/reports/security-review-261209-m6-daemon.md)). See [Result](#result).
 
 ## Context
 
@@ -57,14 +57,14 @@ No secret crosses the control channel. The daemon reads WireGuard key files itse
 ### Sessions and keys
 
 - A session is keyed by (canonical profiles directory, profile name). Connecting a key that is already up returns its status. The same name from another directory is refused.
-- A per-profile lock file in the runtime directory is held while a session lives. `proxy --foreground` takes the same lock, so one WireGuard key never runs two sessions at once.
+- A lock file per profile name in the runtime directory is held while a session lives. `proxy --foreground` takes the same lock, so a profile never runs two sessions at once, whichever profiles directory it is loaded from. The lock is per profile, not per key (user decision, 2026-12-10): two profiles that share a key file are the user's configuration choice.
 - A watcher removes a session from the table when it ends (`Disconnected` or `Failed`), so a later `connect` makes a new one.
 
 ### Lifetime
 
 - The daemon takes an exclusive lock on `daemon.lock` in the runtime directory first and holds it for its whole life. Only the lock holder may remove a stale socket or write the secret. A second daemon that cannot take the lock exits with status 0.
 - On unix the spawned daemon calls `setsid()` and has null stdio. On Windows it is created with `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP` and null stdio.
-- The daemon exits 60 seconds after its last session ends with no client attached, on a shutdown request, on SIGTERM or Ctrl-C (after disconnecting every session), and when its runtime directory or socket disappears. `VPNRS_DAEMON_IDLE_SECS` (1–3600) overrides the idle timeout for tests and diagnostics.
+- The daemon exits 60 seconds after its last session ends with no client attached and no request running, on a shutdown request, on SIGTERM or Ctrl-C (after disconnecting every session), and when its runtime directory or socket disappears. It writes `daemon.pid` before anything else and also exits, dropping its sessions, when that file no longer names it: the directory was replaced and another daemon owns it (user decision, 2026-12-10). On the way out it removes only files that still belong to it. `VPNRS_DAEMON_IDLE_SECS` (1–3600) overrides the idle timeout for tests and diagnostics.
 - A `proxy` listener lives in the daemon as long as the attached `proxy` command keeps its control stream open.
 - The daemon logs to `daemon.log` in the runtime directory, rotated once at 1 MiB, and never logs keys, the secret or profile contents.
 
@@ -75,6 +75,11 @@ Under [ADR 0009](0009-versioning-and-releases.md), the CLI's subcommands, flags,
 ### Accepted risk
 
 A daemon started from an elevated shell holds an administrator token, and a medium-integrity process of the same user can drive it, for example to read a profile that only administrators can read. The user accepted this to keep one daemon per user (2026-12-09).
+
+Two further risks were accepted after the security review (2026-12-10):
+
+- **Endpoint squatting by another user** (user decision). Without `XDG_RUNTIME_DIR` the Unix runtime directory is `/tmp/vpn-client-<uid>`, and on Windows the pipe name is predictable. Another user can create either first, so the daemon refuses to start. This is denial of service only: the runtime-directory rule and the pipe checks refuse the squatted object, and nothing is exposed. The workaround is to set `VPNRS_RUNTIME_DIR` or `XDG_RUNTIME_DIR` to a private directory.
+- **No read deadline after the identity proof.** A client that proves the daemon and then sends nothing holds one task. Only the same user can reach this point.
 
 ## Consequences
 
@@ -90,3 +95,12 @@ A daemon started from an elevated shell holds an administrator token, and a medi
 - **A SOCKS5 front end.** Rejected: a new feature that was not requested.
 - **A loopback TCP control port.** Rejected: any local user can connect to it.
 - **tokio named pipes with the default DACL.** Rejected: other users can read-connect, and a restrictive DACL needs `unsafe` in tokio.
+
+## Result
+
+M6 built the design as written, with the amendments above. Evidence:
+
+- **Same-user boundary on all three OSes**, with a test for each refusal: see the Control daemon section of the [security model](../SECURITY_MODEL.md#control-daemon).
+- **End-to-end CLI tests** for `connect`, `status [--json]`, `disconnect` and `proxy` (through the daemon and `--foreground`) pass on Linux, macOS and Windows in CI (`crates/vpn-cli/tests/cli_daemon.rs`, `daemon.rs`, `daemon_windows.rs`). A live run against the lab VM with three WireGuard peer implementations passed ([M6 interop](../reports/interop-wireguard-m6-2026-12.md)), and so did the daemon leak audit ([leak audit](../reports/leak-audit-0.1.0.md)).
+- **Security review.** An agent review on 2026-12-10 found no way for another local user past the boundary. It found one Medium bug: a daemon whose runtime directory was replaced kept running beside the new one. It also found Low and Info items: in-flight requests ignored by the idle check, a lock per profile documented as per key, late profile-name checks, files left by a failed start, and the pid file mode. Each was fixed with a test, documented as accepted risk, or rejected with its source ([review](../../plans/reports/security-review-261209-m6-daemon.md)). Human review of the daemon is open in the [review scope](../security-review-scope.md).
+- **Memory.** The daemon's resident set is about 5.8 MiB with one session and about 7.9 MiB with 16 ([memory profile](../reports/memory-profile-0.1.0.md#daemon-rss)).

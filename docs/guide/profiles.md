@@ -94,7 +94,7 @@ error: profile error: key file /home/me/.config/vpn-client/profiles/corp.key mus
 $ vpn-client connect --profile corp
 error: profile error: /home/me/.config/vpn-client/profiles must not be writable by group/others (chmod go-w)
 $ vpn-client connect --profile 'bad name'
-error: profile error: invalid profile name "bad name" (allowed: 1-64 of A-Z a-z 0-9 _ -)
+error: invalid value 'bad name' for '--profile <NAME>': invalid profile name "bad name" (allowed: 1-64 of A-Z a-z 0-9 _ -)
 ```
 
 | Message contains | Meaning |

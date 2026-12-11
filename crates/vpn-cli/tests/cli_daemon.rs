@@ -301,13 +301,15 @@ async fn proxy_foreground_relays_without_the_daemon() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn one_key_never_runs_in_the_daemon_and_a_foreground_proxy_at_once() {
+async fn one_profile_never_runs_in_the_daemon_and_a_foreground_proxy_at_once() {
     let run = private_dir();
     let profiles = private_dir();
+    let elsewhere = private_dir();
     let _peer = peer_profile(profiles.path(), "corp").await;
+    let _other = peer_profile(elsewhere.path(), "corp").await;
     let _guard = DaemonGuard::new(run.path());
-    let foreground = |run: &Path| {
-        let mut command = cli(run, profiles.path());
+    let foreground_from = |run: &Path, profiles: &Path| {
+        let mut command = cli(run, profiles);
         command.args([
             "proxy",
             "--foreground",
@@ -320,19 +322,25 @@ async fn one_key_never_runs_in_the_daemon_and_a_foreground_proxy_at_once() {
         ]);
         command
     };
+    let foreground = |run: &Path| foreground_from(run, profiles.path());
 
-    // The daemon holds the profile: the foreground proxy is refused.
+    // The daemon holds the profile: a foreground proxy of the same name is refused,
+    // from the same profiles directory or another one.
     assert_exit(
         &output(connect(run.path(), profiles.path(), "corp")).await,
         0,
     );
-    let out = output(foreground(run.path())).await;
-    assert_exit(&out, 1);
-    assert!(
-        text(&out.stderr).contains("use proxy without --foreground"),
-        "{}",
-        text(&out.stderr)
-    );
+    for out in [
+        output(foreground(run.path())).await,
+        output(foreground_from(run.path(), elsewhere.path())).await,
+    ] {
+        assert_exit(&out, 1);
+        assert!(
+            text(&out.stderr).contains("is already in use"),
+            "{}",
+            text(&out.stderr)
+        );
+    }
 
     // A foreground proxy holds the profile: the daemon refuses to connect it.
     let mut disconnect = cli(run.path(), profiles.path());
@@ -348,6 +356,51 @@ async fn one_key_never_runs_in_the_daemon_and_a_foreground_proxy_at_once() {
     );
     proxy.kill().expect("kill proxy");
     let _ = proxy.wait();
+}
+
+#[test]
+fn connect_refuses_a_traversing_profile_name_before_starting_the_daemon() {
+    let run = private_dir();
+    let profiles = private_dir();
+    for args in [
+        &["connect", "--profile", "../x"][..],
+        &["disconnect", "--profile", "../x"],
+        &[
+            "proxy",
+            "--profile",
+            "a/b",
+            "--listen",
+            "127.0.0.1:0",
+            "--remote",
+            "10.0.0.1:7",
+        ],
+        &[
+            "proxy",
+            "--foreground",
+            "--profile",
+            "..",
+            "--listen",
+            "127.0.0.1:0",
+            "--remote",
+            "10.0.0.1:7",
+        ],
+    ] {
+        let out = cli(run.path(), profiles.path())
+            .args(args)
+            .output()
+            .expect("run vpn-client");
+        assert_exit(&out, 2);
+        assert!(
+            text(&out.stderr).contains("invalid profile name"),
+            "{}",
+            text(&out.stderr)
+        );
+    }
+    let entries = std::fs::read_dir(run.path()).expect("read").count();
+    assert_eq!(
+        entries, 0,
+        "a bad profile name reached the runtime directory"
+    );
 }
 
 #[test]
@@ -369,4 +422,55 @@ fn usage_errors_exit_2_before_any_daemon_contact() {
     }
     let entries = std::fs::read_dir(run.path()).expect("read").count();
     assert_eq!(entries, 0, "a usage error reached the daemon");
+}
+
+/// The daemon's resident set size with 1 and 16 WireGuard sessions, and after they end.
+/// The binary has no heap profiler, so this is RSS from `/proc/<pid>/status`, not heap.
+/// It prints the samples and runs only with `VPNRS_MEMORY_PROFILE=1`, on Linux.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn daemon_resident_set_with_sixteen_sessions() {
+    if std::env::var_os("VPNRS_MEMORY_PROFILE").is_none_or(|v| v != "1") {
+        println!("daemon RSS: skipped (set VPNRS_MEMORY_PROFILE=1 to run)");
+        return;
+    }
+    fn vm_rss_kib(pid: u32) -> u64 {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).expect("status");
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix("VmRSS:"))
+            .and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok())
+            .expect("VmRSS")
+    }
+    const SESSIONS: usize = 16;
+    let run = private_dir();
+    let profiles = private_dir();
+    let mut peers = Vec::new();
+    for i in 0..SESSIONS {
+        peers.push(peer_profile(profiles.path(), &format!("p{i}")).await);
+    }
+    let mut guard = DaemonGuard::new(run.path());
+
+    assert_exit(&output(connect(run.path(), profiles.path(), "p0")).await, 0);
+    let pid = guard.record_pid().expect("daemon pid");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let one = vm_rss_kib(pid);
+    for i in 1..SESSIONS {
+        assert_exit(
+            &output(connect(run.path(), profiles.path(), &format!("p{i}"))).await,
+            0,
+        );
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let sixteen = vm_rss_kib(pid);
+    let mut all = cli(run.path(), profiles.path());
+    all.args(["disconnect", "--all"]);
+    assert_exit(&output(all).await, 0);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let ended = vm_rss_kib(pid);
+    println!(
+        "daemon RSS: 1 session {one} KiB, {SESSIONS} sessions {sixteen} KiB, \
+         per added session {} KiB, after disconnect --all {ended} KiB",
+        (sixteen.saturating_sub(one)) / (SESSIONS as u64 - 1)
+    );
 }

@@ -35,6 +35,8 @@ pub const IDLE_ENV: &str = "VPNRS_DAEMON_IDLE_SECS";
 pub const DEFAULT_IDLE: Duration = Duration::from_secs(60);
 /// How often the daemon checks that its runtime directory and endpoint still exist.
 const ENDPOINT_CHECK: Duration = Duration::from_secs(5);
+/// How long a stopping daemon waits for requests still running.
+const IN_FLIGHT_DRAIN: Duration = Duration::from_secs(5);
 /// How long a disconnect waits for relays to release the session before dropping it.
 const RELEASE_WAIT: Duration = Duration::from_secs(5);
 
@@ -111,12 +113,29 @@ fn parse_idle(value: Option<&str>) -> Duration {
 /// Serves the control channel until a shutdown request, a signal, the idle timeout, or
 /// the loss of the runtime directory; then disconnects every session.
 async fn serve(dir: PathBuf, idle: Duration) -> Result<(), String> {
-    let secret = Arc::new(auth::write_secret(&dir)?);
+    // The pid file goes first: it marks this daemon as the directory's owner, so an
+    // older daemon whose directory was replaced sees the change before it can remove
+    // anything of this one's.
     let pid_path = dir.join(transport::PID_FILE);
-    std::fs::write(&pid_path, std::process::id().to_string())
+    write_private(&pid_path, std::process::id().to_string().as_bytes())
         .map_err(|e| format!("{}: {e}", pid_path.display()))?;
-    let listener = transport::bind(&dir)
-        .map_err(|e| format!("cannot listen on {}: {e}", transport::endpoint_name(&dir)))?;
+    let secret = match auth::write_secret(&dir) {
+        Ok(secret) => Arc::new(secret),
+        Err(e) => {
+            remove_own_files(&dir, false);
+            return Err(e);
+        }
+    };
+    let listener = match transport::bind(&dir) {
+        Ok(listener) => listener,
+        Err(e) => {
+            remove_own_files(&dir, false);
+            return Err(format!(
+                "cannot listen on {}: {e}",
+                transport::endpoint_name(&dir)
+            ));
+        }
+    };
     let daemon = Daemon::new(dir.clone());
     tracing::info!(pid = std::process::id(), dir = %dir.display(), "daemon started");
 
@@ -162,6 +181,12 @@ async fn serve(dir: PathBuf, idle: Duration) -> Result<(), String> {
                     if !transport::endpoint_present(&dir) {
                         break "runtime directory or control endpoint removed";
                     }
+                    if !owns_dir(&dir) {
+                        // The directory was replaced and another daemon owns it now.
+                        // This one exits and drops its sessions, so no profile runs
+                        // in two daemons and no session is left unreachable.
+                        break "another daemon owns the runtime directory";
+                    }
                 }
             }
         }
@@ -169,12 +194,69 @@ async fn serve(dir: PathBuf, idle: Duration) -> Result<(), String> {
     tracing::info!(reason, "daemon stopping");
     daemon.shutdown.cancel();
     drop(listener);
+    // Requests still running end on the shutdown token; wait for them, so no session is
+    // added after the table is drained.
+    let drained = wait_until(IN_FLIGHT_DRAIN, || {
+        daemon.in_flight.load(Ordering::SeqCst) == 0
+    })
+    .await;
+    if !drained {
+        tracing::warn!("requests still running at shutdown");
+    }
     daemon.disconnect_all().await;
-    transport::remove_endpoint(&dir);
-    let _ = std::fs::remove_file(auth::secret_path(&dir));
-    let _ = std::fs::remove_file(&pid_path);
+    remove_own_files(&dir, true);
     tracing::info!("daemon stopped");
     Ok(())
+}
+
+/// Writes `bytes` to `path`, creating it readable and writable by the owner only on
+/// unix, like every other file in the runtime directory.
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    options.open(path)?.write_all(bytes)
+}
+
+/// Polls `done` until it holds or `limit` passes; returns its last value.
+async fn wait_until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let start = Instant::now();
+    while !done() {
+        if start.elapsed() >= limit {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    true
+}
+
+/// Whether the runtime directory's pid file names this process. Every daemon writes
+/// its pid there before anything else, and two live processes never share a pid, so
+/// a different or missing pid means the directory is no longer this daemon's.
+fn owns_dir(dir: &Path) -> bool {
+    std::fs::read_to_string(dir.join(transport::PID_FILE))
+        .is_ok_and(|pid| pid.trim() == std::process::id().to_string())
+}
+
+/// Removes the secret, the pid file and (when `endpoint`) the control endpoint, but
+/// only while the directory is still this daemon's: a newer daemon's files are left
+/// alone.
+fn remove_own_files(dir: &Path, endpoint: bool) {
+    if !owns_dir(dir) {
+        tracing::info!("runtime directory has a newer owner; its files are left alone");
+        return;
+    }
+    if endpoint {
+        transport::remove_endpoint(dir);
+    }
+    let _ = std::fs::remove_file(auth::secret_path(dir));
+    let _ = std::fs::remove_file(dir.join(transport::PID_FILE));
 }
 
 /// A session key: the canonical profiles directory and the profile name.
@@ -240,7 +322,25 @@ struct Daemon {
     /// Serializes connects of one profile name, so concurrent connects make one session.
     name_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     attached: AtomicUsize,
+    /// Requests read and not yet answered; the daemon is not idle while one runs.
+    in_flight: AtomicUsize,
     shutdown: CancellationToken,
+}
+
+/// Counts one request in [`Daemon::in_flight`] until dropped.
+struct InFlight(Arc<Daemon>);
+
+impl InFlight {
+    fn new(daemon: &Arc<Daemon>) -> Self {
+        daemon.in_flight.fetch_add(1, Ordering::SeqCst);
+        InFlight(Arc::clone(daemon))
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.in_flight.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -255,12 +355,15 @@ impl Daemon {
             sessions: Mutex::new(HashMap::new()),
             name_locks: Mutex::new(HashMap::new()),
             attached: AtomicUsize::new(0),
+            in_flight: AtomicUsize::new(0),
             shutdown: CancellationToken::new(),
         })
     }
 
     fn is_idle(&self) -> bool {
-        lock(&self.sessions).is_empty() && self.attached.load(Ordering::SeqCst) == 0
+        lock(&self.sessions).is_empty()
+            && self.attached.load(Ordering::SeqCst) == 0
+            && self.in_flight.load(Ordering::SeqCst) == 0
     }
 
     /// Authenticates to the client, then serves one request.
@@ -282,6 +385,7 @@ impl Daemon {
                 return;
             }
         };
+        let _in_flight = InFlight::new(&self);
         let response = match request {
             Request::Connect { target } => match self.connect(&target, true).await {
                 Ok((session, already)) => Response::Connected { session, already },
@@ -341,7 +445,7 @@ impl Daemon {
                 )));
             }
         }
-        let lock_path = transport::profile_lock_path(&self.runtime_dir, &key.0, &key.1);
+        let lock_path = transport::profile_lock_path(&self.runtime_dir, &key.1);
         let profile_lock = transport::try_lock(&lock_path)
             .map_err(|e| Failure::runtime(format!("{}: {e}", lock_path.display())))?
             .ok_or_else(|| {
@@ -357,14 +461,19 @@ impl Daemon {
             audit_marker(&format!("endpoint/{}", wg.peer.endpoint));
         }
         audit_marker("session-begin");
-        let session = self
-            .client
-            .connect(config, ConnectOptions::default())
-            .await
-            .map_err(|e| {
+        // A stopping daemon abandons the attempt instead of adding a session after it
+        // has drained its table.
+        let connected = tokio::select! {
+            connected = self.client.connect(config, ConnectOptions::default()) => connected,
+            () = self.shutdown.cancelled() => {
                 audit_marker("session-end");
-                Failure::from_client(&e)
-            })?;
+                return Err(Failure::runtime("the daemon is stopping"));
+            }
+        };
+        let session = connected.map_err(|e| {
+            audit_marker("session-end");
+            Failure::from_client(&e)
+        })?;
         tracing::info!(profile = %key.1, session = %session.id(), "session connected");
         let info = self.insert(key, session, profile_lock, pin);
         Ok((info, false))
@@ -636,6 +745,8 @@ async fn watch_session(
 
 /// The key of a request's profile: the canonical directory must exist.
 fn session_key(target: &ProfileRef) -> Result<Key, Failure> {
+    // Before any lock file or name lock exists for the name.
+    vpn_client::platform::check_profile_name(&target.profile).map_err(Failure::usage)?;
     if !target.profiles_dir.is_absolute() {
         return Err(Failure::usage(format!(
             "profiles directory {} is not absolute",
@@ -700,7 +811,7 @@ mod tests {
         let run = tempfile::tempdir().expect("tempdir");
         let daemon = Daemon::new(run.path().to_owned());
         let key: Key = (run.path().to_owned(), "mock".into());
-        let lock_path = transport::profile_lock_path(run.path(), &key.0, &key.1);
+        let lock_path = transport::profile_lock_path(run.path(), &key.1);
 
         let (engine, _peers) = MockEngine::new(MockBehavior {
             fail_first: 0,

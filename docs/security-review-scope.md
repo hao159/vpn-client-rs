@@ -37,6 +37,14 @@ This is the starting packet for a human security reviewer of version 0.1.0. Each
 - OpenVPN wire, push and control channel: `crates/vpn-openvpn/src/control.rs`, `push.rs`, `reliable.rs`, `data.rs`.
 - Fortinet SSL VPN HTTP, XML, form, framing and PPP: `crates/vpn-fortissl/src/http.rs`, `xml.rs`, `login.rs`, `frame.rs`, `ppp.rs`; cookie logout in `logout.rs`.
 
+### E. CLI control daemon (added 2026-12-10)
+
+- Runtime directory, endpoints and locks: `crates/vpn-cli/src/daemon/transport.rs` (Unix socket with peer-uid check; Windows named pipe with a user-and-SYSTEM DACL).
+- Daemon identity proof: `crates/vpn-cli/src/daemon/auth.rs` (HMAC-SHA256 over a client nonce, keyed by `daemon.secret`).
+- Request framing: `crates/vpn-cli/src/daemon/protocol.rs`; session table, lifetime and shutdown: `crates/vpn-cli/src/daemon/mod.rs`; client side and daemon start: `crates/vpn-cli/src/control.rs`.
+- The Windows `SetHandleInformation` helper in the ACL module, which keeps the CLI's standard handles out of the daemon ([ADR 0010](adr/0010-cli-control-daemon.md)).
+- The agent review and its dispositions: [security-review-261209-m6-daemon](../plans/reports/security-review-261209-m6-daemon.md).
+
 ## Testing behind this review
 
 - **Fuzzing:** 22 cargo-fuzz targets, one per parser plus the netstack ingress path, each run for 30 minutes on 2026-12-09 with no crash, timeout or out-of-memory input. Results per target are in `plans/reports/261209-fuzz-campaign.md`. CI replays the committed corpora on every pull request and fuzzes each target for 10 minutes weekly (`.github/workflows/fuzz.yml`).
@@ -68,3 +76,4 @@ Lower-severity findings that were not fixed are recorded as known limits in SECU
 4. With `fortigate_compat`, an on-path attacker can strip the first proposal so the client runs EAP under AES-CBC/HMAC-SHA2; the gateway catches the tampering only when it checks the client's AUTH. Is that acceptable for compat profiles?
 5. Does FortiGate's SAML `auth_id` endpoint answer with a cookie-setting redirect or a direct response? This decides how often a cancelled SAML attempt leaves a gateway session open.
 6. The Windows ACL module is the only `unsafe` code. It was reviewed by reading against the Win32 contracts and is exercised on the Windows CI runner; a reviewer with Windows security experience should confirm the handle, buffer and descriptor handling.
+7. The CLI daemon's Windows checks (pipe DACL, squatting, impersonation level) were reviewed by reading the code and the tokio and interprocess sources, and run only on the Windows CI runner. Is a same-user, any-elevation boundary right for the deployments in mind, and is denial of service by another user squatting the predictable pipe or `/tmp` name acceptable?

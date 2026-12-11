@@ -104,11 +104,7 @@ impl Profile {
 
     /// Loads `<dir>/<name>.toml`. `name` must match `[A-Za-z0-9_-]{1,64}`.
     pub fn load(dir: &Path, name: &str) -> Result<Profile, Error> {
-        if !valid_name(name) {
-            return Err(Error::Profile(format!(
-                "invalid profile name {name:?} (allowed: 1-{MAX_NAME_LEN} of A-Z a-z 0-9 _ -)"
-            )));
-        }
+        check_name(name).map_err(Error::Profile)?;
         let path = dir.join(format!("{name}.toml"));
         let text = read_profile_text(dir, &path)?;
         Profile::from_text(dir, name, &text)
@@ -197,6 +193,18 @@ impl Profile {
             .validate()
             .map_err(|e| Error::Profile(format!("invalid profile {}: {e}", self.name)))?;
         Ok(ConnectConfig::WireGuard(config))
+    }
+}
+
+/// Refuses a profile name outside `[A-Za-z0-9_-]{1,64}`, so a name never leaves the
+/// profiles directory; the message is the one [`Profile::load`] returns.
+pub(crate) fn check_name(name: &str) -> Result<(), String> {
+    if valid_name(name) {
+        Ok(())
+    } else {
+        Err(format!(
+            "invalid profile name {name:?} (allowed: 1-{MAX_NAME_LEN} of A-Z a-z 0-9 _ -)"
+        ))
     }
 }
 

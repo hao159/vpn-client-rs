@@ -60,6 +60,21 @@ pub async fn peer_profile(dir: &Path, name: &str) -> TestPeer {
     peer
 }
 
+/// Writes a WireGuard profile for `name` whose peer never answers: its endpoint is a
+/// loopback UDP socket that is bound but never read. Keep the socket while the test runs.
+pub fn silent_profile(dir: &Path, name: &str) -> std::net::UdpSocket {
+    let mut secret = [0u8; 32];
+    getrandom::fill(&mut secret).expect("random key");
+    let private_b64 = STANDARD.encode(secret);
+    let peer = PrivateKey::from_base64(&STANDARD.encode([7u8; 32]))
+        .expect("peer key")
+        .public_key();
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind silent peer");
+    let port = socket.local_addr().expect("addr").port();
+    write_profile(dir, name, &private_b64, &peer, port);
+    socket
+}
+
 /// Writes a WireGuard profile for `name` that points at a peer on loopback `port`.
 pub fn write_profile(dir: &Path, name: &str, private_b64: &str, peer: &PublicKey, port: u16) {
     let key_path = dir.join(format!("{name}.key"));
