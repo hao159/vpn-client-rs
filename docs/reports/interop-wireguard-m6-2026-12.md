@@ -48,7 +48,15 @@ These come from one run each and are not benchmarks.
 | Idle expiry / next handshake | 540.0 s / 560.0 s | 540.0 s / 560.0 s | 540.0 s / 560.0 s |
 | `desktop.test` through the tunnel DNS | `10.99.0.7` | `10.99.0.7` | `10.99.0.7` |
 
-The wireguard-go MTU 1420 bulk run took 537 s against 28 s at MTU 1280 on the same peer, with no UDP receive-buffer errors and no dropped packets reported by the client. It passed, and its cause was not investigated; the path back from the VM loses 2–8% of packets at times ([DNS after rebind](../../plans/reports/debugger-261210-0425-dns-after-rebind.md)).
+The wireguard-go MTU 1420 bulk run took 537 s against 28 s at MTU 1280 on the same peer, with no UDP receive-buffer errors and no dropped packets reported by the client. A later investigation on the same lab found the cause in the path, not in the client:
+
+- The path between the client host and the VM carries at most 1420-byte IP packets in both directions; don't-fragment pings pass at 1420 bytes and fail at 1421. At tunnel MTU 1420 a full-size packet becomes a 1480-byte outer UDP datagram (60 bytes of WireGuard overhead over IPv4), which does not fit.
+- Kernel WireGuard sends those datagrams whole with don't-fragment off, and the router splits them in transit. wireguard-go uses an ordinary Linux UDP socket: its first oversized datagrams go out with don't-fragment set, the router at 10.222.1.1 answers "need to frag (mtu 1420)", and from then on the peer's host splits every full-size datagram into two fragments itself.
+- In a 10 MiB transfer the wireguard-go peer created 15,332 fragments and resent 1,945 TCP segments (about 25%); the kernel peer created none and resent 42. Losing either fragment loses the whole packet, so the 2–8% loss the path back from the VM shows at times ([DNS after rebind](../../plans/reports/debugger-261210-0425-dns-after-rebind.md)) is multiplied, and the fragments were lost far more often than that. Which element between the VM and the client drops them was not found; it needs a capture with root outside the peer container.
+- The client's own oversized datagrams toward the peer were reassembled on the VM without failures.
+- With the outer datagram sized to the path, wireguard-go is fast: 7.64 MiB/s at tunnel MTU 1360 (1420 − 60) and 7.19 MiB/s at 1280.
+
+The MTU 1420 step stays as it is: it matches WireGuard's default and exposes how each peer handles a path smaller than 1500. The fix for a user on such a path is a lower profile `mtu` ([troubleshooting](../guide/troubleshooting.md#mtu)).
 
 ## Fixes found by the runs
 

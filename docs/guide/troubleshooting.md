@@ -45,6 +45,8 @@ Host DNS is never used or changed, so `/etc/resolv.conf` and the system resolver
 
 Symptoms of an MTU too large for the path: the handshake and small requests work, but large transfers stall. The default tunnel MTU is 1420; the profile's `mtu` accepts 1280 to 1500. Lower it, for example `mtu = 1280`, when the path to the peer has a smaller MTU (PPPoE, mobile networks, another VPN underneath). The userspace stack does no path-MTU discovery ([ARCHITECTURE](../ARCHITECTURE.md#known-limitations)). UDP datagrams larger than the tunnel MTU allows are refused with an error, not fragmented. Bulk transfers were verified live at MTU 1420 and 1280 ([PROTOCOL_MATRIX](../PROTOCOL_MATRIX.md#feature-matrix-wireguard)).
 
+To pick a value, find the path MTU to the peer's endpoint and subtract WireGuard's overhead: 60 bytes when the endpoint is an IPv4 address, 80 when it is IPv6. On Linux, `ping -M do -s <size> <endpoint-ip>` sends unfragmentable packets; the largest `<size>` that gets a reply plus 28 (IPv4) is the path MTU. For example, a path MTU of 1420 gives `mtu = 1360`. Throughput that is far lower than expected while the tunnel otherwise works is also a sign: when the outer datagrams exceed the path MTU, some peers (wireguard-go among them) fragment every full-size packet, and on a lossy path the fragments are lost much more often than whole packets ([interop report](../reports/interop-wireguard-m6-2026-12.md#observations)).
+
 ## "Daemon not running"
 
 `status` and `disconnect` do not start the daemon: with no daemon they report `no sessions`, or `error: not connected: <name>` for `disconnect --profile`. Sessions live only as long as the daemon, so after a reboot, `disconnect --all --stop`, the 60-second idle exit, or a crash, connect again.
