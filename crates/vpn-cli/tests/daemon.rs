@@ -478,9 +478,18 @@ async fn of_two_daemons_racing_on_one_directory_exactly_one_survives() {
     let survivor = &children[1 - exited[0].0];
     assert_eq!(daemon_pid(run.path()), Some(survivor.id()));
     guard.record_pid();
-    control::open(run.path())
-        .await
-        .expect("the survivor proves the secret on file");
+    // The pid file is written before the endpoint is bound, so the survivor may not be
+    // listening yet.
+    let deadline = tokio::time::Instant::now() + START;
+    loop {
+        match control::open(run.path()).await {
+            Ok(_) => break,
+            Err(ControlError::NotRunning) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(e) => panic!("the survivor proves the secret on file: {e}"),
+        }
+    }
 }
 
 #[cfg(unix)]
