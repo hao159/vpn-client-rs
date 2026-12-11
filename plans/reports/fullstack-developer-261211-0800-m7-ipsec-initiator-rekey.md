@@ -31,7 +31,7 @@ The client now rekeys its CHILD SA and IKE SA on fixed lifetimes, resolves colli
 
 ### Tests Status
 - `ak host gate -- cargo test -p vpn-ipsec --all-features`: pass (222 unit tests, 1 doctest).
-- `ak host gate -- cargo test -p vpn-ipsec --doc` without features: the `compile_fail` doctest passes. CI runs only `--all-features`, where the doctest is a `no_run` that uses the hook, so CI does not exercise the compile-fail half.
+- `ak host gate -- cargo test -p vpn-ipsec --doc` without features: the `compile_fail` doctest passes. CI now runs this step too (see Review Fixes).
 - `cargo clippy --workspace --all-targets --all-features -- -D warnings` and `cargo fmt --all --check`: pass.
 - `ak host gate -- cargo test --workspace --all-features`: pass.
 - Stability: the driver and engine tests (61) passed 20 of 20 consecutive runs under `ak host gate` with the stability commit.
@@ -41,6 +41,22 @@ The client now rekeys its CHILD SA and IKE SA on fixed lifetimes, resolves colli
 - "Half the time left" needs an end time the phase does not define. The hard expiry is the rekey time plus 10 % (strongSwan's `life_time` default convention), so with 72 min the CHILD SA expires about 7 min after the first attempt and retries come at 3.6 min, 1.8 min, ... (at least 2 s apart).
 - The liveness check and a rekey share the one outstanding request per IKE SA, so a liveness check waits while a rekey is outstanding; the rekey's own retransmits detect a dead gateway.
 - `AUTH_LIFETIME` is handled by ending the tunnel (no make-before-break), as decided.
+
+### Review Fixes
+The independent review of the PR found nothing Critical or High. Six Medium and Low items are fixed in one commit, each with a test. With its fix disabled, each of the four new driver tests for items 2 to 4 fails. The driver and engine tests then passed 10 of 10 consecutive runs.
+
+1. **Tiny or zero `AUTH_LIFETIME`.** The tunnel now ends at 90 % of the lifetime, but never before 60 s (`MIN_REAUTHENTICATION`), so a lifetime of 0 cannot cause a tight reconnect loop. The rule is documented in PROTOCOL_MATRIX and CHANGELOG. Test: `a_tiny_authentication_lifetime_waits_a_minute_before_it_ends_the_tunnel`.
+2. **Rekeys of the other kind (RFC 7296 §2.25.2).** While our CHILD SA rekey is outstanding, a gateway IKE SA rekey gets `TEMPORARY_FAILURE`. While our IKE SA rekey is outstanding, a gateway CHILD SA rekey or create gets the same. A same-kind request still takes the collision path. Tests: `a_gateway_ike_rekey_is_refused_while_our_child_rekey_is_outstanding` and `a_gateway_child_rekey_is_refused_while_our_ike_rekey_is_outstanding`.
+3. **A success response the client rejects.**
+   - CHILD SA: the client deletes the SA the response described, then retries the rekey later. Test: `a_child_rekey_response_we_reject_deletes_what_the_gateway_created`.
+   - IKE SA: the tunnel ends with `TunnelLost("gateway IKE rekey response rejected: …")`. Test: `an_ike_rekey_response_we_reject_ends_the_tunnel`.
+   - Refusals sent as error notifies are handled as before.
+   - Deviation: the review asked for the DELETE to name the SPI from the gateway's response. Under RFC 7296 §3.11, an ESP DELETE names the SPI the sender receives on, which is our SPI from the offer, so that is what the client sends. strongSwan looks up a deleted CHILD SA by the same rule.
+4. **Linger when the old IKE SA takes our DELETE with it.** If the old IKE SA is deleted while our CHILD SA DELETE on it is still outstanding, the replaced CHILD SA now still gets its 5 s linger. Test: `the_replaced_child_sa_lingers_when_its_delete_goes_with_the_old_ike_sa`.
+5. **`with_test_lifetimes` bounds.** The hook now returns `Result<Self, VpnError>` and rejects any lifetime under one second with `VpnError::Config`; the minimum is documented. Schedules use `checked_add`, so a lifetime too large for the clock means "decades away" instead of an overflow panic. Test: `test_lifetimes_refuse_zero_and_survive_the_longest`, which includes `Duration::MAX`.
+6. **CI never ran the compile-fail doctest.** `.github/workflows/ci.yml` gains one step, `cargo test -p vpn-ipsec --doc` with default features, after the all-features test step.
+
+The review's traffic-selector comparison and slot-overwrite Lows are left for the lab interop phase, as instructed.
 
 ### Next Steps
 - Live rekey and `AUTH_LIFETIME` checks against strongSwan in the lab interop phase, with short lifetimes through `with_test_lifetimes`.
