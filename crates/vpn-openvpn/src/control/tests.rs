@@ -351,7 +351,8 @@ fn push_request_is_retried_until_a_reply_arrives() {
 
 #[test]
 fn key_method_2_layout() {
-    let m = key_method_2().unwrap();
+    let (m, sent_token) = key_method_2(None).unwrap();
+    assert!(!sent_token);
     assert_eq!(&m[..5], &[0, 0, 0, 0, 2]);
     let mut r = Reader(&m[5 + 112..]);
     let opts_len = usize::from(r.u16().unwrap());
@@ -921,4 +922,5 @@ fn timers_beyond_the_clock_never_fire() {
     assert_eq!(c.lame_duck_key_id(), Some(0));
 }
 
+mod user_auth;
 mod wrap;

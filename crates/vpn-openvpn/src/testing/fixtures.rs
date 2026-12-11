@@ -1,6 +1,6 @@
-//! In-test OpenVPN server: just enough of the server side (reset, TLS with client
-//! certificates, key method 2, push, renegotiation, tls-auth and tls-crypt) to drive
-//! the client offline. It shares the wire and reliability code with the client, so it
+//! In-test OpenVPN server: just enough of the server side (reset, TLS with or without
+//! client certificates, key method 2 with username/password and `auth-gen-token`
+//! tokens, push, renegotiation, tls-auth and tls-crypt) to drive the client offline. It shares the wire and reliability code with the client, so it
 //! proves internal consistency only there; its tls-auth and tls-crypt wrapping
 //! ([`ServerWrap`]) is written separately. The lab server provides the independent
 //! evidence.
@@ -48,8 +48,17 @@ impl Pki {
     pub(crate) fn client_config(&self) -> Arc<rustls::ClientConfig> {
         crate::tls::client_config(
             std::slice::from_ref(&self.ca.cert),
-            vec![self.client.cert.clone()],
-            self.client.key_der(),
+            Some((vec![self.client.cert.clone()], self.client.key_der())),
+            Some("server".into()),
+        )
+        .unwrap()
+    }
+
+    /// Client TLS config trusting this CA, with no client certificate.
+    pub(crate) fn client_config_without_certificate(&self) -> Arc<rustls::ClientConfig> {
+        crate::tls::client_config(
+            std::slice::from_ref(&self.ca.cert),
+            None,
             Some("server".into()),
         )
         .unwrap()
@@ -62,22 +71,39 @@ impl Pki {
         versions: &[&'static SupportedProtocolVersion],
         signing: Option<&Leaf>,
     ) -> Arc<ServerConfig> {
+        self.build_server_config(versions, signing, true)
+    }
+
+    /// Server TLS config that asks for no client certificate (`verify-client-cert none`).
+    pub(crate) fn server_config_without_client_auth(&self) -> Arc<ServerConfig> {
+        self.build_server_config(&[&rustls::version::TLS13], None, false)
+    }
+
+    fn build_server_config(
+        &self,
+        versions: &[&'static SupportedProtocolVersion],
+        signing: Option<&Leaf>,
+        client_auth: bool,
+    ) -> Arc<ServerConfig> {
         let provider: Arc<CryptoProvider> = provider();
-        let mut roots = RootCertStore::empty();
-        roots.add(self.ca.cert.clone()).unwrap();
-        let client_verifier =
-            WebPkiClientVerifier::builder_with_provider(roots.into(), provider.clone())
-                .build()
-                .unwrap();
         let key = signing.unwrap_or(&self.server).key_der();
         let signer = provider.key_provider.load_private_key(key).unwrap();
         let certified = CertifiedKey::new(vec![self.server.cert.clone()], signer);
-        let cfg = ServerConfig::builder_with_provider(provider)
+        let builder = ServerConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(versions)
-            .unwrap()
-            .with_client_cert_verifier(client_verifier)
-            .with_cert_resolver(Arc::new(SingleCertAndKey::from(certified)));
-        Arc::new(cfg)
+            .unwrap();
+        let builder = if client_auth {
+            let mut roots = RootCertStore::empty();
+            roots.add(self.ca.cert.clone()).unwrap();
+            let client_verifier =
+                WebPkiClientVerifier::builder_with_provider(roots.into(), provider)
+                    .build()
+                    .unwrap();
+            builder.with_client_cert_verifier(client_verifier)
+        } else {
+            builder.with_no_client_auth()
+        };
+        Arc::new(builder.with_cert_resolver(Arc::new(SingleCertAndKey::from(certified))))
     }
 }
 
@@ -223,6 +249,43 @@ impl ServerWrap {
     }
 }
 
+/// Username/password checking of the test server (`auth-user-pass-verify`).
+pub(crate) struct ServerAuth {
+    pub(crate) username: String,
+    pub(crate) password: String,
+    /// Push a fresh `auth-token` with the first push and after each renegotiation
+    /// (`auth-gen-token`); a valid token is accepted instead of the password.
+    pub(crate) gen_token: bool,
+    /// Refuse every token, as a server that lost its token key.
+    pub(crate) reject_tokens: bool,
+    tokens: Vec<String>,
+}
+
+impl ServerAuth {
+    pub(crate) fn new(username: &str, password: &str) -> Self {
+        Self {
+            username: username.into(),
+            password: password.into(),
+            gen_token: false,
+            reject_tokens: false,
+            tokens: Vec::new(),
+        }
+    }
+
+    fn accepts(&self, username: &str, password: &str) -> bool {
+        username == self.username
+            && (password == self.password
+                || (!self.reject_tokens && self.tokens.iter().any(|t| t == password)))
+    }
+
+    /// A fresh token, remembered as valid.
+    fn issue(&mut self) -> String {
+        let token = format!("SESS_ID_AT_{}", self.tokens.len() + 1);
+        self.tokens.push(token.clone());
+        token
+    }
+}
+
 /// Server state of one key id.
 struct ServerSlot {
     key_id: u8,
@@ -231,6 +294,8 @@ struct ServerSlot {
     plaintext: Vec<u8>,
     delivered: u64,
     km2_done: bool,
+    /// The client's key method 2 passed the username/password check.
+    auth_ok: bool,
 }
 
 /// Server half of one session. Key id 0 starts with the client's hard reset; every later
@@ -263,6 +328,11 @@ pub(crate) struct TestServer {
     session_reset: bool,
     /// tls-auth or tls-crypt on every control packet, both ways.
     pub(crate) wrap: Option<ServerWrap>,
+    /// Check the username and password of every key method 2; `None` accepts any.
+    pub(crate) auth: Option<ServerAuth>,
+    /// Key id, username and password of every client key method 2, in order. An absent
+    /// string (length 0) reads as empty.
+    pub(crate) credentials_seen: Vec<(u8, String, String)>,
 }
 
 impl TestServer {
@@ -284,6 +354,8 @@ impl TestServer {
             reset_on_renegotiation: false,
             session_reset: false,
             wrap: None,
+            auth: None,
+            credentials_seen: Vec::new(),
         }
     }
 
@@ -391,11 +463,28 @@ impl TestServer {
         }
         slot.receive()?;
         let slot = &mut self.slots[index];
-        if !slot.km2_done && slot.parse_key_method()? {
-            let keys = slot.export()?;
+        if !slot.km2_done
+            && let Some((username, password)) = slot.parse_key_method()?
+        {
+            let ok = self
+                .auth
+                .as_ref()
+                .is_none_or(|a| a.accepts(&username, &password));
+            slot.auth_ok = ok;
+            self.credentials_seen
+                .push((slot.key_id, username, password));
             if slot.key_id != 0 {
-                // A renegotiation has no push: its keys exist once key method 2 is done.
-                self.renegotiated.push((slot.key_id, keys));
+                if ok {
+                    // A renegotiation has no push: its keys exist once key method 2 is
+                    // done, and `auth-gen-token` sends the next token unsolicited.
+                    self.renegotiated.push((slot.key_id, slot.export()?));
+                    if let Some(a) = self.auth.as_mut().filter(|a| a.gen_token) {
+                        let text = format!("PUSH_REPLY,auth-token {}", a.issue());
+                        slot.write_text(&text);
+                    }
+                } else {
+                    slot.write_text("AUTH_FAILED,token expired");
+                }
             }
         }
         let slot = &mut self.slots[index];
@@ -404,9 +493,15 @@ impl TestServer {
         {
             let msg: Vec<u8> = slot.plaintext.drain(..=end).take(end).collect();
             if msg == b"PUSH_REQUEST" {
-                let reply = self.push_reply.clone();
-                slot.tls.writer().write_all(reply.as_bytes()).unwrap();
-                slot.tls.writer().write_all(&[0]).unwrap();
+                if !slot.auth_ok {
+                    slot.write_text("AUTH_FAILED,bad credentials");
+                    continue;
+                }
+                let mut reply = self.push_reply.clone();
+                if let Some(a) = self.auth.as_mut().filter(|a| a.gen_token) {
+                    reply = format!("{reply},auth-token {}", a.issue());
+                }
+                slot.write_text(&reply);
                 self.pushes_sent += 1;
                 self.keys = Some(slot.export()?);
             }
@@ -450,7 +545,14 @@ impl ServerSlot {
             plaintext: Vec::new(),
             delivered: 0,
             km2_done: false,
+            auth_ok: false,
         }
+    }
+
+    /// Queues a NUL-terminated text message on this key's TLS session.
+    fn write_text(&mut self, text: &str) {
+        self.tls.writer().write_all(text.as_bytes()).unwrap();
+        self.tls.writer().write_all(&[0]).unwrap();
     }
 
     /// Feeds in-order messages after the client's reset to TLS.
@@ -478,19 +580,27 @@ impl ServerSlot {
         Ok(())
     }
 
-    /// Consumes the client's key method 2 message and answers with the server's; true
-    /// when that happened now.
-    fn parse_key_method(&mut self) -> Result<bool, String> {
+    /// Consumes the client's key method 2 message and answers with the server's; the
+    /// client's username and password when that happened now.
+    fn parse_key_method(&mut self) -> Result<Option<(String, String)>, String> {
         let mut r = Reader(&self.plaintext);
         if r.take(4 + 1 + 48 + 64).is_err() {
-            return Ok(false);
+            return Ok(None);
         }
+        let mut strings = Vec::new();
         for _ in 0..4 {
-            let Ok(len) = r.u16() else { return Ok(false) };
-            if r.take(usize::from(len)).is_err() {
-                return Ok(false);
+            let Ok(len) = r.u16() else { return Ok(None) };
+            let Ok(s) = r.take(usize::from(len)) else {
+                return Ok(None);
+            };
+            // openvpn `read_string`: the length counts a trailing NUL; 0 is absent.
+            match s.split_last() {
+                None => strings.push(String::new()),
+                Some((0, text)) => strings.push(String::from_utf8_lossy(text).into_owned()),
+                Some(_) => return Err("key method 2 string without a NUL".into()),
             }
         }
+        let credentials = (strings[1].clone(), strings[2].clone());
         let used = self.plaintext.len() - r.0.len();
         self.plaintext.drain(..used);
         let mut m = vec![0, 0, 0, 0, 2];
@@ -501,7 +611,7 @@ impl ServerSlot {
         m.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
         self.tls.writer().write_all(&m).unwrap();
         self.km2_done = true;
-        Ok(true)
+        Ok(Some(credentials))
     }
 
     fn export(&self) -> Result<KeyMaterial, String> {

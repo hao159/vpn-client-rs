@@ -1801,6 +1801,7 @@ version = "0.1.0"
 dependencies = [
  "aes",
  "async-trait",
+ "base64 0.22.1",
  "bytes",
  "ctr",
  "getrandom 0.4.4",

@@ -58,10 +58,24 @@ impl fmt::Debug for ConnectConfig {
             #[cfg(feature = "openvpn")]
             ConnectConfig::OpenVpn(c) => f
                 .debug_struct("ConnectConfig::OpenVpn")
-                .field("remote", &c.remote)
+                .field("remotes", &c.remotes)
                 .field("verify_x509_name", &c.verify_x509_name)
                 .field("mtu", &c.mtu)
-                .field("client_key", &"<redacted>")
+                .field("client_cert", &c.client_cert.as_ref().map(|_| "<redacted>"))
+                .field(
+                    "username",
+                    &c.user_auth.as_ref().map(|a| a.username.as_str()),
+                )
+                .field(
+                    "password",
+                    &c.user_auth.as_ref().map(|a| {
+                        if a.password.is_some() {
+                            "<redacted>"
+                        } else {
+                            "<prompt>"
+                        }
+                    }),
+                )
                 .finish(),
             #[cfg(feature = "ipsec")]
             ConnectConfig::Ipsec(c) => f
@@ -98,7 +112,7 @@ impl ConnectConfig {
             #[cfg(feature = "wireguard")]
             ConnectConfig::WireGuard(_) => false,
             #[cfg(feature = "openvpn")]
-            ConnectConfig::OpenVpn(_) => false,
+            ConnectConfig::OpenVpn(ref c) => c.needs_prompter(),
             #[cfg(feature = "ipsec")]
             ConnectConfig::Ipsec(ref c) => c.needs_prompter(),
             #[cfg(feature = "fortissl")]

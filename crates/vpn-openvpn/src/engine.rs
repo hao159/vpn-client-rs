@@ -1,28 +1,39 @@
 //! [`vpn_core::VpnEngine`] implementation for OpenVPN over UDP.
 //!
+//! Each connect attempt tries the configured remotes in order. A remote is resolved
+//! afresh, gets its own socket and control channel, and has a slice of what is left of
+//! the attempt's deadline: `max(3 s, remaining / remotes left)`. A remote that cannot be
+//! resolved, does not answer in its slice, or reports two ICMP errors before its server
+//! reset, gives way to the next one; a refusal ([`VpnError::Rejected`]) ends the
+//! attempt at once, as another remote of the same service would refuse it too.
+//!
 //! An established tunnel's driver ends with [`VpnError::TunnelLost`] when the server
 //! sends no authenticated traffic for its pushed `ping-restart` time, sends an exit
-//! notification, or no renegotiation replaces the data channel key before it expires
-//! (`tran-window` after the first attempt to replace it). A session from
-//! `TunnelSession::connect_managed` (the client's `connect_rebinding`) reconnects
-//! through the same engine after any of these; every other driver error ends the
-//! session. The engine keeps no state between attempts, so one
-//! constructor serves both kinds of session.
+//! notification, refuses the credentials on a renegotiation, or no renegotiation
+//! replaces the data channel key before it expires (`tran-window` after the first
+//! attempt to replace it). A session from `TunnelSession::connect_managed` (the client's
+//! `connect_rebinding`) reconnects through the same engine after any of these; every
+//! other driver error ends the session. The engine keeps no state between attempts:
+//! a pushed `auth-token` dies with its attempt, and the next attempt starts over with
+//! the configured password or a new prompt. One constructor serves both kinds of
+//! session.
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
 use ipnet::IpNet;
+use secrecy::ExposeSecret;
 use tokio::net::UdpSocket;
 use tokio::time::Instant;
 use vpn_core::{
-    Capabilities, EngineContext, EstablishedTunnel, OperatingMode, ProtocolKind, SessionEvent,
-    TunnelConfig, VpnEngine, VpnError, packet_channel,
+    Capabilities, ConnectDeadline, EngineContext, EstablishedTunnel, OperatingMode, PromptRequest,
+    ProtocolKind, SessionEvent, TunnelConfig, VpnEngine, VpnError, packet_channel,
 };
+use zeroize::Zeroizing;
 
-use crate::config::{OpenVpnConfig, parse_certs};
-use crate::control::{ControlChannel, RekeyTimers};
+use crate::config::{OpenVpnConfig, parse_certs, validate_password};
+use crate::control::{ControlChannel, Credentials, RekeyTimers};
 use crate::control_auth::ControlAuth;
 use crate::data::{DataKeys, OVERHEAD};
 use crate::driver::{self, BUF_SIZE, DriverParams, check_io, flush_control};
@@ -34,8 +45,14 @@ use crate::tls;
 const CONNECT_MARGIN: Duration = Duration::from_millis(500);
 /// Requested kernel receive buffer of the tunnel socket (see the WireGuard engine).
 const UDP_RECV_BUFFER: usize = 4 * 1024 * 1024;
+/// Shortest share of the attempt's deadline one remote gets, while time is left.
+const MIN_REMOTE_SLICE: Duration = Duration::from_secs(3);
+/// ICMP errors (port or host unreachable) before the server's reset that move on to
+/// the next remote. The server is unauthenticated then, so one spoofed error is not
+/// enough to switch.
+const UNREACHABLE_ERRORS: u64 = 2;
 
-/// Userspace OpenVPN client engine for one server (experimental).
+/// Userspace OpenVPN client engine for one service (experimental).
 pub struct OpenVpnEngine {
     config: OpenVpnConfig,
     tls: Arc<rustls::ClientConfig>,
@@ -52,10 +69,16 @@ impl OpenVpnEngine {
                  configured CA is accepted as this server"
             );
         }
+        let client_cert = match &config.client_cert {
+            Some(c) => Some((
+                parse_certs(&c.cert_chain_pem, "client certificate")?,
+                c.key.to_der()?,
+            )),
+            None => None,
+        };
         let tls = tls::client_config(
             &parse_certs(&config.ca_pem, "ca")?,
-            parse_certs(&config.cert_chain_pem, "client certificate")?,
-            config.client_key.to_der()?,
+            client_cert,
             config.verify_x509_name.clone(),
         )?;
         let rekey = RekeyTimers::new(config.reneg_sec);
@@ -69,8 +92,13 @@ impl OpenVpnEngine {
             modes: vec![OperatingMode::Userspace],
             ipv4: true,
             ipv6: false,
-            interactive_auth: false,
+            interactive_auth: true,
         }
+    }
+
+    /// True when a connect attempt asks the user for the password.
+    pub fn needs_prompter(&self) -> bool {
+        self.config.needs_prompter()
     }
 
     /// Replaces the renegotiation timers, so tests run `hand-window` and `tran-window`
@@ -79,6 +107,158 @@ impl OpenVpnEngine {
     pub(crate) fn with_rekey_timers(mut self, rekey: RekeyTimers) -> Self {
         self.rekey = rekey;
         self
+    }
+
+    /// The password for this attempt: the configured one, or one prompt before any
+    /// packet is sent, with the deadline paused. A dismissed prompt cancels the attempt.
+    async fn password(&self, ctx: &EngineContext) -> Result<Option<Zeroizing<String>>, VpnError> {
+        let Some(auth) = &self.config.user_auth else {
+            return Ok(None);
+        };
+        let password = match &auth.password {
+            Some(p) => Zeroizing::new(p.expose_secret().to_owned()),
+            None => {
+                let label = format!("OpenVPN password for {}", auth.username);
+                let answer = ctx.prompt(PromptRequest::Secret { label }).await?;
+                let password = Zeroizing::new(answer.expose_secret().to_owned());
+                // Terminal: the same answer would fail every retry.
+                validate_password(&password).map_err(|e| match e {
+                    VpnError::Config(m) => VpnError::Rejected(format!("entered {m}")),
+                    other => other,
+                })?;
+                password
+            }
+        };
+        Ok(Some(password))
+    }
+
+    /// Resolves `remote` within `until`; the first address is used.
+    async fn resolve(
+        remote: &str,
+        until: Instant,
+        ctx: &EngineContext,
+    ) -> Result<SocketAddr, VpnError> {
+        tokio::select! {
+            biased;
+            _ = ctx.cancel.cancelled() => Err(VpnError::Cancelled),
+            _ = tokio::time::sleep_until(until) => Err(VpnError::Handshake(format!(
+                "remote {remote}: name resolution timed out"
+            ))),
+            r = tokio::net::lookup_host(remote) => r
+                .map_err(|e| VpnError::Handshake(format!("remote {remote}: {e}")))?
+                .next()
+                .ok_or_else(|| VpnError::Handshake(format!("remote {remote}: no address"))),
+        }
+    }
+
+    /// Runs reset, TLS, key method 2 and the push against one server until `until`.
+    async fn handshake(
+        &self,
+        remote: SocketAddr,
+        until: Instant,
+        credentials: Option<Credentials>,
+        ctx: &EngineContext,
+    ) -> Result<(ControlChannel, UdpSocket), VpnError> {
+        let socket = tokio::select! {
+            biased;
+            _ = ctx.cancel.cancelled() => return Err(VpnError::Cancelled),
+            r = connect_socket(remote) => r?,
+        };
+        let auth = ControlAuth::new(&self.config.control_auth, unix_time());
+        let mut control = ControlChannel::new(self.tls.clone(), remote.ip(), auth)?;
+        control.set_rekey_timers(self.rekey);
+        if let Some(c) = credentials {
+            control.set_credentials(c);
+        }
+        let started = Instant::now();
+        let mut inb = vec![0u8; BUF_SIZE];
+        let mut transient = 0u64;
+        while !control.is_established() {
+            flush_control(&mut control, &socket, Instant::now(), &mut transient).await?;
+            if control.awaiting_server() && transient >= UNREACHABLE_ERRORS {
+                return Err(VpnError::Handshake(format!(
+                    "remote {remote}: unreachable ({transient} ICMP errors)"
+                )));
+            }
+            let wake = control
+                .next_timeout()
+                .map_or(until, |t| Instant::from_std(t).min(until));
+            tokio::select! {
+                biased;
+                _ = ctx.cancel.cancelled() => return Err(VpnError::Cancelled),
+                _ = tokio::time::sleep_until(wake) => {
+                    if Instant::now() >= until {
+                        return Err(VpnError::Timeout {
+                            operation: "openvpn handshake",
+                            after: started.elapsed(),
+                        });
+                    }
+                }
+                r = socket.recv(&mut inb) => {
+                    if let Some(n) = check_io(r, &mut transient)?
+                        && crate::wire::opcode(&inb[..n]).is_some_and(|op| !crate::wire::is_data(op))
+                    {
+                        control.handle_datagram(&inb[..n], Instant::now().into_std())?;
+                    }
+                }
+            }
+        }
+        flush_control(&mut control, &socket, Instant::now(), &mut transient).await?;
+        Ok((control, socket))
+    }
+
+    /// Tries each remote in order within `deadline`; see the module documentation.
+    async fn connect_any(
+        &self,
+        deadline: &ConnectDeadline,
+        ctx: &EngineContext,
+    ) -> Result<(ControlChannel, UdpSocket, SocketAddr), VpnError> {
+        let password = self.password(ctx).await?;
+        let remotes = &self.config.remotes;
+        let mut last = None;
+        for (i, remote) in remotes.iter().enumerate() {
+            let now = Instant::now();
+            let end = deadline.instant();
+            if now >= end {
+                break;
+            }
+            let left = u32::try_from(remotes.len() - i).unwrap_or(u32::MAX);
+            let slice = MIN_REMOTE_SLICE.max((end - now) / left);
+            let until = (now + slice).min(end);
+            let attempt = async {
+                let addr = Self::resolve(remote, until, ctx).await?;
+                let _ = ctx
+                    .events
+                    .try_send(SessionEvent::RemoteSelected { remote: addr });
+                tracing::debug!(%addr, index = i, "trying openvpn remote");
+                // Each remote starts from the configured password: a token is bound to
+                // the server that issued it.
+                let credentials = self
+                    .config
+                    .user_auth
+                    .as_ref()
+                    .zip(password.as_ref())
+                    .map(|(a, p)| Credentials::new(a.username.clone(), p.clone()));
+                let (control, socket) = self.handshake(addr, until, credentials, ctx).await?;
+                Ok::<_, VpnError>((control, socket, addr))
+            };
+            match attempt.await {
+                Ok(done) => return Ok(done),
+                Err(e @ (VpnError::Rejected(_) | VpnError::Cancelled)) => return Err(e),
+                Err(e) => {
+                    tracing::debug!(remote = %remote, error = %e, "openvpn remote failed");
+                    last = Some(e);
+                }
+            }
+        }
+        Err(match last {
+            // Every remote failed before the deadline: report the last failure.
+            Some(e) if !deadline.has_passed() => e,
+            _ => VpnError::Timeout {
+                operation: "openvpn handshake",
+                after: deadline.timeout().saturating_sub(CONNECT_MARGIN),
+            },
+        })
     }
 }
 
@@ -134,52 +314,20 @@ impl VpnEngine for OpenVpnEngine {
         Self::static_capabilities()
     }
 
-    /// Completes reset, TLS, key method 2 and the push over UDP, then starts the
-    /// tunnel driver. Fails with its own error `CONNECT_MARGIN` before `ctx.deadline`;
-    /// server and policy refusals are [`VpnError::Rejected`].
+    /// Asks for the password when the configuration has none, then completes reset,
+    /// TLS, key method 2 and the push over UDP with the first remote that answers, and
+    /// starts the tunnel driver. Fails with its own error `CONNECT_MARGIN` before
+    /// `ctx.deadline`; server and policy refusals are [`VpnError::Rejected`].
     async fn connect(&self, ctx: EngineContext) -> vpn_core::Result<EstablishedTunnel> {
         let started = Instant::now();
-        let budget = ctx.deadline.timeout().saturating_sub(CONNECT_MARGIN);
         let deadline = ctx.deadline.with_margin(CONNECT_MARGIN);
-        let socket = tokio::select! {
-            biased;
-            _ = ctx.cancel.cancelled() => return Err(VpnError::Cancelled),
-            r = connect_socket(self.config.remote) => r?,
-        };
-        let auth = ControlAuth::new(&self.config.control_auth, unix_time());
-        let mut control = ControlChannel::new(self.tls.clone(), self.config.remote.ip(), auth)?;
-        control.set_rekey_timers(self.rekey);
-        let mut inb = vec![0u8; BUF_SIZE];
-        let mut transient = 0u64;
-        while !control.is_established() {
-            flush_control(&mut control, &socket, Instant::now(), &mut transient).await?;
-            let until = deadline.instant();
-            let wake = control
-                .next_timeout()
-                .map_or(until, |t| Instant::from_std(t).min(until));
-            tokio::select! {
-                biased;
-                _ = ctx.cancel.cancelled() => return Err(VpnError::Cancelled),
-                _ = tokio::time::sleep_until(wake) => {
-                    if deadline.has_passed() {
-                        return Err(VpnError::Timeout { operation: "openvpn handshake", after: budget });
-                    }
-                }
-                r = socket.recv(&mut inb) => {
-                    if let Some(n) = check_io(r, &mut transient)?
-                        && crate::wire::opcode(&inb[..n]).is_some_and(|op| !crate::wire::is_data(op))
-                    {
-                        control.handle_datagram(&inb[..n], Instant::now().into_std())?;
-                    }
-                }
-            }
-        }
-        flush_control(&mut control, &socket, Instant::now(), &mut transient).await?;
+        let (mut control, socket, remote) = self.connect_any(&deadline, &ctx).await?;
         let est = control.take_established().expect("established once");
         let config = tunnel_config(&est.push, self.config.mtu)?;
         let data = DataKeys::new(&est.keys, est.push.peer_id, true);
         drop(est.keys);
         tracing::debug!(
+            %remote,
             elapsed_ms = started.elapsed().as_millis() as u64,
             retransmits = control.retransmits(),
             tls = ?est.tls_version,

@@ -8,7 +8,10 @@
 //!
 //! Renegotiation runs in the control channel; the driver applies the key changes it
 //! reports to the data channel after every control step, and asks for a renegotiation
-//! when the outbound packet ids reach their trigger.
+//! when the outbound packet ids reach their trigger. The control channel the driver
+//! owns also holds the session's credentials: the password until the first
+//! `auth-token`, then the latest token, for as long as renegotiations need them, and
+//! drops them with the driver.
 
 use std::io;
 use std::net::IpAddr;
@@ -345,6 +348,7 @@ pub(crate) async fn run(params: DriverParams) -> vpn_core::Result<()> {
         control_lame_duck_failed = drops.lame_duck_failed,
         control_unauthenticated = drops.unauthenticated,
         control_replayed = drops.replayed,
+        push_options_ignored = drops.push_options_ignored,
         ok = result.is_ok(),
         "openvpn driver stopped"
     );
