@@ -12,7 +12,7 @@ use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 use vpn_cli::control::{self, ControlError};
 use vpn_cli::daemon::protocol::{Request, Response};
-use vpn_cli::daemon::transport;
+use vpn_cli::daemon::{connect_session, transport};
 use vpn_client::{ConnectOptions, Profile, Session, VpnClient};
 
 use crate::session_cmds::{control_failure, exchange, profile_ref, runtime_dir, spawn};
@@ -126,7 +126,7 @@ async fn foreground(dir: Option<PathBuf>, args: ProxyArgs) -> ExitCode {
         Err(e) => return failure(&e),
     };
     let client = VpnClient::new();
-    let session = match client.connect(config, ConnectOptions::default()).await {
+    let session = match connect_session(&client, config, ConnectOptions::default()).await {
         Ok(session) => session,
         Err(e) => return failure(&e),
     };
