@@ -278,3 +278,80 @@ fn wrapping_overhead_comes_out_of_the_control_payload() {
     let c = client(&Pki::new());
     assert_eq!(c.current.max_payload, MAX_CONTROL_PAYLOAD);
 }
+
+/// Another server session under the same static key (a replayed reset answered by the
+/// real server, or any holder of the key), stamping the latest possible time.
+fn later_session(w: Wrapping) -> ServerWrap {
+    let mut other = server_wrap(w, &key_bytes(7));
+    other.time = u32::MAX;
+    other
+}
+
+/// An authentic packet of another server session, with a later time, is dropped
+/// without touching the replay window: the next genuine packet is still accepted, and
+/// a replay of that one is still refused.
+#[test]
+fn authentic_packets_of_another_session_leave_the_replay_window_alone() {
+    for w in ALL {
+        let (mut c, mut s, now) = established_pair(w);
+        while c.poll_transmit(now).unwrap().is_some() {}
+        let mut other = later_session(w);
+        for forged in [
+            raw(CONTROL_V1, [0x11; 8], &[], None, Some(1)),
+            raw(HARD_RESET_SERVER_V2, [0x11; 8], &[], None, Some(0)),
+            soft_reset([0x11; 8], 1, 0),
+        ] {
+            assert!(!c.handle_datagram(&other.wrap(&forged), now).unwrap());
+        }
+        // The pinned session, on a key id it does not have (not a soft reset).
+        let unknown_key = {
+            let mut p = raw(CONTROL_V1, s.sid, &[], None, Some(0));
+            p[0] |= 5;
+            p
+        };
+        assert!(!c.handle_datagram(&other.wrap(&unknown_key), now).unwrap());
+        let d = c.drops();
+        assert_eq!((d.foreign_session, d.unknown_key), (3, 1), "{w:?}");
+        assert_eq!((d.unauthenticated, d.replayed), (0, 0), "{w:?}");
+
+        s.send_text(PUSH_REPLY);
+        let genuine = s.poll_transmit(now).unwrap();
+        assert!(c.handle_datagram(&genuine, now).unwrap(), "{w:?}");
+        assert_eq!(c.drops().replayed, 0, "{w:?}");
+        assert!(!c.handle_datagram(&genuine, now).unwrap());
+        assert_eq!(c.drops().replayed, 1, "{w:?}");
+        assert!(c.is_established());
+    }
+}
+
+/// Before the server session is pinned: an authentic reset of another session that
+/// acknowledges a session other than ours, or is not a valid first reset, pins nothing
+/// and leaves the window alone, so the real server's handshake still completes.
+#[test]
+fn authentic_packets_before_the_pin_leave_the_replay_window_alone() {
+    for w in ALL {
+        let (mut c, mut s) = pair(w);
+        let now = Instant::now();
+        let hello = c.poll_transmit(now).unwrap().unwrap();
+        let local: SessionId = hello[1..9].try_into().unwrap();
+        let mut other = later_session(w);
+        for forged in [
+            raw(
+                HARD_RESET_SERVER_V2,
+                [0x11; 8],
+                &[0],
+                Some([0x77; 8]),
+                Some(0),
+            ),
+            raw(HARD_RESET_SERVER_V2, [0x11; 8], &[0], Some(local), Some(3)),
+            raw(CONTROL_V1, [0x11; 8], &[0], Some(local), Some(1)),
+        ] {
+            assert!(!c.handle_datagram(&other.wrap(&forged), now).unwrap());
+        }
+        assert_eq!(c.drops().foreign_session, 3, "{w:?}");
+        s.handle(&hello).unwrap();
+        run_handshake(&mut c, &mut s, 0, 100).unwrap();
+        assert!(c.is_established(), "{w:?}");
+        no_auth_drops(&c);
+    }
+}

@@ -11,7 +11,11 @@
 //! time at which the sender started (`packet_id.c:324-379`). A receiver accepts a
 //! packet only after authentication and only once, within a window of 64 ids per time
 //! value; a later time restarts the window and an earlier one is refused
-//! (`packet_id.c:200-269`, `packet_id.h:100`).
+//! (`packet_id.c:200-269`, `packet_id.h:100`). The id is tested when the datagram is
+//! verified but recorded only once the control channel has matched the packet to its
+//! own session (`ssl.c:3803-3834`), so an authentic packet of another session, which
+//! anyone holding the static key or replaying the server can produce, cannot move the
+//! window.
 //!
 //! **tls-crypt** (`tls_crypt.c:146-320`, `ssl_pkt.c:120-164`):
 //!
@@ -127,39 +131,61 @@ struct ReplayWindow {
 
 impl ReplayWindow {
     /// Records `(id, time)` and returns true when it is new.
-    fn check_and_add(&mut self, id: u32, time: u32) -> bool {
-        if id == 0 {
+    #[cfg(test)]
+    fn check_and_add(&mut self, p: PacketId) -> bool {
+        let new = self.test(p);
+        if new {
+            self.add(p);
+        }
+        new
+    }
+
+    /// True when `p` is new (openvpn `packet_id_test`); changes nothing.
+    fn test(&self, p: PacketId) -> bool {
+        if p.id == 0 {
             return false;
         }
         match self.time {
-            Some(t) if time < t => return false,
-            Some(t) if time == t => {}
-            _ => {
-                *self = Self {
-                    time: Some(time),
-                    highest: id,
-                    seen: 1,
-                };
-                return true;
+            Some(t) if p.time < t => false,
+            Some(t) if p.time == t => {
+                if p.id > self.highest {
+                    return true;
+                }
+                let back = self.highest - p.id;
+                back < REPLAY_WINDOW && self.seen & (1 << back) == 0
             }
+            _ => true,
         }
-        if id > self.highest {
-            let shift = id - self.highest;
+    }
+
+    /// Records `p`, which [`ReplayWindow::test`] accepted (openvpn `packet_id_add`).
+    fn add(&mut self, p: PacketId) {
+        debug_assert!(self.test(p), "only new packet ids are recorded");
+        if self.time != Some(p.time) {
+            *self = Self {
+                time: Some(p.time),
+                highest: p.id,
+                seen: 1,
+            };
+        } else if p.id > self.highest {
+            let shift = p.id - self.highest;
             self.seen = if shift >= REPLAY_WINDOW {
                 1
             } else {
                 (self.seen << shift) | 1
             };
-            self.highest = id;
-            return true;
+            self.highest = p.id;
+        } else {
+            self.seen |= 1 << (self.highest - p.id);
         }
-        let back = self.highest - id;
-        if back >= REPLAY_WINDOW || self.seen & (1 << back) != 0 {
-            return false;
-        }
-        self.seen |= 1 << back;
-        true
     }
+}
+
+/// Packet id and time of an authenticated inbound datagram.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PacketId {
+    id: u32,
+    time: u32,
 }
 
 /// Wrapping state of one control session: the keys, our packet id counter and the
@@ -282,17 +308,21 @@ impl ControlAuth {
         })
     }
 
-    /// Authenticates, decrypts and replay-checks one datagram, returning the encoded
-    /// control packet (in `scratch` when wrapping is on). Nothing is recorded for a
-    /// datagram that fails authentication.
-    pub(crate) fn unwrap<'a>(
-        &mut self,
+    /// Authenticates and decrypts one datagram and tests its packet id against the
+    /// replay window without recording it. Returns the encoded control packet (in
+    /// `scratch` when wrapping is on) and the packet id to pass to
+    /// [`ControlAuth::commit`] once the packet is known to belong to this session; `None`
+    /// without wrapping. As in openvpn, where `tls_pre_decrypt` matches the session
+    /// before the replay state changes, an authentic packet for another session must not
+    /// move the window.
+    pub(crate) fn verify<'a>(
+        &self,
         datagram: &'a [u8],
         scratch: &'a mut Zeroizing<Vec<u8>>,
-    ) -> Result<&'a [u8], UnwrapError> {
+    ) -> Result<(&'a [u8], Option<PacketId>), UnwrapError> {
         scratch.clear();
         let packet_id: &[u8] = match &self.mode {
-            Mode::None => return Ok(datagram),
+            Mode::None => return Ok((datagram, None)),
             Mode::Auth { recv, tag_len, .. } => {
                 if datagram.len() < HEADER_LEN + tag_len + PACKET_ID_LEN {
                     return Err(UnwrapError::Malformed);
@@ -322,12 +352,36 @@ impl ControlAuth {
                 &authenticated[HEADER_LEN..]
             }
         };
-        let id = u32::from_be_bytes(packet_id[..4].try_into().expect("4 bytes"));
-        let time = u32::from_be_bytes(packet_id[4..].try_into().expect("4 bytes"));
-        if !self.replay.check_and_add(id, time) {
+        let packet_id = PacketId {
+            id: u32::from_be_bytes(packet_id[..4].try_into().expect("4 bytes")),
+            time: u32::from_be_bytes(packet_id[4..].try_into().expect("4 bytes")),
+        };
+        if !self.replay.test(packet_id) {
             return Err(UnwrapError::Replayed);
         }
-        Ok(scratch.as_slice())
+        Ok((scratch.as_slice(), Some(packet_id)))
+    }
+
+    /// Records the packet id of a datagram that [`ControlAuth::verify`] accepted and the
+    /// caller matched to this session. Call it without handling other datagrams in
+    /// between, so the id is still new.
+    pub(crate) fn commit(&mut self, packet_id: Option<PacketId>) {
+        if let Some(p) = packet_id {
+            self.replay.add(p);
+        }
+    }
+
+    /// [`ControlAuth::verify`] then [`ControlAuth::commit`], with no session checks in
+    /// between: for tests and the fuzz entry point.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn unwrap<'a>(
+        &mut self,
+        datagram: &'a [u8],
+        scratch: &'a mut Zeroizing<Vec<u8>>,
+    ) -> Result<&'a [u8], UnwrapError> {
+        let (packet, packet_id) = self.verify(datagram, scratch)?;
+        self.commit(packet_id);
+        Ok(packet)
     }
 }
 
@@ -530,20 +584,41 @@ mod tests {
     #[test]
     fn replay_window_follows_openvpn_backtrack_mode() {
         let mut w = ReplayWindow::default();
-        assert!(!w.check_and_add(0, 10), "id 0 is never valid");
-        assert!(w.check_and_add(5, 10));
-        assert!(!w.check_and_add(5, 10));
-        assert!(w.check_and_add(3, 10), "reordered within the window");
-        assert!(!w.check_and_add(3, 10));
-        assert!(w.check_and_add(70, 10));
-        assert!(w.check_and_add(7, 10), "63 behind the highest");
-        assert!(!w.check_and_add(6, 10), "64 behind the highest");
-        assert!(!w.check_and_add(4, 10));
-        assert!(w.check_and_add(500, 10), "a jump beyond the window");
-        assert!(!w.check_and_add(70, 10));
-        assert!(!w.check_and_add(600, 9), "time going back");
-        assert!(w.check_and_add(1, 11), "a later time restarts the window");
-        assert!(!w.check_and_add(1, 11));
-        assert!(!w.check_and_add(501, 10));
+        assert!(
+            !w.check_and_add(PacketId { id: 0, time: 10 }),
+            "id 0 is never valid"
+        );
+        assert!(w.check_and_add(PacketId { id: 5, time: 10 }));
+        assert!(!w.check_and_add(PacketId { id: 5, time: 10 }));
+        assert!(
+            w.check_and_add(PacketId { id: 3, time: 10 }),
+            "reordered within the window"
+        );
+        assert!(!w.check_and_add(PacketId { id: 3, time: 10 }));
+        assert!(w.check_and_add(PacketId { id: 70, time: 10 }));
+        assert!(
+            w.check_and_add(PacketId { id: 7, time: 10 }),
+            "63 behind the highest"
+        );
+        assert!(
+            !w.check_and_add(PacketId { id: 6, time: 10 }),
+            "64 behind the highest"
+        );
+        assert!(!w.check_and_add(PacketId { id: 4, time: 10 }));
+        assert!(
+            w.check_and_add(PacketId { id: 500, time: 10 }),
+            "a jump beyond the window"
+        );
+        assert!(!w.check_and_add(PacketId { id: 70, time: 10 }));
+        assert!(
+            !w.check_and_add(PacketId { id: 600, time: 9 }),
+            "time going back"
+        );
+        assert!(
+            w.check_and_add(PacketId { id: 1, time: 11 }),
+            "a later time restarts the window"
+        );
+        assert!(!w.check_and_add(PacketId { id: 1, time: 11 }));
+        assert!(!w.check_and_add(PacketId { id: 501, time: 10 }));
     }
 }

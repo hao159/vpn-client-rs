@@ -646,8 +646,10 @@ impl ControlChannel {
         now: Instant,
     ) -> Result<bool, VpnError> {
         let mut scratch = Zeroizing::new(Vec::new());
-        let packet = match self.auth.unwrap(datagram, &mut scratch) {
-            Ok(packet) => packet,
+        // The packet id is recorded only after the session checks below: an authentic
+        // packet of another session must leave the replay window unchanged.
+        let (packet, packet_id) = match self.auth.verify(datagram, &mut scratch) {
+            Ok(verified) => verified,
             Err(UnwrapError::Malformed) => {
                 self.drops.malformed += 1;
                 return Ok(false);
@@ -693,11 +695,13 @@ impl ControlChannel {
             Some(_) => {}
         }
         let known = self.slots().any(|s| s.key_id == p.key_id);
+        if !known && !self.accepts_soft_reset(&p) {
+            self.drops.unknown_key += 1;
+            return Ok(false);
+        }
+        // Our session, on a key id we have or the server's start of a renegotiation.
+        self.auth.commit(packet_id);
         if !known {
-            if !self.accepts_soft_reset(&p) {
-                self.drops.unknown_key += 1;
-                return Ok(false);
-            }
             // The server starts a renegotiation: answer on the same key id.
             self.open_slot(now)?;
         }

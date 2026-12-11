@@ -107,6 +107,28 @@ Commands:
 - **Live check:** a lab `tls-crypt` / `tls-auth` variant has not been run. `tests/live_openvpn_steps.rs` still connects without a static key.
 - Phase status was not changed; plan status belongs to the orchestrator (`ak plan`).
 
+## Review fixes
+
+An independent review of PR #34 checked the wire format against OpenVPN `release/2.6` and recomputed the vectors, and confirmed both. It found one high-severity issue and one hardening gap. Both are fixed on the branch.
+
+1. **The replay window was updated before the session checks.**
+   - **What went wrong:** `unwrap` recorded the packet id as soon as the HMAC or tag verified, before the ACK session id, pinned server session and key id checks.
+   - **The attack:** an authentic packet of another server session could move the window to a later time. Such a packet comes from the real server answering a replayed client reset, or from any holder of the shared key (time `0xFFFFFFFF`). Every genuine packet would then be refused as a replay.
+   - **The fix:** it now mirrors OpenVPN, where `tls_pre_decrypt` (`ssl.c:3803-3834`) matches the session before the replay state changes.
+     - `ControlAuth::verify` authenticates and decrypts, and tests the id with `packet_id_test` semantics without changing anything.
+     - `ControlAuth::commit` records the id with `packet_id_add` semantics.
+     - `ControlChannel::handle_datagram` commits only after these pass: decode, the ACK session id is ours, the server session is pinned and equal (or this is the legitimate pin), and the key id is known or this is an accepted soft reset.
+     - The combined `unwrap` remains only for tests and the fuzz entry point.
+   - **Tests** (`control/tests/wrap.rs`, every wrapping):
+     - `authentic_packets_of_another_session_leave_the_replay_window_alone`: after the pin, authentic packets with time `u32::MAX` arrive from another session id, and one on an unknown key id. The next genuine packet is still accepted, and a replay of it is still refused.
+     - `authentic_packets_before_the_pin_leave_the_replay_window_alone`: before the pin, three authentic packets arrive with a later time: a reset acknowledging another session, a reset that is not message 0, and a `CONTROL_V1`. The real handshake then completes with no replay drops.
+2. **AES round keys are now wiped.** The workspace `aes` dependency enables `aes`'s own `zeroize` feature, so the AES-256 round keys expanded for each packet in `CryptKey::ctr` are zeroized on drop. `Cargo.lock` and `fuzz/Cargo.lock` list `zeroize` under `aes`, and `cargo deny check` passes. The vpn-ipsec AES-CBC key schedules gain the same wipe. That is a side effect of the shared workspace dependency; no vpn-ipsec code changed.
+
+Reruns:
+
+- `ak host gate -- cargo test -p vpn-openvpn --all-features`: 149 tests pass.
+- Workspace `clippy -D warnings`, `cargo fmt --check`, `cargo deny check` and the `fuzz/` bin build all pass.
+
 ## Unresolved questions
 
 None.

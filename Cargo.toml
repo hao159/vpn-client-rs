@@ -17,7 +17,7 @@ vpn-openvpn = { path = "crates/vpn-openvpn", version = "0.1.0" }
 vpn-ipsec = { path = "crates/vpn-ipsec", version = "0.1.0" }
 vpn-fortissl = { path = "crates/vpn-fortissl", version = "0.1.0" }
 vpn-client-rs = { path = "crates/vpn-client", version = "0.1.0" }
-aes = "0.9"
+aes = { version = "0.9", features = ["zeroize"] }
 async-trait = "0.1.92"
 base64 = "0.22"
 boringtun = { version = "0.7.1", default-features = false }

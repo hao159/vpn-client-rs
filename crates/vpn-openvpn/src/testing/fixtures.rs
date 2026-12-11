@@ -103,7 +103,8 @@ pub(crate) struct ServerWrap {
     /// Key set the server receives with: `keys[1]`.
     recv_set: usize,
     last_sent_id: u32,
-    time: u32,
+    /// Time sent in every packet id.
+    pub(crate) time: u32,
     seen: HashSet<(u32, u32)>,
     /// Packet ids of the authenticated client datagrams, in arrival order.
     pub(crate) received_ids: Vec<u32>,
