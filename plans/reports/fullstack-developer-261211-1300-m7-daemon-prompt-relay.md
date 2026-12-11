@@ -62,12 +62,44 @@
 
 ## Deviations and decisions
 
-- **Mock reconnects.** The mock engine cannot rebind: `connect_rebinding` returns `Unsupported` for it. The reconnect tests therefore run a new mock attempt through the session's own `SessionPrompter`, which is what a rebind generation calls. The `Failed` transition is then scripted on the session watcher, as the existing `reconnecting_sessions_stay_listed_until_they_fail` test does. The watcher now passes the state it observed to `remove_ended`.
+- **Mock reconnects.** Superseded by the review fixes below: the mock engine can now rebind (`MockEngine::rebinding`), and the reconnect tests run real rebinds. The watcher passes the state it observed to `remove_ended`.
 - **Reauthentication message.** The plan's template `run vpn-client connect <profile>` became `reauthentication needed: run vpn-client connect --profile <name>`. The CLI takes `--profile`, so the bare form would not run.
 - **Prompt remote.** Both engines prompt before they pick a server, so the `remote` in a prompt is the configured value (OpenVPN `remotes` joined by `, `, or the IPsec `gateway`), not the resolved address.
 - **The `failed` state in `status`.** Before this change, `status` dropped a session as soon as it failed, so the last error could not be shown. Failed entries now stay, and `reconnecting_sessions_stay_listed_until_they_fail` asserts the `failed` entry instead of an empty list.
 - **Phase file.** Its status was not edited; the orchestrator owns plan status.
 
+## Review fixes
+
+Four commits on the branch: `209bc12`, `ec67947`, `412c4de` and `41c1460`.
+
+1. **Terminal and exit when a request ends mid-prompt.** `request_with_prompts` keeps the open read in a guard. When the guard is dropped with the read still pending (a final response, or any early return), it calls the new `Answerer::abandon`. `TerminalAnswerer` saves the `/dev/tty` termios before each no-echo read (rustix `termios` feature, safe API) and restores it in `abandon`. `main` calls `runtime.shutdown_background()` after `block_on`, so the process does not wait for the blocking read. Test: `the_final_response_returns_without_waiting_for_a_pending_answer` (a stuck answerer; the request returns within 5 s and `abandon` ran).
+2. **`PromptCancel` before the final response.** `Conversation::respond` first drains queued cancels, then writes `PromptCancel` for every prompt still open, in id order, and dismisses it. Test: `an_open_prompt_is_cancelled_before_the_final_response` (the daemon stops mid-prompt). It fails without the fix.
+3. **A cancelled queued prompt is not forwarded.** `forward` skips a prompt that `PromptAnswers::is_open` no longer lists. Test: `a_prompt_cancelled_before_it_was_relayed_never_reaches_the_client` (the first prompt times out in the queue and only the retry is relayed). It fails without the fix.
+4. **One terminal read in `proxy --foreground`.** `TerminalPrompter` keeps the running read in a slot behind a tokio mutex. A new prompt waits for a stale read to end before it asks. `cancel` prints the same notice as the relayed path, and a guard abandons a pending read when the command returns. Test: `a_timed_out_prompt_keeps_the_terminal_until_its_read_ends` (mock engine with a 200 ms interactive timeout; at most one read runs, one cancel notice, two reads).
+5. **Real end-to-end rebind tests.** `MockEngine::rebinding(lost, after)` (vpn-core, `mock` feature) ends the first `lost` tunnels with `TunnelLost`, and `ConnectConfig::supports_rebinding` and `connect_rebinding` accept such a mock. `connect_rebinding_rejects_mock_config` still covers a plain mock. New daemon tests:
+   - `a_lost_tunnel_reconnects_with_the_relayed_password_and_asks_the_client_nothing`: a second tunnel is established, `status` is `connected` with no error, and the client's stream gets no frame.
+   - `a_lost_tunnel_that_needs_a_new_one_time_code_ends_failed_with_reauthentication`: `status` shows `failed` with the reauthentication message after the session's Failed-then-Warning events.
+
+   The two scripted reconnect tests were removed, since these replace them. The first connect test keeps its connect half.
+6. **Kept passwords by label.** `SessionPrompter` keeps a map from prompt label to password. Labels are stable per profile (`OpenVPN password for <user>`, `IPsec password for <identity>`). Test: `a_kept_password_answers_only_a_prompt_with_its_own_label`.
+7. **Cancel notice.** The notice now reads `the prompt is no longer wanted; press Enter`. Neither the daemon nor vpn-core passes a reason with a cancel (a deadline and the end of an attempt look the same), so none is claimed.
+8. **Docs.**
+   - SECURITY_MODEL: the relayed-secret row notes that serde_json's unescape buffer and rpassword's internal copies are not wiped. The rows also name the new tests.
+   - troubleshooting: the notice, and two prompting commands in one terminal racing for input.
+   - cli.md: the notice, abandoning a read, one read at a time in the foreground, and label-keyed passwords.
+   - CHANGELOG: `status --json` lists failed entries, `disconnect` of a failed session exits 0, and `MockEngine::rebinding`.
+
+Also fixed: `rpassword` and `secrecy` were listed a second time under the Windows-only dependencies of `vpn-cli`. The duplicate is removed.
+
+Verification:
+- `cargo test -p vpn-cli --all-features` passes (42 lib, 1 bin, and the integration suites), and the lib and bin tests passed 6 runs in a row.
+- `cargo test -p vpn-core --all-features` and `cargo test -p vpn-core -p vpn-client-rs --all-features --lib` pass.
+- `cargo clippy --workspace --all-targets --all-features -- -D warnings` and `cargo fmt --all --check` are clean.
+- `cargo build -p vpn-cli --no-default-features` passes, and rustdoc with `-D warnings` is clean.
+
+Limit: on Windows, `abandon` cannot restore the console mode without raw console FFI, which the crate does not use. It still prints a newline, and the process exits without waiting.
+
 ## Unresolved questions
 
 - Is the runnable `--profile` form of the reauthentication message acceptable in place of the literal template?
+- On Windows, an abandoned prompt read leaves the console mode as rpassword set it, unless the shell resets it. Restoring it needs the console API through FFI. Is that acceptable, or should a follow-up add it?
