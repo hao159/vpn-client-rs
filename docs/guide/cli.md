@@ -1,0 +1,210 @@
+# Command-line client
+
+The `vpn-client` binary (package `vpn-cli`) connects WireGuard [profiles](profiles.md) and relays loopback TCP connections into a tunnel. Like the library it changes no interface, route or DNS setting on the host: only programs that connect to a `proxy` listener use the tunnel. Build it as in [install.md](install.md).
+
+Its subcommands, flags, exit codes and the `status --json` schema carry the 0.x stability promise; human-readable output carries none ([ADR 0009](../adr/0009-versioning-and-releases.md#stability-promise), [ADR 0010](../adr/0010-cli-control-daemon.md#cli-contract)).
+
+## Quick tour
+
+```sh
+vpn-client profiles list
+vpn-client connect --profile corp
+vpn-client status
+vpn-client proxy --profile corp --listen 127.0.0.1:8080 --remote 10.99.0.1:80   # until Ctrl-C
+vpn-client disconnect --all --stop
+```
+
+## How it works: the daemon
+
+`connect`, `status`, `disconnect` and `proxy` are clients of a per-user daemon that holds every session ([ADR 0010](../adr/0010-cli-control-daemon.md), [`crates/vpn-cli/src/daemon/mod.rs`](../../crates/vpn-cli/src/daemon/mod.rs)).
+
+- **Start.** `connect` and `proxy` start the daemon (`vpn-client daemon`, a hidden subcommand) when none answers. `status` and `disconnect` never start it (`status_and_disconnect_never_start_a_daemon` in [`cli_daemon.rs`](../../crates/vpn-cli/tests/cli_daemon.rs)). The `-v` count of the command that starts the daemon sets the level of its log file. The daemon does not keep the starting command's stdout or stderr open (on Windows the CLI clears the inherit flag on its standard handles first), so a script that reads `connect`'s output to the end does not wait for the daemon.
+- **Exit.** The daemon exits 60 seconds after its last session ends with no proxy attached, on `disconnect --all --stop`, on SIGTERM or Ctrl-C (after disconnecting every session), and when its runtime directory or socket disappears.
+- **Trust.** Only your OS user can use the daemon: the runtime directory must be private (below), the control channel admits only your user (a peer-uid check on unix, the pipe's DACL on Windows), and before every request the client checks that the daemon knows the secret in `daemon.secret` (an HMAC challenge). No key material crosses the control channel; the daemon reads key files itself with the checks in [profiles.md](profiles.md#file-permission-rules).
+- **One session per key.** A session is keyed by (profiles directory, profile name). Connecting a profile that is up returns the same session. The same name from another profiles directory is refused (`profile corp is already connected from <dir>`). A per-profile lock means one WireGuard key never runs in the daemon and in a `proxy --foreground` at once (`one_key_never_runs_in_the_daemon_and_a_foreground_proxy_at_once`).
+
+### Runtime directory and log file
+
+| OS | Runtime directory |
+| --- | --- |
+| Linux | `$XDG_RUNTIME_DIR/vpn-client`, else `/tmp/vpn-client-<uid>` |
+| macOS | `$TMPDIR/vpn-client` |
+| Windows | `%LOCALAPPDATA%\vpn-client\run` |
+
+`VPNRS_RUNTIME_DIR` overrides it, for tests and diagnostics. The daemon creates the directory with mode 0700. On unix it must be a real directory (not a symlink) owned by you, with no group or other permission bits; on Windows it must not be a reparse point, must be owned by you, and its DACL may grant only you, SYSTEM and Administrators. Clients refuse a directory that breaks the rule (`clients_refuse_a_runtime_directory_others_can_enter` in [`daemon.rs`](../../crates/vpn-cli/tests/daemon.rs)).
+
+It holds `control.sock` (unix; Windows uses a named pipe), `daemon.lock`, `daemon.pid`, `daemon.secret`, one `profile-<hash>.lock` per profile, and the log file `daemon.log`. The log is readable only by you, is rotated once to `daemon.log.1` at 1 MiB, and never contains keys, the daemon secret or profile contents ([`log.rs`](../../crates/vpn-cli/src/daemon/log.rs)).
+
+`VPNRS_DAEMON_IDLE_SECS` (1 to 3600) overrides the 60-second idle timeout.
+
+## Global options
+
+```text
+$ vpn-client --help
+In-process VPN client: sessions never touch host interfaces, routes or DNS
+
+Usage: vpn-client [OPTIONS] <COMMAND>
+
+Commands:
+  profiles    Inspect connection profiles
+  connect     Connect a profile in the per-user daemon (started on demand)
+  status      List the daemon's sessions
+  disconnect  Disconnect a profile, or every session
+  proxy       Relay local loopback TCP connections to one remote address through a session
+  help        Print this message or the help of the given subcommand(s)
+
+Options:
+      --profiles-dir <PATH>  Directory of `<name>.toml` profiles [default: <config dir>/vpn-client/profiles]
+  -v, --verbose...           Log more on stderr (-v info, -vv debug)
+  -h, --help                 Print help
+  -V, --version              Print version
+```
+
+On Windows the usage lines name the binary `vpn-client.exe`. `--profiles-dir` and `-v` work before or after the subcommand. The default profiles directory is listed in [profiles.md](profiles.md#where-profiles-live). Without `-v`, only warnings and errors reach stderr; `RUST_LOG` overrides the level.
+
+## `profiles list`
+
+```text
+$ vpn-client profiles list --help
+Print one profile name per line
+
+Usage: vpn-client profiles list [OPTIONS]
+
+Options:
+      --profiles-dir <PATH>  Directory of `<name>.toml` profiles [default: <config dir>/vpn-client/profiles]
+  -v, --verbose...           Log more on stderr (-v info, -vv debug)
+  -h, --help                 Print help
+```
+
+It lists file names only and does not check or parse the profiles.
+
+## `connect`
+
+```text
+$ vpn-client connect --help
+Connect a profile in the per-user daemon (started on demand)
+
+Usage: vpn-client connect [OPTIONS] --profile <NAME>
+
+Options:
+      --profile <NAME>       Profile name
+      --profiles-dir <PATH>  Directory of `<name>.toml` profiles [default: <config dir>/vpn-client/profiles]
+  -v, --verbose...           Log more on stderr (-v info, -vv debug)
+  -h, --help                 Print help
+```
+
+It returns once the tunnel is up and prints the profile and session id. Running it again for a connected profile prints the same session:
+
+```text
+$ vpn-client connect --profile corp
+connected corp session-1
+```
+
+A peer that does not answer fails after three attempts of 15 seconds each with backoff between them, about 46 seconds in all: `error: connect timed out after 15s`, exit 1. See [troubleshooting.md](troubleshooting.md#handshake-timeout).
+
+## `status`
+
+```text
+$ vpn-client status --help
+List the daemon's sessions
+
+Usage: vpn-client status [OPTIONS]
+
+Options:
+      --json                 Print JSON (`schema_version` 1) instead of text
+      --profiles-dir <PATH>  Directory of `<name>.toml` profiles [default: <config dir>/vpn-client/profiles]
+  -v, --verbose...           Log more on stderr (-v info, -vv debug)
+  -h, --help                 Print help
+```
+
+With no daemon running it prints `no sessions` (or an empty `sessions` list) and exits 0. The text form is one tab-separated line per session; do not parse it, use `--json`:
+
+```text
+$ vpn-client status
+corp	connected	session-1	/home/me/.config/vpn-client/profiles	up 11s	drops in 0 out 0
+$ vpn-client status --json
+{"schema_version":1,"sessions":[{"profile":"corp","profiles_dir":"/home/me/.config/vpn-client/profiles","session_id":"session-1","state":"connected","uptime_s":11,"netstack_drops":{"inbound":0,"outbound":0}}]}
+```
+
+The JSON document, `schema_version` 1 ([`session_cmds.rs`](../../crates/vpn-cli/src/session_cmds.rs), [`protocol.rs`](../../crates/vpn-cli/src/daemon/protocol.rs)):
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `schema_version` | integer | 1. Adding a field keeps it; removing or renaming one bumps it. |
+| `sessions` | array | Sessions sorted by profile name. |
+| `sessions[].profile` | string | Profile name. |
+| `sessions[].profiles_dir` | string | Canonical profiles directory. |
+| `sessions[].session_id` | string | Session id inside the daemon, such as `session-1`. |
+| `sessions[].state` | string | `connecting`, `reconnecting`, `connected`, `disconnecting`, `disconnected` or `failed`. |
+| `sessions[].uptime_s` | integer | Seconds since the session connected. |
+| `sessions[].netstack_drops.inbound`, `.outbound` | integer | Packets the userspace network stack dropped in each direction. |
+
+Ignore fields you do not know; new ones may appear without a version change. `connect_twice_then_status_json_reports_one_session_in_the_schema` checks the document.
+
+## `disconnect`
+
+```text
+$ vpn-client disconnect --help
+Disconnect a profile, or every session
+
+Usage: vpn-client disconnect [OPTIONS] <--profile <NAME>|--all>
+
+Options:
+      --profile <NAME>       Profile name
+      --profiles-dir <PATH>  Directory of `<name>.toml` profiles [default: <config dir>/vpn-client/profiles]
+      --all                  Disconnect every session
+  -v, --verbose...           Log more on stderr (-v info, -vv debug)
+      --stop                 Also stop the daemon (with --all)
+  -h, --help                 Print help
+```
+
+It prints `disconnected <profile>` per session. `--profile` for a profile that is not connected is `error: not connected: <name>`, exit 1. `--all` with nothing connected exits 0. `--stop` only works with `--all`.
+
+## `proxy`
+
+```text
+$ vpn-client proxy --help
+Relay local loopback TCP connections to one remote address through a session
+
+Usage: vpn-client proxy [OPTIONS] --profile <NAME> --listen <SOCKETADDR> --remote <SOCKETADDR>
+
+Options:
+      --profile <NAME>       Profile name
+      --profiles-dir <PATH>  Directory of `<name>.toml` profiles [default: <config dir>/vpn-client/profiles]
+      --listen <SOCKETADDR>  Local loopback address to listen on
+  -v, --verbose...           Log more on stderr (-v info, -vv debug)
+      --remote <SOCKETADDR>  Address inside the tunnel to relay connections to
+      --max-connections <N>  Maximum number of concurrent relayed connections [default: 64]
+      --foreground           Hold the session in this process instead of the daemon
+  -h, --help                 Print help
+```
+
+Every TCP connection accepted on `--listen` is relayed to `--remote` through the profile's tunnel until you press Ctrl-C. `--remote` is an IP address and port; host names are not resolved. Port 0 in `--listen` picks a free port; the chosen address is printed:
+
+```text
+$ vpn-client proxy --profile corp --listen 127.0.0.1:18080 --remote 10.99.0.1:7
+connected session-1
+listening on 127.0.0.1:18080
+```
+
+By default the listener and the session live in the daemon, and the listener closes when the `proxy` command exits. If `proxy` connected the profile, the profile is disconnected then too; a profile connected earlier with `connect` stays up. `--foreground` holds the session and listener in the `proxy` process itself, without the daemon; it refuses a profile that the daemon has connected.
+
+Safety:
+
+- **Loopback only.** A non-loopback `--listen` such as `0.0.0.0:8080` is refused with exit 2 (`cli_rejects_non_loopback_listen`), because the listener would expose the tunnel to the network.
+- **No authentication on the listener.** Any local process, any other user on the machine, and a browser page that can reach the port can relay through the tunnel ([SECURITY_MODEL](../SECURITY_MODEL.md)). Use it on single-user machines, for the time you need it.
+- **`--max-connections`** (1 to 65535, default 64) bounds concurrent relays; further connections wait in the listen backlog until a relay ends ([`relay.rs`](../../crates/vpn-cli/src/relay.rs)). Idle connections have no timeout and can hold every slot.
+
+## Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Success. |
+| 1 | Runtime error: the tunnel failed or timed out, the daemon could not be started or failed its identity check, a file could not be read (including a profile name with no file), `not connected`. |
+| 2 | Usage or profile error: bad arguments, a refused profile or key file ([profiles.md](profiles.md#what-a-refusal-means)), a non-loopback `--listen`, a profile name already connected from another directory. |
+
+Errors are printed on stderr as `error: ...`.
+
+---
+
+Checked on Linux at commit `ff62b37`: every command on this page was run against `vpn-client` built from source, with a WireGuard profile pointing at the in-process loopback test peer the CLI tests use (`TestPeer` in `crates/vpn-wireguard/src/testing/peer.rs`), not a remote server; paths are shortened to `/home/me`. The help blocks are compared with the binary by `cli_help_matches_guide` in [`crates/vpn-cli/tests/cli.rs`](../../crates/vpn-cli/tests/cli.rs).

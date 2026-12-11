@@ -16,9 +16,12 @@ workspace = true
 name = "vpn_cli"
 path = "src/lib.rs"
 
+# Not documented: rustdoc would write the binary's page over the `vpn_client` library's
+# (same output name). The CLI is documented in docs/guide/cli.md.
 [[bin]]
 name = "vpn-client"
 path = "src/main.rs"
+doc = false
 
 [dependencies]
 vpn-client-rs.workspace = true
