@@ -14,6 +14,7 @@ use zeroize::Zeroizing;
 use super::*;
 use crate::handshake::{ChildSa, HandshakeStats, TunnelParams};
 use crate::keys::{self, ChildKeys, DhGroup, KeyShare, Prf};
+use crate::testing::in_flight::Link;
 use crate::testing::{any_ipv4, child_rekey_request, ike_rekey_request};
 use crate::wire::{Notify, Proposal};
 
@@ -132,6 +133,8 @@ struct Answer {
 /// The gateway side.
 struct Peer {
     socket: Arc<UdpSocket>,
+    /// Holds the paused clock while a datagram to or from the client is in flight.
+    link: Link,
     /// The current IKE SA: SPIs, keys, whether the gateway is its original initiator,
     /// the next request id and `SK_d`.
     spis: IkeSpis,
@@ -182,6 +185,7 @@ impl Peer {
                 Err(e) => panic!("peer receive: {e}"),
             }
         };
+        self.link.gateway_read();
         let d = &buf[..n];
         Some(if d == KEEPALIVE {
             Sent::Keepalive
@@ -254,10 +258,13 @@ impl Peer {
     }
 
     async fn send_ike(&self, msg: &[u8]) {
-        self.socket
-            .send(&[&NON_ESP_MARKER[..], msg].concat())
-            .await
-            .unwrap();
+        self.send_raw(&[&NON_ESP_MARKER[..], msg].concat()).await;
+    }
+
+    /// Sends one datagram to the client.
+    async fn send_raw(&self, datagram: &[u8]) {
+        self.socket.send(datagram).await.unwrap();
+        self.link.gateway_sent();
     }
 
     /// A gateway request on the current IKE SA.
@@ -512,7 +519,7 @@ impl Peer {
     async fn send_esp(&mut self, inner: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
         self.esp.seal(inner, &mut out).unwrap();
-        self.socket.send(&out).await.unwrap();
+        self.send_raw(&out).await;
         out
     }
 
@@ -521,7 +528,7 @@ impl Peer {
         let mut out = Vec::new();
         let old = self.old_esp.as_mut().expect("an old CHILD SA");
         old.seal(inner, &mut out).unwrap();
-        self.socket.send(&out).await.unwrap();
+        self.send_raw(&out).await;
     }
 
     /// Rekeys the CHILD SA as the gateway: the request, with a key exchange in `group`
@@ -734,6 +741,7 @@ async fn rig_with(dpd_interval: Duration, setup: Setup) -> Rig {
     }
     let peer = Peer {
         socket: Arc::new(peer_socket),
+        link: Link::install(),
         spis: (SPI_I, SPI_R),
         crypto: IkeSaCrypto::new(&sk_er, &sk_ei).unwrap(),
         initiator: false,
@@ -802,7 +810,7 @@ async fn packets_cross_in_both_directions_and_filters_hold() {
     assert_eq!(r.rx.recv().await.unwrap().as_ref(), back.as_slice());
 
     // A replayed packet, an unrouted source and an unrouted destination are dropped.
-    r.peer.socket.send(&datagram).await.unwrap();
+    r.peer.send_raw(&datagram).await;
     r.peer
         .send_esp(&ipv4(Ipv4Addr::new(10, 209, 0, 9), LOCAL, 40))
         .await;
