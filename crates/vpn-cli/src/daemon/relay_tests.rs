@@ -600,6 +600,33 @@ async fn a_prompt_the_client_cannot_answer_is_dismissed_with_its_reason() {
     assert!(h.daemon.status().is_empty());
 }
 
+/// Logs this thread's events to `path` while both returned values live.
+///
+/// tracing-core caches whether each callsite is enabled once for the whole process.
+/// While a single dispatcher is registered, it decides that from the *registering*
+/// thread's default, so a callsite first reached by a parallel test (whose thread has no
+/// subscriber) is cached as disabled for this thread too and its events never reach the
+/// file. A second live dispatcher makes every registration consult all registered
+/// dispatchers instead; the scoped one is registered last, which re-evaluates the
+/// callsites already cached before it existed.
+fn log_to(path: &Path) -> (tracing::Dispatch, tracing::subscriber::DefaultGuard) {
+    let other = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let guard = tracing::subscriber::set_default(log::test_subscriber(path));
+    (other, guard)
+}
+
+/// The log at `path` once it contains every one of `lines`, or as it is after 5 seconds.
+async fn log_with(path: &Path, lines: &[&str]) -> String {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let logged = std::fs::read_to_string(path).unwrap_or_default();
+        if lines.iter().all(|line| logged.contains(line)) || Instant::now() >= deadline {
+            return logged;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// A known answer sent through the relay (accepted, repeated late, sent for an unknown
 /// prompt, or inside malformed frames) is absent from the daemon log, `status`, the
 /// prompter's `Debug` and every error response; the prompt label is logged.
@@ -607,7 +634,7 @@ async fn a_prompt_the_client_cannot_answer_is_dismissed_with_its_reason() {
 async fn relayed_answers_never_reach_the_log_status_debug_or_errors() {
     let dir = tempfile::tempdir().unwrap();
     let log_path = dir.path().join(LOG_FILE);
-    let _log = tracing::subscriber::set_default(log::test_subscriber(&log_path));
+    let _log = log_to(&log_path);
     let h = Harness::new(|name| vec![password(name)]);
     let mut errors = Vec::new();
 
@@ -656,10 +683,17 @@ async fn relayed_answers_never_reach_the_log_status_debug_or_errors() {
         !prompter.contains(MARK) && prompter.contains("<redacted>"),
         "{prompter}"
     );
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let logged = std::fs::read_to_string(&log_path).unwrap();
-    assert!(logged.contains("Password for a"), "the label is not logged");
-    assert!(logged.contains("ignored a malformed frame"), "{logged}");
+    let expected = [
+        "Password for a",
+        "ignored a malformed frame",
+        "discarded a reply to a prompt that is not open",
+    ];
+    // The late answer may still be in flight; the lines above are logged before the
+    // responses this test has already read.
+    let logged = log_with(&log_path, &expected).await;
+    for line in expected {
+        assert!(logged.contains(line), "{line:?} is not logged:\n{logged}");
+    }
     assert!(
         !logged.contains(MARK),
         "an answer reached the log:\n{logged}"
