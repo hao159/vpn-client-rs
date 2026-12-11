@@ -26,7 +26,7 @@ WireGuard interop has been checked on Linux against two independent peer impleme
 | Tunnel DNS | verified on Linux | A/AAAA, UDP and TCP fallback; no host DNS observed ([M1 interop](reports/interop-wireguard-m1-2026-12.md)) |
 | IPv6 inner traffic | implemented, unverified live | Offline filter unit test `v6_src_dst`; live runs used IPv4 only |
 | Multiple peers | not supported | `WireGuardConfig` has one `peer` |
-| Session-level reconnect after drop | opt-in WireGuard, verified on Linux | `live_session_rebind`: fresh authenticated tunnel on the same session, old handles fail closed ([M1 interop](reports/interop-wireguard-m1-2026-12.md)) |
+| Session-level reconnect after drop | opt-in in the library (`connect_rebinding`), always on in the CLI daemon and `proxy --foreground`; verified on Linux | `live_session_rebind`: fresh authenticated tunnel on the same session, old handles fail closed ([M1 interop](reports/interop-wireguard-m1-2026-12.md)); the CLI path is unverified live |
 | Rekey | verified | `live_rekey_soak_200s`: handshake received 120.3 s after connect (> 115 s), plus VM `wg show wg0 latest-handshakes` advanced from 1796659457 to 1796659610 (153 s, ≥ 100 s) |
 | Idle expiry and re-handshake | verified | `live_idle_545s`: `ConnectionExpired` at 540.0 s, fresh handshake on the next outbound packet at 560 s |
 | Bulk transfer | verified | `live_bulk_verified`: 100 MiB each direction at MTU 1420 (34.01 s), MTU 1280 (29.68 s) and MTU 1280 under 1 % added loss (54.03 s), debug build |
@@ -53,7 +53,8 @@ Prototype scope from [ADR 0007](adr/0007-ipsec-rust-native.md). It has been veri
 | Liveness checks, NAT keepalives, replay window | verified offline | `silent_gateway_is_declared_lost_after_the_retransmits`, `keepalive_after_idle_outbound`, `replays_and_foreign_spis_are_dropped` |
 | Forcing UDP encapsulation through NAT detection | implemented, not proven | the lab gateway forces encapsulation on its own |
 | UDP sockets and tunnel DNS through an IPsec session | implemented through the shared netstack, unverified live | — |
-| Rekeying (the tunnel ends at the gateway's first CHILD SA rekey, about an hour with strongSwan defaults), IKE fragmentation, MODP groups, AES-CBC/CTR, RSA signatures, client certificates, PSK, EAP-TLS/TTLS, raw ESP, MOBIKE, session rebinding, IPv6 inner traffic, traffic selector protocol and port limits, profiles and CLI, Mode B | not supported | [ADR 0007](adr/0007-ipsec-rust-native.md) |
+| Session rebinding (`connect_rebinding`): a lost tunnel (liveness failure, gateway DELETE, a gateway rekey) reconnects on the same session with a new IKE SA; a reconnect with another address or routes ends the session | verified offline, unverified live | `a_lost_tunnel_rebinds_with_a_new_generation`, `a_rebind_with_another_address_fails_the_session` (`crates/vpn-ipsec/src/engine/tests.rs`) |
+| Rekeying (the tunnel ends at the gateway's first CHILD SA rekey, about an hour with strongSwan defaults; a rebinding session then reconnects), IKE fragmentation, MODP groups, AES-CBC/CTR, RSA signatures, client certificates, PSK, EAP-TLS/TTLS, raw ESP, MOBIKE, IPv6 inner traffic, traffic selector protocol and port limits, profiles and CLI, Mode B | not supported | [ADR 0007](adr/0007-ipsec-rust-native.md) |
 | macOS / Windows | build and offline tests only | CI; live interop unverified |
 
 ## Feature matrix (OpenVPN)
@@ -72,6 +73,7 @@ Prototype scope from [ADR 0006](adr/0006-openvpn-rust-native.md). Verified again
 | Server refusals not retried (`AUTH_FAILED`, `HALT`, refused push); every TLS failure before the handshake completes (alert, refused ServerHello or certificate) is retried | verified offline | `auth_failed_is_terminal_and_sanitized`, `rejected_connect_is_not_retried`, `alert_before_server_authentication_is_retryable`, `server_from_other_ca_is_refused_and_retryable` |
 | Ping and ping-restart | verified offline | `idle_tunnel_sends_pings`, `ping_restart_fires_under_busy_outbound_traffic` |
 | UDP sockets and tunnel DNS through an OpenVPN session | implemented through the shared netstack, unverified live | — |
-| TCP transport, tls-auth, tls-crypt, renegotiation (`reneg-sec`, default 3600 s ends the tunnel), PRF key derivation, other ciphers, username/password and challenge auth, `.ovpn`/TOML profiles, CLI, session rebinding, IPv6 inner traffic, Mode B | not supported | [ADR 0006](adr/0006-openvpn-rust-native.md) |
+| Session rebinding (`connect_rebinding`): a lost tunnel (`ping-restart`, server exit notification) reconnects on the same session; a reconnect with another address or routes ends the session | verified offline, unverified live | `a_lost_tunnel_rebinds_with_a_new_generation`, `a_rebind_with_another_address_fails_the_session` (`crates/vpn-openvpn/src/engine/tests.rs`) |
+| TCP transport, tls-auth, tls-crypt, renegotiation (`reneg-sec`, default 3600 s ends the tunnel; a rebinding session then reconnects), PRF key derivation, other ciphers, username/password and challenge auth, `.ovpn`/TOML profiles, CLI, IPv6 inner traffic, Mode B | not supported | [ADR 0006](adr/0006-openvpn-rust-native.md) |
 | macOS / Windows | build and offline tests only | CI; live interop unverified |
 

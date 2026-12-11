@@ -138,7 +138,11 @@ Run it: `cargo run -p vpn-client-rs --example session_events -- <profiles-dir> <
 - `watch_state` follows `SessionState`: `Connecting`, `Reconnecting { attempt }`, `Connected`, `Disconnecting`, `Disconnected` (ended cleanly) and `Failed`. The allowed transitions are drawn in [ARCHITECTURE](../ARCHITECTURE.md#control-path).
 - `take_events` hands out the event receiver once. `SessionEvent` reports state changes, `HandshakeCompleted`, `ConnectionExpired`, `PacketsDropped`, warnings, and, for engines that need them, `OpenBrowser { url }` and `PushPending`. The channel is bounded; events are dropped when you do not read them.
 - With plain `connect`, WireGuard handles idle expiry and re-handshakes inside the same tunnel; a tunnel that fails after `Connected` ends the session as `Failed`.
-- `connect_rebinding` (WireGuard only; other protocols return `Unsupported`) replaces an expired tunnel with a freshly authenticated one on the same `Session`. Sockets and lookups from before the replacement fail closed; open new ones. Verified live on Linux (`live_session_rebind`, [M1 interop](../reports/interop-wireguard-m1-2026-12.md)).
+- `connect_rebinding` (WireGuard, OpenVPN and IPsec; Fortinet SSL VPN and the mock engine return `Unsupported`, and `ConnectConfig::supports_rebinding()` says which) replaces a lost tunnel with a freshly authenticated one on the same `Session`. A tunnel is lost on WireGuard connection expiry, on OpenVPN `ping-restart` or a server exit notification, and on an IPsec liveness failure, gateway DELETE or gateway rekey. The session goes `Reconnecting`, then `Connecting`, and retries under `ReconnectPolicy`. Sockets and lookups from before the replacement fail closed; open new ones.
+  - A reconnect that negotiates a different address, routes, DNS servers or MTU ends the session as `Failed`, with a warning that the negotiated configuration changed.
+  - A reconnect that needs a prompt the user dismisses ends as `Failed` with a warning naming the dismissed prompt; disconnecting during the reconnect still ends as `Disconnected`.
+  - WireGuard rebinding is verified live on Linux (`live_session_rebind`, [M1 interop](../reports/interop-wireguard-m1-2026-12.md)); OpenVPN and IPsec rebinding are verified offline only.
+- The CLI daemon and `vpn-client proxy --foreground` connect with `connect_rebinding` for every protocol that supports it.
 
 ## Interactive authentication
 
