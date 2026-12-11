@@ -116,6 +116,34 @@ Other: `crates/vpn-cli/Cargo.toml` (features `openvpn`, `ipsec`, default on),
   (`#[cfg(any(test, feature = "testing"))]`) belongs to the OpenVPN engine.
 - The importer can use `write_profile`, `ProfileSection` and the section types.
 
+### Review fixes
+- **Build blocker.** `client.key` and `tls.key` were excluded by `*.key` in `.gitignore`, so CI could not build.
+  - `vpn_client::testing::pki` now generates the CA, the client certificate and key (rcgen with ring), and a static key (OS RNG). Generation happens once per process in a `OnceLock`, behind the `testing` feature.
+  - The tests and the profile fuzz harness use it, and `crates/vpn-client/tests/data/` is gone. `profile_protocols` requires `testing`.
+  - The `profile_toml` corpus seeds this branch added hold profile text only and name files the harness supplies; `git grep` finds no PEM block in them.
+  - The one static key in a corpus is `fuzz/corpus/openvpn_static_key/52a2a0fa…`, from the already-merged commit 8f00a82, so it is outside this branch.
+  - `git clean -ndX crates fuzz/corpus fuzz/fuzz_targets docs` lists nothing.
+- **No-clobber writes.** Without `force`, files are placed with `hard_link` and the staged name is then removed. EEXIST fails and rolls back what this call placed. `force` still renames. Windows uses `hard_link` too (no `unsafe` `MoveFileExW`).
+  - Test: `placing_without_replace_never_touches_an_existing_file` creates the target after the check.
+  - A file system without hard links (FAT, some shares) fails a non-forced write. `force` still works there.
+- **CLI prompting.** `vpn_cli::daemon::load_connect_config` refuses a configuration that `needs_prompter()`, so `connect` and `proxy` print "profile <name> needs a password_file (or a one-time code), and vpn-client cannot prompt yet".
+  - It is a profile error, so it exits with code 2.
+  - The guide quotes it and the library's own refusal.
+  - Test: `a_profile_that_needs_a_prompt_is_refused_with_what_to_change`.
+- **Stale staging.** `write_profile` first removes `.vpn-client-write-*` directories that are at least ten minutes old and owned by the current user.
+  - On unix that means the euid. On Windows it means the runtime-directory ACL rule, which also refuses reparse points.
+  - Symlinks are not followed.
+  - Tests cover a fresh directory being kept, an old one swept, other entries kept, and a symlink not followed.
+- **Windows ACEs.** Each staged file gets `icacls /inheritance:r /grant:r *SID:F` before placement, and the DACL moves with the file. icacls errors now include stderr. This path is verified by CI only.
+- **File names.** `.toml` and duplicate checks ignore case. On every OS, CON/PRN/AUX/NUL/COM1-9/LPT1-9 (with any extension) and a trailing dot are refused, so a profile stays portable. A trailing space was already outside the allowed characters.
+- **Field names.** OpenVPN `ca:`, `client certificate:` and `client key:` validation errors are renamed to `ca_file:`, `cert_file:` and `key_file:` at the profile layer. The engine messages are unchanged.
+  - Test: `unreadable_certificates_and_keys_are_named_by_their_profile_field`.
+- **Checks:**
+  - vpn-client tests (`--all-features`, lib plus profile tests) and all vpn-cli tests pass.
+  - Workspace clippy `--all-targets --all-features -D warnings` is clean, as is clippy for vpn-client-rs with `testing,mock`.
+  - fmt, `cargo build -p vpn-cli --no-default-features` and the fuzz `cargo build --bins` are clean.
+  - Heavy commands ran through `ak host gate --min-free-gb 15,/tmp=1`, because the gate held only on the disk floor (about 19-21 GB free) while the CPU was idle.
+
 Status: DONE_WITH_CONCERNS
 Summary: OpenVPN and IPsec profiles load with secrets in checked files, the IPsec password and gateway contract changed, and the writer, CLI features and fuzz seeds are in place.
-Concerns/Blockers: Windows code paths (icacls staging, ACL refusals for the new kinds) are verified only by CI.
+Concerns/Blockers: Windows code paths (icacls staging and per-file ACLs, the ACL-checked staging sweep, ACL refusals for the new kinds) are verified only by CI. A non-forced write needs hard-link support from the profiles file system.
