@@ -63,9 +63,8 @@ pub(crate) enum EspInbound {
 /// Why an outbound packet was not sealed; the packet is dropped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum SealError {
-    /// The outbound sequence number would wrap; the SA must be rekeyed, which this
-    /// engine does not support.
-    #[error("ESP sequence numbers exhausted (rekeying is not supported)")]
+    /// The outbound sequence number would wrap; the SA must be rekeyed first.
+    #[error("ESP sequence numbers exhausted")]
     SequenceExhausted,
     /// No random IV could be drawn for AES-CBC; a predictable IV is never used.
     #[error("random generator failed")]
@@ -112,14 +111,18 @@ impl fmt::Debug for EspSa {
 }
 
 impl EspSa {
-    /// ESP state for a child SA negotiated in IKE_AUTH; the `_i` keys seal, the `_r`
-    /// keys open.
+    /// ESP state for a child SA, with fresh sequence numbers and replay window. The keys
+    /// follow the child's role: the exchange initiator seals with the `_i` keys, the
+    /// responder with the `_r` keys.
     pub(crate) fn new(child: &ChildSa) -> Result<Self, SkError> {
-        let keys = &child.keys;
+        let (seal, open) = (
+            child.keys.outbound(child.role),
+            child.keys.inbound(child.role),
+        );
         let protection = match child.cipher {
             Cipher::Gcm { .. } => {
-                let (seal_key, seal_salt) = split_key(&keys.encr_i)?;
-                let (open_key, open_salt) = split_key(&keys.encr_r)?;
+                let (seal_key, seal_salt) = split_key(seal.0)?;
+                let (open_key, open_salt) = split_key(open.0)?;
                 Protection::Gcm(Box::new(GcmKeys {
                     seal_key,
                     seal_salt,
@@ -128,8 +131,8 @@ impl EspSa {
                 }))
             }
             Cipher::Cbc { integ, .. } => Protection::Cbc(Box::new(CbcKeys {
-                seal: CbcHmac::new(integ, &keys.encr_i, &keys.integ_i).map_err(|_| SkError::Key)?,
-                open: CbcHmac::new(integ, &keys.encr_r, &keys.integ_r).map_err(|_| SkError::Key)?,
+                seal: CbcHmac::new(integ, seal.0, seal.1).map_err(|_| SkError::Key)?,
+                open: CbcHmac::new(integ, open.0, open.1).map_err(|_| SkError::Key)?,
             })),
         };
         Ok(Self {
@@ -144,6 +147,11 @@ impl EspSa {
     /// Our inbound SPI, which tells ESP apart from other datagrams on the socket.
     pub(crate) fn inbound_spi(&self) -> [u8; 4] {
         self.inbound_spi
+    }
+
+    /// The gateway's inbound SPI, which our outbound packets carry.
+    pub(crate) fn outbound_spi(&self) -> [u8; 4] {
+        self.outbound_spi
     }
 
     /// Encapsulates `inner` into `out` (cleared first).

@@ -33,6 +33,7 @@ mod handshake;
 mod keys;
 mod legacy_sig;
 mod proposal;
+mod rekey;
 mod sk;
 mod verifier;
 mod wire;
