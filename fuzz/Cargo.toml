@@ -108,6 +108,20 @@ doc = false
 bench = false
 
 [[bin]]
+name = "openvpn_control_auth"
+path = "fuzz_targets/openvpn_control_auth.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "openvpn_static_key"
+path = "fuzz_targets/openvpn_static_key.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "openvpn_data_open"
 path = "fuzz_targets/openvpn_data_open.rs"
 test = false

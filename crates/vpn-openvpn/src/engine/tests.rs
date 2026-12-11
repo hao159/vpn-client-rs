@@ -12,7 +12,7 @@ use vpn_core::{EngineContext, SessionEvent, VpnEngine, VpnError};
 use super::*;
 use crate::config::ClientKey;
 use crate::data::{DataChannel, DataKeys, Inbound, OCC_EXIT};
-use crate::testing::{PUSH_REPLY, Pki, TestServer};
+use crate::testing::{PUSH_REPLY, Pki, ServerWrap, ServerWrapMode, TestServer};
 
 /// What the server saw and how it behaves.
 #[derive(Default)]
@@ -54,10 +54,21 @@ async fn spawn_server(
     push: String,
     behavior: Behavior,
 ) -> (SocketAddr, Arc<Mutex<Observed>>) {
+    spawn_wrapped_server(pki, push, behavior, None).await
+}
+
+/// [`spawn_server`] with tls-auth or tls-crypt on the control channel.
+async fn spawn_wrapped_server(
+    pki: &Pki,
+    push: String,
+    behavior: Behavior,
+    wrap: Option<ServerWrap>,
+) -> (SocketAddr, Arc<Mutex<Observed>>) {
     let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let addr = socket.local_addr().unwrap();
     let mut server = TestServer::new(pki.server_config(&[&TLS13], None));
     server.push_reply = push;
+    server.wrap = wrap;
     let observed = Arc::new(Mutex::new(Observed::default()));
     let obs = observed.clone();
     tokio::spawn(async move {
@@ -158,6 +169,14 @@ async fn spawn_server(
 }
 
 fn engine(pki: &Pki, remote: SocketAddr) -> OpenVpnEngine {
+    engine_with(pki, remote, crate::ControlAuthConfig::None)
+}
+
+fn engine_with(
+    pki: &Pki,
+    remote: SocketAddr,
+    control_auth: crate::ControlAuthConfig,
+) -> OpenVpnEngine {
     OpenVpnEngine::new(OpenVpnConfig {
         remote,
         ca_pem: pki.ca.pem.clone(),
@@ -166,6 +185,7 @@ fn engine(pki: &Pki, remote: SocketAddr) -> OpenVpnEngine {
         verify_x509_name: Some("server".into()),
         mtu: crate::DEFAULT_MTU,
         reneg_sec: crate::DEFAULT_RENEG_SEC,
+        control_auth,
     })
     .unwrap()
 }
@@ -826,4 +846,96 @@ async fn client_switches_to_the_new_key_on_its_timer() {
     assert!(ids[first_new..].iter().all(|id| *id == 1), "{ids:?}");
     cancel.cancel();
     t.driver.await.unwrap().unwrap();
+}
+
+/// Static key material for the wrapped-control tests.
+fn static_key() -> ([u8; 256], crate::StaticKey) {
+    let mut bytes = [0u8; 256];
+    for (i, b) in bytes.iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(13).wrapping_add(5);
+    }
+    let pem = crate::static_key::tests::pem_of(&bytes);
+    (bytes, crate::StaticKey::from_pem(pem.as_bytes()).unwrap())
+}
+
+#[tokio::test]
+async fn tls_crypt_and_tls_auth_tunnels_carry_traffic() {
+    for tls_crypt in [true, false] {
+        let pki = Pki::new();
+        let (bytes, key) = static_key();
+        let (wrap, control_auth) = if tls_crypt {
+            (
+                ServerWrap::new(ServerWrapMode::TlsCrypt, bytes),
+                crate::ControlAuthConfig::TlsCrypt(key),
+            )
+        } else {
+            (
+                ServerWrap::new(
+                    ServerWrapMode::TlsAuth(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY),
+                    bytes,
+                ),
+                crate::ControlAuthConfig::TlsAuth {
+                    key,
+                    digest: crate::TlsAuthDigest::Sha1,
+                },
+            )
+        };
+        let (addr, obs) =
+            spawn_wrapped_server(&pki, PUSH_REPLY.into(), Behavior::default(), Some(wrap)).await;
+        let (ctx, cancel, _events) = ctx(Duration::from_secs(10));
+        let mut t = engine_with(&pki, addr, control_auth)
+            .connect(ctx)
+            .await
+            .unwrap();
+        let p = ip(ME, SERVER, 60);
+        t.packets.tx.send(p.clone().into()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), t.packets.rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            obs.lock().unwrap().data_packets,
+            vec![p],
+            "tls-crypt {tls_crypt}"
+        );
+        cancel.cancel();
+        t.driver.await.unwrap().unwrap();
+    }
+}
+
+/// A server whose tls-auth key direction is the same as the client's: every packet
+/// fails authentication, nothing reaches TLS, and the connect ends with the retryable
+/// handshake timeout rather than a terminal refusal.
+#[tokio::test]
+async fn wrong_tls_auth_key_direction_times_out_the_connect() {
+    let pki = Pki::new();
+    let (bytes, key) = static_key();
+    let wrap = ServerWrap::new(
+        ServerWrapMode::TlsAuth(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY),
+        bytes,
+    )
+    .reversed();
+    let (addr, obs) =
+        spawn_wrapped_server(&pki, PUSH_REPLY.into(), Behavior::default(), Some(wrap)).await;
+    let (ctx, _cancel, _events) = ctx(Duration::from_millis(2500));
+    let control_auth = crate::ControlAuthConfig::TlsAuth {
+        key,
+        digest: crate::TlsAuthDigest::Sha1,
+    };
+    let r = engine_with(&pki, addr, control_auth).connect(ctx).await;
+    assert!(
+        matches!(
+            r,
+            Err(VpnError::Timeout {
+                operation: "openvpn handshake",
+                ..
+            })
+        ),
+        "{:?}",
+        r.err()
+    );
+    assert!(
+        obs.lock().unwrap().client_datagrams >= 2,
+        "reset retransmitted"
+    );
 }
