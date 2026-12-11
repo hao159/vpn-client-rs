@@ -42,6 +42,7 @@ jobs:
       - run: cargo build -p vpn-client-rs --no-default-features --features mock
       - run: cargo build -p vpn-client-rs --no-default-features --features ipsec
       - run: cargo build -p vpn-client-rs --no-default-features --features fortissl
+      - run: cargo build -p vpn-cli --no-default-features
 
   # Rustdoc without warnings (doctests run in `check`), and the guide's relative links.
   docs:

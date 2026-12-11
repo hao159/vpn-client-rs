@@ -1,0 +1,11 @@
+protocol = "ipsec"
+
+[ipsec]
+gateway = "vpn.example.com:4500"
+gateway_id = "vpn.example.com"
+ca_file = "gw-ca.pem"
+eap_identity = "alice@example.com"
+password_file = "alice.pass"
+otp = "append"
+dpd_interval_secs = 30
+mtu = 1400

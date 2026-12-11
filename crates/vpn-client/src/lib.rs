@@ -31,7 +31,7 @@
 //!
 //! # Overview
 //!
-//! - [`Profile`] loads a WireGuard profile and its permission-checked key files into a
+//! - [`Profile`] loads a WireGuard, OpenVPN or IPsec profile and its permission-checked files into a
 //!   [`ConnectConfig`]; other protocols build their `ConnectConfig` variant directly.
 //! - [`VpnClient::connect`] establishes the tunnel and returns a [`Session`];
 //!   [`VpnClient::connect_rebinding`] also replaces a lost WireGuard, OpenVPN or IPsec
@@ -86,7 +86,18 @@ pub mod testing;
 
 pub use client::{ConnectConfig, ConnectOptions, VpnClient};
 pub use error::{DnsError, Error};
+#[cfg(feature = "ipsec")]
+#[doc(hidden)]
+pub use profile::IpsecSection;
 pub use profile::Profile;
+#[doc(hidden)]
+pub use profile::{NewFile, ProfileSection, write_profile};
+#[cfg(feature = "openvpn")]
+#[doc(hidden)]
+pub use profile::{OpenVpnSection, UserAuthSection};
+#[cfg(feature = "wireguard")]
+#[doc(hidden)]
+pub use profile::{PeerSection, WireGuardSection};
 pub use session::Session;
 #[cfg(feature = "mock")]
 pub use vpn_core::mock::{MockBehavior, MockEngine, MockPeers};
@@ -104,7 +115,9 @@ pub use vpn_fortissl::{
 pub use vpn_ipsec::{EapPassword, IpsecConfig};
 pub use vpn_netstack::{TcpStream, UdpSocket};
 #[cfg(feature = "openvpn")]
-pub use vpn_openvpn::{ClientCert, ClientKey, OpenVpnConfig, UserAuth};
+pub use vpn_openvpn::{
+    ClientCert, ClientKey, ControlAuthConfig, OpenVpnConfig, StaticKey, TlsAuthDigest, UserAuth,
+};
 #[cfg(feature = "wireguard")]
 pub use vpn_wireguard::{PeerConfig, PresharedKey, PrivateKey, PublicKey, WireGuardConfig};
 

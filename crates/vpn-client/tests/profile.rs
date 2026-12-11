@@ -250,9 +250,41 @@ fn profile_load_refuses_a_name_that_escapes_the_directory() {
 #[test]
 fn profile_rejects_unsupported_protocol() {
     let f = Fixture::new();
-    f.write_profile(&profile_toml("openvpn", ""));
+    f.write_profile(&profile_toml("pptp", ""));
     let err = f.load_err();
     assert!(err.to_string().contains("unsupported protocol"), "{err}");
+}
+
+/// A protocol this build was compiled without is named as such, not as unknown.
+#[cfg(not(all(feature = "openvpn", feature = "ipsec")))]
+#[test]
+fn profile_names_a_protocol_whose_feature_is_off() {
+    let f = Fixture::new();
+    let protocol = if cfg!(feature = "openvpn") {
+        "ipsec"
+    } else {
+        "openvpn"
+    };
+    f.write_profile(&format!("protocol = \"{protocol}\"\n[{protocol}]\n"));
+    let err = f.load_err();
+    assert!(
+        err.to_string().contains(&format!(
+            "protocol `{protocol}` is not enabled in this build"
+        )),
+        "{err}"
+    );
+}
+
+/// A table of another protocol is an unknown field, refused like any typo.
+#[test]
+fn profile_refuses_a_table_of_another_protocol() {
+    let f = Fixture::new();
+    f.write_profile(&format!(
+        "{}\n[openvpn]\nremotes = []\n",
+        profile_toml("wireguard", "")
+    ));
+    let err = f.load_err();
+    assert!(err.to_string().contains("parse error at byte"), "{err}");
 }
 
 #[test]
