@@ -106,8 +106,9 @@ written profile loads.
 ### Review fixes
 
 - **Windows CI.** The test PKI writes CRLF PEM, and inline blocks are read line by line,
-  so they come out with LF. `the_m2_client_config_imports_and_loads` now compares the
-  PEM text after normalising line endings. The importer is unchanged.
+  so they come out with LF. `the_m2_client_config_imports_and_loads` (CLI) and
+  `inline_blocks_become_files_named_after_the_profile` (unit) now compare the PEM text
+  after normalising line endings. The importer is unchanged.
 - **Credential exfiltration.** A hostile `.ovpn` could make `auth-user-pass .git-credentials`
   copy that file's first line into the profile as the username.
   - Every file directive now refuses a path with a component starting with `.`.
@@ -128,7 +129,9 @@ written profile loads.
   - On Windows the file is opened with `FILE_FLAG_OPEN_REPARSE_POINT`, and the handle
     must be a regular file that is not a reparse point. The components before it are
     still checked.
-  - Test: `a_fifo_is_refused_without_blocking`, plus the existing symlink tests.
+  - Test: `a_fifo_is_refused_without_blocking` (unix, the FIFO made with `mkfifo`), plus
+    the existing symlink tests. The Windows reparse-point refusal is exercised by CI
+    builds only; no Windows test creates a junction.
 - **Routing and DNS.** `redirect-gateway`, `route`, `route-ipv6`, `dhcp-option`,
   `pull-filter`, `route-nopull` and `block-outside-dns` are refused by name even under
   `setenv opt` or `ignore-unknown-option`. The message says that routes and DNS come
