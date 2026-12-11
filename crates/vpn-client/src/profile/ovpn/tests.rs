@@ -81,15 +81,18 @@ fn inline_blocks_become_files_named_after_the_profile() {
     assert_eq!(s.ca_file, Path::new("office.ca.crt"));
     assert_eq!(s.cert_file.as_deref(), Some(Path::new("office.crt")));
     assert_eq!(s.key_file.as_deref(), Some(Path::new("office.key")));
-    assert_eq!(contents(&imported, "office.ca.crt"), pki.ca_pem.as_bytes());
-    assert_eq!(
-        contents(&imported, "office.crt"),
-        pki.client_cert_pem.as_bytes()
-    );
-    assert_eq!(
-        contents(&imported, "office.key"),
-        pki.client_key_pem.as_bytes()
-    );
+    // Inline blocks are read line by line, so they come out with `\n` endings
+    // whatever the generator used (`\r\n` on Windows).
+    for (file, pem) in [
+        ("office.ca.crt", &pki.ca_pem),
+        ("office.crt", &pki.client_cert_pem),
+        ("office.key", &pki.client_key_pem),
+    ] {
+        assert_eq!(
+            contents(&imported, file),
+            pem.replace("\r\n", "\n").as_bytes()
+        );
+    }
     assert!(imported.warnings.is_empty(), "{:?}", imported.warnings);
     let debug = format!("{imported:?}");
     assert!(!debug.contains("PRIVATE KEY"), "{debug}");
