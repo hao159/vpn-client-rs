@@ -143,8 +143,30 @@ pub(super) fn connect_config(
             .map_or(DEFAULT_RENEG_SEC, |s| Duration::from_secs(s.into())),
         control_auth,
     };
-    config.validate().map_err(|e| files.invalid(e))?;
+    config
+        .validate()
+        .map_err(|e| files.invalid(profile_field_names(e)))?;
     Ok(ConnectConfig::OpenVpn(config))
+}
+
+/// The engine names the certificate and key it checks by what they are; a profile user
+/// knows them by the fields that name their files.
+fn profile_field_names(e: vpn_core::VpnError) -> String {
+    let vpn_core::VpnError::Config(message) = e else {
+        return e.to_string();
+    };
+    let renamed = [
+        ("ca:", "ca_file:"),
+        ("client certificate:", "cert_file:"),
+        ("client key:", "key_file:"),
+    ]
+    .iter()
+    .find_map(|(engine, field)| {
+        message
+            .strip_prefix(engine)
+            .map(|rest| format!("{field}{rest}"))
+    });
+    vpn_core::VpnError::Config(renamed.unwrap_or(message)).to_string()
 }
 
 /// Reads and parses a static key file; the parser's errors never quote the file.
