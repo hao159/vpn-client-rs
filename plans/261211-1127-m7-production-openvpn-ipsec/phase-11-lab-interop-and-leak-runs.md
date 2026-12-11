@@ -53,7 +53,9 @@ Prove each M7 feature live on the lab VM against OpenVPN 2.6.23 and strongSwan 6
 2. Run every new case through `ak host gate --`, record the run ids, and assert the server or gateway logs: renegotiation counts, "rekeyed CHILD_SA", "IKE_SA ... rekeyed between", the verify-script count.
 3. A CLI live run: `vpn-client profiles import` of the lab `.ovpn`, then `connect` with a prompted password (driven through a pty in the test, the password from a lab file), `status --json`, `proxy`, and `disconnect`, for OpenVPN; the same for an IPsec TOML profile.
 4. Leak audits: `run-m2.sh --leak-audit` and `run-m3.sh --leak-audit` with renegotiation and rekey inside the traced window (one tunnel generation, so the checker's one begin/end pair holds), plus `audit.sh --daemon` for one OpenVPN and one IPsec profile. Host snapshots are compared before and after.
-5. Write the interop report: versions, run ids, step results, and any `N/A` with its reason.
+5. Capture a strongSwan CHILD rekey (with and without PFS) and an IKE rekey with `ike 4` logs from a torn-down lab run, as `m3-kat-check.py` did for the first handshake, and commit a known-answer test for the rekey key derivation in `crates/vpn-ipsec/src/keys.rs`. Also confirm whether strongSwan deletes the responder's new CHILD SA when it rejects our rekey response (the driver rolls back in that case). <!-- Review: PR #31 -->
+6. Settle the OpenVPN renegotiation failure path: run the `reneg` variant with a client that ignores one server renegotiation, and record whether OpenVPN 2.6.23 keeps the old key and session usable (the client keeps the old key until it expires, by user decision) or resets the session at `hand-window`. If the old key stops working at once, bring the evidence to the user before changing the decision. <!-- Review: PR #32 -->
+7. Write the interop report: versions, run ids, step results, and any `N/A` with its reason.
 
 ## Verification
 

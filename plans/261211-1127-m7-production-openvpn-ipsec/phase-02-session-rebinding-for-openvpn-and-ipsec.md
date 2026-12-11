@@ -1,7 +1,7 @@
 ---
 phase: 2
 title: "Session rebinding for OpenVPN and IPsec"
-status: pending
+status: completed
 priority: P1
 effort: "12h"
 dependencies: [1]
