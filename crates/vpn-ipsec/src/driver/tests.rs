@@ -1,6 +1,7 @@
 //! Driver tests against a scripted gateway peer on loopback that holds the mirror image of
-//! a synthetic IKE SA and ESP SA, and can rekey either as the gateway would. Time is
-//! paused, so liveness intervals, retransmits and retired SAs run in virtual time.
+//! a synthetic IKE SA and ESP SA, and can rekey either as the gateway would or answer the
+//! client's own rekeys. Time is paused, so liveness intervals, lifetimes, retransmits and
+//! retired SAs run in virtual time.
 
 use std::net::Ipv4Addr;
 use std::sync::Arc;
@@ -13,8 +14,30 @@ use zeroize::Zeroizing;
 use super::*;
 use crate::handshake::{ChildSa, HandshakeStats, TunnelParams};
 use crate::keys::{self, ChildKeys, DhGroup, KeyShare, Prf};
+use crate::testing::in_flight::Link;
 use crate::testing::{any_ipv4, child_rekey_request, ike_rekey_request};
 use crate::wire::{Notify, Proposal};
+
+/// A rekey time long enough for a test to answer late, and the expiry after it.
+const LIFETIME: Duration = Duration::from_secs(100);
+/// A day: a lifetime no test reaches.
+const NEVER: Duration = Duration::from_secs(86_400);
+
+/// The client rekeys its CHILD SA after `child`, and its IKE SA never.
+fn child_lifetime(child: Duration) -> Setup {
+    Setup {
+        lifetimes: Some(Lifetimes::fixed(child, NEVER)),
+        ..Setup::default()
+    }
+}
+
+/// The client rekeys its IKE SA after `ike`, and its CHILD SA never.
+fn ike_lifetime(ike: Duration) -> Setup {
+    Setup {
+        lifetimes: Some(Lifetimes::fixed(NEVER, ike)),
+        ..Setup::default()
+    }
+}
 
 const CLIENT_SPI: [u8; 4] = [0xc0, 0, 0, 1];
 const GATEWAY_SPI: [u8; 4] = [0xc1, 0xc2, 0xc3, 0xc4];
@@ -67,7 +90,29 @@ enum Sent {
     Esp(Vec<u8>),
 }
 
-/// The gateway's view of an IKE SA it no longer uses for new requests.
+/// Real time a datagram already sent gets to cross loopback before the paused clock may
+/// move on.
+const LOOPBACK_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// `fut`'s output if it completes within `wait` of virtual time.
+///
+/// The clock is paused and advances by itself as soon as every task waits, socket reads
+/// included, so a plain timeout can fire before a slow loopback delivers a datagram that
+/// is already sent. `fut` first gets [`LOOPBACK_GRACE`] of real time, during which a
+/// blocking task holds the clock; only then does the virtual `wait` run, in full, so
+/// "nothing within N s" still means N virtual seconds.
+async fn within<T>(wait: Duration, fut: impl std::future::Future<Output = T>) -> Option<T> {
+    let mut fut = std::pin::pin!(fut);
+    let grace = tokio::task::spawn_blocking(|| std::thread::sleep(LOOPBACK_GRACE));
+    tokio::select! {
+        v = &mut fut => return Some(v),
+        _ = grace => {}
+    }
+    tokio::time::timeout(wait, fut).await.ok()
+}
+
+/// The gateway's view of an IKE SA other than the one it sends new requests on: one a
+/// rekey replaced, or one it holds aside in a collision.
 struct OldIke {
     spis: IkeSpis,
     crypto: IkeSaCrypto,
@@ -88,6 +133,8 @@ struct Answer {
 /// The gateway side.
 struct Peer {
     socket: Arc<UdpSocket>,
+    /// Holds the paused clock while a datagram to or from the client is in flight.
+    link: Link,
     /// The current IKE SA: SPIs, keys, whether the gateway is its original initiator,
     /// the next request id and `SK_d`.
     spis: IkeSpis,
@@ -96,6 +143,11 @@ struct Peer {
     next_id: u32,
     sk_d: Vec<u8>,
     old_ike: Option<OldIke>,
+    /// Further IKE SAs the gateway holds, such as the client's redundant one after a
+    /// collision.
+    extra_ike: Vec<OldIke>,
+    /// The nonce of the gateway's next rekey request, if a test fixes it.
+    next_ni: Option<[u8; 32]>,
     /// The CHILD SA the gateway sends on, and the one it replaced.
     esp: EspSa,
     old_esp: Option<EspSa>,
@@ -123,19 +175,23 @@ fn find_notify(payloads: &[Payload]) -> Option<&Notify> {
 impl Peer {
     async fn recv(&mut self, wait: Duration) -> Option<Sent> {
         let mut buf = vec![0u8; BUF_SIZE];
-        let n = tokio::time::timeout(wait, self.socket.recv(&mut buf))
-            .await
-            .ok()?
-            .unwrap();
+        let until = Instant::now() + wait;
+        let n = loop {
+            let left = until.saturating_duration_since(Instant::now());
+            match within(left, self.socket.recv(&mut buf)).await? {
+                Ok(n) => break n,
+                // The client's socket has closed (the driver ended the tunnel): no datagram.
+                Err(e) if crate::testing::client_closed(&e) => continue,
+                Err(e) => panic!("peer receive: {e}"),
+            }
+        };
+        self.link.gateway_read();
         let d = &buf[..n];
         Some(if d == KEEPALIVE {
             Sent::Keepalive
         } else if d[..4] == NON_ESP_MARKER {
             let (h, _) = Header::decode(&d[4..]).unwrap();
-            let crypto = match &self.old_ike {
-                Some(old) if old.spis == (h.spi_i, h.spi_r) => &old.crypto,
-                _ => &self.crypto,
-            };
+            let (crypto, _) = self.ike_sa((h.spi_i, h.spi_r));
             let (header, payloads) = crypto
                 .open(&d[4..])
                 .expect("client IKE message authenticates");
@@ -202,10 +258,13 @@ impl Peer {
     }
 
     async fn send_ike(&self, msg: &[u8]) {
-        self.socket
-            .send(&[&NON_ESP_MARKER[..], msg].concat())
-            .await
-            .unwrap();
+        self.send_raw(&[&NON_ESP_MARKER[..], msg].concat()).await;
+    }
+
+    /// Sends one datagram to the client.
+    async fn send_raw(&self, datagram: &[u8]) {
+        self.socket.send(datagram).await.unwrap();
+        self.link.gateway_sent();
     }
 
     /// A gateway request on the current IKE SA.
@@ -254,23 +313,213 @@ impl Peer {
         Answer { request, ..answer }
     }
 
+    /// The keys of the IKE SA `spis`, and whether the gateway is its original initiator.
+    fn ike_sa(&mut self, spis: IkeSpis) -> (&mut IkeSaCrypto, bool) {
+        if let Some(old) = self
+            .old_ike
+            .iter_mut()
+            .chain(self.extra_ike.iter_mut())
+            .find(|o| o.spis == spis)
+        {
+            return (&mut old.crypto, old.initiator);
+        }
+        (&mut self.crypto, self.initiator)
+    }
+
+    /// The `SK_d` of the IKE SA `spis`.
+    fn sk_d_of(&self, spis: IkeSpis) -> Vec<u8> {
+        match &self.old_ike {
+            Some(old) if old.spis == spis => old.sk_d.clone(),
+            _ => self.sk_d.clone(),
+        }
+    }
+
     /// The gateway's response to the client request `to`, on the IKE SA it came on.
     fn response(&mut self, to: &Header) -> Vec<u8> {
-        let (crypto, initiator) = match &mut self.old_ike {
-            Some(old) if old.spis == (to.spi_i, to.spi_r) => (&mut old.crypto, old.initiator),
-            _ => (&mut self.crypto, self.initiator),
-        };
+        self.response_with(to, &[])
+    }
+
+    fn response_with(&mut self, to: &Header, payloads: &[Payload]) -> Vec<u8> {
+        let (crypto, initiator) = self.ike_sa((to.spi_i, to.spi_r));
         let header = Header {
             flags: flags_for(initiator, true),
             ..*to
         };
-        crypto.seal(&header, &[]).unwrap()
+        crypto.seal(&header, payloads).unwrap()
+    }
+
+    /// Answers the client request `to` with `payloads`.
+    async fn respond(&mut self, to: &Header, payloads: &[Payload]) {
+        let msg = self.response_with(to, payloads);
+        self.send_ike(&msg).await;
+    }
+
+    /// The client's next request within `wait`, skipping its responses, ESP, keepalives
+    /// and retransmits of `skip`.
+    async fn client_request(
+        &mut self,
+        wait: Duration,
+        skip: Option<&Header>,
+    ) -> Option<(Header, Vec<Payload>)> {
+        let until = Instant::now() + wait;
+        loop {
+            let (h, payloads, _) = self
+                .recv_ike(until.saturating_duration_since(Instant::now()))
+                .await?;
+            let retransmit = skip.is_some_and(|s| {
+                (s.spi_i, s.spi_r, s.message_id) == (h.spi_i, h.spi_r, h.message_id)
+            });
+            if !h.is_response() && !retransmit {
+                return Some((h, payloads));
+            }
+        }
+    }
+
+    /// Answers the client's CHILD SA rekey request `to` as a gateway would, with proposal
+    /// 1 and a key exchange (PFS) or proposal 2 without, and `nr` as its nonce. Returns
+    /// the gateway's side of the new SA, not yet installed, and the client's new inbound
+    /// SPI.
+    async fn answer_child_rekey(
+        &mut self,
+        to: &Header,
+        payloads: &[Payload],
+        pfs: bool,
+        nr: [u8; 32],
+    ) -> (EspSa, [u8; 4]) {
+        let Ok(rekey::Request::Child(req)) = rekey::parse(payloads) else {
+            panic!("a CHILD SA rekey request: {payloads:?}")
+        };
+        let number = if pfs { 1 } else { 2 };
+        let proposal = req
+            .proposals
+            .iter()
+            .find(|p| p.number == number)
+            .expect("offered")
+            .clone();
+        let client_spi: [u8; 4] = proposal.spi.as_slice().try_into().unwrap();
+        self.rekeys += 1;
+        let gateway_spi = [0xd8, 0, 0, self.rekeys];
+        let mut reply = vec![
+            Payload::Sa(vec![Proposal {
+                spi: gateway_spi.to_vec(),
+                ..proposal
+            }]),
+            Payload::Nonce(nr.to_vec()),
+        ];
+        let shared = if pfs {
+            let ke = req.ke.as_ref().expect("KEi");
+            let group = DhGroup::from_id(ke.group).unwrap();
+            let share = KeyShare::generate(group, &SystemRandom::new()).unwrap();
+            reply.push(Payload::Ke {
+                group: ke.group,
+                data: share.public_value().to_vec(),
+            });
+            Some(share.agree(&ke.data).unwrap())
+        } else {
+            None
+        };
+        reply.push(Payload::TsI(req.tsi.clone()));
+        reply.push(Payload::TsR(req.tsr.clone()));
+        let keys = keys::derive_child_keys(
+            SUITE.prf,
+            SUITE.cipher,
+            &self.sk_d_of((to.spi_i, to.spi_r)),
+            shared.as_deref().map(|s| s.as_slice()),
+            &req.ni,
+            &nr,
+        )
+        .unwrap();
+        let esp = EspSa::new(&ChildSa {
+            inbound_spi: gateway_spi,
+            outbound_spi: client_spi,
+            cipher: SUITE.cipher,
+            keys,
+            role: Role::Responder,
+        })
+        .unwrap();
+        self.respond(to, &reply).await;
+        (esp, client_spi)
+    }
+
+    /// Sends on `esp` from now on; the SA it replaces still receives.
+    fn install_child(&mut self, esp: EspSa) {
+        self.old_esp = Some(std::mem::replace(&mut self.esp, esp));
+    }
+
+    /// Answers the client's IKE SA rekey request `to` as a gateway would, with `nr` as its
+    /// nonce, keyed with the RFC 7296 §2.18 formula from the old `SK_d`. Returns the new
+    /// SA, whose original initiator is the client, not yet installed.
+    async fn answer_ike_rekey(
+        &mut self,
+        to: &Header,
+        payloads: &[Payload],
+        nr: [u8; 32],
+    ) -> OldIke {
+        let Ok(rekey::Request::Ike(req)) = rekey::parse(payloads) else {
+            panic!("an IKE SA rekey request: {payloads:?}")
+        };
+        let proposal = req.proposals[0].clone();
+        let client_spi: [u8; 8] = proposal.spi.as_slice().try_into().unwrap();
+        self.rekeys += 1;
+        let gateway_spi = [0xf0 + self.rekeys; 8];
+        let share = KeyShare::generate(
+            DhGroup::from_id(req.ke.group).unwrap(),
+            &SystemRandom::new(),
+        )
+        .unwrap();
+        let reply = vec![
+            Payload::Sa(vec![Proposal {
+                spi: gateway_spi.to_vec(),
+                ..proposal
+            }]),
+            Payload::Nonce(nr.to_vec()),
+            Payload::Ke {
+                group: req.ke.group,
+                data: share.public_value().to_vec(),
+            },
+        ];
+        let shared = share.agree(&req.ke.data).unwrap();
+        let sk_d = self.sk_d_of((to.spi_i, to.spi_r));
+        let seed = keys::rekey_skeyseed(SUITE.prf, &sk_d, &shared, &req.ni, &nr);
+        let k = keys::derive_ike_keys(
+            SUITE.prf,
+            SUITE.cipher,
+            &seed,
+            &req.ni,
+            &nr,
+            &client_spi,
+            &gateway_spi,
+        )
+        .unwrap();
+        self.respond(to, &reply).await;
+        OldIke {
+            spis: (client_spi, gateway_spi),
+            crypto: IkeSaCrypto::new(&k.sk_er, &k.sk_ei).unwrap(),
+            initiator: false,
+            next_id: 0,
+            sk_d: k.sk_d.to_vec(),
+        }
+    }
+
+    /// Sends new requests on `new` from now on; the current SA becomes the old one.
+    fn install_ike(&mut self, new: OldIke) {
+        self.old_ike = Some(OldIke {
+            spis: self.spis,
+            crypto: std::mem::replace(&mut self.crypto, new.crypto),
+            initiator: self.initiator,
+            next_id: self.next_id,
+            sk_d: std::mem::take(&mut self.sk_d),
+        });
+        self.spis = new.spis;
+        self.initiator = new.initiator;
+        self.next_id = new.next_id;
+        self.sk_d = new.sk_d;
     }
 
     async fn send_esp(&mut self, inner: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
         self.esp.seal(inner, &mut out).unwrap();
-        self.socket.send(&out).await.unwrap();
+        self.send_raw(&out).await;
         out
     }
 
@@ -279,7 +528,7 @@ impl Peer {
         let mut out = Vec::new();
         let old = self.old_esp.as_mut().expect("an old CHILD SA");
         old.seal(inner, &mut out).unwrap();
-        self.socket.send(&out).await.unwrap();
+        self.send_raw(&out).await;
     }
 
     /// Rekeys the CHILD SA as the gateway: the request, with a key exchange in `group`
@@ -290,7 +539,7 @@ impl Peer {
         let rng = SystemRandom::new();
         self.rekeys += 1;
         let new_spi = [0xd0, 0, 0, self.rekeys];
-        let ni = [0x60 + self.rekeys; 32];
+        let ni = self.next_ni.take().unwrap_or([0x60 + self.rekeys; 32]);
         let share = group.map(|g| KeyShare::generate(g, &rng).unwrap());
         let ke = share.as_ref().map(|s| (s.group(), s.public_value()));
         let request = child_rekey_request(self.esp.inbound_spi(), new_spi, &ni, ke, SUITE.cipher);
@@ -344,7 +593,7 @@ impl Peer {
         let rng = SystemRandom::new();
         self.rekeys += 1;
         let new_spi = [0xe0 + self.rekeys; 8];
-        let ni = [0x70 + self.rekeys; 32];
+        let ni = self.next_ni.take().unwrap_or([0x70 + self.rekeys; 32]);
         let share = KeyShare::generate(DhGroup::Curve25519, &rng).unwrap();
         let request = ike_rekey_request(
             new_spi,
@@ -440,7 +689,22 @@ struct Rig {
     driver: JoinHandle<vpn_core::Result<()>>,
 }
 
+/// How a test sets up the driver beyond the liveness interval.
+#[derive(Default)]
+struct Setup {
+    /// The client's rekey lifetimes; the production ones if unset.
+    lifetimes: Option<Lifetimes>,
+    /// The gateway's `AUTH_LIFETIME` from the handshake.
+    auth_lifetime: Option<Duration>,
+    /// The next outbound sequence number of the first CHILD SA.
+    next_seq: Option<u64>,
+}
+
 async fn rig(dpd_interval: Duration) -> Rig {
+    rig_with(dpd_interval, Setup::default()).await
+}
+
+async fn rig_with(dpd_interval: Duration, setup: Setup) -> Rig {
     let peer_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let ex = Exchanger::connect(
         peer_socket.local_addr().unwrap(),
@@ -464,20 +728,28 @@ async fn rig(dpd_interval: Duration) -> Rig {
         tunnel: TunnelParams {
             address: LOCAL,
             dns: vec![],
-            routes: vec![],
+            routes: vec![any_ipv4()],
+            local_selectors: vec![any_ipv4()],
             subnets: vec![],
         },
+        auth_lifetime: setup.auth_lifetime,
         stats: HandshakeStats::default(),
     };
-    let esp = EspSa::new(&ike.child).unwrap();
+    let mut esp = EspSa::new(&ike.child).unwrap();
+    if let Some(next) = setup.next_seq {
+        esp.skip_to_sequence(next);
+    }
     let peer = Peer {
         socket: Arc::new(peer_socket),
+        link: Link::install(),
         spis: (SPI_I, SPI_R),
         crypto: IkeSaCrypto::new(&sk_er, &sk_ei).unwrap(),
         initiator: false,
         next_id: 0,
         sk_d: SK_D.to_vec(),
         old_ike: None,
+        extra_ike: Vec::new(),
+        next_ni: None,
         esp: EspSa::new(&child(GATEWAY_SPI, CLIENT_SPI, 2, 1)).unwrap(),
         old_esp: None,
         last_esp_spi: [0; 4],
@@ -495,6 +767,7 @@ async fn rig(dpd_interval: Duration) -> Rig {
         local: IpAddr::V4(LOCAL),
         mtu: 1400,
         dpd_interval,
+        lifetimes: setup.lifetimes.unwrap_or_default(),
         events: events_tx,
         cancel: cancel.clone(),
     }));
@@ -537,7 +810,7 @@ async fn packets_cross_in_both_directions_and_filters_hold() {
     assert_eq!(r.rx.recv().await.unwrap().as_ref(), back.as_slice());
 
     // A replayed packet, an unrouted source and an unrouted destination are dropped.
-    r.peer.socket.send(&datagram).await.unwrap();
+    r.peer.send_raw(&datagram).await;
     r.peer
         .send_esp(&ipv4(Ipv4Addr::new(10, 209, 0, 9), LOCAL, 40))
         .await;
@@ -922,8 +1195,8 @@ async fn outbound_spi(r: &mut Rig) -> [u8; 4] {
 /// Whether an inner packet from the gateway reaches the netstack within a second.
 async fn delivered(r: &mut Rig, len: usize) -> bool {
     matches!(
-        tokio::time::timeout(Duration::from_secs(1), r.rx.recv()).await,
-        Ok(Some(p)) if p.len() == len
+        within(Duration::from_secs(1), r.rx.recv()).await,
+        Some(Some(p)) if p.len() == len
     )
 }
 
@@ -1350,5 +1623,772 @@ async fn the_old_ike_sa_delete_confirms_the_new_sa_and_its_esp_deletes_are_ignor
     r.peer.send_esp(&ipv4(GATEWAY_INNER, LOCAL, 52)).await;
     assert!(delivered(&mut r, 52).await);
     assert_eq!(outbound_spi(&mut r).await, GATEWAY_SPI);
+    assert!(!r.driver.is_finished());
+}
+
+/// The DELETE the client sends for the CHILD SA it receives on `spi`, and the gateway's
+/// answer naming its own SPI of the pair.
+async fn delete_of_child_answered(r: &mut Rig, client_spi: [u8; 4], gateway_spi: [u8; 4]) {
+    let (h, payloads) = r
+        .peer
+        .client_request(Duration::from_secs(1), None)
+        .await
+        .expect("a CHILD SA DELETE");
+    assert_eq!(h.exchange, exchange::INFORMATIONAL);
+    assert!(deletes_esp(&payloads, client_spi), "{payloads:?}");
+    r.peer.respond(&h, &delete_child(gateway_spi)).await;
+}
+
+fn deletes_ike_sa(payloads: &[Payload]) -> bool {
+    matches!(
+        payloads,
+        [Payload::Delete(Delete {
+            protocol: protocol::IKE,
+            ..
+        })]
+    )
+}
+
+fn rekeys_child(payloads: &[Payload], spi: [u8; 4]) -> bool {
+    matches!(
+        payloads.first(),
+        Some(Payload::Notify(n)) if n.kind == notify::REKEY_SA && n.spi == spi
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn our_child_rekey_against_pfs_and_non_pfs_gateways() {
+    let short = Duration::from_secs(10);
+    for pfs in [true, false] {
+        let mut r = rig_with(IDLE, child_lifetime(short)).await;
+        let start = Instant::now();
+        let (h, payloads) = r
+            .peer
+            .client_request(short + Duration::from_secs(1), None)
+            .await
+            .expect("a CHILD SA rekey");
+        assert!(Instant::now() - start >= short);
+        assert_eq!(
+            (h.exchange, h.flags, h.message_id),
+            (exchange::CREATE_CHILD_SA, flags::INITIATOR, FIRST_DRIVER_ID)
+        );
+        assert!(rekeys_child(&payloads, CLIENT_SPI), "{payloads:?}");
+        assert!(matches!(&payloads[1], Payload::Sa(offer) if offer.len() == 2));
+        assert!(
+            payloads
+                .iter()
+                .any(|p| matches!(p, Payload::Ke { group: 19, .. })),
+            "KEi in the IKE SA's group"
+        );
+        assert!(payloads.contains(&Payload::TsI(vec![any_ipv4()])));
+        assert!(payloads.contains(&Payload::TsR(vec![any_ipv4()])));
+
+        let (esp, client_spi) = r
+            .peer
+            .answer_child_rekey(&h, &payloads, pfs, [0x42; 32])
+            .await;
+        let new_gateway_spi = esp.inbound_spi();
+        r.peer.install_child(esp);
+        // The client deletes the old SA, naming its inbound SPI, and sends on the new one
+        // at once.
+        delete_of_child_answered(&mut r, CLIENT_SPI, GATEWAY_SPI).await;
+        assert_eq!(outbound_spi(&mut r).await, new_gateway_spi, "pfs: {pfs}");
+        // The old SA still receives packets in flight for a while; the new one receives.
+        r.peer.send_esp_old(&ipv4(GATEWAY_INNER, LOCAL, 41)).await;
+        assert!(delivered(&mut r, 41).await, "pfs: {pfs}");
+        r.peer.send_esp(&ipv4(GATEWAY_INNER, LOCAL, 42)).await;
+        assert!(delivered(&mut r, 42).await);
+        tokio::time::sleep(RETIRED_SA_LINGER).await;
+        r.peer.send_esp_old(&ipv4(GATEWAY_INNER, LOCAL, 43)).await;
+        assert!(!delivered(&mut r, 43).await, "the old SA is gone");
+
+        // The new SA has its own schedule, and the next rekey names it.
+        let (h, payloads) = r
+            .peer
+            .client_request(short, None)
+            .await
+            .expect("the next CHILD SA rekey");
+        assert!(rekeys_child(&payloads, client_spi));
+        assert_eq!(h.message_id, FIRST_DRIVER_ID + 2);
+        assert!(!r.driver.is_finished());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn our_ike_rekey_moves_the_child_sa_and_deletes_the_old_ike_sa() {
+    let mut r = rig_with(IDLE, ike_lifetime(LIFETIME)).await;
+    let (h, payloads) = r
+        .peer
+        .client_request(LIFETIME + Duration::from_secs(1), None)
+        .await
+        .expect("an IKE SA rekey");
+    assert_eq!(
+        (h.exchange, h.spi_i, h.spi_r, h.flags),
+        (exchange::CREATE_CHILD_SA, SPI_I, SPI_R, flags::INITIATOR)
+    );
+    assert!(
+        matches!(&payloads[0], Payload::Sa(o) if o[0].protocol == protocol::IKE && o[0].spi.len() == 8)
+    );
+    assert!(
+        payloads
+            .iter()
+            .any(|p| matches!(p, Payload::Ke { group: 19, .. }))
+    );
+    let new = r.peer.answer_ike_rekey(&h, &payloads, [0x43; 32]).await;
+    let new_spis = new.spis;
+    r.peer.install_ike(new);
+
+    // The old IKE SA's last request is its DELETE.
+    let (h, payloads) = r
+        .peer
+        .client_request(Duration::from_secs(1), None)
+        .await
+        .expect("the old IKE SA's DELETE");
+    assert_eq!((h.spi_i, h.spi_r), (SPI_I, SPI_R));
+    assert_eq!(
+        (h.exchange, h.message_id),
+        (exchange::INFORMATIONAL, FIRST_DRIVER_ID + 1)
+    );
+    assert!(deletes_ike_sa(&payloads));
+    r.peer.respond(&h, &[]).await;
+
+    // On the new SA the client stays the original initiator, with message ids from 0.
+    let answer = r.peer.ask(exchange::INFORMATIONAL, &[]).await;
+    assert_eq!((answer.header.spi_i, answer.header.spi_r), new_spis);
+    assert_eq!(answer.header.flags, flags::INITIATOR | flags::RESPONSE);
+    // The CHILD SA moved: it carries traffic, and a gateway CHILD SA rekey on the new
+    // IKE SA derives from its SK_d.
+    r.peer.rekey_child(Some(DhGroup::Ecp256)).await;
+    r.peer.send_esp(&ipv4(GATEWAY_INNER, LOCAL, 46)).await;
+    assert!(delivered(&mut r, 46).await);
+    assert_eq!(outbound_spi(&mut r).await, r.peer.esp.inbound_spi());
+    // The next IKE SA rekey goes on the new SA, as its original initiator, from id 0.
+    let (h, _) = r
+        .peer
+        .client_request(LIFETIME + Duration::from_secs(1), None)
+        .await
+        .expect("the next IKE SA rekey");
+    assert_eq!((h.spi_i, h.spi_r), new_spis);
+    assert_eq!(
+        (h.exchange, h.flags, h.message_id),
+        (exchange::CREATE_CHILD_SA, flags::INITIATOR, 0)
+    );
+    assert!(!r.driver.is_finished());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_child_rekey_collision_leaves_one_sa_on_each_side() {
+    // The SA whose exchange holds the lowest nonce is redundant: ours when the gateway's
+    // nonce in our exchange is all zeros, the gateway's when its own request carries it.
+    for gateway_wins in [true, false] {
+        let mut r = rig_with(IDLE, child_lifetime(LIFETIME)).await;
+        let (ours, ours_payloads) = r
+            .peer
+            .client_request(LIFETIME + Duration::from_secs(1), None)
+            .await
+            .expect("our CHILD SA rekey");
+        // The gateway rekeys the same SA before it answers; the client answers it.
+        r.peer.next_ni = Some(if gateway_wins { [0x80; 32] } else { [0; 32] });
+        let answer = r.peer.rekey_child(None).await;
+        let (proposal, _, _) = reply_parts(&answer.payloads);
+        let theirs_client_spi: [u8; 4] = proposal.spi.as_slice().try_into().unwrap();
+        let theirs_gateway_spi = r.peer.esp.inbound_spi();
+        let nr = if gateway_wins { [0; 32] } else { [0xff; 32] };
+        let (ours_sa, ours_client_spi) = r
+            .peer
+            .answer_child_rekey(&ours, &ours_payloads, false, nr)
+            .await;
+        let ours_gateway_spi = ours_sa.inbound_spi();
+        if gateway_wins {
+            // The client deletes the SA it created; the gateway, initiator of the
+            // survivor, deletes the old one.
+            delete_of_child_answered(&mut r, ours_client_spi, ours_gateway_spi).await;
+            let answer = r.peer.delete_old_child().await;
+            assert!(deletes_esp(&answer.payloads, CLIENT_SPI));
+            assert_eq!(outbound_spi(&mut r).await, theirs_gateway_spi);
+            r.peer.send_esp(&ipv4(GATEWAY_INNER, LOCAL, 50)).await;
+            assert!(delivered(&mut r, 50).await);
+        } else {
+            // The client keeps its SA, sends on it, and deletes the old one; the gateway
+            // deletes the SA it created, which receives until then.
+            delete_of_child_answered(&mut r, CLIENT_SPI, GATEWAY_SPI).await;
+            let theirs = std::mem::replace(&mut r.peer.esp, ours_sa);
+            r.peer.old_esp = Some(theirs);
+            assert_eq!(outbound_spi(&mut r).await, ours_gateway_spi);
+            r.peer.send_esp_old(&ipv4(GATEWAY_INNER, LOCAL, 51)).await;
+            assert!(delivered(&mut r, 51).await, "the redundant SA receives");
+            let answer = r
+                .peer
+                .ask(exchange::INFORMATIONAL, &delete_child(theirs_gateway_spi))
+                .await;
+            assert!(deletes_esp(&answer.payloads, theirs_client_spi));
+            r.peer.send_esp(&ipv4(GATEWAY_INNER, LOCAL, 52)).await;
+            assert!(delivered(&mut r, 52).await);
+            tokio::time::sleep(RETIRED_SA_LINGER).await;
+            r.peer.send_esp_old(&ipv4(GATEWAY_INNER, LOCAL, 53)).await;
+            assert!(!delivered(&mut r, 53).await, "the redundant SA is gone");
+        }
+        assert!(
+            r.peer
+                .client_request(Duration::from_secs(5), None)
+                .await
+                .is_none(),
+            "nothing more to delete (gateway wins: {gateway_wins})"
+        );
+        assert!(!r.driver.is_finished());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_ike_rekey_collision_leaves_one_ike_sa_on_each_side() {
+    for gateway_wins in [true, false] {
+        let mut r = rig_with(IDLE, ike_lifetime(LIFETIME)).await;
+        let (ours, ours_payloads) = r
+            .peer
+            .client_request(LIFETIME + Duration::from_secs(1), None)
+            .await
+            .expect("our IKE SA rekey");
+        r.peer.next_ni = Some(if gateway_wins { [0x80; 32] } else { [0; 32] });
+        r.peer.rekey_ike().await;
+        let theirs = r.peer.spis;
+        let nr = if gateway_wins { [0; 32] } else { [0xff; 32] };
+        let ours_sa = r.peer.answer_ike_rekey(&ours, &ours_payloads, nr).await;
+        let ours_spis = ours_sa.spis;
+        let delete_ike_sa = delete_ike();
+        if gateway_wins {
+            // The client deletes the IKE SA it created, as its original initiator.
+            r.peer.extra_ike.push(ours_sa);
+            let (h, payloads) = r
+                .peer
+                .client_request(Duration::from_secs(1), None)
+                .await
+                .expect("our redundant IKE SA's DELETE");
+            assert_eq!(
+                (h.spi_i, h.spi_r, h.flags),
+                (ours_spis.0, ours_spis.1, flags::INITIATOR)
+            );
+            assert!(deletes_ike_sa(&payloads));
+            r.peer.respond(&h, &[]).await;
+            // The gateway, initiator of the survivor, deletes the old one.
+            let answer = r
+                .peer
+                .ask_old(exchange::INFORMATIONAL, &delete_ike_sa)
+                .await;
+            assert!(answer.payloads.is_empty());
+            let answer = r.peer.ask(exchange::INFORMATIONAL, &[]).await;
+            assert_eq!((answer.header.spi_i, answer.header.spi_r), theirs);
+            assert_eq!(answer.header.flags, flags::RESPONSE);
+        } else {
+            // The client keeps its IKE SA and deletes the old one; the gateway deletes the
+            // one it created, which does not end the tunnel.
+            let (h, payloads) = r
+                .peer
+                .client_request(Duration::from_secs(1), None)
+                .await
+                .expect("the old IKE SA's DELETE");
+            assert_eq!((h.spi_i, h.spi_r), (SPI_I, SPI_R));
+            assert!(deletes_ike_sa(&payloads));
+            r.peer.respond(&h, &[]).await;
+            let answer = r.peer.ask(exchange::INFORMATIONAL, &delete_ike_sa).await;
+            assert!(answer.payloads.is_empty());
+            assert_eq!((answer.header.spi_i, answer.header.spi_r), theirs);
+            r.peer.install_ike(ours_sa);
+            let answer = r.peer.ask(exchange::INFORMATIONAL, &[]).await;
+            assert_eq!((answer.header.spi_i, answer.header.spi_r), ours_spis);
+            assert_eq!(answer.header.flags, flags::INITIATOR | flags::RESPONSE);
+        }
+        // The CHILD SA moved to the survivor.
+        r.peer.send_esp(&ipv4(GATEWAY_INNER, LOCAL, 54)).await;
+        assert!(delivered(&mut r, 54).await);
+        assert_eq!(outbound_spi(&mut r).await, GATEWAY_SPI);
+        assert!(
+            r.peer
+                .client_request(Duration::from_secs(5), None)
+                .await
+                .is_none()
+        );
+        assert!(!r.driver.is_finished(), "gateway wins: {gateway_wins}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_gateways_requests_are_answered_while_our_rekey_is_outstanding() {
+    let mut r = rig_with(IDLE, child_lifetime(LIFETIME)).await;
+    let (ours, payloads) = r
+        .peer
+        .client_request(LIFETIME + Duration::from_secs(1), None)
+        .await
+        .expect("our CHILD SA rekey");
+    // RFC 7296 §2.3: the client still answers the gateway's requests.
+    let answer = r.peer.ask(exchange::INFORMATIONAL, &[]).await;
+    assert!(answer.payloads.is_empty());
+    assert_eq!(answer.header.message_id, 0);
+    // The gateway answers ours late, after retransmits.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let (esp, _) = r
+        .peer
+        .answer_child_rekey(&ours, &payloads, true, [0x44; 32])
+        .await;
+    let new_gateway_spi = esp.inbound_spi();
+    r.peer.install_child(esp);
+    let (h, payloads) = r
+        .peer
+        .client_request(Duration::from_secs(1), Some(&ours))
+        .await
+        .expect("the old SA's DELETE");
+    assert!(deletes_esp(&payloads, CLIENT_SPI));
+    r.peer.respond(&h, &delete_child(GATEWAY_SPI)).await;
+    assert_eq!(outbound_spi(&mut r).await, new_gateway_spi);
+    assert!(!r.driver.is_finished());
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_packet_limit_brings_the_child_rekey_forward() {
+    let mut r = rig_with(
+        IDLE,
+        Setup {
+            next_seq: Some(CHILD_PACKET_LIMIT - 1),
+            ..Setup::default()
+        },
+    )
+    .await;
+    // Below the limit nothing happens; the packet that reaches it starts a rekey.
+    assert_eq!(outbound_spi(&mut r).await, GATEWAY_SPI);
+    assert!(
+        r.peer
+            .client_request(Duration::from_secs(2), None)
+            .await
+            .is_none()
+    );
+    assert_eq!(outbound_spi(&mut r).await, GATEWAY_SPI);
+    let (h, payloads) = r
+        .peer
+        .client_request(Duration::from_secs(1), None)
+        .await
+        .expect("a CHILD SA rekey at the packet limit");
+    assert!(rekeys_child(&payloads, CLIENT_SPI));
+    let (esp, _) = r
+        .peer
+        .answer_child_rekey(&h, &payloads, false, [0x45; 32])
+        .await;
+    let new_gateway_spi = esp.inbound_spi();
+    r.peer.install_child(esp);
+    delete_of_child_answered(&mut r, CLIENT_SPI, GATEWAY_SPI).await;
+    // The new SA counts from 1: no further rekey.
+    assert_eq!(outbound_spi(&mut r).await, new_gateway_spi);
+    assert!(
+        r.peer
+            .client_request(Duration::from_secs(2), None)
+            .await
+            .is_none()
+    );
+    assert!(!r.driver.is_finished());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_declined_child_rekey_retries_and_the_sa_expires_without_a_successor() {
+    let mut r = rig_with(IDLE, child_lifetime(LIFETIME)).await;
+    let start = Instant::now();
+    let mut attempts = Vec::new();
+    let mut exit_delete = false;
+    while let Some((h, payloads)) = r
+        .peer
+        .client_request(LIFETIME + Duration::from_secs(1), None)
+        .await
+    {
+        if h.exchange == exchange::CREATE_CHILD_SA {
+            attempts.push(Instant::now() - start);
+            r.peer.respond(&h, &[Refusal::NoProposal.notify()]).await;
+            // The current SA carries on meanwhile.
+            if attempts.len() == 1 {
+                assert_eq!(outbound_spi(&mut r).await, GATEWAY_SPI);
+            }
+        } else {
+            exit_delete = deletes_ike_sa(&payloads);
+        }
+    }
+    // At 100 s, then at half the time left before the expiry at 110 s, and so on.
+    assert!(attempts.len() >= 3, "{attempts:?}");
+    let secs: Vec<u64> = attempts.iter().map(|d| d.as_secs()).collect();
+    assert_eq!(&secs[..2], &[100, 105], "{attempts:?}");
+    assert!(attempts.iter().all(|d| *d < Duration::from_secs(110)));
+    assert!(exit_delete, "the IKE SA is deleted on the way out");
+    lost_with(finished(r.driver).await, "child SA expired");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_declined_rekey_at_the_sequence_limit_ends_the_tunnel() {
+    let mut r = rig_with(
+        IDLE,
+        Setup {
+            next_seq: Some(u64::from(u32::MAX) - 1),
+            ..Setup::default()
+        },
+    )
+    .await;
+    assert_eq!(outbound_spi(&mut r).await, GATEWAY_SPI);
+    let (h, _) = r
+        .peer
+        .client_request(Duration::from_secs(1), None)
+        .await
+        .expect("a CHILD SA rekey");
+    r.peer
+        .respond(&h, &[Refusal::TemporaryFailure.notify()])
+        .await;
+    // The last sequence number still goes out on the old SA; the next packet cannot.
+    assert_eq!(outbound_spi(&mut r).await, GATEWAY_SPI);
+    r.tx.as_ref()
+        .unwrap()
+        .send(Bytes::from(ipv4(LOCAL, GATEWAY_INNER, 60)))
+        .await
+        .unwrap();
+    lost_with(finished(r.driver).await, "exhausted");
+}
+
+#[tokio::test(start_paused = true)]
+async fn invalid_ke_rebuilds_our_child_rekey_once_in_the_named_group() {
+    let invalid_ke = |group: u16| {
+        [Payload::Notify(Notify::new(
+            notify::INVALID_KE_PAYLOAD,
+            group.to_be_bytes().to_vec(),
+        ))]
+    };
+    let mut r = rig_with(IDLE, child_lifetime(LIFETIME)).await;
+    let (h, _) = r
+        .peer
+        .client_request(LIFETIME + Duration::from_secs(1), None)
+        .await
+        .expect("a CHILD SA rekey");
+    r.peer.respond(&h, &invalid_ke(31)).await;
+    let (again, payloads) = r
+        .peer
+        .client_request(Duration::from_secs(1), Some(&h))
+        .await
+        .expect("the request rebuilt at once");
+    assert_eq!(again.message_id, h.message_id + 1);
+    assert!(
+        payloads
+            .iter()
+            .any(|p| matches!(p, Payload::Ke { group: 31, data } if data.len() == 32))
+    );
+    let (esp, _) = r
+        .peer
+        .answer_child_rekey(&again, &payloads, true, [0x46; 32])
+        .await;
+    let new_gateway_spi = esp.inbound_spi();
+    r.peer.install_child(esp);
+    delete_of_child_answered(&mut r, CLIENT_SPI, GATEWAY_SPI).await;
+    assert_eq!(outbound_spi(&mut r).await, new_gateway_spi);
+    r.peer.send_esp(&ipv4(GATEWAY_INNER, LOCAL, 55)).await;
+    assert!(delivered(&mut r, 55).await);
+
+    // A second INVALID_KE_PAYLOAD declines the rekey; it is tried later, not at once.
+    let mut r = rig_with(IDLE, child_lifetime(LIFETIME)).await;
+    let (h, _) = r
+        .peer
+        .client_request(LIFETIME + Duration::from_secs(1), None)
+        .await
+        .expect("a CHILD SA rekey");
+    r.peer.respond(&h, &invalid_ke(31)).await;
+    let (again, _) = r
+        .peer
+        .client_request(Duration::from_secs(1), Some(&h))
+        .await
+        .expect("the request rebuilt at once");
+    r.peer.respond(&again, &invalid_ke(20)).await;
+    assert!(
+        r.peer
+            .client_request(Duration::from_secs(2), Some(&again))
+            .await
+            .is_none()
+    );
+    assert_eq!(outbound_spi(&mut r).await, GATEWAY_SPI);
+    assert!(!r.driver.is_finished());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unanswered_rekey_request_loses_the_tunnel() {
+    // A rekey time far enough from its expiry for every retransmit.
+    let mut r = rig_with(IDLE, child_lifetime(Duration::from_secs(1000))).await;
+    let mut requests = Vec::new();
+    while let Some((h, _, raw)) = r.peer.recv_ike(Duration::from_secs(1040)).await {
+        assert_eq!(h.exchange, exchange::CREATE_CHILD_SA);
+        requests.push(raw);
+    }
+    assert_eq!(requests.len(), LIVENESS_WAITS.len());
+    assert!(
+        requests.windows(2).all(|w| w[0] == w[1]),
+        "identical retransmits"
+    );
+    lost_with(
+        finished(r.driver).await,
+        "did not answer the CHILD SA rekey",
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_liveness_check_waits_while_our_rekey_is_outstanding() {
+    // Both are due at once; the rekey goes first and the liveness check waits for it.
+    let mut r = rig_with(LIFETIME, child_lifetime(LIFETIME)).await;
+    let (ours, payloads) = r
+        .peer
+        .client_request(LIFETIME + Duration::from_secs(1), None)
+        .await
+        .expect("a CHILD SA rekey");
+    assert_eq!(ours.exchange, exchange::CREATE_CHILD_SA);
+    // Everything the client sends in the next 9 s, well past the liveness interval and
+    // before the SA expires at 110 s.
+    let mut sent = Vec::new();
+    let until = Instant::now() + Duration::from_secs(9);
+    while let Some((h, _, _)) = r
+        .peer
+        .recv_ike(until.saturating_duration_since(Instant::now()))
+        .await
+    {
+        sent.push((h.exchange, h.message_id));
+    }
+    assert!(!sent.is_empty(), "retransmits");
+    assert!(
+        sent.iter()
+            .all(|s| *s == (exchange::CREATE_CHILD_SA, ours.message_id)),
+        "{sent:?}"
+    );
+    let (esp, _) = r
+        .peer
+        .answer_child_rekey(&ours, &payloads, true, [0x47; 32])
+        .await;
+    r.peer.install_child(esp);
+    delete_of_child_answered(&mut r, CLIENT_SPI, GATEWAY_SPI).await;
+    assert!(!r.driver.is_finished());
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_authentication_lifetime_ends_the_tunnel_at_ninety_percent() {
+    let mut r = rig_with(
+        IDLE,
+        Setup {
+            auth_lifetime: Some(Duration::from_secs(1000)),
+            ..Setup::default()
+        },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    // The gateway restates a shorter lifetime.
+    let start = Instant::now();
+    let answer = r
+        .peer
+        .ask(
+            exchange::INFORMATIONAL,
+            &[Payload::Notify(Notify::new(
+                notify::AUTH_LIFETIME,
+                100u32.to_be_bytes().to_vec(),
+            ))],
+        )
+        .await;
+    assert!(answer.payloads.is_empty());
+    let (_, payloads) = r
+        .peer
+        .client_request(Duration::from_secs(95), None)
+        .await
+        .expect("the IKE SA's DELETE on the way out");
+    let at = Instant::now() - start;
+    assert!(
+        at >= Duration::from_secs(90) && at < Duration::from_secs(91),
+        "{at:?}"
+    );
+    assert!(deletes_ike_sa(&payloads));
+    lost_with(finished(r.driver).await, REAUTHENTICATION_DUE);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_tiny_authentication_lifetime_waits_a_minute_before_it_ends_the_tunnel() {
+    let start = Instant::now();
+    let mut r = rig_with(
+        IDLE,
+        Setup {
+            auth_lifetime: Some(Duration::ZERO),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let (_, payloads) = r
+        .peer
+        .client_request(MIN_REAUTHENTICATION + Duration::from_secs(5), None)
+        .await
+        .expect("the IKE SA's DELETE on the way out");
+    let at = Instant::now() - start;
+    assert!(
+        at >= MIN_REAUTHENTICATION && at < MIN_REAUTHENTICATION + Duration::from_secs(1),
+        "{at:?}"
+    );
+    assert!(deletes_ike_sa(&payloads));
+    lost_with(finished(r.driver).await, REAUTHENTICATION_DUE);
+}
+
+fn temporary_failure(answer: &Answer) -> bool {
+    find_notify(&answer.payloads).is_some_and(|n| n.kind == notify::TEMPORARY_FAILURE)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_gateway_ike_rekey_is_refused_while_our_child_rekey_is_outstanding() {
+    let mut r = rig_with(IDLE, child_lifetime(LIFETIME)).await;
+    let (ours, payloads) = r
+        .peer
+        .client_request(LIFETIME + Duration::from_secs(1), None)
+        .await
+        .expect("our CHILD SA rekey");
+    let share = KeyShare::generate(DhGroup::Curve25519, &SystemRandom::new()).unwrap();
+    let request = ike_rekey_request(
+        [0xee; 8],
+        &[0x71; 32],
+        (DhGroup::Curve25519, share.public_value()),
+        SUITE,
+    );
+    let answer = r.peer.ask(exchange::CREATE_CHILD_SA, &request).await;
+    assert!(temporary_failure(&answer), "{:?}", answer.payloads);
+    // Ours completes on the IKE SA in use.
+    let (esp, _) = r
+        .peer
+        .answer_child_rekey(&ours, &payloads, false, [0x48; 32])
+        .await;
+    let new_gateway_spi = esp.inbound_spi();
+    r.peer.install_child(esp);
+    delete_of_child_answered(&mut r, CLIENT_SPI, GATEWAY_SPI).await;
+    assert_eq!(outbound_spi(&mut r).await, new_gateway_spi);
+    assert!(!r.driver.is_finished());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_gateway_child_rekey_is_refused_while_our_ike_rekey_is_outstanding() {
+    let mut r = rig_with(IDLE, ike_lifetime(LIFETIME)).await;
+    let (ours, payloads) = r
+        .peer
+        .client_request(LIFETIME + Duration::from_secs(1), None)
+        .await
+        .expect("our IKE SA rekey");
+    let request = child_rekey_request(
+        GATEWAY_SPI,
+        [0xd0, 0, 0, 0x99],
+        &[0x72; 32],
+        None,
+        SUITE.cipher,
+    );
+    let answer = r.peer.ask(exchange::CREATE_CHILD_SA, &request).await;
+    assert!(temporary_failure(&answer), "{:?}", answer.payloads);
+    // Ours completes, and the CHILD SA moves unchanged.
+    let new = r.peer.answer_ike_rekey(&ours, &payloads, [0x49; 32]).await;
+    r.peer.install_ike(new);
+    let (h, payloads) = r
+        .peer
+        .client_request(Duration::from_secs(1), Some(&ours))
+        .await
+        .expect("the old IKE SA's DELETE");
+    assert!(deletes_ike_sa(&payloads));
+    r.peer.respond(&h, &[]).await;
+    assert_eq!(outbound_spi(&mut r).await, GATEWAY_SPI);
+    assert!(!r.driver.is_finished());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_child_rekey_response_we_reject_deletes_what_the_gateway_created() {
+    let mut r = rig_with(IDLE, child_lifetime(LIFETIME)).await;
+    let (h, payloads) = r
+        .peer
+        .client_request(LIFETIME + Duration::from_secs(1), None)
+        .await
+        .expect("our CHILD SA rekey");
+    let Ok(rekey::Request::Child(req)) = rekey::parse(&payloads) else {
+        panic!("a CHILD SA rekey request")
+    };
+    let offered = req.proposals[1].clone();
+    let client_spi: [u8; 4] = offered.spi.as_slice().try_into().unwrap();
+    // A success response without traffic selectors.
+    let reply = [
+        Payload::Sa(vec![Proposal {
+            spi: vec![0xd8, 0, 0, 0x77],
+            ..offered
+        }]),
+        Payload::Nonce(vec![0x4a; 32]),
+    ];
+    r.peer.respond(&h, &reply).await;
+    let (h, payloads) = r
+        .peer
+        .client_request(Duration::from_secs(1), Some(&h))
+        .await
+        .expect("a DELETE of the gateway's new SA");
+    assert_eq!(h.exchange, exchange::INFORMATIONAL);
+    assert!(deletes_esp(&payloads, client_spi), "{payloads:?}");
+    r.peer.respond(&h, &delete_child([0xd8, 0, 0, 0x77])).await;
+    // The current SA carries on, and the rekey is tried again.
+    assert_eq!(outbound_spi(&mut r).await, GATEWAY_SPI);
+    let (_, payloads) = r
+        .peer
+        .client_request(LIFETIME, None)
+        .await
+        .expect("the rekey tried again");
+    assert!(rekeys_child(&payloads, CLIENT_SPI));
+    assert!(!r.driver.is_finished());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_ike_rekey_response_we_reject_ends_the_tunnel() {
+    let mut r = rig_with(IDLE, ike_lifetime(LIFETIME)).await;
+    let (h, payloads) = r
+        .peer
+        .client_request(LIFETIME + Duration::from_secs(1), None)
+        .await
+        .expect("our IKE SA rekey");
+    let Some(Payload::Sa(offer)) = payloads.first() else {
+        panic!("an SA payload first: {payloads:?}")
+    };
+    // A success response without the mandatory key exchange.
+    let reply = [
+        Payload::Sa(vec![Proposal {
+            spi: vec![0xf7; 8],
+            ..offer[0].clone()
+        }]),
+        Payload::Nonce(vec![0x4b; 32]),
+    ];
+    r.peer.respond(&h, &reply).await;
+    lost_with(finished(r.driver).await, IKE_REKEY_REJECTED);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_replaced_child_sa_lingers_when_its_delete_goes_with_the_old_ike_sa() {
+    let mut r = rig_with(IDLE, child_lifetime(LIFETIME)).await;
+    let (h, payloads) = r
+        .peer
+        .client_request(LIFETIME + Duration::from_secs(1), None)
+        .await
+        .expect("our CHILD SA rekey");
+    let (esp, _) = r
+        .peer
+        .answer_child_rekey(&h, &payloads, false, [0x4c; 32])
+        .await;
+    r.peer.install_child(esp);
+    let (delete, payloads) = r
+        .peer
+        .client_request(Duration::from_secs(1), None)
+        .await
+        .expect("the old CHILD SA's DELETE");
+    assert!(deletes_esp(&payloads, CLIENT_SPI));
+    // The gateway leaves it unanswered, rekeys the IKE SA and deletes the old one, which
+    // takes our DELETE with it.
+    r.peer.rekey_ike().await;
+    let answer = r.peer.ask_old(exchange::INFORMATIONAL, &delete_ike()).await;
+    assert!(answer.payloads.is_empty());
+    let deleted = Instant::now();
+    r.peer.send_esp_old(&ipv4(GATEWAY_INNER, LOCAL, 61)).await;
+    assert!(delivered(&mut r, 61).await, "in flight within the linger");
+    tokio::time::sleep_until(deleted + RETIRED_SA_LINGER + Duration::from_millis(500)).await;
+    r.peer.send_esp_old(&ipv4(GATEWAY_INNER, LOCAL, 62)).await;
+    assert!(!delivered(&mut r, 62).await, "the replaced SA is gone");
+    // Nothing more goes out for the retired DELETE.
+    assert!(
+        r.peer
+            .client_request(Duration::from_secs(5), Some(&delete))
+            .await
+            .is_none()
+    );
     assert!(!r.driver.is_finished());
 }

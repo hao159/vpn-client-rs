@@ -154,6 +154,18 @@ impl EspSa {
         self.outbound_spi
     }
 
+    /// How many packets this SA has sealed.
+    pub(crate) fn sealed(&self) -> u64 {
+        self.next_seq - 1
+    }
+
+    /// Moves the outbound sequence counter, so a test reaches the packet limits without
+    /// sealing billions of packets.
+    #[cfg(test)]
+    pub(crate) fn skip_to_sequence(&mut self, next_seq: u64) {
+        self.next_seq = next_seq;
+    }
+
     /// Encapsulates `inner` into `out` (cleared first).
     pub(crate) fn seal(&mut self, inner: &[u8], out: &mut Vec<u8>) -> Result<(), SealError> {
         let seq = u32::try_from(self.next_seq).map_err(|_| SealError::SequenceExhausted)?;

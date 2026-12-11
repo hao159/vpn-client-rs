@@ -105,6 +105,10 @@ pub(crate) struct IkeSa {
     pub(crate) child: ChildSa,
     /// Address, DNS and routes from the gateway.
     pub(crate) tunnel: TunnelParams,
+    /// The gateway's `AUTH_LIFETIME` (RFC 4478): how long after the handshake it wants
+    /// the client to authenticate again. It cannot reauthenticate itself when the
+    /// client used EAP, so it deletes the IKE SA when this ends.
+    pub(crate) auth_lifetime: Option<Duration>,
     /// How the handshake went.
     pub(crate) stats: HandshakeStats,
 }
@@ -144,6 +148,9 @@ pub(crate) struct TunnelParams {
     pub(crate) dns: Vec<IpAddr>,
     /// The gateway's traffic selectors: networks reached through the tunnel.
     pub(crate) routes: Vec<TrafficSelector>,
+    /// Our traffic selectors as the gateway narrowed them (its TSi), which a CHILD SA
+    /// rekey we start proposes again.
+    pub(crate) local_selectors: Vec<TrafficSelector>,
     /// Networks the configuration reply names (`INTERNAL_IP4_SUBNET`, and the network
     /// of `INTERNAL_IP4_NETMASK`), in order, possibly none. They narrow `routes`, never
     /// widen them.
@@ -906,8 +913,12 @@ impl AuthSession {
         }
 
         let (mut cp, mut sa, mut tsi, mut tsr) = (None, None, None, None);
+        let mut auth_lifetime = None;
         for p in payloads {
             match p {
+                Payload::Notify(n) if n.kind == notify::AUTH_LIFETIME => {
+                    auth_lifetime = parse_auth_lifetime(&n.data);
+                }
                 Payload::Cp(c) if c.cfg_type == cfg::REPLY => cp = Some(c),
                 Payload::Sa(s) => sa = Some(s),
                 Payload::TsI(t) => tsi = Some(t),
@@ -951,6 +962,7 @@ impl AuthSession {
                 role: Role::Initiator,
             },
             tunnel,
+            auth_lifetime,
             stats: HandshakeStats::default(),
         })))
     }
@@ -1001,6 +1013,7 @@ fn tunnel_params(
         ));
     }
     let routes = tsr.ok_or("gateway sent no TSr")?;
+    let local_selectors = tsi;
     // A netmask describes the network the assigned address sits in, not what the
     // gateway protects; narrowing a full tunnel to the address pool would break it. It is
     // requested for gateways that expect the attribute, and otherwise unused.
@@ -1009,8 +1022,16 @@ fn tunnel_params(
         address,
         dns,
         routes,
+        local_selectors,
         subnets,
     })
+}
+
+/// The lifetime an `AUTH_LIFETIME` notify carries: four bytes of seconds. A malformed one
+/// is ignored.
+pub(crate) fn parse_auth_lifetime(data: &[u8]) -> Option<Duration> {
+    let secs = <[u8; 4]>::try_from(data).ok().map(u32::from_be_bytes)?;
+    Some(Duration::from_secs(u64::from(secs)))
 }
 
 /// What the engine adds to a handshake for interactive authentication.
