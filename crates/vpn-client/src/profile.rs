@@ -28,6 +28,8 @@ mod files;
 mod ipsec;
 #[cfg(feature = "openvpn")]
 mod openvpn;
+#[cfg(feature = "openvpn")]
+pub mod ovpn;
 #[cfg(windows)]
 pub(crate) mod windows_acl;
 mod write;

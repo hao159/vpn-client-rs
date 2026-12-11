@@ -90,6 +90,9 @@ pub use error::{DnsError, Error};
 #[doc(hidden)]
 pub use profile::IpsecSection;
 pub use profile::Profile;
+#[cfg(feature = "openvpn")]
+#[doc(hidden)]
+pub use profile::ovpn;
 #[doc(hidden)]
 pub use profile::{NewFile, ProfileSection, write_profile};
 #[cfg(feature = "openvpn")]

@@ -181,7 +181,7 @@ fn static_key(
 }
 
 /// openvpn's `auth` names for the tls-auth digests, in any case.
-fn parse_digest(name: &str) -> Option<TlsAuthDigest> {
+pub(super) fn parse_digest(name: &str) -> Option<TlsAuthDigest> {
     match name.to_ascii_uppercase().as_str() {
         "SHA1" => Some(TlsAuthDigest::Sha1),
         "SHA256" => Some(TlsAuthDigest::Sha256),
