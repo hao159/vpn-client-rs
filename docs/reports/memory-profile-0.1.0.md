@@ -72,4 +72,16 @@ No growth was found. The leak checks run in CI on the Linux `check` job.
 
 ## Daemon RSS
 
-The `vpn-client` daemon runs without a dhat allocator, and none is added to a shipped binary. Its resident set size with 16 sessions, sampled from `/proc/<pid>/status`, is to be added here once the CLI commands land.
+The `vpn-client` daemon runs without a dhat allocator, and none is added to a shipped binary. These figures are resident set size (`VmRSS` from `/proc/<pid>/status`), not heap, so they include the binary, its libraries, and memory the allocator keeps after a free.
+
+The test `daemon_resident_set_with_sixteen_sessions` (`crates/vpn-cli/tests/cli_daemon.rs`) connects 16 WireGuard profiles through `vpn-client connect`, each to its own in-process `TestPeer`, then runs `disconnect --all`. It samples the daemon 2 s after each stage. Release build, Debian 13, commit `1854e89`, three runs:
+
+| Run | 1 session | 16 sessions | Per added session | After `disconnect --all` |
+| --- | --- | --- | --- | --- |
+| 1 | 5,900 KiB | 8,052 KiB | 143 KiB | 7,904 KiB |
+| 2 | 5,764 KiB | 7,696 KiB | 128 KiB | 7,236 KiB |
+| 3 | 5,908 KiB | 7,964 KiB | 137 KiB | 7,808 KiB |
+
+Each added idle session costs about 128–143 KiB of RSS, in line with the 160 KiB heap measured per idle client session above. RSS stays near its 16-session level after the sessions end, because the allocator keeps freed pages; the heap churn result above shows the session memory itself is returned.
+
+Reproduce: `VPNRS_MEMORY_PROFILE=1 cargo test --release -p vpn-cli --test cli_daemon daemon_resident_set -- --nocapture` (Linux only; the test skips itself without the variable).
