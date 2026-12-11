@@ -1,7 +1,7 @@
 ---
 title: "M6 — CLI, docs and profiling"
 description: "Finish the master prompt's Phase 7 items M5 left open: a per-user control daemon behind connect/status/disconnect, memory profiling, interop against more WireGuard peers and on macOS/Windows clients, M5's live leak re-runs, and a public guide with rustdoc checked in CI."
-status: in-progress
+status: completed
 priority: P1
 effort: 104h
 branch: feat/m6-cli-docs-profiling
@@ -64,7 +64,7 @@ flowchart LR
 | 5 | [Lab VM interop and leak re-runs](./phase-05-lab-vm-interop-and-leak-reruns.md) | Completed (this PR) |
 | 6 | [macOS and Windows live interop in CI](./phase-06-macos-windows-live-interop-in-ci.md) | Completed (PR #16) |
 | 7 | [Public docs and rustdoc](./phase-07-public-docs-and-rustdoc.md) | Completed (PR #20) |
-| 8 | [Security review and M6 close](./phase-08-security-review-and-m6-close.md) | Pending |
+| 8 | [Security review and M6 close](./phase-08-security-review-and-m6-close.md) | Completed (this PR) |
 
 **Branches:** one branch and PR per phase, each from current `origin/main` (`feat/m6-<phase-slug>`), as in M5. Phases 4, 5 and 6 can run in parallel with 2 and 3.
 
@@ -78,19 +78,19 @@ flowchart LR
 
 ## Success Criteria
 
-- [ ] ADR 0010 is Accepted. It records the daemon model, the per-OS trust boundary, daemon authentication, lifetime and the CLI contract. ROADMAP lists M6 with its evidence.
-- [ ] Only the same OS user can use the control channel on all three OSes. Tests cover a foreign owner or loose mode on the runtime directory, a symlinked directory, a uid mismatch, a daemon with the wrong secret and two daemons racing on start. On a Windows runner, the pipe DACL, identification-only impersonation and the first-instance flag are checked. No new `unsafe` exists outside the Windows ACL module.
-- [ ] `connect`, `status [--json]`, `disconnect --profile|--all [--stop]`, `proxy` (through the daemon) and `proxy --foreground` pass end-to-end binary tests on Linux, macOS and Windows. Those tests include one session per key and the removal of ended sessions. The commands also pass a live run against the lab VM peer, and that run passes the leak audit.
-- [ ] The memory report records:
+- [x] ADR 0010 is Accepted. It records the daemon model, the per-OS trust boundary, daemon authentication, lifetime and the CLI contract. ROADMAP lists M6 with its evidence.
+- [x] Only the same OS user can use the control channel on all three OSes. Tests cover a foreign owner or loose mode on the runtime directory, a symlinked directory, a uid mismatch, a daemon with the wrong secret and two daemons racing on start. On a Windows runner, the pipe DACL, identification-only impersonation and the first-instance flag are checked. No new `unsafe` exists outside the Windows ACL module.
+- [x] `connect`, `status [--json]`, `disconnect --profile|--all [--stop]`, `proxy` (through the daemon) and `proxy --foreground` pass end-to-end binary tests on Linux, macOS and Windows. Those tests include one session per key (narrowed to one session per profile by user decision, 2026-12-10) and the removal of ended sessions. The commands also pass a live run against the lab VM peer, and that run passes the leak audit.
+- [x] The memory report records:
   - client heap per session at N = 1, 16 and 64, with the peer heap subtracted;
   - a steady-state series and a churn result;
   - one daemon RSS row.
 
   The leak assertions run in a dedicated Linux CI step and fail on an injected leak.
-- [ ] M5's live leak runs (`run-m1.sh`, `run-m2.sh --leak-audit`, `run-m3.sh --leak-audit`) pass with their run ids recorded. `run-matrix.sh` passes against the kernel, wireguard-go and boringtun peers, or a step reports a script-produced `N/A` with its reason. The boringtun results are labelled as a same-core packaging check. Host snapshots are unchanged.
-- [ ] `interop-desktop.yml` is green on `macos-26` and `windows-2025` against the netstack peer. It runs an explicit test list, and a negative control fails. The WireGuard macOS/Windows row of PROTOCOL_MATRIX (line 36) no longer says unverified. The IPsec and OpenVPN rows stay unchanged.
-- [ ] `docs/guide/` covers install, profiles, CLI, library and troubleshooting. Rustdoc and doctests run in a CI `docs` job with warnings denied, and the README links to the guide.
-- [ ] The daemon review has every finding fixed with a test or rejected with a source. SECURITY_MODEL has a control-daemon section with test names. `cargo deny check` passes with no new exception, and CI is green on all three OSes.
+- [x] M5's live leak runs (`run-m1.sh`, `run-m2.sh --leak-audit`, `run-m3.sh --leak-audit`) pass with their run ids recorded. `run-matrix.sh` passes against the kernel, wireguard-go and boringtun peers, or a step reports a script-produced `N/A` with its reason. The boringtun results are labelled as a same-core packaging check. Host snapshots are unchanged.
+- [x] `interop-desktop.yml` is green on `macos-26` and `windows-2025` against the netstack peer. It runs an explicit test list, and a negative control fails. The WireGuard macOS/Windows row of PROTOCOL_MATRIX (line 36) no longer says unverified. The IPsec and OpenVPN rows stay unchanged.
+- [x] `docs/guide/` covers install, profiles, CLI, library and troubleshooting. Rustdoc and doctests run in a CI `docs` job with warnings denied, and the README links to the guide.
+- [x] The daemon review has every finding fixed with a test or rejected with a source. SECURITY_MODEL has a control-daemon section with test names. `cargo deny check` passes with no new exception, and CI is green on all three OSes.
 
 ## Execution gates
 
