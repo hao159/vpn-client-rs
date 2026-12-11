@@ -40,6 +40,23 @@ jobs:
       - run: cargo build -p vpn-client-rs --no-default-features --features ipsec
       - run: cargo build -p vpn-client-rs --no-default-features --features fortissl
 
+  # Rustdoc without warnings (doctests run in `check`), and the guide's relative links.
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+      - *checkout
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.100.1
+      - run: cargo doc --workspace --all-features --no-deps
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+      # Offline: only relative links and their #fragments are checked; nothing is fetched.
+      - uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2.9.0
+        with:
+          args: --offline --include-fragments --no-progress README.md docs/guide/
+          jobSummary: false
+
   deny:
     runs-on: ubuntu-latest
     steps:

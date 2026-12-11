@@ -147,7 +147,7 @@ impl VpnEngine for IpsecEngine {
     }
 
     /// Runs `IKE_SA_INIT` and `IKE_AUTH` (EAP-MSCHAPv2) over UDP port 4500, then starts the
-    /// tunnel driver. Fails with its own error [`CONNECT_MARGIN`] before `ctx.deadline`;
+    /// tunnel driver. Fails with its own error `CONNECT_MARGIN` before `ctx.deadline`;
     /// gateway and policy refusals are [`VpnError::Rejected`].
     async fn connect(&self, ctx: EngineContext) -> vpn_core::Result<EstablishedTunnel> {
         let started = Instant::now();

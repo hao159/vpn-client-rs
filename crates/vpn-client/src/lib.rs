@@ -28,6 +28,35 @@
 //!     Ok(())
 //! }
 //! ```
+//!
+//! # Overview
+//!
+//! - [`Profile`] loads a WireGuard profile and its permission-checked key files into a
+//!   [`ConnectConfig`]; other protocols build their `ConnectConfig` variant directly.
+//! - [`VpnClient::connect`] establishes the tunnel and returns a [`Session`];
+//!   [`VpnClient::connect_rebinding`] also replaces an expired WireGuard tunnel on the
+//!   same session. [`ConnectOptions`] carries timeouts, retries, cancellation and the
+//!   [`Prompter`] for interactive authentication.
+//! - A [`Session`] opens [`TcpStream`]s and [`UdpSocket`]s through its tunnel, resolves
+//!   names with its own DNS servers ([`Session::resolve`]), and reports
+//!   [`SessionState`] and [`SessionEvent`]s.
+//! - Every fallible call returns [`Error`].
+//!
+//! # Features
+//!
+//! | Feature | Default | Engine | Stability |
+//! | --- | --- | --- | --- |
+//! | `wireguard` | yes | WireGuard (boringtun) and TOML profiles | 0.x: patch releases do not break it |
+//! | `openvpn` | no | OpenVPN over UDP, client certificates | experimental |
+//! | `ipsec` | no | IKEv2/IPsec, EAP-MSCHAPv2, UDP-encapsulated ESP | experimental |
+//! | `fortissl` | no | Fortinet SSL VPN tunnel mode | experimental |
+//! | `mock` | no | In-process mock engine for tests | test surface, no promise |
+//!
+//! [`protocols`] lists the compiled-in engines. The stability classes come from ADR 0009
+//! and the verified scope of each protocol from `docs/PROTOCOL_MATRIX.md` in the
+//! repository. The repository's user guide (`docs/guide/`) covers installation,
+//! profiles, the `vpn-client` CLI and this API with compiled examples
+//! (`crates/vpn-client/examples/`).
 
 // Only the Windows ACL module may use `unsafe`; see `Cargo.toml` and ADR 0009.
 #![cfg_attr(not(windows), forbid(unsafe_code))]

@@ -1,0 +1,85 @@
+# Install and build
+
+vpn-client-rs is not published to crates.io and has no binary releases or installers ([ADR 0009](../adr/0009-versioning-and-releases.md)). You build it from source, or use the library as a git dependency.
+
+## Requirements
+
+- **Rust 1.100 or newer.** The minimum supported Rust version equals the toolchain pinned in [`rust-toolchain.toml`](../../rust-toolchain.toml) (1.100.1), and `rust-version` in the root [`Cargo.toml`](../../Cargo.toml) states it. With [rustup](https://rustup.rs), building inside the repository installs the pinned toolchain on first use.
+- **A C compiler.** boringtun depends on `ring`, which compiles C and assembly. On Debian or Ubuntu:
+
+  ```sh
+  sudo apt install build-essential
+  ```
+
+  On macOS, the Xcode Command Line Tools provide one; on Windows, the MSVC build tools that rustup asks for. CI builds on `ubuntu-latest`, `macos-latest` and `windows-latest` ([`ci.yml`](../../.github/workflows/ci.yml)).
+
+## Build the CLI
+
+```sh
+git clone https://github.com/hao159/vpn-client-rs
+cd vpn-client-rs
+cargo build --release --locked -p vpn-cli
+```
+
+The binary is `target/release/vpn-client` (`vpn-client.exe` on Windows). Copy it to a directory on your `PATH`. The CLI supports WireGuard profiles only; see [cli.md](cli.md).
+
+To check a build without a VPN server, run the offline tests:
+
+```sh
+cargo test --workspace --all-features
+```
+
+## Use the library
+
+The library crate is the package `vpn-client-rs`; its import name is `vpn_client`. Depend on it through git, pinned to a release tag. ADR 0009 makes `0.1.0` a git tag and a GitHub Release, but that tag has not been cut yet: until it exists, pin a commit with `rev = "<commit>"` instead of `tag`.
+
+```toml
+[dependencies]
+vpn-client-rs = { git = "https://github.com/hao159/vpn-client-rs", tag = "v0.1.0" }
+# Only for SessionOptions (timeouts, retries, prompter, cancellation):
+vpn-core = { git = "https://github.com/hao159/vpn-client-rs", tag = "v0.1.0" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+# Required: the workspace patches smoltcp to a git revision, and a [patch] section
+# applies only in the workspace that declares it. Copy the entry from the root
+# Cargo.toml of the tag you depend on.
+[patch.crates-io]
+smoltcp = { git = "https://github.com/smoltcp-rs/smoltcp", rev = "7de37764f793ad70c44096d746f9f8715496709b" }
+```
+
+The smoltcp patch exists because `set_min_rto` is only on smoltcp's main branch (see the comment above `[patch.crates-io]` in the root [`Cargo.toml`](../../Cargo.toml)). `SessionOptions` lives in `vpn-core` and is not re-exported by `vpn_client`; you need `vpn-core` only to change the defaults in [library.md](library.md#timeouts-retries-and-cancellation).
+
+## Feature flags
+
+Features of the `vpn-client-rs` package, from [`crates/vpn-client/Cargo.toml`](../../crates/vpn-client/Cargo.toml). The promise column is the stability class from [ADR 0009](../adr/0009-versioning-and-releases.md#stability-promise); the protocol status and its evidence are in [PROTOCOL_MATRIX](../PROTOCOL_MATRIX.md).
+
+| Feature | Default | What it enables | Promise |
+| --- | --- | --- | --- |
+| `wireguard` | yes | Userspace WireGuard (boringtun), TOML profiles | 0.x: patch releases do not break it |
+| `openvpn` | no | OpenVPN over UDP with client certificates; experimental prototype | Experimental: may change in any release |
+| `ipsec` | no | IKEv2/IPsec, EAP-MSCHAPv2, UDP-encapsulated ESP; experimental prototype | Experimental: may change in any release |
+| `fortissl` | no | Fortinet SSL VPN tunnel mode; experimental, not verified against a gateway (PROTOCOL_MATRIX lists Fortinet SSL VPN as not started) | Experimental: may change in any release |
+| `mock` | no | An in-process mock engine for tests and offline examples | Test surface: no promise, not for production |
+| `testing` | no | Fuzz entry points, `#[doc(hidden)]` | Test surface: no promise, not for production |
+
+At least one of `wireguard`, `openvpn`, `ipsec`, `fortissl` or `mock` must be enabled ([`lib.rs`](../../crates/vpn-client/src/lib.rs)). The CLI (package `vpn-cli`, binary `vpn-client`) always builds with the default features; its subcommands, flags, exit codes and the `status --json` schema carry the 0.x promise, and its human-readable output carries none.
+
+Example: the library with only the experimental OpenVPN engine.
+
+```toml
+vpn-client-rs = { git = "https://github.com/hao159/vpn-client-rs", tag = "v0.1.0", default-features = false, features = ["openvpn"] }
+```
+
+## API documentation
+
+Build the rustdoc of every crate locally (nothing is hosted):
+
+```sh
+cargo doc --workspace --all-features --no-deps --open
+```
+
+Start at the `vpn_client` crate; the other crates are implementation crates whose items carry a promise only where `vpn_client` re-exports them.
+
+---
+
+Commands checked on Linux at commit `ff62b37` (`cargo build --release --locked -p vpn-cli`, `cargo test --workspace --all-features`, `cargo doc`); the git-dependency snippet was not built from a downstream crate.

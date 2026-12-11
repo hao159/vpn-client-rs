@@ -269,7 +269,7 @@ impl VpnEngine for FortiSslEngine {
     }
 
     /// Logs in, fetches the configuration, opens the tunnel and negotiates PPP, then
-    /// starts the driver. Fails with its own error [`CONNECT_MARGIN`] before
+    /// starts the driver. Fails with its own error `CONNECT_MARGIN` before
     /// `ctx.deadline`.
     async fn connect(&self, ctx: EngineContext) -> vpn_core::Result<EstablishedTunnel> {
         tokio::select! {

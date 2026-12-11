@@ -154,6 +154,9 @@ pub fn spawn_daemon(spawn: &Spawn, dir: &Path) -> io::Result<()> {
         command
             .current_dir(std::env::temp_dir())
             .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+        // Children inherit every inheritable handle: without this the daemon would keep
+        // the caller's stdout and stderr pipes open for as long as it runs.
+        vpn_client::platform::disinherit_std_handles();
     }
     let mut child = command.spawn()?;
     // Reap the child when it exits, so a long-lived caller keeps no zombie.

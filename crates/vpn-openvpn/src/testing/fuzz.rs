@@ -72,7 +72,7 @@ pub fn openvpn_key_method(data: &[u8]) {
 ///
 /// Framing: each datagram is a big-endian u16 length followed by that many bytes; a
 /// missing or overlong length makes the rest of the input the last datagram. At most
-/// [`MAX_DATAGRAMS`] are fed. In every datagram whose ACK array is non-empty, the
+/// `MAX_DATAGRAMS` are fed. In every datagram whose ACK array is non-empty, the
 /// acknowledged session id is overwritten with the pinned local id, because the
 /// protocol requires that echo before anything reaches the reliability layer or TLS.
 /// Packets with an empty ACK array are left alone. The first error ends the input, as
