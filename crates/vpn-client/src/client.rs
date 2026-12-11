@@ -85,7 +85,14 @@ impl fmt::Debug for ConnectConfig {
                 .field("eap_identity", &c.eap_identity)
                 .field("mtu", &c.mtu)
                 .field("dpd_interval", &c.dpd_interval)
-                .field("eap_password", &"<redacted>")
+                .field(
+                    "eap_password",
+                    &if c.eap_password.is_some() {
+                        "<redacted>"
+                    } else {
+                        "<prompt>"
+                    },
+                )
                 .finish(),
             #[cfg(feature = "fortissl")]
             ConnectConfig::FortiSsl(c) => f

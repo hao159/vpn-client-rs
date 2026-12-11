@@ -200,6 +200,11 @@ fn auth_session(compat: bool) -> (AuthSession, IkeSaCrypto) {
         GatewayId::parse(CAPTURE_GATEWAY_ID).expect("the capture gateway name parses"),
         UnixTime::since_unix_epoch(Duration::from_secs(CAPTURE_TIME)),
         &SystemRandom::new(),
+        &profile
+            .eap_password
+            .as_ref()
+            .expect("the test configuration has a password")
+            .secret(),
         None,
     )
     .expect("a pinned session starts");

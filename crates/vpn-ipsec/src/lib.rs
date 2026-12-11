@@ -86,10 +86,11 @@ pub mod live {
         let started = Instant::now();
         let deadline = vpn_core::ConnectDeadline::new(connect_timeout, Duration::ZERO)
             .with_margin(CONNECT_MARGIN);
-        let ex = Exchanger::connect(config.gateway, deadline)
+        let gateway = crate::engine::resolve(&config.gateway, deadline.instant()).await?;
+        let ex = Exchanger::connect(gateway, deadline)
             .await
             .map_err(|e| VpnError::Engine(format!("ike socket: {e}")))?;
-        let mut sa = establish(config, &ex, rustls_pki_types::UnixTime::now).await?;
+        let mut sa = establish(config, &ex, gateway, rustls_pki_types::UnixTime::now).await?;
         let elapsed = started.elapsed();
         let report = HandshakeReport {
             address: sa.tunnel.address,

@@ -60,13 +60,11 @@ async fn live_ipsec_echo() {
         .with_test_writer()
         .try_init();
     let config = IpsecConfig {
-        gateway: env("VPNRS_IPSEC_GATEWAY")
-            .parse()
-            .expect("VPNRS_IPSEC_GATEWAY is ip:port"),
+        gateway: env("VPNRS_IPSEC_GATEWAY"),
         ca_pem: read(&env("VPNRS_IPSEC_CA")),
         gateway_id: env("VPNRS_IPSEC_GATEWAY_ID"),
         eap_identity: env("VPNRS_IPSEC_EAP_ID"),
-        eap_password: read_password(&env("VPNRS_IPSEC_PASSWORD_FILE")),
+        eap_password: Some(read_password(&env("VPNRS_IPSEC_PASSWORD_FILE"))),
         // The engine's default MTU, which leaves room for ESP-in-UDP overhead.
         mtu: 1400,
         dpd_interval: Duration::from_secs(30),

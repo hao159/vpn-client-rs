@@ -28,10 +28,11 @@
            ```"
 )]
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use ipnet::{IpNet, Ipv4Net, Ipv4Subnets};
+use secrecy::ExposeSecret;
 use tokio::time::Instant;
 use vpn_core::{
     Capabilities, EngineContext, EstablishedTunnel, OperatingMode, OtpMode, PromptRequest,
@@ -106,6 +107,27 @@ impl IpsecEngine {
             interactive_auth: true,
         }
     }
+}
+
+/// Resolves the configured `host:port` gateway by `until` to its first IPv4 address, or
+/// its first address when it has none: the tunnel carries IPv4 only, and gateways are
+/// reached over IPv4 far more often than over IPv6.
+pub(crate) async fn resolve(gateway: &str, until: Instant) -> Result<SocketAddr, VpnError> {
+    let addrs: Vec<SocketAddr> = tokio::select! {
+        biased;
+        _ = tokio::time::sleep_until(until) => return Err(VpnError::Handshake(format!(
+            "gateway {gateway}: name resolution timed out"
+        ))),
+        r = tokio::net::lookup_host(gateway) => r
+            .map_err(|e| VpnError::Handshake(format!("gateway {gateway}: {e}")))?
+            .collect(),
+    };
+    addrs
+        .iter()
+        .find(|a| a.is_ipv4())
+        .or_else(|| addrs.first())
+        .copied()
+        .ok_or_else(|| VpnError::Handshake(format!("gateway {gateway}: no address")))
 }
 
 /// The IPv4 networks a traffic selector range covers, as few CIDRs as possible.
@@ -206,7 +228,20 @@ impl VpnEngine for IpsecEngine {
     /// gateway and policy refusals are [`VpnError::Rejected`].
     async fn connect(&self, ctx: EngineContext) -> vpn_core::Result<EstablishedTunnel> {
         let started = Instant::now();
-        // Prompted before the IKE SA exists, so the wait opens nothing on the gateway.
+        // Prompted before the IKE SA exists, so the wait opens nothing on the gateway:
+        // the password first, then the one-time code.
+        let password = match self.config.eap_password {
+            Some(_) => None,
+            None => {
+                let label = format!("IPsec password for {}", self.config.eap_identity);
+                let answer = ctx.prompt(PromptRequest::Secret { label }).await?;
+                if answer.expose_secret().is_empty() {
+                    // Terminal: the same answer would fail every retry.
+                    return Err(VpnError::Rejected("entered password is empty".into()));
+                }
+                Some(answer)
+            }
+        };
         let otp = match self.config.otp {
             OtpMode::Append => Some(
                 ctx.prompt(PromptRequest::Otp {
@@ -217,10 +252,15 @@ impl VpnEngine for IpsecEngine {
             OtpMode::None => None,
         };
         let deadline = ctx.deadline.with_margin(CONNECT_MARGIN);
+        let gateway = tokio::select! {
+            biased;
+            _ = ctx.cancel.cancelled() => return Err(VpnError::Cancelled),
+            r = resolve(&self.config.gateway, deadline.instant()) => r?,
+        };
         let ex = tokio::select! {
             biased;
             _ = ctx.cancel.cancelled() => return Err(VpnError::Cancelled),
-            r = Exchanger::connect(self.config.gateway, deadline) => r?,
+            r = Exchanger::connect(gateway, deadline) => r?,
         };
         let ike: IkeSa = tokio::select! {
             biased;
@@ -228,8 +268,9 @@ impl VpnEngine for IpsecEngine {
             r = establish_with(
                 &self.config,
                 &ex,
+                gateway,
                 rustls_pki_types::UnixTime::now,
-                Interactive { otp, events: Some(ctx.events.clone()) },
+                Interactive { password, otp, events: Some(ctx.events.clone()) },
             ) => r?,
         };
         let mut ike = ike;

@@ -581,7 +581,9 @@ pub(crate) struct AuthSession {
 }
 
 impl AuthSession {
-    /// Starts `IKE_AUTH` for a completed `IKE_SA_INIT`.
+    /// Starts `IKE_AUTH` for a completed `IKE_SA_INIT`, authenticating with `password`,
+    /// followed by `otp` when one was prompted.
+    #[allow(clippy::too_many_arguments)] // Each is a distinct input of the exchange.
     pub(crate) fn new(
         init: InitDone,
         config: &IpsecConfig,
@@ -589,11 +591,11 @@ impl AuthSession {
         gateway_id: GatewayId,
         now: UnixTime,
         rng: &dyn SecureRandom,
+        password: &SecretString,
         otp: Option<&SecretString>,
     ) -> Result<Self, VpnError> {
         let password = match otp {
             Some(code) => {
-                let password = config.eap_password.secret();
                 let (password, code) = (password.expose_secret(), code.expose_secret());
                 // Sized up front, so no reallocation leaves a copy behind.
                 let mut joined = String::with_capacity(password.len() + code.len());
@@ -601,7 +603,7 @@ impl AuthSession {
                 joined.push_str(code);
                 SecretString::from(joined)
             }
-            None => config.eap_password.secret(),
+            None => SecretString::from(password.expose_secret().to_owned()),
         };
         let crypto = IkeSaCrypto::for_cipher(
             init.suite.cipher,
@@ -1037,20 +1039,23 @@ pub(crate) fn parse_auth_lifetime(data: &[u8]) -> Option<Duration> {
 /// What the engine adds to a handshake for interactive authentication.
 #[derive(Default)]
 pub(crate) struct Interactive {
+    /// The password prompted for this attempt; `None` uses the configured one.
+    pub(crate) password: Option<SecretString>,
     /// The one-time code to append to the password, prompted for this attempt.
     pub(crate) otp: Option<SecretString>,
     /// Where the pending-push notice goes.
     pub(crate) events: Option<mpsc::Sender<SessionEvent>>,
 }
 
-/// Runs the handshake over `ex` until it succeeds, fails finally, or runs out of
-/// attempts or time.
+/// Runs the handshake with `gateway` (the address `ex` is connected to) until it
+/// succeeds, fails finally, or runs out of attempts or time.
 pub(crate) async fn establish(
     config: &IpsecConfig,
     ex: &Exchanger,
+    gateway: SocketAddr,
     now: impl Fn() -> UnixTime,
 ) -> Result<IkeSa, VpnError> {
-    establish_with(config, ex, now, Interactive::default()).await
+    establish_with(config, ex, gateway, now, Interactive::default()).await
 }
 
 /// [`establish`] with an appended one-time code and push notices.
@@ -1063,9 +1068,19 @@ pub(crate) async fn establish(
 pub(crate) async fn establish_with(
     config: &IpsecConfig,
     ex: &Exchanger,
+    gateway: SocketAddr,
     now: impl Fn() -> UnixTime,
     interactive: Interactive,
 ) -> Result<IkeSa, VpnError> {
+    let password = match (interactive.password, &config.eap_password) {
+        (Some(prompted), _) => prompted,
+        (None, Some(configured)) => configured.secret(),
+        (None, None) => {
+            return Err(VpnError::Config(
+                "eap_password: none configured and none prompted".into(),
+            ));
+        }
+    };
     let rng = SystemRandom::new();
     let trust =
         GatewayTrust::from_pem(&config.ca_pem).map_err(|e| VpnError::Config(format!("ca: {e}")))?;
@@ -1074,7 +1089,7 @@ pub(crate) async fn establish_with(
     let budget = ex.deadline().saturating_duration_since(Instant::now());
     let mut last: Option<VpnError> = None;
     for attempt in 1..=MAX_ATTEMPTS {
-        let mut init = InitExchange::new(config.gateway, config.fortigate_compat, &rng)?;
+        let mut init = InitExchange::new(gateway, config.fortigate_compat, &rng)?;
         let mut note: Option<String> = None;
         let reply = loop {
             let request = init.request().to_vec();
@@ -1125,6 +1140,7 @@ pub(crate) async fn establish_with(
             gateway_id.clone(),
             now(),
             &rng,
+            &password,
             interactive.otp.as_ref(),
         )?;
         let mut request = match session.first_request() {

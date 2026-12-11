@@ -27,17 +27,15 @@ fn read(path: &str) -> String {
 
 fn config() -> IpsecConfig {
     IpsecConfig {
-        gateway: env("VPNRS_IPSEC_GATEWAY")
-            .parse()
-            .expect("VPNRS_IPSEC_GATEWAY is ip:port"),
+        gateway: env("VPNRS_IPSEC_GATEWAY"),
         ca_pem: read(&env("VPNRS_IPSEC_CA")),
         gateway_id: env("VPNRS_IPSEC_GATEWAY_ID"),
         eap_identity: env("VPNRS_IPSEC_EAP_ID"),
-        eap_password: EapPassword::new(
+        eap_password: Some(EapPassword::new(
             read(&env("VPNRS_IPSEC_PASSWORD_FILE"))
                 .trim_end()
                 .to_owned(),
-        ),
+        )),
         mtu: DEFAULT_MTU,
         dpd_interval: DEFAULT_DPD_INTERVAL,
         ..IpsecConfig::default()

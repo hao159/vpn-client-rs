@@ -868,7 +868,7 @@ async fn run_with(b: Behaviour, password: &str) -> Outcome {
     let mut cfg = config(addr, ca.pem.clone());
     cfg.gateway_id = GATEWAY.into();
     cfg.eap_identity = IDENTITY.into();
-    cfg.eap_password = crate::config::EapPassword::new(password.into());
+    cfg.eap_password = Some(crate::config::EapPassword::new(password.into()));
     cfg.fortigate_compat = compat;
     // The default 15 s connect timeout minus the engine's margin.
     let start = Instant::now();
@@ -878,7 +878,7 @@ async fn run_with(b: Behaviour, password: &str) -> Outcome {
     )
     .await
     .unwrap();
-    let result = establish(&cfg, &ex, UnixTime::now).await;
+    let result = establish(&cfg, &ex, addr, UnixTime::now).await;
     let elapsed = Instant::now() - start;
     stop.send(()).unwrap();
     Outcome {
@@ -1244,16 +1244,17 @@ async fn authenticated_failures_are_rejected() {
 async fn silent_gateway_times_out_before_the_budget() {
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let ca = TestCa::new("silent");
-    let mut cfg = config(socket.local_addr().unwrap(), ca.pem.clone());
+    let gateway = socket.local_addr().unwrap();
+    let mut cfg = config(gateway, ca.pem.clone());
     cfg.gateway_id = GATEWAY.into();
     let start = Instant::now();
     let ex = Exchanger::connect(
-        cfg.gateway,
+        gateway,
         vpn_core::ConnectDeadline::new(Duration::from_secs(14), Duration::ZERO),
     )
     .await
     .unwrap();
-    let r = establish(&cfg, &ex, UnixTime::now).await;
+    let r = establish(&cfg, &ex, gateway, UnixTime::now).await;
     assert!(matches!(r, Err(VpnError::Timeout { .. })), "{:?}", r.err());
     assert_eq!(Instant::now() - start, Duration::from_secs(14));
 }
