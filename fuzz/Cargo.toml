@@ -73,6 +73,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "ike_create_child_sa"
+path = "fuzz_targets/ike_create_child_sa.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "openvpn_packet"
 path = "fuzz_targets/openvpn_packet.rs"
 test = false

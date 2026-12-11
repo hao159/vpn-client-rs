@@ -1,7 +1,8 @@
 //! Fuzz entry points. Each takes arbitrary bytes and drives one parser or state machine of
 //! this crate through its real code path; results are discarded, and the oracle is that
 //! nothing panics and time and memory stay bounded. Keys, SPIs, nonces and the EAP peer
-//! challenge are fixed, so a failing input reproduces on its own.
+//! challenge are fixed, so a failing input reproduces on its own; the one exception is
+//! the random half of a rekey answer, on whose values no branch depends.
 //!
 //! Several targets split their input into records: a big-endian `u16` length, then that
 //! many bytes (fewer at the end of the input). In the seal-first targets the first input
@@ -18,16 +19,18 @@ use ring::rand::SystemRandom;
 use rustls_pki_types::UnixTime;
 
 use super::{
-    ESP_CLIENT_SPI, ESP_GATEWAY_SPI, RFC_PASSWORD, RFC_USER, config, esp_cbc_child, esp_pair,
-    every_payload, ipv4, rfc_peer, rfc_server, sk_cbc_pair, sk_pair, wire_header,
+    ESP_CLIENT_SPI, ESP_GATEWAY_SPI, RFC_PASSWORD, RFC_USER, child_rekey_request, config,
+    esp_cbc_child, esp_pair, every_payload, ike_rekey_request, ipv4, rfc_peer, rfc_server,
+    sk_cbc_pair, sk_pair, wire_header,
 };
 use crate::cbc_hmac::Integ;
 use crate::eap::EapStep;
 use crate::eap::test_server::EapServer;
 use crate::esp::{EspSa, push_plaintext, seal_raw};
 use crate::handshake::{AuthSession, AuthStep, InitDone, InitEvent, InitExchange, PINNED_SPIS};
-use crate::keys::{DhGroup, Prf};
+use crate::keys::{DhGroup, KeyShare, Prf};
 use crate::proposal::{Cipher, IkeSuite};
+use crate::rekey;
 use crate::sk::{IkeSaCrypto, Reassembly};
 use crate::verifier::{GatewayId, GatewayTrust};
 use crate::wire::{self, Header, Identification, Payload, exchange, flags, payload_type};
@@ -354,6 +357,109 @@ pub fn esp_open(data: &[u8]) {
     }
 }
 
+/// The IKE SA a fuzzed `CREATE_CHILD_SA` request arrives on.
+const REKEY_SUITE: IkeSuite = IkeSuite {
+    cipher: Cipher::Gcm { key_len: 32 },
+    prf: Prf::HmacSha256,
+    group: DhGroup::Ecp256,
+};
+/// That IKE SA's `SK_d`.
+const REKEY_SK_D: [u8; 32] = [0x5d; 32];
+/// Mode bit of `ike_create_child_sa`: our offers included AES-CBC/HMAC.
+const REKEY_COMPAT: u8 = 0b1;
+
+/// A gateway's `CREATE_CHILD_SA` request (`rekey::parse`, `answer_child`, `answer_ike`)
+/// as the driver answers it on a fixed IKE SA (AES-256-GCM, PRF-HMAC-SHA2-256, a fixed
+/// `SK_d`) whose CHILD SA uses AES-256-GCM. The first input byte is the mode: bit 0 says
+/// whether our offers included AES-CBC/HMAC. The second is the first payload type and the
+/// rest the decrypted payload chain. An accepted rekey builds the new ESP SA or IKE SA
+/// keys and encodes the response. The answer's nonce, SPI and key share come from the
+/// system random generator; no branch depends on their values.
+pub fn ike_create_child_sa(data: &[u8]) {
+    let Some((&mode, rest)) = data.split_first() else {
+        return;
+    };
+    let Some((&first, chain)) = rest.split_first() else {
+        return;
+    };
+    let Ok(payloads) = wire::decode_payloads(first, chain) else {
+        return;
+    };
+    let ctx = rekey::Context {
+        suite: REKEY_SUITE,
+        sk_d: &REKEY_SK_D,
+        compat: mode & REKEY_COMPAT != 0,
+    };
+    let rng = SystemRandom::new();
+    let reply = match rekey::parse(&payloads) {
+        Ok(rekey::Request::Child(req)) => {
+            let taken = |spi: [u8; 4]| spi == ESP_CLIENT_SPI;
+            match rekey::answer_child(&req, ctx, REKEY_SUITE.cipher, taken, &rng) {
+                Ok((reply, child)) => {
+                    let _ = EspSa::new(&child);
+                    reply
+                }
+                Err(refusal) => vec![refusal.notify()],
+            }
+        }
+        Ok(rekey::Request::Ike(req)) => match rekey::answer_ike(&req, ctx, &rng) {
+            Ok((reply, _)) => reply,
+            Err(refusal) => vec![refusal.notify()],
+        },
+        Ok(rekey::Request::NewChild) => vec![rekey::Refusal::NoAdditionalSas.notify()],
+        Err(refusal) => vec![refusal.notify()],
+    };
+    let _ = wire::encode_payloads(&reply);
+}
+
+/// A rekey input: the mode byte, then the encoded payloads.
+fn rekey_input(mode: u8, payloads: &[Payload]) -> Vec<u8> {
+    let (first, chain) = wire::encode_payloads(payloads);
+    [&[mode, first][..], &chain].concat()
+}
+
+/// Gateway CHILD SA rekeys without and with each KE group, AES-CBC with the opt-in, an
+/// IKE SA rekey, and a request for an additional CHILD SA.
+fn rekey_seeds() -> Vec<Vec<u8>> {
+    let rng = SystemRandom::new();
+    let ni = [0x61; 32];
+    let new_spi = [0xd0, 0, 0, 1];
+    let gcm = REKEY_SUITE.cipher;
+    let mut out = vec![rekey_input(
+        0,
+        &child_rekey_request(ESP_GATEWAY_SPI, new_spi, &ni, None, gcm),
+    )];
+    for group in [DhGroup::Ecp256, DhGroup::Curve25519, DhGroup::Ecp384] {
+        let share = KeyShare::generate(group, &rng).expect("a working random generator");
+        out.push(rekey_input(
+            0,
+            &child_rekey_request(
+                ESP_GATEWAY_SPI,
+                new_spi,
+                &ni,
+                Some((group, share.public_value())),
+                gcm,
+            ),
+        ));
+        out.push(rekey_input(
+            0,
+            &ike_rekey_request([0xe1; 8], &ni, (group, share.public_value()), REKEY_SUITE),
+        ));
+    }
+    let cbc = Cipher::Cbc {
+        key_len: 32,
+        integ: Integ::Sha256,
+    };
+    out.push(rekey_input(
+        REKEY_COMPAT,
+        &child_rekey_request(ESP_GATEWAY_SPI, new_spi, &ni, None, cbc),
+    ));
+    let mut additional = child_rekey_request(ESP_GATEWAY_SPI, new_spi, &ni, None, gcm);
+    additional.remove(0);
+    out.push(rekey_input(0, &additional));
+    out
+}
+
 /// A pair of ESP SAs with fixed keys for benchmarks: the gateway seals, we open.
 struct EspHandle {
     ours: EspSa,
@@ -660,6 +766,15 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
         };
         out.push(("esp_open", framed(suite | SEAL_FIRST, &sealed_records)));
     }
+
+    // ike_create_child_sa: the gateway's rekey requests, and every payload kind.
+    for input in rekey_seeds() {
+        out.push(("ike_create_child_sa", input));
+    }
+    out.push((
+        "ike_create_child_sa",
+        rekey_input(REKEY_COMPAT, &every_payload()),
+    ));
     out
 }
 
@@ -719,6 +834,34 @@ mod tests {
     #[test]
     fn esp_open_survives_seeds_and_garbage() {
         assert_eq!(run("esp_open", esp_open), 4);
+    }
+
+    #[test]
+    fn ike_create_child_sa_survives_seeds_and_garbage() {
+        assert_eq!(run("ike_create_child_sa", ike_create_child_sa), 10);
+    }
+
+    /// The rekey seeds reach an accepted answer, or the fuzzer starts at the refusals.
+    #[test]
+    fn rekey_seeds_are_accepted() {
+        let rng = SystemRandom::new();
+        for input in rekey_seeds() {
+            let compat = input[0] & REKEY_COMPAT != 0;
+            let payloads = wire::decode_payloads(input[1], &input[2..]).unwrap();
+            let ctx = rekey::Context {
+                suite: REKEY_SUITE,
+                sk_d: &REKEY_SK_D,
+                compat,
+            };
+            let accepted = match rekey::parse(&payloads).unwrap() {
+                rekey::Request::Child(req) => {
+                    rekey::answer_child(&req, ctx, REKEY_SUITE.cipher, |_| false, &rng).is_ok()
+                }
+                rekey::Request::Ike(req) => rekey::answer_ike(&req, ctx, &rng).is_ok(),
+                rekey::Request::NewChild => true,
+            };
+            assert!(accepted, "{payloads:?}");
+        }
     }
 
     #[test]
