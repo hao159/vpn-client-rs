@@ -15,6 +15,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `vpn-cli`: `vpn-client` binary with `profiles list` and a loopback-only `proxy` subcommand.
 - `vpn-cli`: `connect`, `status [--json]` and `disconnect --profile|--all [--stop]` for WireGuard profiles, backed by a per-user daemon (`vpn-client daemon`, started on demand) with a same-user control channel ([ADR 0010](docs/adr/0010-cli-control-daemon.md)). `status --json` carries `schema_version` 1. Exit codes: 0 success, 1 runtime error, 2 usage or profile error.
 - User guide in `docs/guide/` (install, profiles, CLI, library, troubleshooting), examples `udp_dns`, `session_events` and `prompter`, and a CI `docs` job that builds rustdoc with warnings denied and checks the guide's relative links.
+- ADR 0011 (Proposed): production OpenVPN and IPsec for M7, with amendments to ADRs 0005, 0006, 0007 and 0010.
 - ADR 0010 (Accepted): the CLI control daemon, its same-user trust boundary and the CLI's stability contract; ADR 0009 amended for the CLI and the `platform` helpers. The security model gains a control-daemon section, and the memory report a daemon RSS row.
 - Research notes, ADRs 0001–0005, architecture, protocol matrix, security model, roadmap, live interop and final engineering reports, CI workflow and `cargo deny` configuration.
 
