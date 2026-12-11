@@ -13,6 +13,7 @@
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 
 use crate::Error;
 #[cfg(feature = "wireguard")]
@@ -43,12 +44,20 @@ pub struct Profile {
     wireguard: WireGuardSection,
 }
 
-/// Top level of a profile file.
+/// The `protocol` key, read first to pick the section; the other keys are checked by
+/// the protocol's own file type.
 #[derive(Deserialize)]
-#[cfg_attr(feature = "wireguard", serde(deny_unknown_fields))]
-struct ProfileFile {
+struct ProfileHead {
     protocol: String,
-    #[cfg(feature = "wireguard")]
+}
+
+/// A WireGuard profile file.
+#[cfg(feature = "wireguard")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireGuardFile {
+    #[serde(rename = "protocol")]
+    _protocol: serde::de::IgnoredAny,
     wireguard: Option<WireGuardSection>,
 }
 
@@ -113,32 +122,34 @@ impl Profile {
     /// Parses and checks the text of profile `name` from `dir`, without touching the
     /// filesystem; key files are resolved against `dir` later.
     pub(crate) fn from_text(dir: &Path, name: &str, text: &str) -> Result<Profile, Error> {
-        // Only key files resolve against the directory, and only WireGuard has them.
+        // Files named by a section resolve against the directory.
         #[cfg(not(feature = "wireguard"))]
         let _ = dir;
-        let file: ProfileFile = toml::from_str(text).map_err(|e| {
-            let span = e.span().unwrap_or(0..0);
-            Error::Profile(format!(
-                "invalid profile {name}: parse error at byte {}..{}",
-                span.start, span.end
-            ))
-        })?;
-        #[cfg(feature = "wireguard")]
-        if file.protocol == "wireguard" {
-            let wireguard = file.wireguard.ok_or_else(|| {
-                Error::Profile(format!("invalid profile {name}: missing [wireguard] table"))
-            })?;
-            return Ok(Profile {
-                name: name.to_owned(),
-                protocol: file.protocol,
-                dir: dir.to_owned(),
-                wireguard,
-            });
+        let head: ProfileHead = parse(name, text)?;
+        match head.protocol.as_str() {
+            #[cfg(feature = "wireguard")]
+            "wireguard" => {
+                let file: WireGuardFile = parse(name, text)?;
+                let wireguard = file
+                    .wireguard
+                    .ok_or_else(|| missing_table(name, "wireguard"))?;
+                Ok(Profile {
+                    name: name.to_owned(),
+                    protocol: head.protocol,
+                    dir: dir.to_owned(),
+                    wireguard,
+                })
+            }
+            #[allow(unreachable_patterns)] // Every protocol may be compiled in.
+            "wireguard" => Err(Error::Profile(format!(
+                "protocol `{}` is not enabled in this build",
+                head.protocol
+            ))),
+            _ => Err(Error::Profile(format!(
+                "unsupported protocol {:?}",
+                head.protocol
+            ))),
         }
-        Err(Error::Profile(format!(
-            "unsupported protocol {:?}",
-            file.protocol
-        )))
     }
 
     /// Reads the key files and builds the connect configuration.
@@ -196,6 +207,23 @@ impl Profile {
     }
 }
 
+/// Deserializes the profile text; a parse error gives its byte span, never the text.
+fn parse<T: DeserializeOwned>(name: &str, text: &str) -> Result<T, Error> {
+    toml::from_str(text).map_err(|e| {
+        let span = e.span().unwrap_or(0..0);
+        Error::Profile(format!(
+            "invalid profile {name}: parse error at byte {}..{}",
+            span.start, span.end
+        ))
+    })
+}
+
+/// The error for a profile without the table its protocol needs.
+#[cfg_attr(not(feature = "wireguard"), allow(dead_code))]
+fn missing_table(name: &str, table: &str) -> Error {
+    Error::Profile(format!("invalid profile {name}: missing [{table}] table"))
+}
+
 /// Refuses a profile name outside `[A-Za-z0-9_-]{1,64}`, so a name never leaves the
 /// profiles directory; the message is the one [`Profile::load`] returns.
 pub(crate) fn check_name(name: &str) -> Result<(), String> {
@@ -244,7 +272,7 @@ fn config_base() -> Option<PathBuf> {
 /// path such as a named pipe would let its server impersonate the client. The joined
 /// path is made absolute without I/O and must not resolve to a device or verbatim path
 /// either (an NT `\??\` path, a legacy device name such as `COM1`).
-#[cfg(feature = "wireguard")]
+#[cfg_attr(not(feature = "wireguard"), allow(dead_code))]
 fn key_path(dir: &Path, file: &Path, field: &str) -> Result<PathBuf, Error> {
     #[cfg(windows)]
     {
