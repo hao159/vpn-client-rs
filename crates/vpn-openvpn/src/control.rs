@@ -10,9 +10,14 @@
 //! renegotiation opens a slot with the next key id on the same session ids (see
 //! `rekey`).
 //!
-//! Control packets are not authenticated (no tls-auth or tls-crypt): the first valid
-//! `HARD_RESET_SERVER_V2` pins the server session id and every later packet from a
-//! different session, or acknowledging a session other than ours, is dropped and counted.
+//! With tls-auth or tls-crypt every datagram is unwrapped by the session's single
+//! [`ControlAuth`] before it is decoded, and every packet of every key id is wrapped by
+//! it after encoding, so one packet id sequence and one replay window span all key ids.
+//! A datagram that fails authentication or the replay check is dropped and counted; it
+//! never reaches a reliability layer or TLS. Without a static key, control packets are
+//! not authenticated. Either way, the first valid `HARD_RESET_SERVER_V2` pins the server
+//! session id and every later packet from a different session, or acknowledging a
+//! session other than ours, is dropped and counted.
 
 use std::io::{Read, Write};
 use std::net::IpAddr;
@@ -24,6 +29,7 @@ use rustls::{ClientConfig, ClientConnection};
 use vpn_core::VpnError;
 use zeroize::Zeroizing;
 
+use crate::control_auth::{ControlAuth, UnwrapError};
 use crate::push::{self, CIPHER, PushOptions};
 use crate::reliable::{Received, Reliable};
 use crate::wire::{
@@ -41,8 +47,9 @@ pub(crate) const KEY_MATERIAL_LEN: usize = 256;
 const EKM_LABEL: &[u8] = b"EXPORTER-OpenVPN-datakeys";
 /// Largest reassembled control-channel plaintext message.
 pub(crate) const MAX_CONTROL_MESSAGE: usize = 4096;
-/// Largest TLS payload put into one `CONTROL_V1` message; keeps datagrams below
-/// openvpn's default `tls-mtu` of 1250.
+/// Largest TLS payload put into one `CONTROL_V1` message without wrapping; keeps
+/// datagrams below openvpn's default `tls-mtu` of 1250. tls-auth and tls-crypt take
+/// their overhead from it, so wrapped datagrams are no larger.
 const MAX_CONTROL_PAYLOAD: usize = 1100;
 /// Interval between `PUSH_REQUEST` retries.
 const PUSH_REQUEST_INTERVAL: Duration = Duration::from_secs(2);
@@ -99,6 +106,10 @@ pub(crate) struct ControlDrops {
     /// Lame ducks whose control exchange failed: their control state was dropped while
     /// their data keys stay until their end of life.
     pub(crate) lame_duck_failed: u64,
+    /// Datagrams whose tls-auth HMAC or tls-crypt tag did not verify.
+    pub(crate) unauthenticated: u64,
+    /// Authentic datagrams whose tls-auth or tls-crypt packet id was replayed.
+    pub(crate) replayed: u64,
 }
 
 /// Why processing a key slot failed.
@@ -122,6 +133,8 @@ struct KeySlot {
     phase: Phase,
     reliable: Reliable,
     tls: ClientConnection,
+    /// Largest TLS payload per `CONTROL_V1` message, after the wrapping overhead.
+    max_payload: usize,
     /// Plaintext received from TLS and not yet parsed.
     plaintext: Vec<u8>,
     /// In-order messages consumed so far (message 0 is the server's reset).
@@ -231,12 +244,14 @@ fn oversized() -> VpnError {
 impl KeySlot {
     /// Opens the slot of `key_id` and queues our reset: `HARD_RESET_CLIENT_V2` for the
     /// first key (`remote_sid` unknown), `SOFT_RESET_V1` for a renegotiation.
+    /// `wrap_overhead` is what tls-auth or tls-crypt adds to each packet.
     fn new(
         config: Arc<ClientConfig>,
         server: IpAddr,
         local_sid: SessionId,
         remote_sid: Option<SessionId>,
         key_id: u8,
+        wrap_overhead: usize,
         now: Instant,
     ) -> Result<Self, VpnError> {
         let tls = ClientConnection::new(config, ServerName::IpAddress(server.into()))
@@ -255,6 +270,7 @@ impl KeySlot {
             phase: Phase::Reset,
             reliable,
             tls,
+            max_payload: MAX_CONTROL_PAYLOAD - wrap_overhead,
             plaintext: Vec::new(),
             delivered: 0,
             opened: now,
@@ -456,7 +472,7 @@ impl KeySlot {
                 .write_tls(&mut out)
                 .map_err(|e| VpnError::Handshake(format!("tls write: {e}")))?;
         }
-        for chunk in out.chunks(MAX_CONTROL_PAYLOAD) {
+        for chunk in out.chunks(self.max_payload) {
             self.reliable.queue(CONTROL_V1, chunk.to_vec());
         }
         Ok(())
@@ -513,17 +529,23 @@ pub(crate) struct ControlChannel {
     lame_duck: Option<KeySlot>,
     /// A renegotiation in progress.
     pending: Option<KeySlot>,
+    /// tls-auth or tls-crypt state shared by every key id.
+    auth: ControlAuth,
     rekey: rekey::Rekey,
     drops: ControlDrops,
 }
 
 impl ControlChannel {
     /// Starts a session: queues `HARD_RESET_CLIENT_V2` for the first
-    /// [`ControlChannel::poll_transmit`].
-    pub(crate) fn new(config: Arc<ClientConfig>, server: IpAddr) -> Result<Self, VpnError> {
+    /// [`ControlChannel::poll_transmit`]. `auth` wraps and unwraps every control packet.
+    pub(crate) fn new(
+        config: Arc<ClientConfig>,
+        server: IpAddr,
+        auth: ControlAuth,
+    ) -> Result<Self, VpnError> {
         let mut local_sid = [0u8; 8];
         getrandom::fill(&mut local_sid).map_err(|e| VpnError::Engine(format!("rng: {e}")))?;
-        Self::with_session_id(config, server, local_sid)
+        Self::with_session_id(config, server, local_sid, auth)
     }
 
     /// [`ControlChannel::new`] with a chosen local session id instead of a random one,
@@ -534,7 +556,7 @@ impl ControlChannel {
         server: IpAddr,
         local_sid: SessionId,
     ) -> Result<Self, VpnError> {
-        Self::with_session_id(config, server, local_sid)
+        Self::with_session_id(config, server, local_sid, ControlAuth::none())
     }
 
     /// A channel whose key id 0 counts as established without a handshake, with the
@@ -550,7 +572,7 @@ impl ControlChannel {
         timers: RekeyTimers,
         now: Instant,
     ) -> Result<Self, VpnError> {
-        let mut c = Self::with_session_id(config, server, local_sid)?;
+        let mut c = Self::with_session_id(config, server, local_sid, ControlAuth::none())?;
         c.remote_sid = Some(remote_sid);
         c.current.reliable.set_remote_session(remote_sid);
         c.current.phase = Phase::Established;
@@ -563,8 +585,17 @@ impl ControlChannel {
         config: Arc<ClientConfig>,
         server: IpAddr,
         local_sid: SessionId,
+        auth: ControlAuth,
     ) -> Result<Self, VpnError> {
-        let current = KeySlot::new(config.clone(), server, local_sid, None, 0, Instant::now())?;
+        let current = KeySlot::new(
+            config.clone(),
+            server,
+            local_sid,
+            None,
+            0,
+            auth.overhead(),
+            Instant::now(),
+        )?;
         Ok(Self {
             tls_config: config,
             server,
@@ -573,6 +604,7 @@ impl ControlChannel {
             current,
             lame_duck: None,
             pending: None,
+            auth,
             rekey: rekey::Rekey::new(),
             drops: ControlDrops::default(),
         })
@@ -613,7 +645,25 @@ impl ControlChannel {
         datagram: &[u8],
         now: Instant,
     ) -> Result<bool, VpnError> {
-        let Ok(p) = ControlPacket::decode(datagram) else {
+        let mut scratch = Zeroizing::new(Vec::new());
+        // The packet id is recorded only after the session checks below: an authentic
+        // packet of another session must leave the replay window unchanged.
+        let (packet, packet_id) = match self.auth.verify(datagram, &mut scratch) {
+            Ok(verified) => verified,
+            Err(UnwrapError::Malformed) => {
+                self.drops.malformed += 1;
+                return Ok(false);
+            }
+            Err(UnwrapError::Unauthenticated) => {
+                self.drops.unauthenticated += 1;
+                return Ok(false);
+            }
+            Err(UnwrapError::Replayed) => {
+                self.drops.replayed += 1;
+                return Ok(false);
+            }
+        };
+        let Ok(p) = ControlPacket::decode(packet) else {
             self.drops.malformed += 1;
             return Ok(false);
         };
@@ -645,11 +695,13 @@ impl ControlChannel {
             Some(_) => {}
         }
         let known = self.slots().any(|s| s.key_id == p.key_id);
+        if !known && !self.accepts_soft_reset(&p) {
+            self.drops.unknown_key += 1;
+            return Ok(false);
+        }
+        // Our session, on a key id we have or the server's start of a renegotiation.
+        self.auth.commit(packet_id);
         if !known {
-            if !self.accepts_soft_reset(&p) {
-                self.drops.unknown_key += 1;
-                return Ok(false);
-            }
             // The server starts a renegotiation: answer on the same key id.
             self.open_slot(now)?;
         }
@@ -706,9 +758,9 @@ impl ControlChannel {
             .chain(self.pending.as_mut());
         for slot in slots {
             if let Some(p) = slot.poll_transmit(now)? {
-                let mut out = Vec::with_capacity(64 + p.payload.len());
+                let mut out = Vec::with_capacity(128 + p.payload.len());
                 p.encode(&mut out);
-                return Ok(Some(out));
+                return self.auth.wrap(out).map(Some);
             }
         }
         Ok(None)

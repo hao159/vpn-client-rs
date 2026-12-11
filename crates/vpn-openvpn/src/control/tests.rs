@@ -11,7 +11,12 @@ use crate::testing::{Pki, TestServer, run_handshake};
 use crate::wire::{ACK_V1, ControlPacket};
 
 fn client(pki: &Pki) -> ControlChannel {
-    ControlChannel::new(pki.client_config(), "127.0.0.1".parse().unwrap()).unwrap()
+    ControlChannel::new(
+        pki.client_config(),
+        "127.0.0.1".parse().unwrap(),
+        ControlAuth::none(),
+    )
+    .unwrap()
 }
 
 fn handshake(versions: &[&'static rustls::SupportedProtocolVersion], drop_every: u32) {
@@ -915,3 +920,5 @@ fn timers_beyond_the_clock_never_fire() {
     assert_eq!(key_events(&mut c, &s), [("switch", 1)]);
     assert_eq!(c.lame_duck_key_id(), Some(0));
 }
+
+mod wrap;
