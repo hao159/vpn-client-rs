@@ -58,6 +58,19 @@ The wireguard-go MTU 1420 bulk run took 537 s against 28 s at MTU 1280 on the sa
 
 The MTU 1420 step stays as it is: it matches WireGuard's default and exposes how each peer handles a path smaller than 1500. The fix for a user on such a path is a lower profile `mtu` ([troubleshooting](../guide/troubleshooting.md#mtu)).
 
+## MTU 1360 rerun — 2026-12-11
+
+A 100 MiB bulk step at tunnel MTU 1360, the largest whose outer datagrams fit the 1420-byte lab path, was added to [`run-matrix.sh`](../../scripts/interop/run-matrix.sh) after the runs above. The whole matrix was then run again on client commit `30fe98c` against the same three peers, with the pins in `up.sh` unchanged. Every step passed on every peer, the new one included. Each figure below is one run and not a benchmark.
+
+| Bulk 100 MiB | kernel | wireguard-go | boringtun |
+| --- | --- | --- | --- |
+| MTU 1420 | 6.06 MiB/s | 0.39 MiB/s (513 s) | 5.30 MiB/s |
+| MTU 1360 (new step) | 6.85 MiB/s | 8.67 MiB/s | 6.27 MiB/s |
+| MTU 1280 | 7.20 MiB/s | 9.02 MiB/s | 6.12 MiB/s |
+| MTU 1280, 1% loss | 3.84 MiB/s | 5.02 MiB/s | 3.38 MiB/s |
+
+The rerun confirms the cause above. Once outer datagrams fit the path, wireguard-go goes from the slowest peer to the fastest. The kernel and boringtun peers gain 10–20% from MTU 1420 to 1360, a smaller version of the same fragmentation cost.
+
 ## Fixes found by the runs
 
 - `boringtun-cli`'s UAPI reports `last_handshake_time_sec` as the time since the handshake, not a Unix time (boringtun 0.7.1 `src/device/api.rs`). The soak's peer-side age check reads it directly for boringtun.
