@@ -56,6 +56,10 @@ async fn one_packet_echoes_through_connect_and_the_packet_channel() {
     audit(&format!("endpoint/{addr}"));
     audit("session-begin");
     let mut tunnel = engine.connect(ctx).await.unwrap();
+    assert_eq!(
+        events.recv().await,
+        Some(SessionEvent::RemoteSelected { remote: addr })
+    );
     assert_eq!(events.recv().await, Some(SessionEvent::HandshakeCompleted));
     assert_eq!(
         tunnel.config.addresses,
@@ -386,8 +390,13 @@ async fn a_gateway_host_name_is_resolved_when_connecting() {
     let mut cfg = mfa_config(addr, &ca, PASSWORD);
     cfg.gateway = format!("localhost:{}", addr.port());
     let cancel = CancellationToken::new();
-    let (ctx, _events) = context(&cancel);
+    let (ctx, mut events) = context(&cancel);
     let tunnel = IpsecEngine::new(cfg).unwrap().connect(ctx).await.unwrap();
+    // The event names the resolved address, not the configured host name.
+    assert_eq!(
+        events.recv().await,
+        Some(SessionEvent::RemoteSelected { remote: addr })
+    );
     cancel.cancel();
     assert!(tunnel.driver.await.unwrap().is_ok());
     stop.send(()).unwrap();
