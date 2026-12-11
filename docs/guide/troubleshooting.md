@@ -27,6 +27,10 @@ error: profile needs a password; run in a terminal or add password_file
 
 The profile has no `password_file` (or uses a one-time code), and the command had no terminal to ask on. Run it in a terminal, or add a `password_file` ([profiles.md](profiles.md#paths-and-password-files)); a one-time code always needs a terminal. A prompt left unanswered for 300 seconds fails that attempt, and the next attempt asks again ([cli.md](cli.md#prompts)).
 
+`the prompt is no longer wanted; press Enter` means the attempt that asked has ended (its deadline passed, or it failed) while the prompt was open. What you type is not sent; press Enter, and the next prompt, if any, appears.
+
+Two commands that prompt at once in the same terminal (for example `connect` of two profiles started in the background with `&`) both read from it, and each keystroke goes to whichever read gets it: neither answer is reliable. Run prompting commands one at a time per terminal, or answer each in its own terminal.
+
 A session listed as `failed` with `reauthentication needed: run vpn-client connect --profile <name>` lost its tunnel and needed a fresh one-time code to reconnect, which no command was there to give. Run the command it names.
 
 ## Another control protocol version
