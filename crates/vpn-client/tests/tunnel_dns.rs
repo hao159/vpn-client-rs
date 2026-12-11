@@ -329,6 +329,88 @@ async fn a_and_aaaa_over_same_ipv4_resolver() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_reply_is_resent_and_both_families_answer() {
+    timeout(LIMIT, async {
+        let (_client, session, peers) =
+            connect_mock(default_tunnel(vec![IpAddr::V4(PEER_V4)])).await;
+        // Drop the first query of each family, as a lossy path would, and answer resends.
+        let seen_a = Arc::new(AtomicUsize::new(0));
+        let seen_aaaa = Arc::new(AtomicUsize::new(0));
+        let udp_handler: UdpHandler = Arc::new(move |req| {
+            let q = &req.queries[0];
+            let mut rep = base_reply(req, ResponseCode::NoError);
+            match q.query_type() {
+                RecordType::A => {
+                    if seen_a.fetch_add(1, Ordering::Relaxed) == 0 {
+                        return UdpAction::Drop;
+                    }
+                    rep.add_answer(a_record("lossy.test.", Ipv4Addr::new(10, 99, 0, 11)));
+                }
+                _ => {
+                    if seen_aaaa.fetch_add(1, Ordering::Relaxed) == 0 {
+                        return UdpAction::Drop;
+                    }
+                    rep.add_answer(aaaa_record(
+                        "lossy.test.",
+                        Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 11),
+                    ));
+                }
+            }
+            UdpAction::Reply(encode_msg(&rep))
+        });
+        let stats = spawn_dns_peer(peers, PEER_V4, udp_handler, None);
+
+        let started = Instant::now();
+        let addrs = session
+            .resolve("lossy.test")
+            .await
+            .expect("resolve after a resend");
+        let elapsed = started.elapsed();
+        assert_eq!(
+            addrs,
+            vec![
+                IpAddr::V4(Ipv4Addr::new(10, 99, 0, 11)),
+                IpAddr::V6(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 11)),
+            ]
+        );
+        assert_eq!(stats.udp_queries.load(Ordering::Relaxed), 4);
+        assert!(
+            elapsed >= Duration::from_millis(900) && elapsed < Duration::from_secs(3),
+            "one 1 s exchange timeout, then the resend: took {elapsed:?}"
+        );
+        session.disconnect().await.expect("disconnect");
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_silent_server_is_asked_three_times_per_family_then_times_out() {
+    timeout(LIMIT, async {
+        let (_client, session, peers) =
+            connect_mock(default_tunnel(vec![IpAddr::V4(PEER_V4)])).await;
+        let udp_handler: UdpHandler = Arc::new(|_| UdpAction::Drop);
+        let stats = spawn_dns_peer(peers, PEER_V4, udp_handler, None);
+
+        let started = Instant::now();
+        let result = session.resolve("silent.test").await;
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(result, Err(Error::Dns(DnsError::Timeout))),
+            "{result:?}"
+        );
+        assert_eq!(stats.udp_queries.load(Ordering::Relaxed), 6);
+        assert!(
+            elapsed >= Duration::from_millis(2900) && elapsed < Duration::from_millis(4500),
+            "three 1 s exchanges per family, in parallel: took {elapsed:?}"
+        );
+        session.disconnect().await.expect("disconnect");
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ineligible_servers_and_invalid_names_rejected_before_sending() {
     timeout(LIMIT, async {
         let tunnel = TunnelConfig {

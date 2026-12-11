@@ -20,4 +20,5 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- `vpn-client-rs`: `Session::resolve` resends a DNS query that gets no answer within its 1 s exchange, up to three tries per server and family, inside the same 5 s deadline. One lost datagram no longer drops a family from the answer; a server that never answers now fails a lookup in about 3 s instead of 1 s.
 - `vpn-cli`: `proxy` now holds its session and listener in the daemon; the listener closes when the `proxy` command exits, and a profile it connected is disconnected then. `proxy --foreground` keeps the previous standalone behaviour. One WireGuard profile never runs in the daemon and a foreground proxy at once.

@@ -1,10 +1,10 @@
 # Protocol matrix
 
-Status values: `experimental` (implemented and tested; the API promise of each feature is set by [ADR 0009](adr/0009-versioning-and-releases.md)), `not started` (research only, no code). A cell says only what its evidence column supports. Live evidence: [initial interop](reports/interop-wireguard-2026-12.md), [M1 interop](reports/interop-wireguard-m1-2026-12.md) [OpenVPN M2 interop](reports/interop-openvpn-m2-2026-12.md) and [IKEv2/IPsec M3 interop](reports/interop-ipsec-m3-2026-12.md). Research: [protocol landscape](research/protocol-landscape.md).
+Status values: `experimental` (implemented and tested; the API promise of each feature is set by [ADR 0009](adr/0009-versioning-and-releases.md)), `not started` (research only, no code). A cell says only what its evidence column supports. Live evidence: [initial interop](reports/interop-wireguard-2026-12.md), [M1 interop](reports/interop-wireguard-m1-2026-12.md) [OpenVPN M2 interop](reports/interop-openvpn-m2-2026-12.md) and [IKEv2/IPsec M3 interop](reports/interop-ipsec-m3-2026-12.md) and [WireGuard M6 interop](reports/interop-wireguard-m6-2026-12.md). Research: [protocol landscape](research/protocol-landscape.md).
 
 | Protocol | Status | Mode A (userspace) | Mode B (system) | Auth | Verified against | Evidence |
 | --- | --- | --- | --- | --- | --- | --- |
-| WireGuard | experimental | yes | no | static keys + optional PSK | Linux kernel WireGuard 5.15 (Docker) | [interop report](reports/interop-wireguard-2026-12.md); offline `crates/vpn-wireguard/tests/loopback_peer.rs` |
+| WireGuard | experimental | yes | no | static keys + optional PSK | Linux kernel WireGuard 5.15, wireguard-go 0.0.20250522 and boringtun-cli 0.7.1 (Docker; boringtun shares the client's core) | [interop report](reports/interop-wireguard-2026-12.md), [M6 interop](reports/interop-wireguard-m6-2026-12.md); offline `crates/vpn-wireguard/tests/loopback_peer.rs` |
 | OpenVPN | experimental (non-default feature `openvpn`; UDP only) | yes | no | client certificate | OpenVPN 2.6.23 (Docker) | [OpenVPN M2 interop](reports/interop-openvpn-m2-2026-12.md); [ADR 0006](adr/0006-openvpn-rust-native.md) |
 | IPsec/IKEv2 | experimental (non-default feature `ipsec`; UDP-encapsulated ESP only) | yes | no | gateway certificate (ECDSA) + EAP-MSCHAPv2 | strongSwan 6.0.1 (Docker, kernel-libipsec) | [IKEv2/IPsec M3 interop](reports/interop-ipsec-m3-2026-12.md); [ADR 0007](adr/0007-ipsec-rust-native.md) |
 | Fortinet IPsec | not started | no | no | — | — | [docs/research/protocol-landscape.md](research/protocol-landscape.md) |
@@ -13,7 +13,7 @@ Status values: `experimental` (implemented and tested; the API promise of each f
 | L2TP/IPsec | not started | no | no | — | — | [docs/research/protocol-landscape.md](research/protocol-landscape.md) |
 | AnyConnect (Cisco SSL VPN protocol) | not started | no | no | — | — | [docs/research/protocol-landscape.md](research/protocol-landscape.md) |
 
-WireGuard interop has been checked against one peer implementation only (Linux kernel WireGuard 5.15); behaviour with other peers is unverified.
+WireGuard interop has been checked on Linux against two independent peer implementations, Linux kernel WireGuard 5.15 and wireguard-go, plus boringtun-cli, which shares the client's core and so checks packaging only ([M6 interop](reports/interop-wireguard-m6-2026-12.md)). Behaviour with other peers is unverified.
 
 ## Feature matrix (WireGuard)
 
