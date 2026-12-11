@@ -138,6 +138,8 @@ pub(crate) mod notify {
     pub(crate) const COOKIE: u16 = 16390;
     /// Status: rekey of an existing child SA.
     pub(crate) const REKEY_SA: u16 = 16393;
+    /// Status: seconds until the gateway wants the client to reauthenticate (RFC 4478).
+    pub(crate) const AUTH_LIFETIME: u16 = 16403;
     /// Status: ESP TFC padding not supported.
     pub(crate) const ESP_TFC_PADDING_NOT_SUPPORTED: u16 = 16394;
     /// Status: non-first fragments are sent too.

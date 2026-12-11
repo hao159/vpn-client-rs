@@ -1,4 +1,5 @@
-//! The gateway's `CREATE_CHILD_SA` requests (RFC 7296 §1.3) and our answers, without I/O.
+//! `CREATE_CHILD_SA` rekeys (RFC 7296 §1.3) in both directions, without I/O: the
+//! gateway's requests and our answers, and our requests and the gateway's answers.
 //!
 //! [`parse`] classifies an authenticated request: a CHILD SA rekey carries
 //! `N(REKEY_SA)`, an IKE SA rekey an SA payload with IKE proposals, and anything else asks
@@ -10,6 +11,12 @@
 //!
 //! A refusal ([`Refusal`]) leaves every SA in place: the gateway keeps using the current
 //! one until it deletes it or it expires.
+//!
+//! The rekeys we start run the other way: [`offer_child`] and [`offer_ike`] build the
+//! request and keep what the answer needs, and [`complete_child`] and [`complete_ike`]
+//! check the gateway's response and derive the new SA as the exchange initiator. A
+//! response that declines ([`Declined`]) leaves the SA in place; an `INVALID_KE_PAYLOAD`
+//! naming a group we support lets the caller rebuild the request once for it.
 
 use ring::rand::SecureRandom;
 
@@ -142,10 +149,9 @@ fn once<T>(slot: &mut Option<T>, value: T) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// Classifies an authenticated `CREATE_CHILD_SA` request and checks that it holds what
-/// its kind needs. Status notifies other than `REKEY_SA` and unknown payloads are
-/// ignored.
-pub(crate) fn parse(payloads: &[Payload]) -> Result<Request, Refusal> {
+/// Collects the payloads of a `CREATE_CHILD_SA` message, each kind at most once. Status
+/// notifies other than `REKEY_SA` and unknown payloads are ignored.
+fn collect(payloads: &[Payload]) -> Result<Parts, Refusal> {
     let mut parts = Parts::default();
     for p in payloads {
         match p {
@@ -166,6 +172,14 @@ pub(crate) fn parse(payloads: &[Payload]) -> Result<Request, Refusal> {
             _ => {}
         }
     }
+    Ok(parts)
+}
+
+/// Classifies an authenticated `CREATE_CHILD_SA` request and checks that it holds what
+/// its kind needs. Status notifies other than `REKEY_SA` and unknown payloads are
+/// ignored.
+pub(crate) fn parse(payloads: &[Payload]) -> Result<Request, Refusal> {
+    let parts = collect(payloads)?;
     let proposals = parts.sa.ok_or(Refusal::Syntax)?;
     let ni = parts
         .nonce
@@ -302,6 +316,8 @@ pub(crate) struct NewIkeSa {
     pub(crate) role: Role,
     /// The new `SK_d`.
     pub(crate) sk_d: Secret,
+    /// The lower of the exchange's two nonces, which decides a rekey collision.
+    pub(crate) lowest_nonce: Vec<u8>,
 }
 
 /// SK payload protection for our side of an IKE SA: the original initiator seals with
@@ -382,8 +398,328 @@ pub(crate) fn answer_ike(
         crypto,
         role: Role::Responder,
         sk_d: std::mem::take(&mut keys.sk_d),
+        lowest_nonce: lowest_nonce(&req.ni, &nr),
     };
     Ok((reply, sa))
+}
+
+/// The lower of an exchange's two nonces, compared octet by octet, a prefix being lower
+/// (RFC 7296 §2.8.1). Of two SAs that rekeyed the same one, the SA whose exchange holds
+/// the lowest of the four nonces is redundant.
+pub(crate) fn lowest_nonce(a: &[u8], b: &[u8]) -> Vec<u8> {
+    a.min(b).to_vec()
+}
+
+/// The nonce of a message's payloads, if it has one.
+pub(crate) fn nonce(payloads: &[Payload]) -> Option<&[u8]> {
+    payloads.iter().find_map(|p| match p {
+        Payload::Nonce(n) => Some(n.as_slice()),
+        _ => None,
+    })
+}
+
+/// Why a rekey we started created no SA.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Declined {
+    /// `INVALID_KE_PAYLOAD` naming a group we support: the request may be rebuilt for it.
+    InvalidKe(DhGroup),
+    /// Another error notify, by its type.
+    Refused(u16),
+    /// A response that is not a valid answer to our request.
+    Malformed(&'static str),
+}
+
+/// The error notify of a response, as a [`Declined`].
+fn declined(payloads: &[Payload]) -> Option<Declined> {
+    let n = payloads.iter().find_map(|p| match p {
+        Payload::Notify(n) if n.is_error() => Some(n),
+        _ => None,
+    })?;
+    let group = <[u8; 2]>::try_from(n.data.as_slice())
+        .ok()
+        .and_then(|id| DhGroup::from_id(u16::from_be_bytes(id)))
+        .filter(|g| proposal::GROUPS.contains(g));
+    Some(match (n.kind, group) {
+        (notify::INVALID_KE_PAYLOAD, Some(group)) => Declined::InvalidKe(group),
+        (kind, _) => Declined::Refused(kind),
+    })
+}
+
+/// A fresh nonce and key share for one of our requests.
+fn nonce_and_share(
+    group: DhGroup,
+    rng: &dyn SecureRandom,
+) -> Result<([u8; NONCE_LEN], KeyShare), keys::KeyError> {
+    let ni = random::<NONCE_LEN>(rng).map_err(|_| keys::KeyError::Rng)?;
+    Ok((ni, KeyShare::generate(group, rng)?))
+}
+
+/// Our request to rekey a CHILD SA, kept until the gateway answers.
+pub(crate) struct ChildOffer {
+    /// Our inbound SPI of the SA being rekeyed, which the `REKEY_SA` notify names.
+    pub(crate) rekeyed: [u8; 4],
+    /// Our inbound SPI of the new SA.
+    pub(crate) spi: [u8; 4],
+    cipher: Cipher,
+    group: DhGroup,
+    ni: [u8; NONCE_LEN],
+    /// Taken when the response is processed.
+    share: Option<KeyShare>,
+    tsi: Vec<TrafficSelector>,
+    tsr: Vec<TrafficSelector>,
+    /// The request was already rebuilt once for `INVALID_KE_PAYLOAD`.
+    pub(crate) retried: bool,
+}
+
+/// Builds our request to rekey the CHILD SA we receive on `rekeyed`, as the exchange
+/// initiator: `SK{N(REKEY_SA), SA, Ni, KEi, TSi, TSr}` (RFC 7296 §1.3.3). The SA payload
+/// offers `cipher` with a key exchange in `group` and without one
+/// ([`proposal::child_rekey_offer`]), with a new inbound SPI for which `spi_taken` is
+/// false. `tsi` are our traffic selectors and `tsr` the gateway's, as negotiated.
+pub(crate) fn offer_child(
+    rekeyed: [u8; 4],
+    cipher: Cipher,
+    group: DhGroup,
+    (tsi, tsr): (&[TrafficSelector], &[TrafficSelector]),
+    spi_taken: impl Fn([u8; 4]) -> bool,
+    rng: &dyn SecureRandom,
+) -> Result<(Vec<Payload>, ChildOffer), keys::KeyError> {
+    let spi = loop {
+        let spi = inbound_spi(rng).map_err(|_| keys::KeyError::Rng)?;
+        if !spi_taken(spi) {
+            break spi;
+        }
+    };
+    let (ni, share) = nonce_and_share(group, rng)?;
+    let payloads = vec![
+        Payload::Notify(Notify {
+            protocol: protocol::ESP,
+            spi: rekeyed.to_vec(),
+            kind: notify::REKEY_SA,
+            data: Vec::new(),
+        }),
+        Payload::Sa(proposal::child_rekey_offer(spi, cipher, group)),
+        Payload::Nonce(ni.to_vec()),
+        Payload::Ke {
+            group: group.id(),
+            data: share.public_value().to_vec(),
+        },
+        Payload::TsI(tsi.to_vec()),
+        Payload::TsR(tsr.to_vec()),
+    ];
+    let offer = ChildOffer {
+        rekeyed,
+        spi,
+        cipher,
+        group,
+        ni,
+        share: Some(share),
+        tsi: tsi.to_vec(),
+        tsr: tsr.to_vec(),
+        retried: false,
+    };
+    Ok((payloads, offer))
+}
+
+impl ChildOffer {
+    /// The request rebuilt for the group an `INVALID_KE_PAYLOAD` named, with a fresh
+    /// nonce, key share and SPI; it is not rebuilt again.
+    pub(crate) fn rebuilt(
+        &self,
+        group: DhGroup,
+        spi_taken: impl Fn([u8; 4]) -> bool,
+        rng: &dyn SecureRandom,
+    ) -> Result<(Vec<Payload>, ChildOffer), keys::KeyError> {
+        let (payloads, mut offer) = offer_child(
+            self.rekeyed,
+            self.cipher,
+            group,
+            (&self.tsi, &self.tsr),
+            spi_taken,
+            rng,
+        )?;
+        offer.retried = true;
+        Ok((payloads, offer))
+    }
+}
+
+/// Our key share, which one response consumes.
+fn taken_share(share: &mut Option<KeyShare>) -> Result<KeyShare, Declined> {
+    share
+        .take()
+        .ok_or(Declined::Malformed("a second response to one request"))
+}
+
+/// The nonce of a response: present, of a valid length, and at least half the PRF's key.
+fn response_nonce(ctx: &Context<'_>, nonce: Option<Vec<u8>>) -> Result<Vec<u8>, Declined> {
+    nonce
+        .filter(|n| NONCE_LEN_RANGE.contains(&n.len()) && ctx.check_nonce(n).is_ok())
+        .ok_or(Declined::Malformed("nonce missing or of a wrong length"))
+}
+
+/// Completes our CHILD SA rekey from the gateway's response, as the exchange initiator:
+/// checks the chosen proposal against our offer, runs the key exchange when the gateway
+/// chose one, and derives `KEYMAT = prf+(SK_d, [g^ir] | Ni | Nr)` (RFC 7296 §2.17). We
+/// seal the new SA with the `_i` keys. Returns the new SA and the lower nonce of the
+/// exchange.
+pub(crate) fn complete_child(
+    offer: &mut ChildOffer,
+    ctx: Context<'_>,
+    payloads: &[Payload],
+) -> Result<(ChildSa, Vec<u8>), Declined> {
+    if let Some(d) = declined(payloads) {
+        return Err(d);
+    }
+    let share = taken_share(&mut offer.share)?;
+    let parts = collect(payloads).map_err(|_| Declined::Malformed("repeated payload"))?;
+    let sa = parts.sa.ok_or(Declined::Malformed("no SA payload"))?;
+    let nr = response_nonce(&ctx, parts.nonce)?;
+    if parts.tsi.is_none() || parts.tsr.is_none() {
+        return Err(Declined::Malformed("no traffic selectors"));
+    }
+    let choice = proposal::select_child_rekey_reply(&sa, offer.cipher, offer.group)
+        .map_err(|_| Declined::Malformed("a proposal we did not offer"))?;
+    let shared = match choice.group {
+        Some(group) => {
+            let ke = parts
+                .ke
+                .filter(|ke| ke.group == group.id())
+                .ok_or(Declined::Malformed("no KE payload in the chosen group"))?;
+            Some(
+                share
+                    .agree(&ke.data)
+                    .map_err(|_| Declined::Malformed("invalid KE public value"))?,
+            )
+        }
+        // Without a key exchange in the chosen proposal a KE payload is ignored
+        // (RFC 7296 §3.3.6).
+        None => None,
+    };
+    let keys = keys::derive_child_keys(
+        ctx.suite.prf,
+        choice.cipher,
+        ctx.sk_d,
+        shared.as_deref().map(|s| s.as_slice()),
+        &offer.ni,
+        &nr,
+    )
+    .map_err(|_| Declined::Malformed("key derivation"))?;
+    let child = ChildSa {
+        inbound_spi: offer.spi,
+        outbound_spi: choice.peer_spi,
+        cipher: choice.cipher,
+        keys,
+        role: Role::Initiator,
+    };
+    Ok((child, lowest_nonce(&offer.ni, &nr)))
+}
+
+/// Our request to rekey the IKE SA, kept until the gateway answers.
+pub(crate) struct IkeOffer {
+    /// Our SPI of the new IKE SA, whose original initiator we become.
+    spi: [u8; 8],
+    /// The new SA's algorithms: those in use, with the offered group.
+    suite: IkeSuite,
+    ni: [u8; NONCE_LEN],
+    /// Taken when the response is processed.
+    share: Option<KeyShare>,
+    /// The request was already rebuilt once for `INVALID_KE_PAYLOAD`.
+    pub(crate) retried: bool,
+}
+
+/// Builds our request to rekey the IKE SA `ctx` describes: `SK{SA, Ni, KEi}` (RFC 7296
+/// §1.3.2), offering its algorithms with a key exchange in `group` and a new SPI.
+pub(crate) fn offer_ike(
+    ctx: Context<'_>,
+    group: DhGroup,
+    rng: &dyn SecureRandom,
+) -> Result<(Vec<Payload>, IkeOffer), keys::KeyError> {
+    let spi = loop {
+        let spi = random::<8>(rng).map_err(|_| keys::KeyError::Rng)?;
+        if spi != [0; 8] {
+            break spi;
+        }
+    };
+    let suite = IkeSuite { group, ..ctx.suite };
+    let (ni, share) = nonce_and_share(group, rng)?;
+    let payloads = vec![
+        Payload::Sa(proposal::ike_rekey_offer(spi, suite)),
+        Payload::Nonce(ni.to_vec()),
+        Payload::Ke {
+            group: group.id(),
+            data: share.public_value().to_vec(),
+        },
+    ];
+    let offer = IkeOffer {
+        spi,
+        suite,
+        ni,
+        share: Some(share),
+        retried: false,
+    };
+    Ok((payloads, offer))
+}
+
+/// Completes our IKE SA rekey of the SA `ctx` describes from the gateway's response:
+/// checks the chosen proposal, runs the mandatory key exchange and derives the new SA's
+/// keys from the old `SK_d` (RFC 7296 §2.18). We are the new SA's original initiator.
+pub(crate) fn complete_ike(
+    offer: &mut IkeOffer,
+    ctx: Context<'_>,
+    payloads: &[Payload],
+) -> Result<NewIkeSa, Declined> {
+    if let Some(d) = declined(payloads) {
+        return Err(d);
+    }
+    let share = taken_share(&mut offer.share)?;
+    let parts = collect(payloads).map_err(|_| Declined::Malformed("repeated payload"))?;
+    let sa = parts.sa.ok_or(Declined::Malformed("no SA payload"))?;
+    let nr = response_nonce(&ctx, parts.nonce)?;
+    let peer_spi = proposal::select_ike_rekey_reply(&sa, offer.suite)
+        .map_err(|_| Declined::Malformed("a proposal we did not offer"))?;
+    let ke = parts
+        .ke
+        .filter(|ke| ke.group == offer.suite.group.id())
+        .ok_or(Declined::Malformed("no KE payload in the offered group"))?;
+    let shared = share
+        .agree(&ke.data)
+        .map_err(|_| Declined::Malformed("invalid KE public value"))?;
+    let mut keys = rekeyed_ike_keys(
+        ctx,
+        offer.suite.cipher,
+        &shared,
+        &offer.ni,
+        &nr,
+        &offer.spi,
+        &peer_spi,
+    )
+    .map_err(|_| Declined::Malformed("key derivation"))?;
+    let crypto = ike_crypto(offer.suite.cipher, &keys, Role::Initiator)
+        .map_err(|_| Declined::Malformed("key derivation"))?;
+    Ok(NewIkeSa {
+        spi_i: offer.spi,
+        spi_r: peer_spi,
+        suite: offer.suite,
+        crypto,
+        role: Role::Initiator,
+        sk_d: std::mem::take(&mut keys.sk_d),
+        lowest_nonce: lowest_nonce(&offer.ni, &nr),
+    })
+}
+
+impl IkeOffer {
+    /// The request rebuilt for the group an `INVALID_KE_PAYLOAD` named, with a fresh
+    /// nonce, key share and SPI; it is not rebuilt again.
+    pub(crate) fn rebuilt(
+        &self,
+        ctx: Context<'_>,
+        group: DhGroup,
+        rng: &dyn SecureRandom,
+    ) -> Result<(Vec<Payload>, IkeOffer), keys::KeyError> {
+        let (payloads, mut offer) = offer_ike(ctx, group, rng)?;
+        offer.retried = true;
+        Ok((payloads, offer))
+    }
 }
 
 #[cfg(test)]
@@ -742,5 +1078,201 @@ mod tests {
             answer_ike(&req, ctx(), &rng).err(),
             Some(Refusal::NoProposal)
         );
+    }
+
+    fn selectors() -> (Vec<TrafficSelector>, Vec<TrafficSelector>) {
+        (vec![any_ipv4()], vec![any_ipv4()])
+    }
+
+    /// Our CHILD SA rekey against the responder logic as a gateway: with a key exchange
+    /// when it takes proposal 1 (PFS), without when our KE payload is stripped and it takes
+    /// proposal 2. Both sides derive the same keys and each opens what the other seals.
+    #[test]
+    fn our_child_rekey_completes_against_pfs_and_non_pfs_answers() {
+        let rng = SystemRandom::new();
+        let (tsi, tsr) = selectors();
+        for pfs in [true, false] {
+            let (mut request, mut offer) = offer_child(
+                OLD_SPI,
+                SUITE.cipher,
+                DhGroup::Ecp256,
+                (&tsi, &tsr),
+                |spi| spi == [0xc0, 0, 0, 1],
+                &rng,
+            )
+            .unwrap();
+            assert!(matches!(
+                &request[0],
+                Payload::Notify(n) if n.kind == notify::REKEY_SA && n.spi == OLD_SPI
+            ));
+            assert_eq!(request.len(), 6, "N(REKEY_SA), SA, Ni, KEi, TSi, TSr");
+            if !pfs {
+                request.retain(|p| !matches!(p, Payload::Ke { .. }));
+            }
+            let Ok(Request::Child(req)) = parse(&request) else {
+                panic!("a child rekey")
+            };
+            assert_eq!(req.spi, OLD_SPI);
+            let (reply, gateway) =
+                answer_child(&req, ctx(), SUITE.cipher, |_| false, &rng).unwrap();
+            let (child, lowest) = complete_child(&mut offer, ctx(), &reply).unwrap();
+            assert_eq!(child.role, Role::Initiator);
+            assert_eq!(child.inbound_spi, offer.spi);
+            assert_eq!(child.outbound_spi, gateway.inbound_spi);
+            assert_eq!(
+                lowest,
+                lowest_nonce(&req.ni, nonce(&reply).unwrap()),
+                "pfs: {pfs}"
+            );
+            assert_eq!(child.keys.encr_i, gateway.keys.encr_i, "pfs: {pfs}");
+            let mut ours = EspSa::new(&child).unwrap();
+            let mut theirs = EspSa::new(&gateway).unwrap();
+            let mut out = Vec::new();
+            let now = std::time::Instant::now();
+            ours.seal(&ipv4(40), &mut out).unwrap();
+            assert_eq!(theirs.open(&out, now), Ok(EspInbound::Packet(ipv4(40))));
+            theirs.seal(&ipv4(41), &mut out).unwrap();
+            assert_eq!(ours.open(&out, now), Ok(EspInbound::Packet(ipv4(41))));
+            // One response per request.
+            assert!(complete_child(&mut offer, ctx(), &reply).is_err());
+        }
+    }
+
+    #[test]
+    fn declined_child_rekeys_and_the_rebuilt_request() {
+        let rng = SystemRandom::new();
+        let (tsi, tsr) = selectors();
+        let offer = || {
+            offer_child(
+                OLD_SPI,
+                SUITE.cipher,
+                DhGroup::Ecp256,
+                (&tsi, &tsr),
+                |_| false,
+                &rng,
+            )
+            .unwrap()
+            .1
+        };
+        let invalid_ke = |group: u16| {
+            vec![Payload::Notify(Notify::new(
+                notify::INVALID_KE_PAYLOAD,
+                group.to_be_bytes().to_vec(),
+            ))]
+        };
+        let cases = [
+            (invalid_ke(31), Declined::InvalidKe(DhGroup::Curve25519)),
+            // MODP-2048, which we do not support, is a plain refusal.
+            (
+                invalid_ke(14),
+                Declined::Refused(notify::INVALID_KE_PAYLOAD),
+            ),
+            (
+                vec![Refusal::NoProposal.notify()],
+                Declined::Refused(notify::NO_PROPOSAL_CHOSEN),
+            ),
+            (
+                vec![Refusal::TemporaryFailure.notify()],
+                Declined::Refused(notify::TEMPORARY_FAILURE),
+            ),
+            (
+                vec![Payload::Nonce(vec![1; 32])],
+                Declined::Malformed("no SA payload"),
+            ),
+        ];
+        for (reply, expected) in cases {
+            assert_eq!(
+                complete_child(&mut offer(), ctx(), &reply).err(),
+                Some(expected)
+            );
+        }
+        // A short nonce, or a proposal we did not offer.
+        let mut o = offer();
+        let mut short = vec![
+            Payload::Sa(vec![
+                proposal::child_rekey_offer(NEW_SPI, SUITE.cipher, DhGroup::Ecp256)[1].clone(),
+            ]),
+            Payload::Nonce(vec![1; 15]),
+            Payload::TsI(tsi.clone()),
+            Payload::TsR(tsr.clone()),
+        ];
+        assert!(matches!(
+            complete_child(&mut o, ctx(), &short),
+            Err(Declined::Malformed(_))
+        ));
+        short[1] = Payload::Nonce(vec![1; 32]);
+        short[0] = Payload::Sa(vec![
+            proposal::child_rekey_offer(NEW_SPI, Cipher::Gcm { key_len: 16 }, DhGroup::Ecp256)[1]
+                .clone(),
+        ]);
+        assert!(matches!(
+            complete_child(&mut offer(), ctx(), &short),
+            Err(Declined::Malformed(_))
+        ));
+
+        let first = offer();
+        let (request, rebuilt) = first.rebuilt(DhGroup::Curve25519, |_| false, &rng).unwrap();
+        assert!(rebuilt.retried && !first.retried);
+        assert_eq!(rebuilt.rekeyed, OLD_SPI);
+        assert!(
+            request
+                .iter()
+                .any(|p| matches!(p, Payload::Ke { group: 31, data } if data.len() == 32))
+        );
+    }
+
+    /// Our IKE SA rekey against the responder logic as a gateway: both sides hold the same
+    /// new SA, we as its original initiator.
+    #[test]
+    fn our_ike_rekey_completes_against_the_responder() {
+        let rng = SystemRandom::new();
+        for group in [DhGroup::Ecp256, DhGroup::Curve25519] {
+            let (request, mut offer) = offer_ike(ctx(), group, &rng).unwrap();
+            let Ok(Request::Ike(req)) = parse(&request) else {
+                panic!("an IKE rekey")
+            };
+            let (reply, gateway) = answer_ike(&req, ctx(), &rng).unwrap();
+            let ours = complete_ike(&mut offer, ctx(), &reply).unwrap();
+            assert_eq!(ours.role, Role::Initiator);
+            assert_eq!((ours.spi_i, ours.spi_r), (gateway.spi_i, gateway.spi_r));
+            assert_eq!(ours.sk_d, gateway.sk_d);
+            assert_eq!(ours.lowest_nonce, gateway.lowest_nonce);
+            assert_eq!(ours.suite, IkeSuite { group, ..SUITE });
+            let header = Header {
+                spi_i: ours.spi_i,
+                spi_r: ours.spi_r,
+                exchange: exchange::INFORMATIONAL,
+                flags: flags::INITIATOR,
+                message_id: 0,
+            };
+            let mut sealer = ours.crypto;
+            let msg = sealer.seal(&header, &[]).unwrap();
+            assert!(gateway.crypto.open(&msg).is_ok(), "{group:?}");
+
+            // An answer in another group than offered is refused.
+            let (_, mut offer) = offer_ike(ctx(), group, &rng).unwrap();
+            let mut wrong = reply.clone();
+            for p in &mut wrong {
+                if let Payload::Ke { group: g, .. } = p {
+                    *g = 20;
+                }
+            }
+            assert!(complete_ike(&mut offer, ctx(), &wrong).is_err());
+        }
+        let (_, offer) = offer_ike(ctx(), DhGroup::Ecp256, &rng).unwrap();
+        let (request, rebuilt) = offer.rebuilt(ctx(), DhGroup::Ecp384, &rng).unwrap();
+        assert!(rebuilt.retried);
+        assert!(
+            request
+                .iter()
+                .any(|p| matches!(p, Payload::Ke { group: 20, .. }))
+        );
+    }
+
+    #[test]
+    fn the_lowest_nonce_is_compared_octet_by_octet() {
+        assert_eq!(lowest_nonce(&[2, 0], &[1, 9]), vec![1, 9]);
+        assert_eq!(lowest_nonce(&[1, 2, 3], &[1, 2]), vec![1, 2]);
+        assert!(lowest_nonce(&[0; 32], &[5; 32]) < lowest_nonce(&[0xff; 32], &[1; 32]));
     }
 }

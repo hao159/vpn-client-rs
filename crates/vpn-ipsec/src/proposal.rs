@@ -12,7 +12,9 @@
 //!
 //! When the gateway starts a rekey the roles turn: it offers and we choose
 //! ([`select_child_rekey`], [`select_ike_rekey`]). We accept only what our own offer
-//! held, prefer the algorithms in use, and keep the PRF of the IKE SA.
+//! held, prefer the algorithms in use, and keep the PRF of the IKE SA. When we start one
+//! ([`child_rekey_offer`], [`ike_rekey_offer`]) we offer only the algorithms in use and
+//! check the gateway's choice against that offer.
 
 use crate::cbc_hmac::{ENCR_AES_CBC, Integ};
 use crate::keys::{DhGroup, GCM_SALT_LEN, Prf};
@@ -52,8 +54,8 @@ pub(crate) enum ProposalError {
     /// The SPI has the wrong size.
     #[error("SPI of {0} bytes")]
     SpiSize(usize),
-    /// An ESP SPI in the reserved range 0..=255 (RFC 4303 §2.1).
-    #[error("reserved ESP SPI {0}")]
+    /// An ESP SPI in the reserved range 0..=255 (RFC 4303 §2.1), or an IKE SPI of zero.
+    #[error("reserved SPI {0}")]
     ReservedSpi(u32),
     /// A transform type appears more than once, or a required one is missing.
     #[error("transform type {0} missing or repeated")]
@@ -620,6 +622,147 @@ pub(crate) fn select_ike_rekey(
         });
     }
     Err(other_group.map_or(RekeyRefusal::NoProposal, RekeyRefusal::InvalidKe))
+}
+
+/// Our CHILD SA rekey offer, carrying our new inbound SPI: proposal 1 is `cipher` with a
+/// key exchange in `group`, proposal 2 the same cipher without one. A gateway that wants
+/// PFS takes the first, one without a group in its policy the second (strongSwan treats
+/// the group of an ESP proposal as optional), so one request suits both.
+pub(crate) fn child_rekey_offer(our_spi: [u8; 4], cipher: Cipher, group: DhGroup) -> Vec<Proposal> {
+    let esn = plain(transform_type::ESN, ESN_NONE);
+    let mut with_ke = cipher_transforms(cipher);
+    with_ke.extend([plain(transform_type::KE, group.id()), esn]);
+    let mut without = cipher_transforms(cipher);
+    without.push(esn);
+    vec![
+        Proposal {
+            number: 1,
+            protocol: protocol::ESP,
+            spi: our_spi.to_vec(),
+            transforms: with_ke,
+        },
+        Proposal {
+            number: 2,
+            protocol: protocol::ESP,
+            spi: our_spi.to_vec(),
+            transforms: without,
+        },
+    ]
+}
+
+/// Our IKE SA rekey offer, carrying our SPI of the new SA: the algorithms of `suite`,
+/// which keep the cipher and PRF of the IKE SA in use (RFC 7296 §2.8, §2.18).
+pub(crate) fn ike_rekey_offer(our_spi: [u8; 8], suite: IkeSuite) -> Vec<Proposal> {
+    let mut transforms = cipher_transforms(suite.cipher);
+    transforms.push(plain(transform_type::PRF, suite.prf.transform_id()));
+    transforms.push(plain(transform_type::KE, suite.group.id()));
+    vec![Proposal {
+        number: 1,
+        protocol: protocol::IKE,
+        spi: our_spi.to_vec(),
+        transforms,
+    }]
+}
+
+/// Checks that `p` names exactly the ENCR (and for AES-CBC the INTEG) transform of
+/// `cipher`.
+fn names_cipher(p: &Proposal, cipher: Cipher) -> Result<(), ProposalError> {
+    let expected = cipher_transforms(cipher);
+    for kind in [transform_type::ENCR, transform_type::INTEG] {
+        let got = one_of(p, kind)?;
+        let want = expected.iter().find(|t| t.kind == kind).copied();
+        match got {
+            _ if got == want => {}
+            Some(t) => return Err(ProposalError::NotOffered { kind, id: t.id }),
+            None => return Err(ProposalError::TransformCount(kind)),
+        }
+    }
+    Ok(())
+}
+
+/// Checks the gateway's answer to [`child_rekey_offer`]: one ESP proposal, numbered 1 or 2,
+/// with a usable SPI, our cipher, no extended sequence numbers, and either our group or
+/// no key exchange. A gateway may take proposal 1 without its group, as strongSwan does
+/// when its policy has none; the new SA then has no PFS.
+pub(crate) fn select_child_rekey_reply(
+    sa: &[Proposal],
+    cipher: Cipher,
+    group: DhGroup,
+) -> Result<ChildChoice, ProposalError> {
+    let p = single(sa, protocol::ESP, 4, true)?;
+    only_types(
+        p,
+        &[
+            transform_type::ENCR,
+            transform_type::INTEG,
+            transform_type::KE,
+            transform_type::ESN,
+        ],
+    )?;
+    names_cipher(p, cipher)?;
+    let esn = required(p, transform_type::ESN)?;
+    if esn.id != ESN_NONE || esn.key_len.is_some() {
+        return Err(ProposalError::NotOffered {
+            kind: esn.kind,
+            id: esn.id,
+        });
+    }
+    let chosen_group = match one_of(p, transform_type::KE)? {
+        None => None,
+        Some(t) if p.number == 1 && t.id == group.id() && t.key_len.is_none() => Some(group),
+        Some(t) => {
+            return Err(ProposalError::NotOffered {
+                kind: t.kind,
+                id: t.id,
+            });
+        }
+    };
+    let mut peer_spi = [0u8; 4];
+    peer_spi.copy_from_slice(&p.spi);
+    if !usable_esp_spi(peer_spi) {
+        return Err(ProposalError::ReservedSpi(u32::from_be_bytes(peer_spi)));
+    }
+    Ok(ChildChoice {
+        number: p.number,
+        cipher,
+        peer_spi,
+        group: chosen_group,
+    })
+}
+
+/// Checks the gateway's answer to [`ike_rekey_offer`]: one IKE proposal, number 1, with a
+/// nonzero 8-byte SPI and exactly the transforms of `suite`. Returns the gateway's SPI of
+/// the new IKE SA.
+pub(crate) fn select_ike_rekey_reply(
+    sa: &[Proposal],
+    suite: IkeSuite,
+) -> Result<[u8; 8], ProposalError> {
+    let p = single(sa, protocol::IKE, 8, false)?;
+    only_types(
+        p,
+        &[
+            transform_type::ENCR,
+            transform_type::INTEG,
+            transform_type::PRF,
+            transform_type::KE,
+        ],
+    )?;
+    names_cipher(p, suite.cipher)?;
+    for (kind, id) in [
+        (transform_type::PRF, suite.prf.transform_id()),
+        (transform_type::KE, suite.group.id()),
+    ] {
+        let t = required(p, kind)?;
+        if t.id != id || t.key_len.is_some() {
+            return Err(ProposalError::NotOffered { kind, id: t.id });
+        }
+    }
+    let mut peer_spi = [0u8; 8];
+    peer_spi.copy_from_slice(&p.spi);
+    if peer_spi == [0; 8] {
+        return Err(ProposalError::ReservedSpi(0));
+    }
+    Ok(peer_spi)
 }
 
 #[cfg(test)]
@@ -1252,5 +1395,109 @@ mod tests {
         let mut lowest = esp_reply(vec![gcm(256), esn()]);
         lowest[0].spi = vec![0, 0, 1, 0];
         assert!(select_esp_m3(&lowest).is_ok());
+    }
+
+    /// Our CHILD SA rekey offer, and the gateway's choice of either proposal checked
+    /// against it.
+    #[test]
+    fn client_child_rekey_offer_and_the_gateways_choice() {
+        let cbc = Cipher::Cbc {
+            key_len: 32,
+            integ: Integ::Sha384,
+        };
+        for cipher in [GCM256, cbc] {
+            let offer = child_rekey_offer([0xc7, 0, 0, 1], cipher, DhGroup::Curve25519);
+            assert_eq!(offer.len(), 2);
+            assert_eq!((offer[0].number, offer[1].number), (1, 2));
+            assert!(offer.iter().all(|p| p.spi == [0xc7, 0, 0, 1]));
+            assert!(offer[0].transforms.contains(&ke(31)));
+            assert!(
+                !offer[1]
+                    .transforms
+                    .iter()
+                    .any(|t| t.kind == transform_type::KE)
+            );
+            // The gateway's own responder logic picks proposal 1 with a KE payload, and
+            // proposal 2 without one.
+            for (ke_payload, number, group) in
+                [(Some(31), 1, Some(DhGroup::Curve25519)), (None, 2, None)]
+            {
+                let choice = select_child_rekey(&offer, cipher, true, ke_payload).unwrap();
+                assert_eq!((choice.number, choice.group), (number, group));
+                let reply = [choice.reply([0xc8, 0, 0, 2])];
+                let back = select_child_rekey_reply(&reply, cipher, DhGroup::Curve25519).unwrap();
+                assert_eq!(back.peer_spi, [0xc8, 0, 0, 2]);
+                assert_eq!(
+                    (back.number, back.group, back.cipher),
+                    (number, group, cipher)
+                );
+            }
+        }
+        // Proposal 1 without its group: accepted, without PFS.
+        let reply = [child_offer(1, vec![gcm(256), esn()])];
+        let choice = select_child_rekey_reply(&reply, GCM256, DhGroup::Ecp256).unwrap();
+        assert_eq!(choice.group, None);
+        // Anything we did not offer is refused.
+        let refused = [
+            vec![child_offer(2, vec![gcm(256), ke(19), esn()])],
+            vec![child_offer(1, vec![gcm(256), ke(20), esn()])],
+            vec![child_offer(1, vec![gcm(128), esn()])],
+            vec![child_offer(1, vec![gcm(256)])],
+            vec![child_offer(
+                1,
+                vec![gcm(256), plain(transform_type::ESN, 1)],
+            )],
+            vec![child_offer(3, vec![gcm(256), esn()])],
+            vec![Proposal {
+                spi: vec![0, 0, 0, 9],
+                ..child_offer(1, vec![gcm(256), esn()])
+            }],
+            vec![
+                child_offer(1, vec![gcm(256), esn()]),
+                child_offer(2, vec![gcm(256), esn()]),
+            ],
+        ];
+        for reply in refused {
+            assert!(
+                select_child_rekey_reply(&reply, GCM256, DhGroup::Ecp256).is_err(),
+                "accepted {reply:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn client_ike_rekey_offer_and_the_gateways_choice() {
+        let suite = IkeSuite {
+            cipher: GCM256,
+            prf: Prf::HmacSha384,
+            group: DhGroup::Ecp384,
+        };
+        let offer = ike_rekey_offer([0xa1; 8], suite);
+        let choice = select_ike_rekey(&offer, suite, false, 20).unwrap();
+        assert_eq!(choice.suite, suite);
+        let reply = [choice.reply([0xb2; 8])];
+        assert_eq!(select_ike_rekey_reply(&reply, suite), Ok([0xb2; 8]));
+        let other = |transforms: Vec<Transform>, spi: Vec<u8>| {
+            vec![Proposal {
+                number: 1,
+                protocol: protocol::IKE,
+                spi,
+                transforms,
+            }]
+        };
+        let prf = |id| plain(transform_type::PRF, id);
+        for reply in [
+            other(vec![gcm(256), prf(5), ke(20)], vec![0xb2; 8]),
+            other(vec![gcm(256), prf(6), ke(19)], vec![0xb2; 8]),
+            other(vec![gcm(128), prf(6), ke(20)], vec![0xb2; 8]),
+            other(vec![gcm(256), prf(6)], vec![0xb2; 8]),
+            other(vec![gcm(256), prf(6), ke(20)], vec![0; 8]),
+            other(vec![gcm(256), prf(6), ke(20)], vec![0xb2; 4]),
+        ] {
+            assert!(
+                select_ike_rekey_reply(&reply, suite).is_err(),
+                "accepted {reply:?}"
+            );
+        }
     }
 }

@@ -114,6 +114,9 @@ pub(crate) struct Behaviour {
     pub(crate) silent_liveness_first_sa: bool,
     /// Assign this address instead of [`ASSIGNED`] on every IKE SA after the first.
     pub(crate) later_address: Option<Ipv4Addr>,
+    /// Send this `AUTH_LIFETIME`, in seconds, in the final IKE_AUTH response of the first
+    /// IKE SA.
+    pub(crate) auth_lifetime_first_sa: Option<u32>,
 }
 
 struct Sa {
@@ -191,6 +194,8 @@ pub(crate) struct Gateway {
     pub(crate) established: bool,
     /// INFORMATIONAL DELETEs received for an IKE SA.
     pub(crate) deletes: usize,
+    /// CREATE_CHILD_SA requests received, which this gateway does not answer.
+    pub(crate) create_child_requests: usize,
     /// The gateway's side of the child SA, once established; it echoes ESP packets.
     esp: Option<EspSa>,
     /// The IV of every SK message the client sent, in order.
@@ -221,6 +226,7 @@ impl Gateway {
             rng: SystemRandom::new(),
             sa: None,
             init_count: 0,
+            create_child_requests: 0,
             distinct_requests: 0,
             last: None,
             dropped: false,
@@ -528,6 +534,10 @@ impl Gateway {
             };
             return Some(sa.crypto.seal(&header, &[]).unwrap());
         }
+        if h.exchange == exchange::CREATE_CHILD_SA {
+            self.create_child_requests += 1;
+            return None;
+        }
         if let Some(kind) = self.b.first_auth_notify
             && payloads.iter().any(|p| matches!(p, Payload::IdI(_)))
         {
@@ -638,6 +648,14 @@ impl Gateway {
                     end: IpAddr::V4(a),
                 };
                 let mut reply = Vec::new();
+                if let Some(secs) = self.b.auth_lifetime_first_sa
+                    && self.init_count == 1
+                {
+                    reply.push(Payload::Notify(Notify::new(
+                        notify::AUTH_LIFETIME,
+                        secs.to_be_bytes().to_vec(),
+                    )));
+                }
                 if !self.b.final_without_auth {
                     reply.push(Payload::Auth {
                         method: METHOD_SHARED_KEY,
@@ -899,6 +917,10 @@ async fn connects_and_hands_over_the_sa() {
             }
         );
         assert!(sa.original_initiator);
+        assert_eq!(sa.auth_lifetime, None);
+        // Our narrowed selectors, which a CHILD SA rekey we start proposes again.
+        assert_eq!(sa.tunnel.local_selectors.len(), 1);
+        assert_eq!(sa.tunnel.local_selectors[0].start, IpAddr::V4(ASSIGNED));
         assert!(!sa.compat);
         // IKE_AUTH requests: identities, [EAP Identity], MSCHAPv2 response, Success
         // acknowledgement, AUTH. The IV counter moved with the SA.
@@ -907,6 +929,24 @@ async fn connects_and_hands_over_the_sa() {
             format!("{:?}", sa.crypto).contains(&format!("next_iv: {}", sa.next_request_id - 1))
         );
     }
+}
+
+/// RFC 4478: the gateway's `AUTH_LIFETIME` in the final IKE_AUTH response reaches the
+/// IKE SA; a malformed one is ignored.
+#[tokio::test(start_paused = true)]
+async fn the_gateway_authentication_lifetime_is_handed_over() {
+    let o = run(Behaviour {
+        auth_lifetime_first_sa: Some(7200),
+        ..Default::default()
+    })
+    .await;
+    assert_eq!(
+        o.result.unwrap().auth_lifetime,
+        Some(Duration::from_secs(7200))
+    );
+    assert_eq!(parse_auth_lifetime(&[0, 0, 1]), None);
+    assert_eq!(parse_auth_lifetime(&[0, 0, 0, 1, 0]), None);
+    assert_eq!(parse_auth_lifetime(&[0, 0, 0, 0]), Some(Duration::ZERO));
 }
 
 #[tokio::test(start_paused = true)]
