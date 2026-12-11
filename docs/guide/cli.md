@@ -1,6 +1,6 @@
 # Command-line client
 
-The `vpn-client` binary (package `vpn-cli`) connects WireGuard [profiles](profiles.md) and relays loopback TCP connections into a tunnel. Like the library it changes no interface, route or DNS setting on the host: only programs that connect to a `proxy` listener use the tunnel. Build it as in [install.md](install.md).
+The `vpn-client` binary (package `vpn-cli`) connects WireGuard, OpenVPN and IPsec [profiles](profiles.md) and relays loopback TCP connections into a tunnel. Like the library it changes no interface, route or DNS setting on the host: only programs that connect to a `proxy` listener use the tunnel. Build it as in [install.md](install.md).
 
 Its subcommands, flags, exit codes and the `status --json` schema carry the 0.x stability promise; human-readable output carries none ([ADR 0009](../adr/0009-versioning-and-releases.md#stability-promise), [ADR 0010](../adr/0010-cli-control-daemon.md#cli-contract)).
 
@@ -21,8 +21,29 @@ vpn-client disconnect --all --stop
 
 - **Start.** `connect` and `proxy` start the daemon (`vpn-client daemon`, a hidden subcommand) when none answers. `status` and `disconnect` never start it (`status_and_disconnect_never_start_a_daemon` in [`cli_daemon.rs`](../../crates/vpn-cli/tests/cli_daemon.rs)). The `-v` count of the command that starts the daemon sets the level of its log file. The daemon does not keep the starting command's stdout or stderr open (on Windows the CLI clears the inherit flag on its standard handles first), so a script that reads `connect`'s output to the end does not wait for the daemon.
 - **Exit.** The daemon exits 60 seconds after its last session ends with no proxy attached, on `disconnect --all --stop`, on SIGTERM or Ctrl-C (after disconnecting every session), and when its runtime directory or socket disappears.
-- **Trust.** Only your OS user can use the daemon: the runtime directory must be private (below), the control channel admits only your user (a peer-uid check on unix, the pipe's DACL on Windows), and before every request the client checks that the daemon knows the secret in `daemon.secret` (an HMAC challenge). No key material crosses the control channel; the daemon reads key files itself with the checks in [profiles.md](profiles.md#file-permission-rules).
+- **Trust.** Only your OS user can use the daemon: the runtime directory must be private (below), the control channel admits only your user (a peer-uid check on unix, the pipe's DACL on Windows), and before every request the client checks that the daemon knows the secret in `daemon.secret` (an HMAC challenge). No key material crosses the control channel; the daemon reads key files itself with the checks in [profiles.md](profiles.md#file-permission-rules). The only secret on the channel is the answer to a password or one-time-code prompt ([Prompts](#prompts)).
 - **One session per profile.** A session is keyed by (profiles directory, profile name). Connecting a profile that is up returns the same session. The same name from another profiles directory is refused (`profile corp is already connected from <dir>`). A lock on the profile name means a profile never runs in the daemon and in a `proxy --foreground` at once, whichever directory each loads it from (`` profile corp is already in use by the daemon or another `proxy --foreground` ``; `one_profile_never_runs_in_the_daemon_and_a_foreground_proxy_at_once`). The lock is per profile, not per key: two profiles that point at the same key file can run at once, and WireGuard peers then see one key from two endpoints, so give each profile its own key.
+
+- **Upgrades.** The control protocol has a version, now 2; a daemon and a client of different versions refuse each other's requests. After an upgrade, a command that finds the old daemon running says so (`` error: the running daemon speaks control protocol 1 and this vpn-client speaks 2: stop it with `vpn-client disconnect --all --stop`, then retry ``). That command still stops a daemon of the previous version, and its sessions end with it (`a_daemon_of_the_older_protocol_is_reported_and_can_still_be_stopped`).
+
+### Prompts
+
+An OpenVPN or IPsec profile without a `password_file`, or an IPsec profile with `otp = "append"`, asks for the password or the one-time code on every connect attempt ([profiles.md](profiles.md#paths-and-password-files)). The daemon relays each prompt to the `connect` or `proxy` command that started the connect, and only to it; that command reads the answer from the terminal without echo:
+
+```text
+$ vpn-client connect --profile office
+[vpn-client office → vpn.example.com:1194] OpenVPN password for alice:
+connected office session-1
+```
+
+- **The prefix.** `[vpn-client <profile> → <server>]` comes from the command and the profile, never from the server; the rest of the line is the engine's label, which may carry server text, reduced to printable ASCII so it cannot hold terminal escape sequences. `<server>` is the profile's `remotes` (OpenVPN) or `gateway` (IPsec).
+- **Without a terminal** (stdin redirected, a script, a service) the command answers nothing and fails with `error: profile needs a password; run in a terminal or add password_file` (or `profile needs a one-time code; run in a terminal`), exit 1.
+- **Waiting.** A prompt waits up to 300 seconds for its answer, the library's interactive timeout; then that attempt fails and the next attempt prompts again. While a prompt is open, another command for the same profile waits for the connect to finish and then shares its session; it never sees the prompt. Pressing Ctrl-C, or any other end of the command, dismisses the prompt and ends the connect. A prompt that is no longer wanted while you type (its attempt ended) prints `the prompt is no longer wanted; press Enter`, and what you typed is not sent. When the request ends with a prompt still open (the daemon stopped, say), the command puts the terminal back as it was, prints the result and exits without waiting for the answer.
+- **Reconnects.** The daemon keeps each password it relayed, in memory and zeroized when the session ends, and answers a reconnect's password prompt with the same label with it; a prompt for another secret is not answered with it. A one-time code cannot be reused: a reconnect that needs one fails the session, and `status` shows `failed` with `reauthentication needed: run vpn-client connect --profile <name>`. Run that command to connect again.
+- **Foreground.** `proxy --foreground` asks on its own terminal, with the same prefix, every time a prompt comes, a reconnect's included. It reads one prompt at a time: after `the prompt is no longer wanted; press Enter`, the next prompt waits for that Enter.
+- **One terminal, one prompting command.** Two commands prompting in the same terminal at once race for its input; see [troubleshooting](troubleshooting.md#password-prompts).
+
+The daemon logs each prompt's label (at `-v`), never an answer.
 
 ### Runtime directory and log file
 
@@ -104,7 +125,7 @@ It converts an OpenVPN client configuration into the TOML profile `<name>.toml` 
 
 - Inline blocks (`<ca>`, `<cert>`, `<key>`, `<tls-crypt>`, `<tls-auth>`) and files named by path are written beside the profile as `<name>.ca.crt`, `<name>.crt`, `<name>.key`, `<name>.tc.key` and `<name>.ta.key`, readable by you only. The profiles directory is created when missing.
 - A file directive is read only from the `.ovpn`'s own directory, and an `auth-user-pass` file only directly in it. Absolute paths, `..`, drive, UNC and device paths, hidden components (`.git`, `.ssh`, ...), components ending in `.` or a space, symlinks anywhere on the path, and anything but a regular file are refused. Each file read is listed on stderr with its line, directive and path.
-- A password is never copied. `auth-user-pass <file>` gives the username (the file's first line) and nothing else; `--username` replaces it, and is required when `auth-user-pass` names no file. `--username` without `auth-user-pass`, and `--insecure-any-server-name` when the `.ovpn` sends no password or pins the server, are refused as having no effect. The profile then prompts for the password, so stderr explains how to add a `password_file`; the CLI cannot prompt yet ([profiles.md](profiles.md#paths-and-password-files)).
+- A password is never copied. `auth-user-pass <file>` gives the username (the file's first line) and nothing else; `--username` replaces it, and is required when `auth-user-pass` names no file. `--username` without `auth-user-pass`, and `--insecure-any-server-name` when the `.ovpn` sends no password or pins the server, are refused as having no effect. The profile then prompts for the password ([Prompts](#prompts)), and stderr explains how to add a `password_file` instead ([profiles.md](profiles.md#paths-and-password-files)).
 - A configuration with `auth-user-pass` must pin the server with `verify-x509-name <name> name`, or the import is refused unless `--insecure-any-server-name` is passed, which sets `insecure_any_server_name = true` in the profile.
 - An existing profile or file of the same name is not replaced without `--force`.
 - Each ignored directive is printed as a `warning:` on stderr; after 20, the rest are counted in one line. A refusal names the line and the directive, never a value or key, writes nothing and exits with code 2:
@@ -152,14 +173,16 @@ Options:
   -h, --help                 Print help
 ```
 
-With no daemon running it prints `no sessions` (or an empty `sessions` list) and exits 0. The text form is one tab-separated line per session; do not parse it, use `--json`:
+With no daemon running it prints `no sessions` (or an empty `sessions` list) and exits 0. The text form is one tab-separated line per session, ending with the protocol and, for a failed session, its last error; do not parse it, use `--json`:
 
 ```text
 $ vpn-client status
-corp	connected	session-1	/home/me/.config/vpn-client/profiles	up 11s	drops in 0 out 0
+corp	connected	session-1	/home/me/.config/vpn-client/profiles	up 11s	drops in 0 out 0	wireguard
 $ vpn-client status --json
-{"schema_version":1,"sessions":[{"profile":"corp","profiles_dir":"/home/me/.config/vpn-client/profiles","session_id":"session-1","state":"connected","uptime_s":11,"netstack_drops":{"inbound":0,"outbound":0}}]}
+{"schema_version":1,"sessions":[{"profile":"corp","profiles_dir":"/home/me/.config/vpn-client/profiles","session_id":"session-1","state":"connected","uptime_s":11,"netstack_drops":{"inbound":0,"outbound":0},"protocol":"wireguard","last_error":null}]}
 ```
+
+A session that fails on its own (a reconnect that is refused, gets another address, or needs a new one-time code) stays listed as `failed`, with its uptime frozen and its `last_error`, until the profile is connected or disconnected again or the daemon exits. It does not keep the daemon from its idle exit.
 
 The JSON document, `schema_version` 1 ([`session_cmds.rs`](../../crates/vpn-cli/src/session_cmds.rs), [`protocol.rs`](../../crates/vpn-cli/src/daemon/protocol.rs)):
 
@@ -173,6 +196,8 @@ The JSON document, `schema_version` 1 ([`session_cmds.rs`](../../crates/vpn-cli/
 | `sessions[].state` | string | `connecting`, `reconnecting`, `connected`, `disconnecting`, `disconnected` or `failed`. |
 | `sessions[].uptime_s` | integer | Seconds since the session connected. |
 | `sessions[].netstack_drops.inbound`, `.outbound` | integer | Packets the userspace network stack dropped in each direction. |
+| `sessions[].protocol` | string | `wireguard`, `openvpn` or `ipsec`. |
+| `sessions[].last_error` | string or null | Why a `failed` session failed, such as `reauthentication needed: run vpn-client connect --profile corp`; `null` otherwise. |
 
 Ignore fields you do not know; new ones may appear without a version change. `connect_twice_then_status_json_reports_one_session_in_the_schema` checks the document.
 
@@ -193,7 +218,7 @@ Options:
   -h, --help                 Print help
 ```
 
-It prints `disconnected <profile>` per session. `--profile` for a profile that is not connected is `error: not connected: <name>`, exit 1. `--all` with nothing connected exits 0. `--stop` only works with `--all`.
+It prints `disconnected <profile>` per session, including a `failed` one, whose entry it clears. `--profile` for a profile that is not listed is `error: not connected: <name>`, exit 1. `--all` with nothing connected exits 0. `--stop` only works with `--all`.
 
 ## `proxy`
 
@@ -235,7 +260,7 @@ Safety:
 | Code | Meaning |
 | --- | --- |
 | 0 | Success. |
-| 1 | Runtime error: the tunnel failed or timed out, the daemon could not be started or failed its identity check, a file could not be read (including a profile name with no file), `not connected`. |
+| 1 | Runtime error: the tunnel failed or timed out, the daemon could not be started, failed its identity check or speaks another control protocol version, a file could not be read (including a profile name with no file), a prompt with no terminal to answer it, `not connected`. |
 | 2 | Usage or profile error: bad arguments, a refused profile or key file ([profiles.md](profiles.md#what-a-refusal-means)), a refused `.ovpn` directive or path in `profiles import`, an existing profile without `--force`, a non-loopback `--listen`, a profile name already connected from another directory. |
 
 Errors are printed on stderr as `error: ...`.

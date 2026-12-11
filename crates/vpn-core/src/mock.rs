@@ -30,6 +30,16 @@ pub struct MockEngine {
     behavior: MockBehavior,
     attempts: AtomicU32,
     peers: mpsc::Sender<EnginePackets>,
+    /// Set by [`MockEngine::rebinding`].
+    rebinding: Option<Rebinding>,
+}
+
+/// Tunnels a rebinding [`MockEngine`] loses.
+struct Rebinding {
+    /// Tunnels still to lose; each established tunnel takes one.
+    lost: std::sync::Mutex<u32>,
+    /// How long a lost tunnel stays up.
+    after: Duration,
 }
 
 /// Receives the engine side of every tunnel a [`MockEngine`] establishes.
@@ -47,9 +57,26 @@ impl MockEngine {
                 behavior,
                 attempts: AtomicU32::new(0),
                 peers,
+                rebinding: None,
             },
             MockPeers { rx },
         )
+    }
+
+    /// Makes the engine one a session may rebind (the client's `connect_rebinding`), and
+    /// ends each of its first `lost` established tunnels with [`VpnError::TunnelLost`]
+    /// `after` it is up, so the session reconnects through the same engine.
+    pub fn rebinding(mut self, lost: u32, after: Duration) -> Self {
+        self.rebinding = Some(Rebinding {
+            lost: std::sync::Mutex::new(lost),
+            after,
+        });
+        self
+    }
+
+    /// True when built with [`rebinding`](Self::rebinding).
+    pub fn rebinds(&self) -> bool {
+        self.rebinding.is_some()
     }
 
     /// Number of connect attempts so far.
@@ -97,9 +124,27 @@ impl VpnEngine for MockEngine {
             return Err(VpnError::Engine("mock peer receiver dropped".into()));
         }
         let cancel = ctx.cancel;
+        let lose_after = self.rebinding.as_ref().and_then(|rebinding| {
+            let mut lost = rebinding
+                .lost
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *lost = lost.checked_sub(1)?;
+            Some(rebinding.after)
+        });
         let driver = tokio::spawn(async move {
-            cancel.cancelled().await;
-            Ok(())
+            match lose_after {
+                Some(after) => tokio::select! {
+                    () = cancel.cancelled() => Ok(()),
+                    () = tokio::time::sleep(after) => {
+                        Err(VpnError::TunnelLost("mock tunnel lost".into()))
+                    }
+                },
+                None => {
+                    cancel.cancelled().await;
+                    Ok(())
+                }
+            }
         });
         Ok(EstablishedTunnel {
             config: self.behavior.tunnel.clone(),

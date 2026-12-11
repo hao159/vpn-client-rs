@@ -492,6 +492,91 @@ async fn of_two_daemons_racing_on_one_directory_exactly_one_survives() {
     }
 }
 
+/// A password prompt crosses the real control endpoint: the daemon (in this process,
+/// with mock sessions from a configuration factory) relays it to the client that
+/// connects, which answers it; `status` then names the session's protocol.
+#[cfg(feature = "testing")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_password_prompt_is_relayed_over_the_control_endpoint() {
+    use std::sync::{Arc, Mutex};
+
+    use vpn_cli::control::{Answerer, PromptOutcome, PromptQuestion};
+    use vpn_cli::daemon::{ConfigFactory, serve_with_factory};
+    use vpn_client::{ConnectConfig, MockBehavior, MockEngine, PromptRequest, TunnelConfig};
+
+    struct Password(Arc<Mutex<Vec<String>>>);
+    impl Answerer for Password {
+        fn answer(&self, question: &PromptQuestion) -> PromptOutcome {
+            self.0.lock().unwrap().push(question.text.clone());
+            PromptOutcome::Answer(zeroize::Zeroizing::new("s3cret-password".into()))
+        }
+    }
+
+    let run = private_dir();
+    let profiles = private_dir();
+    let peers = Arc::new(Mutex::new(Vec::new()));
+    let kept = Arc::clone(&peers);
+    let factory: ConfigFactory = Arc::new(move |_: &std::path::Path, name: &str| {
+        let (engine, peer) = MockEngine::new(MockBehavior {
+            fail_first: 0,
+            connect_delay: Duration::ZERO,
+            tunnel: TunnelConfig {
+                addresses: vec!["10.99.0.2/24".parse().unwrap()],
+                dns: Vec::new(),
+                mtu: 1420,
+                routes: Vec::new(),
+            },
+            prompts: vec![PromptRequest::Secret {
+                label: format!("Password for {name}"),
+            }],
+        });
+        kept.lock().unwrap().push(peer);
+        Ok(ConnectConfig::Mock(engine))
+    });
+    let server = tokio::spawn(serve_with_factory(
+        run.path().to_owned(),
+        Duration::from_secs(60),
+        factory,
+    ));
+    let deadline = tokio::time::Instant::now() + START;
+    let mut stream = loop {
+        match control::open(run.path()).await {
+            Ok(stream) => break stream,
+            Err(_) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(e) => panic!("the daemon never listened: {e}"),
+        }
+    };
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let request = Request::Connect {
+        target: target(profiles.path(), "corp"),
+    };
+    let response =
+        control::request_with_prompts(&mut stream, &request, "corp", Password(Arc::clone(&asked)))
+            .await
+            .expect("connect");
+    let (_, already) = connected(response);
+    assert!(!already);
+    assert_eq!(
+        *asked.lock().unwrap(),
+        ["[vpn-client corp → mock] Password for corp: "]
+    );
+    let listed = sessions(ask(run.path(), &spawn_with(&[]), &Request::Status).await);
+    assert_eq!(listed.len(), 1);
+    assert_eq!(
+        (listed[0].protocol.as_str(), listed[0].last_error.as_deref()),
+        ("mock", None)
+    );
+
+    ask(run.path(), &spawn_with(&[]), &Request::Shutdown).await;
+    tokio::time::timeout(START, server)
+        .await
+        .expect("the daemon stops")
+        .expect("join")
+        .expect("served");
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn clients_refuse_a_runtime_directory_others_can_enter() {

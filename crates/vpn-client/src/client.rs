@@ -130,8 +130,8 @@ impl ConnectConfig {
     }
 
     /// True when [`VpnClient::connect_rebinding`] accepts this configuration: WireGuard,
-    /// OpenVPN and IPsec. Fortinet SSL VPN and the mock engine connect only through
-    /// [`VpnClient::connect`].
+    /// OpenVPN, IPsec, and a mock engine built with `MockEngine::rebinding`. Fortinet SSL
+    /// VPN and other mock engines connect only through [`VpnClient::connect`].
     pub fn supports_rebinding(&self) -> bool {
         match *self {
             #[cfg(feature = "wireguard")]
@@ -143,7 +143,7 @@ impl ConnectConfig {
             #[cfg(feature = "fortissl")]
             ConnectConfig::FortiSsl(_) => false,
             #[cfg(feature = "mock")]
-            ConnectConfig::Mock(_) => false,
+            ConnectConfig::Mock(ref engine) => engine.rebinds(),
         }
     }
 }
@@ -163,6 +163,8 @@ fn rebinding_engine(config: ConnectConfig) -> Result<Arc<dyn VpnEngine>, Error> 
         ConnectConfig::Ipsec(c) => Ok(Arc::new(vpn_ipsec::IpsecEngine::new(c)?)),
         #[cfg(feature = "fortissl")]
         ConnectConfig::FortiSsl(_) => Err(rebinding_unsupported()),
+        #[cfg(feature = "mock")]
+        ConnectConfig::Mock(engine) if engine.rebinds() => Ok(Arc::new(engine)),
         #[cfg(feature = "mock")]
         ConnectConfig::Mock(_) => Err(rebinding_unsupported()),
     }

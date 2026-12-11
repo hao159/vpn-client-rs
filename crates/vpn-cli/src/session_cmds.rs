@@ -1,14 +1,19 @@
 //! `connect`, `status` and `disconnect`: clients of the per-user daemon (ADR 0010).
 
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{ArgGroup, Args};
 use serde::Serialize;
-use vpn_cli::control::{self, ClientStream, ControlError, Spawn};
-use vpn_cli::daemon::protocol::{ErrorClass, ProfileRef, Request, Response, SessionInfo};
+use vpn_cli::control::{
+    self, Answerer, ClientStream, ControlError, PromptOutcome, PromptQuestion, RequestError, Spawn,
+};
+use vpn_cli::daemon::protocol::{
+    ErrorClass, ProfileRef, PromptKind, Request, Response, SessionInfo, VERSION_1,
+};
 use vpn_cli::daemon::transport;
+use zeroize::Zeroizing;
 
 use crate::{EXIT_RUNTIME, EXIT_USAGE, profiles_dir};
 
@@ -97,12 +102,10 @@ pub(crate) fn daemon_failure(class: ErrorClass, message: &str) -> ExitCode {
     }
 }
 
-/// Sends one request on `stream` and returns the response, or the exit code.
-pub(crate) async fn exchange(
-    stream: &mut ClientStream,
-    request: &Request,
-) -> Result<Response, ExitCode> {
-    match control::request(stream, request).await {
+/// Maps the result of a request to its response, or prints the failure and returns the
+/// exit code.
+fn outcome(result: Result<Response, RequestError>) -> Result<Response, ExitCode> {
+    match result {
         Ok(Response::Error { class, message }) => Err(daemon_failure(class, &message)),
         Ok(response) => Ok(response),
         Err(e) => {
@@ -110,6 +113,118 @@ pub(crate) async fn exchange(
             Err(ExitCode::from(EXIT_RUNTIME))
         }
     }
+}
+
+/// Sends one request on `stream` and returns the response, or the exit code.
+pub(crate) async fn exchange(
+    stream: &mut ClientStream,
+    request: &Request,
+) -> Result<Response, ExitCode> {
+    outcome(control::request(stream, request).await)
+}
+
+/// Sends a request for `profile` that may prompt, answering the prompts on the
+/// terminal, and returns the final response or the exit code.
+pub(crate) async fn exchange_prompting(
+    stream: &mut ClientStream,
+    request: &Request,
+    profile: &str,
+) -> Result<Response, ExitCode> {
+    outcome(
+        control::request_with_prompts(stream, request, profile, TerminalAnswerer::default()).await,
+    )
+}
+
+/// Why a prompt cannot be answered without a terminal.
+pub(crate) fn no_terminal(kind: PromptKind) -> String {
+    match kind {
+        PromptKind::Secret => {
+            "profile needs a password; run in a terminal or add password_file".to_owned()
+        }
+        PromptKind::Otp => "profile needs a one-time code; run in a terminal".to_owned(),
+    }
+}
+
+/// Answers prompts on the terminal without echo; refuses when stdin is not a terminal.
+#[derive(Default)]
+pub(crate) struct TerminalAnswerer {
+    /// The terminal settings from before the prompt being read, if any.
+    saved: std::sync::Mutex<Option<SavedTerminal>>,
+}
+
+impl TerminalAnswerer {
+    fn saved(&self) -> std::sync::MutexGuard<'_, Option<SavedTerminal>> {
+        self.saved
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl Answerer for TerminalAnswerer {
+    fn answer(&self, question: &PromptQuestion) -> PromptOutcome {
+        if !std::io::stdin().is_terminal() {
+            return PromptOutcome::Refuse(no_terminal(question.kind));
+        }
+        *self.saved() = SavedTerminal::save();
+        let read = rpassword::prompt_password(&question.text);
+        self.saved().take();
+        match read {
+            Ok(text) => PromptOutcome::Answer(Zeroizing::new(text)),
+            Err(e) => PromptOutcome::Refuse(format!("cannot read the answer: {e}")),
+        }
+    }
+
+    fn cancelled(&self) {
+        eprintln!();
+        eprintln!("the prompt is no longer wanted; press Enter");
+    }
+
+    fn abandon(&self) {
+        if let Some(saved) = self.saved().take() {
+            saved.restore();
+        }
+        eprintln!();
+    }
+}
+
+/// The terminal's settings, saved before a no-echo read so that an abandoned read does
+/// not leave it without echo.
+#[cfg(unix)]
+struct SavedTerminal {
+    tty: std::fs::File,
+    termios: rustix::termios::Termios,
+}
+
+#[cfg(unix)]
+impl SavedTerminal {
+    /// The settings of `/dev/tty`, which is the terminal the prompt reads.
+    fn save() -> Option<Self> {
+        let tty = std::fs::File::open("/dev/tty").ok()?;
+        let termios = rustix::termios::tcgetattr(&tty).ok()?;
+        Some(SavedTerminal { tty, termios })
+    }
+
+    fn restore(self) {
+        let _ = rustix::termios::tcsetattr(
+            &self.tty,
+            rustix::termios::OptionalActions::Now,
+            &self.termios,
+        );
+    }
+}
+
+/// Not saved on Windows: putting the console mode back takes the console API through
+/// raw FFI, which this crate does not use for prompts.
+#[cfg(not(unix))]
+struct SavedTerminal;
+
+#[cfg(not(unix))]
+impl SavedTerminal {
+    fn save() -> Option<Self> {
+        None
+    }
+
+    fn restore(self) {}
 }
 
 fn unexpected(response: &Response) -> ExitCode {
@@ -131,7 +246,8 @@ pub(crate) async fn connect(dir: Option<PathBuf>, verbose: u8, args: ConnectArgs
         Ok(stream) => stream,
         Err(e) => return control_failure(&e),
     };
-    match exchange(&mut stream, &Request::Connect { target }).await {
+    let profile = target.profile.clone();
+    match exchange_prompting(&mut stream, &Request::Connect { target }, &profile).await {
         Ok(Response::Connected { session, .. }) => {
             println!("connected {} {}", session.profile, session.session_id);
             ExitCode::SUCCESS
@@ -176,17 +292,22 @@ pub(crate) async fn status(args: StatusArgs) -> ExitCode {
         writeln!(out, "no sessions")
     } else {
         sessions.iter().try_for_each(|s| {
-            writeln!(
+            write!(
                 out,
-                "{}\t{}\t{}\t{}\tup {}s\tdrops in {} out {}",
+                "{}\t{}\t{}\t{}\tup {}s\tdrops in {} out {}\t{}",
                 s.profile,
                 s.state,
                 s.session_id,
                 s.profiles_dir,
                 s.uptime_s,
                 s.netstack_drops.inbound,
-                s.netstack_drops.outbound
-            )
+                s.netstack_drops.outbound,
+                s.protocol
+            )?;
+            match &s.last_error {
+                Some(error) => writeln!(out, "\terror: {error}"),
+                None => writeln!(out),
+            }
         })
     };
     match written {
@@ -224,14 +345,30 @@ pub(crate) async fn disconnect(dir: Option<PathBuf>, args: DisconnectArgs) -> Ex
         }
         Err(e) => return control_failure(&e),
     };
-    match exchange(&mut stream, &Request::Disconnect { target }).await {
-        Ok(Response::Disconnected { profiles }) => {
-            for profile in profiles {
-                println!("disconnected {profile}");
-            }
+    match control::request(&mut stream, &Request::Disconnect { target }).await {
+        // A daemon of the build before prompts were relayed: `--all --stop` still
+        // stops it, and its sessions end with it.
+        Err(RequestError::Version(VERSION_1)) if args.stop => {
+            return match control::shutdown_version_1(&run).await {
+                Ok(()) => {
+                    println!("daemon stopping");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::from(EXIT_RUNTIME)
+                }
+            };
         }
-        Ok(other) => return unexpected(&other),
-        Err(code) => return code,
+        result => match outcome(result) {
+            Ok(Response::Disconnected { profiles }) => {
+                for profile in profiles {
+                    println!("disconnected {profile}");
+                }
+            }
+            Ok(other) => return unexpected(&other),
+            Err(code) => return code,
+        },
     }
     if args.stop {
         return stop_daemon(&run).await;

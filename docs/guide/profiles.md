@@ -116,7 +116,7 @@ Messages name the line and the directive, never a value, and never quote an inli
 
 Files named by path are read only from the `.ovpn`'s directory: absolute paths, `..` components, drive, UNC and device paths, hidden components (starting with `.`, such as `.git` or `.ssh`) and components ending in `.` or a space are refused before any read. An `auth-user-pass` file must sit directly beside the `.ovpn`, not in a subdirectory, so a hostile `.ovpn` cannot turn the first line of another file into the username. A symlink anywhere on the path, and anything but a regular file, is refused: on unix each directory is opened without following links and the file with `O_NOFOLLOW` and `O_NONBLOCK`; on Windows each component is checked and the opened handle must be a regular file, not a reparse point. The import lists each file it reads on stderr.
 
-A password is never copied, so an imported `auth-user-pass` profile prompts for its password. A prompted password is kept in memory only, zeroized when it is dropped, and resent on renegotiations until the server pushes an `auth-token`, which replaces it; `auth-nocache` is therefore accepted. The CLI cannot prompt yet, so for the CLI add a `password_file` under `[openvpn.user_auth]` (see [Paths and password files](#paths-and-password-files)). A profile with `auth-user-pass` must also set `verify-x509-name <name> name`; otherwise the import is refused unless `--insecure-any-server-name` is passed, which sets `insecure_any_server_name = true`.
+A password is never copied, so an imported `auth-user-pass` profile prompts for its password. A prompted password is kept in memory only, zeroized when it is dropped, and resent on renegotiations until the server pushes an `auth-token`, which replaces it; `auth-nocache` is therefore accepted. To connect without a prompt, add a `password_file` under `[openvpn.user_auth]` (see [Paths and password files](#paths-and-password-files)). A profile with `auth-user-pass` must also set `verify-x509-name <name> name`; otherwise the import is refused unless `--insecure-any-server-name` is passed, which sets `insecure_any_server_name = true`.
 
 ## IPsec
 
@@ -154,13 +154,7 @@ Field rules come from [`profile/ipsec.rs`](../../crates/vpn-client/src/profile/i
 
 A password file holds one line: a trailing newline (`\n` or `\r\n`) is dropped. An empty file, a NUL byte, a second line, text that is not UTF-8, and a password over 127 bytes (OpenVPN) or 255 bytes (IPsec) are refused.
 
-A profile without a password file, or with `otp = "append"`, needs a prompt on every connect attempt. Only the library can prompt today, through the `ConnectOptions` prompter ([library.md](library.md)); without one, `connect` refuses the configuration before any attempt (`this profile needs interactive authentication: set SessionOptions::prompter`). The `vpn-client` CLI cannot prompt yet: `connect` and `proxy` refuse such a profile before connecting with
-
-```text
-error: profile error: profile <name> needs a password_file (or a one-time code), and vpn-client cannot prompt yet
-```
-
-so give a CLI profile a `password_file` and no one-time code.
+A profile without a password file, or with `otp = "append"`, needs a prompt on every connect attempt. In the library the prompt goes through the `ConnectOptions` prompter ([library.md](library.md)); without one, `connect` refuses the configuration before any attempt (`this profile needs interactive authentication: set SessionOptions::prompter`). The `vpn-client` CLI asks on the terminal of the `connect` or `proxy` command, without echo, and fails without a terminal with `error: profile needs a password; run in a terminal or add password_file`. The daemon keeps a password it was given for the session's reconnects; a one-time code cannot be reused, so a reconnect that needs one ends the session with `reauthentication needed` ([cli.md](cli.md#prompts)). For unattended use, give the profile a `password_file` and no one-time code.
 
 Relative paths resolve against the profiles directory, not the working directory. Absolute paths are used as written. On Windows, a path must be a drive path (`C:\...`) or relative: network (`\\server\share`), device, `\\?\` and `\??\` paths are refused before any file is opened, because a profile written by someone else must not make the client send your credentials to a share or a pipe.
 

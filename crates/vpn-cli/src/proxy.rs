@@ -1,21 +1,28 @@
 //! `proxy` subcommand: a loopback TCP listener relayed through one session, held by the
 //! daemon by default or by this process with `--foreground`.
 
+use std::future::Future;
 use std::net::SocketAddr;
 use std::num::NonZeroU16;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use clap::Args;
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
-use vpn_cli::control::{self, ControlError};
-use vpn_cli::daemon::protocol::{Request, Response};
-use vpn_cli::daemon::{connect_session, transport};
-use vpn_client::{ConnectOptions, Session, VpnClient};
+use tokio::task::JoinHandle;
+use vpn_cli::control::{self, Answerer, ControlError, PromptOutcome, PromptQuestion};
+use vpn_cli::daemon::protocol::{PromptKind, Request, Response, SecretText};
+use vpn_cli::daemon::{connect_session, remote_label, transport};
+use vpn_client::{
+    ConnectOptions, PromptAnswer, PromptId, PromptRequest, Prompter, Session, VpnClient,
+};
 
-use crate::session_cmds::{control_failure, exchange, profile_ref, runtime_dir, spawn};
+use crate::session_cmds::{
+    TerminalAnswerer, control_failure, exchange_prompting, profile_ref, runtime_dir, spawn,
+};
 use crate::{EXIT_RUNTIME, EXIT_USAGE, failure, profiles_dir};
 
 /// Arguments of `vpn-client proxy`.
@@ -85,7 +92,7 @@ async fn attached(dir: Option<PathBuf>, verbose: u8, args: ProxyArgs) -> ExitCod
         remote: args.remote,
         max_connections: args.max_connections,
     };
-    match exchange(&mut stream, &request).await {
+    match exchange_prompting(&mut stream, &request, &args.profile).await {
         Ok(Response::ProxyListening { listen, session }) => {
             eprintln!("connected {}", session.session_id);
             eprintln!("listening on {listen}");
@@ -125,10 +132,30 @@ async fn foreground(dir: Option<PathBuf>, args: ProxyArgs) -> ExitCode {
         Ok(config) => config,
         Err(e) => return failure(&e),
     };
+    let prompter = Arc::new(TerminalPrompter::new(
+        &args.profile,
+        remote_label(&config),
+        TerminalAnswerer::default(),
+    ));
+    let _restore = AbandonOnExit(Arc::clone(&prompter));
+    let mut options = ConnectOptions::default();
+    if config.needs_prompter() {
+        options.session.prompter = Some(Arc::clone(&prompter) as Arc<dyn Prompter>);
+    }
     let client = VpnClient::new();
-    let session = match connect_session(&client, config, ConnectOptions::default()).await {
+    let session = match connect_session(&client, config, options).await {
         Ok(session) => session,
-        Err(e) => return failure(&e),
+        Err(e) => {
+            // A prompt this process could not show explains the failure better.
+            let refused = lock(&prompter.refused).take();
+            return match refused {
+                Some(reason) => {
+                    eprintln!("error: {reason}");
+                    ExitCode::from(EXIT_RUNTIME)
+                }
+                None => failure(&e),
+            };
+        }
     };
     eprintln!("connected {}", session.id());
 
@@ -207,6 +234,117 @@ fn profile_lock(run: &std::path::Path, name: &str) -> Result<std::fs::File, Exit
     }
 }
 
+/// Answers a foreground session's prompts on this process's terminal, with the same
+/// prefix as relayed prompts. Each prompt is asked anew, a reconnect's too.
+///
+/// One read runs on the terminal at a time. A prompt that is no longer wanted leaves its
+/// read running, with a notice to press Enter, and the next prompt waits for that read
+/// to end before it asks.
+struct TerminalPrompter<A: Answerer> {
+    profile: String,
+    remote: String,
+    /// Why a prompt could not be shown, for the error message.
+    refused: Mutex<Option<String>>,
+    answerer: Arc<A>,
+    /// The terminal's read while it runs; kept here, so a prompt dropped mid-read leaves
+    /// it to the next prompt to wait on. Holding the lock is asking on the terminal.
+    reading: tokio::sync::Mutex<Option<JoinHandle<PromptOutcome>>>,
+    /// The prompt the running read answers, until it is cancelled.
+    current: Mutex<Option<PromptId>>,
+}
+
+impl<A: Answerer> TerminalPrompter<A> {
+    fn new(profile: &str, remote: String, answerer: A) -> Self {
+        TerminalPrompter {
+            profile: profile.to_owned(),
+            remote,
+            refused: Mutex::new(None),
+            answerer: Arc::new(answerer),
+            reading: tokio::sync::Mutex::new(None),
+            current: Mutex::new(None),
+        }
+    }
+
+    async fn ask(&self, id: PromptId, request: PromptRequest) -> PromptAnswer {
+        let (kind, label) = match request {
+            PromptRequest::Secret { label } => (PromptKind::Secret, label),
+            PromptRequest::Otp { message } => (PromptKind::Otp, message),
+            _ => return PromptAnswer::Dismissed,
+        };
+        let question = PromptQuestion {
+            kind,
+            text: control::prompt_text(&self.profile, &self.remote, &label),
+        };
+        let mut reading = self.reading.lock().await;
+        if let Some(stale) = reading.as_mut() {
+            // A cancelled prompt's read: its answer is not used.
+            let _ = stale.await;
+        }
+        let answerer = Arc::clone(&self.answerer);
+        let read = reading.insert(tokio::task::spawn_blocking(move || {
+            answerer.answer(&question)
+        }));
+        *lock(&self.current) = Some(id);
+        let asked = read.await;
+        *reading = None;
+        lock(&self.current).take();
+        let refused = match asked {
+            Ok(PromptOutcome::Answer(text)) => {
+                return PromptAnswer::Text(SecretText::new(text).to_secret());
+            }
+            Ok(PromptOutcome::Dismiss) => return PromptAnswer::Dismissed,
+            Ok(PromptOutcome::Refuse(reason)) => reason,
+            Err(e) => format!("the prompt failed: {e}"),
+        };
+        *lock(&self.refused) = Some(refused);
+        PromptAnswer::Dismissed
+    }
+
+    /// Puts the terminal back if the command ends while a read still runs.
+    fn abandon(&self) {
+        if let Ok(reading) = self.reading.try_lock()
+            && reading.as_ref().is_some_and(|read| !read.is_finished())
+        {
+            self.answerer.abandon();
+        }
+    }
+}
+
+impl<A: Answerer> Prompter for TerminalPrompter<A> {
+    fn prompt<'life0, 'async_trait>(
+        &'life0 self,
+        id: PromptId,
+        request: PromptRequest,
+    ) -> Pin<Box<dyn Future<Output = PromptAnswer> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(self.ask(id, request))
+    }
+
+    fn cancel(&self, id: PromptId) {
+        let mut current = lock(&self.current);
+        if *current == Some(id) {
+            *current = None;
+            self.answerer.cancelled();
+        }
+    }
+}
+
+/// Abandons the terminal prompter's running read, if any, when the command returns.
+struct AbandonOnExit<A: Answerer>(Arc<TerminalPrompter<A>>);
+
+impl<A: Answerer> Drop for AbandonOnExit<A> {
+    fn drop(&mut self) {
+        self.0.abandon();
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Disconnects `session`; returns false after printing the error.
 async fn disconnect(session: Session) -> bool {
     match session.disconnect().await {
@@ -215,5 +353,96 @@ async fn disconnect(session: Session) -> bool {
             eprintln!("error: disconnect: {e}");
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use vpn_client::{ConnectConfig, MockBehavior, MockEngine, TunnelConfig};
+    use zeroize::Zeroizing;
+
+    use super::*;
+
+    /// A user who leaves the first prompt open until told it is no longer wanted, then
+    /// presses Enter, and types the password at the next one.
+    struct SlowUser {
+        asked: AtomicUsize,
+        reading: AtomicUsize,
+        most_reading: AtomicUsize,
+        cancelled: AtomicUsize,
+        enter: Mutex<mpsc::Sender<()>>,
+        pressed: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl Answerer for SlowUser {
+        fn answer(&self, _: &PromptQuestion) -> PromptOutcome {
+            let reading = self.reading.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most_reading.fetch_max(reading, Ordering::SeqCst);
+            let outcome = if self.asked.fetch_add(1, Ordering::SeqCst) == 0 {
+                let _ = lock(&self.pressed).recv_timeout(Duration::from_secs(10));
+                PromptOutcome::Dismiss
+            } else {
+                PromptOutcome::Answer(Zeroizing::new("s3cret-password".to_owned()))
+            };
+            self.reading.fetch_sub(1, Ordering::SeqCst);
+            outcome
+        }
+
+        fn cancelled(&self) {
+            self.cancelled.fetch_add(1, Ordering::SeqCst);
+            let _ = lock(&self.enter).send(());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_prompt_keeps_the_terminal_until_its_read_ends() {
+        let (enter, pressed) = mpsc::channel();
+        let prompter = Arc::new(TerminalPrompter::new(
+            "corp",
+            "mock".to_owned(),
+            SlowUser {
+                asked: AtomicUsize::new(0),
+                reading: AtomicUsize::new(0),
+                most_reading: AtomicUsize::new(0),
+                cancelled: AtomicUsize::new(0),
+                enter: Mutex::new(enter),
+                pressed: Mutex::new(pressed),
+            },
+        ));
+        let (engine, _peers) = MockEngine::new(MockBehavior {
+            fail_first: 0,
+            connect_delay: Duration::ZERO,
+            tunnel: TunnelConfig {
+                addresses: vec!["10.99.0.2/24".parse().unwrap()],
+                dns: Vec::new(),
+                mtu: 1420,
+                routes: Vec::new(),
+            },
+            prompts: vec![PromptRequest::Secret {
+                label: "Password".into(),
+            }],
+        });
+        let mut options = ConnectOptions::default();
+        options.session.prompter = Some(Arc::clone(&prompter) as Arc<dyn Prompter>);
+        options.session.interactive_timeout = Duration::from_millis(200);
+        let Ok(session) = VpnClient::new()
+            .connect(ConnectConfig::Mock(engine), options)
+            .await
+        else {
+            panic!("the retry's prompt is answered");
+        };
+        session.disconnect().await.unwrap();
+        let user = &prompter.answerer;
+        assert_eq!(user.asked.load(Ordering::SeqCst), 2);
+        assert_eq!(user.cancelled.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            user.most_reading.load(Ordering::SeqCst),
+            1,
+            "two reads ran on one terminal"
+        );
     }
 }

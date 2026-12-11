@@ -257,6 +257,10 @@ impl VpnEngine for IpsecEngine {
             _ = ctx.cancel.cancelled() => return Err(VpnError::Cancelled),
             r = resolve(&self.config.gateway, deadline.instant()) => r?,
         };
+        // Once per attempt, before the first datagram: names the gateway address in use.
+        let _ = ctx
+            .events
+            .try_send(SessionEvent::RemoteSelected { remote: gateway });
         let ex = tokio::select! {
             biased;
             _ = ctx.cancel.cancelled() => return Err(VpnError::Cancelled),

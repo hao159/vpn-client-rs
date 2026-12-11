@@ -109,6 +109,32 @@ allowed_ips = ["10.99.0.0/24"]
     }
 }
 
+/// Writes an IPsec profile `name` with no password file, so every connect attempt
+/// prompts for the password before it sends anything to its (unreachable) gateway.
+#[cfg(feature = "ipsec")]
+pub fn prompted_ipsec_profile(dir: &Path, name: &str) {
+    let ca = &vpn_client::testing::pki::profile_pki().ca_pem;
+    let profile = format!(
+        "protocol = \"ipsec\"\n[ipsec]\ngateway = \"192.0.2.1:4500\"\n\
+         gateway_id = \"192.0.2.1\"\nca_file = \"{name}-ca.pem\"\n\
+         eap_identity = \"alice@example.com\"\n"
+    );
+    for (file, contents) in [
+        (format!("{name}-ca.pem"), ca.as_str()),
+        (format!("{name}.toml"), profile.as_str()),
+    ] {
+        let path = dir.join(file);
+        std::fs::write(&path, contents).expect("write profile file");
+        // Profile files must not be writable by others, whatever the umask.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+                .expect("chmod profile file");
+        }
+    }
+}
+
 /// A profile reference for requests.
 pub fn target(dir: &Path, name: &str) -> ProfileRef {
     ProfileRef {
