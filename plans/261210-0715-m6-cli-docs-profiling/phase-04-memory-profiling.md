@@ -1,7 +1,7 @@
 ---
 phase: 4
 title: "Memory profiling"
-status: pending
+status: completed
 priority: P2
 effort: "10h"
 dependencies: [1]

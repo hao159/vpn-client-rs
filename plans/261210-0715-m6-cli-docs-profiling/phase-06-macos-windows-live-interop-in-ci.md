@@ -1,7 +1,7 @@
 ---
 phase: 6
 title: "macOS and Windows live interop in CI"
-status: pending
+status: completed
 priority: P2
 effort: "16h"
 dependencies: [1]

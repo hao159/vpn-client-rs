@@ -58,12 +58,12 @@ flowchart LR
 | # | Phase | Status |
 |---|-------|--------|
 | 1 | [ADR 0010 and roadmap](./phase-01-adr-and-roadmap.md) | Completed |
-| 2 | [Control daemon and IPC](./phase-02-control-daemon-and-ipc.md) | Pending |
-| 3 | [CLI commands](./phase-03-cli-commands.md) | Pending |
-| 4 | [Memory profiling](./phase-04-memory-profiling.md) | Pending |
-| 5 | [Lab VM interop and leak re-runs](./phase-05-lab-vm-interop-and-leak-reruns.md) | Pending |
-| 6 | [macOS and Windows live interop in CI](./phase-06-macos-windows-live-interop-in-ci.md) | Pending |
-| 7 | [Public docs and rustdoc](./phase-07-public-docs-and-rustdoc.md) | Pending |
+| 2 | [Control daemon and IPC](./phase-02-control-daemon-and-ipc.md) | Completed (PR #18) |
+| 3 | [CLI commands](./phase-03-cli-commands.md) | Completed (PR #19) |
+| 4 | [Memory profiling](./phase-04-memory-profiling.md) | Completed (PR #17) |
+| 5 | [Lab VM interop and leak re-runs](./phase-05-lab-vm-interop-and-leak-reruns.md) | Completed (this PR) |
+| 6 | [macOS and Windows live interop in CI](./phase-06-macos-windows-live-interop-in-ci.md) | Completed (PR #16) |
+| 7 | [Public docs and rustdoc](./phase-07-public-docs-and-rustdoc.md) | Completed (PR #20) |
 | 8 | [Security review and M6 close](./phase-08-security-review-and-m6-close.md) | Pending |
 
 **Branches:** one branch and PR per phase, each from current `origin/main` (`feat/m6-<phase-slug>`), as in M5. Phases 4, 5 and 6 can run in parallel with 2 and 3.
