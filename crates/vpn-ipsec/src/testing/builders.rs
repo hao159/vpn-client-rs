@@ -1,6 +1,7 @@
 //! Fixed-key and fixed-value builders shared by the unit tests and the fuzz entry points:
-//! deterministic SK and ESP keys, an IKE header, one payload of every kind, the RFC 2759
-//! EAP-MSCHAPv2 vectors and a valid configuration. Nothing here is random.
+//! deterministic SK and ESP keys, an IKE header, one payload of every kind, a gateway's
+//! CHILD SA and IKE SA rekey requests, the RFC 2759 EAP-MSCHAPv2 vectors and a valid
+//! configuration. Nothing here is random.
 
 use std::net::{IpAddr, SocketAddr};
 
@@ -14,8 +15,8 @@ use crate::eap::EapPeer;
 use crate::eap::test_server::EapServer;
 use crate::esp::EspSa;
 use crate::handshake::ChildSa;
-use crate::keys::ChildKeys;
-use crate::proposal::Cipher;
+use crate::keys::{ChildKeys, DhGroup, Role};
+use crate::proposal::{Cipher, ESN_NONE, IkeSuite, cipher_transforms};
 use crate::sk::IkeSaCrypto;
 use crate::wire::{
     Configuration, Delete, Header, Identification, Notify, Payload, Proposal, TrafficSelector,
@@ -63,6 +64,7 @@ pub(crate) fn esp_child(inbound: [u8; 4], outbound: [u8; 4], seal: u8, open: u8)
             encr_r: Zeroizing::new(vec![open; 36]),
             integ_r: Zeroizing::new(Vec::new()),
         },
+        role: Role::Initiator,
     }
 }
 
@@ -99,6 +101,7 @@ pub(crate) fn esp_cbc_child(
             encr_r: Zeroizing::new(vec![open; 16]),
             integ_r: Zeroizing::new(vec![open ^ 0x80; integ.key_len()]),
         },
+        role: Role::Initiator,
     }
 }
 
@@ -264,4 +267,91 @@ pub(crate) fn config(gateway: SocketAddr, ca_pem: String) -> IpsecConfig {
         eap_password: EapPassword::new("not-a-real-password".into()),
         ..IpsecConfig::default()
     }
+}
+
+/// A traffic selector for every IPv4 address, port and protocol.
+pub(crate) fn any_ipv4() -> TrafficSelector {
+    TrafficSelector {
+        ip_protocol: 0,
+        start_port: 0,
+        end_port: 65535,
+        start: v4("0.0.0.0"),
+        end: v4("255.255.255.255"),
+    }
+}
+
+fn plain(kind: u8, id: u16) -> Transform {
+    Transform {
+        kind,
+        id,
+        key_len: None,
+    }
+}
+
+/// A gateway's request to rekey the CHILD SA it receives on `rekey_spi`, as strongSwan
+/// sends it: `N(REKEY_SA), SA, Ni, [KEi], TSi, TSr`. The single proposal offers `cipher`,
+/// the group of `ke` when there is one, and no ESN, with `new_spi` as the gateway's
+/// inbound SPI of the new SA.
+pub(crate) fn child_rekey_request(
+    rekey_spi: [u8; 4],
+    new_spi: [u8; 4],
+    ni: &[u8],
+    ke: Option<(DhGroup, &[u8])>,
+    cipher: Cipher,
+) -> Vec<Payload> {
+    let mut transforms = cipher_transforms(cipher);
+    if let Some((group, _)) = ke {
+        transforms.push(plain(transform_type::KE, group.id()));
+    }
+    transforms.push(plain(transform_type::ESN, ESN_NONE));
+    let mut payloads = vec![
+        Payload::Notify(Notify {
+            protocol: protocol::ESP,
+            spi: rekey_spi.to_vec(),
+            kind: notify::REKEY_SA,
+            data: vec![],
+        }),
+        Payload::Sa(vec![Proposal {
+            number: 1,
+            protocol: protocol::ESP,
+            spi: new_spi.to_vec(),
+            transforms,
+        }]),
+        Payload::Nonce(ni.to_vec()),
+    ];
+    if let Some((group, public)) = ke {
+        payloads.push(Payload::Ke {
+            group: group.id(),
+            data: public.to_vec(),
+        });
+    }
+    payloads.push(Payload::TsI(vec![any_ipv4()]));
+    payloads.push(Payload::TsR(vec![any_ipv4()]));
+    payloads
+}
+
+/// A gateway's request to rekey the IKE SA it arrives on: `SA, Ni, KEi`, one proposal
+/// with `suite` and `new_spi` as the gateway's SPI of the new SA.
+pub(crate) fn ike_rekey_request(
+    new_spi: [u8; 8],
+    ni: &[u8],
+    ke: (DhGroup, &[u8]),
+    suite: IkeSuite,
+) -> Vec<Payload> {
+    let mut transforms = cipher_transforms(suite.cipher);
+    transforms.push(plain(transform_type::PRF, suite.prf.transform_id()));
+    transforms.push(plain(transform_type::KE, ke.0.id()));
+    vec![
+        Payload::Sa(vec![Proposal {
+            number: 1,
+            protocol: protocol::IKE,
+            spi: new_spi.to_vec(),
+            transforms,
+        }]),
+        Payload::Nonce(ni.to_vec()),
+        Payload::Ke {
+            group: ke.0.id(),
+            data: ke.1.to_vec(),
+        },
+    ]
 }

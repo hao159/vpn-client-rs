@@ -107,4 +107,4 @@ Worked example, OpenVPN ([ADR 0006](adr/0006-openvpn-rust-native.md)): `vpn-open
 - IPv6 inner traffic is implemented but unverified live.
 - Live interop has run on Linux only. macOS and Windows builds and offline tests pass in CI.
 - OpenVPN is a prototype: UDP only, split tunnel only (a pushed `redirect-gateway` is refused), renegotiation by either side, no tls-auth/tls-crypt, IPv4 inner traffic only, session rebinding through `connect_rebinding`, no profiles or CLI ([ADR 0006](adr/0006-openvpn-rust-native.md)).
-- IKEv2/IPsec is a prototype: UDP-encapsulated ESP only, ECDSA gateway certificates and EAP-MSCHAPv2 only, no rekeying (the tunnel ends at the gateway's first CHILD SA rekey), no IKE fragmentation, IPv4 inner traffic only, no profiles, CLI or session rebinding ([ADR 0007](adr/0007-ipsec-rust-native.md)).
+- IKEv2/IPsec is a prototype: UDP-encapsulated ESP only, ECDSA gateway certificates and EAP-MSCHAPv2 only, rekeys the gateway starts are answered (the client starts none yet), no IKE fragmentation, IPv4 inner traffic only, session rebinding through `connect_rebinding`, no profiles or CLI ([ADR 0007](adr/0007-ipsec-rust-native.md)).

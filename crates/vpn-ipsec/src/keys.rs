@@ -1,5 +1,9 @@
-//! IKEv2 key material (RFC 7296 §2.13, §2.14, §2.17): the PRF and prf+, ECDH key shares
-//! (RFC 5903, RFC 8031), SKEYSEED, the seven `SK_*` values and child SA keys.
+//! IKEv2 key material (RFC 7296 §2.13, §2.14, §2.17, §2.18): the PRF and prf+, ECDH key
+//! shares (RFC 5903, RFC 8031), SKEYSEED for a new and for a rekeyed IKE SA, the seven
+//! `SK_*` values and child SA keys.
+//!
+//! Key direction belongs to the exchange that created the keys: the `_i` keys protect
+//! what that exchange's initiator sends. [`Role`] says which side we were.
 //!
 //! With AES-GCM there are no integrity keys: `SK_ai`, `SK_ar` and the child integrity
 //! keys are empty, and each encryption key carries its 4-byte salt (RFC 5282 §7.1). The
@@ -22,6 +26,16 @@ const PRF_PLUS_MAX_ROUNDS: usize = 255;
 
 /// A secret byte string, wiped on drop.
 pub(crate) type Secret = Zeroizing<Vec<u8>>;
+
+/// Our side in the exchange that created a set of keys (RFC 7296 §2.2): the initiator
+/// seals with the `_i` keys, the responder with the `_r` keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Role {
+    /// We sent the request: our `IKE_SA_INIT`/`IKE_AUTH`, or a rekey we started.
+    Initiator,
+    /// The gateway sent the request, as in a rekey it started.
+    Responder,
+}
 
 /// Why a key operation failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -246,6 +260,24 @@ pub(crate) fn skeyseed(prf: Prf, ni: &[u8], nr: &[u8], shared: &[u8]) -> Secret 
     prf.prf(&nonces, shared)
 }
 
+/// SKEYSEED of an IKE SA that rekeys another: `prf(SK_d(old), g^ir(new) | Ni | Nr)`
+/// (RFC 7296 §2.18). `prf` is the old IKE SA's PRF. strongSwan also uses the old PRF for
+/// the `prf+` that follows (`keymat_v2.c:361-383`), where the RFC names the new one; a
+/// rekey keeps the PRF unchanged, so the two agree.
+pub(crate) fn rekey_skeyseed(
+    prf: Prf,
+    old_sk_d: &[u8],
+    shared: &[u8],
+    ni: &[u8],
+    nr: &[u8],
+) -> Secret {
+    let mut data = Zeroizing::new(Vec::with_capacity(shared.len() + ni.len() + nr.len()));
+    data.extend_from_slice(shared);
+    data.extend_from_slice(ni);
+    data.extend_from_slice(nr);
+    prf.prf(old_sk_d, &data)
+}
+
 /// The IKE SA keys.
 pub(crate) struct IkeKeys {
     /// `SK_d`: seeds child SA keys.
@@ -309,16 +341,35 @@ pub(crate) fn derive_ike_keys(
 }
 
 /// The keys of one child SA per direction: the encryption key (and AES-GCM salt), and
-/// the integrity key, empty for AES-GCM.
+/// the integrity key, empty for AES-GCM. "Initiator" is the initiator of the exchange that
+/// created the child SA.
 pub(crate) struct ChildKeys {
-    /// Initiator-to-responder (our outbound) encryption key.
+    /// Initiator-to-responder encryption key.
     pub(crate) encr_i: Secret,
     /// Initiator-to-responder integrity key.
     pub(crate) integ_i: Secret,
-    /// Responder-to-initiator (our inbound) encryption key.
+    /// Responder-to-initiator encryption key.
     pub(crate) encr_r: Secret,
     /// Responder-to-initiator integrity key.
     pub(crate) integ_r: Secret,
+}
+
+impl ChildKeys {
+    /// The `(encryption, integrity)` keys we seal with in `role`.
+    pub(crate) fn outbound(&self, role: Role) -> (&[u8], &[u8]) {
+        match role {
+            Role::Initiator => (&self.encr_i, &self.integ_i),
+            Role::Responder => (&self.encr_r, &self.integ_r),
+        }
+    }
+
+    /// The `(encryption, integrity)` keys we open with in `role`.
+    pub(crate) fn inbound(&self, role: Role) -> (&[u8], &[u8]) {
+        match role {
+            Role::Initiator => (&self.encr_r, &self.integ_r),
+            Role::Responder => (&self.encr_i, &self.integ_i),
+        }
+    }
 }
 
 impl fmt::Debug for ChildKeys {
@@ -327,17 +378,21 @@ impl fmt::Debug for ChildKeys {
     }
 }
 
-/// Derives child SA keys without PFS: `KEYMAT = prf+(SK_d, Ni | Nr)`, initiator-to-
-/// responder keys first, and in each direction the encryption key before the integrity
-/// key (RFC 7296 §2.17).
+/// Derives child SA keys: `KEYMAT = prf+(SK_d, [g^ir] | Ni | Nr)`, with the shared secret
+/// of a CREATE_CHILD_SA key exchange when there was one (PFS), initiator-to-responder keys
+/// first, and in each direction the encryption key before the integrity key (RFC 7296
+/// §2.17).
 pub(crate) fn derive_child_keys(
     prf: Prf,
     cipher: Cipher,
     sk_d: &[u8],
+    shared: Option<&[u8]>,
     ni: &[u8],
     nr: &[u8],
 ) -> Result<ChildKeys, KeyError> {
-    let mut seed = Vec::with_capacity(ni.len() + nr.len());
+    let shared = shared.unwrap_or_default();
+    let mut seed = Zeroizing::new(Vec::with_capacity(shared.len() + ni.len() + nr.len()));
+    seed.extend_from_slice(shared);
     seed.extend_from_slice(ni);
     seed.extend_from_slice(nr);
     let e = cipher.encr_len();
@@ -513,7 +568,8 @@ mod tests {
         assert!(keys.sk_ai.is_empty() && keys.sk_ar.is_empty());
 
         let gcm = Cipher::Gcm { key_len: 32 };
-        let child = derive_child_keys(prf, gcm, &keys.sk_d, kat.get("ni"), kat.get("nr")).unwrap();
+        let child =
+            derive_child_keys(prf, gcm, &keys.sk_d, None, kat.get("ni"), kat.get("nr")).unwrap();
         assert!(child.integ_i.is_empty() && child.integ_r.is_empty());
         assert_eq!(
             child.encr_i.as_slice(),
@@ -559,7 +615,7 @@ mod tests {
             assert_eq!(value.as_slice(), &stream[at..at + len], "{name}");
             at += len;
         }
-        let child = derive_child_keys(prf, cipher, &keys.sk_d, &ni, &nr).unwrap();
+        let child = derive_child_keys(prf, cipher, &keys.sk_d, None, &ni, &nr).unwrap();
         let keymat = prf
             .prf_plus(&keys.sk_d, &[&ni[..], &nr].concat(), 2 * (16 + 32))
             .unwrap();
@@ -567,5 +623,71 @@ mod tests {
         assert_eq!(child.integ_i.as_slice(), &keymat[16..48]);
         assert_eq!(child.encr_r.as_slice(), &keymat[48..64]);
         assert_eq!(child.integ_r.as_slice(), &keymat[64..96]);
+    }
+    /// RFC 7296 §2.17: with a CREATE_CHILD_SA key exchange the shared secret leads the
+    /// seed, `KEYMAT = prf+(SK_d, g^ir | Ni | Nr)`; without one the seed is `Ni | Nr`.
+    #[test]
+    fn child_keys_put_the_pfs_secret_before_the_nonces() {
+        let prf = Prf::HmacSha256;
+        let gcm = Cipher::Gcm { key_len: 32 };
+        let (sk_d, shared, ni, nr) = ([0x0d; 32], [0x5a; 32], [0x01; 32], [0x02; 32]);
+        let pfs = derive_child_keys(prf, gcm, &sk_d, Some(&shared), &ni, &nr).unwrap();
+        let keymat = prf
+            .prf_plus(&sk_d, &[&shared[..], &ni, &nr].concat(), 2 * 36)
+            .unwrap();
+        assert_eq!(pfs.encr_i.as_slice(), &keymat[..36]);
+        assert_eq!(pfs.encr_r.as_slice(), &keymat[36..]);
+        let plain = derive_child_keys(prf, gcm, &sk_d, None, &ni, &nr).unwrap();
+        assert_ne!(plain.encr_i, pfs.encr_i);
+        let empty = derive_child_keys(prf, gcm, &sk_d, Some(&[]), &ni, &nr).unwrap();
+        assert_eq!(
+            empty.encr_i, plain.encr_i,
+            "no secret is the RFC's no-PFS seed"
+        );
+    }
+
+    /// RFC 7296 §2.18: `SKEYSEED = prf(SK_d(old), g^ir | Ni | Nr)`, keyed with the old
+    /// `SK_d` (where the first SKEYSEED is keyed with the nonces), and the seven keys then
+    /// come from the new nonces and SPIs.
+    #[test]
+    fn rekeyed_ike_sa_seeds_from_the_old_sk_d() {
+        let prf = Prf::HmacSha384;
+        let (old_sk_d, shared, ni, nr) = ([0x0d; 48], [0x5a; 48], [0x01; 32], [0x02; 48]);
+        let seed = rekey_skeyseed(prf, &old_sk_d, &shared, &ni, &nr);
+        let expected = prf.prf(&old_sk_d, &[&shared[..], &ni, &nr].concat());
+        assert_eq!(*seed, *expected);
+        assert_eq!(seed.len(), 48);
+        assert_ne!(*seed, *skeyseed(prf, &ni, &nr, &shared));
+        let (spi_i, spi_r) = ([7u8; 8], [8u8; 8]);
+        let gcm = Cipher::Gcm { key_len: 16 };
+        let keys = derive_ike_keys(prf, gcm, &seed, &ni, &nr, &spi_i, &spi_r).unwrap();
+        let stream = prf
+            .prf_plus(&seed, &[&ni[..], &nr, &spi_i, &spi_r].concat(), 48 + 2 * 20)
+            .unwrap();
+        assert_eq!(keys.sk_d.as_slice(), &stream[..48]);
+        assert_eq!(keys.sk_ei.as_slice(), &stream[48..68]);
+        assert_eq!(keys.sk_er.as_slice(), &stream[68..88]);
+    }
+
+    #[test]
+    fn child_key_direction_follows_the_role() {
+        let keys = derive_child_keys(
+            Prf::HmacSha256,
+            Cipher::Cbc {
+                key_len: 16,
+                integ: crate::cbc_hmac::Integ::Sha256,
+            },
+            &[1; 32],
+            None,
+            &[2; 32],
+            &[3; 32],
+        )
+        .unwrap();
+        let i = (keys.encr_i.as_slice(), keys.integ_i.as_slice());
+        let r = (keys.encr_r.as_slice(), keys.integ_r.as_slice());
+        assert_eq!(keys.outbound(Role::Initiator), i);
+        assert_eq!(keys.inbound(Role::Initiator), r);
+        assert_eq!(keys.outbound(Role::Responder), r);
+        assert_eq!(keys.inbound(Role::Responder), i);
     }
 }
