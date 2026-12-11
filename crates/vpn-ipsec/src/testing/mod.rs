@@ -6,6 +6,8 @@ mod builders;
 #[cfg(test)]
 mod fixtures;
 pub mod fuzz;
+#[cfg(test)]
+pub(crate) mod in_flight;
 
 pub(crate) use builders::*;
 #[cfg(test)]

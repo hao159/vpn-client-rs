@@ -18,6 +18,7 @@ use crate::eap::test_server::EapServer;
 use crate::esp::EspSa;
 use crate::keys::{Prf, derive_child_keys, derive_ike_keys, skeyseed};
 use crate::proposal::{ENCR_AES_GCM_16, ESN_NONE};
+use crate::testing::in_flight::Link;
 use crate::verifier::tests::{GATEWAY, Leaf, TestCa};
 use crate::wire::{Proposal, Transform, payload_type, protocol, transform_type};
 
@@ -774,6 +775,9 @@ pub(crate) async fn serve(
     let socket = std::sync::Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
     let addr = socket.local_addr().unwrap();
     let (stop_tx, mut stop) = tokio::sync::oneshot::channel::<()>();
+    // Virtual time stands still while a datagram between the client and the gateway is in
+    // flight, so loopback delivery time never fires the client's timers.
+    let link = Link::install();
     let task = tokio::spawn(async move {
         let mut buf = vec![0u8; 65_536];
         let mut stopping = false;
@@ -795,9 +799,10 @@ pub(crate) async fn serve(
                     // Windows reports an ICMP port unreachable for an earlier datagram (to a
                     // client socket that has since closed) as a receive error.
                     let Ok((n, from)) = r else { continue };
+                    link.gateway_read();
                     if n < 4 || buf[..4] != [0; 4] {
                         if let Some(echo) = gw.esp_echo(&buf[..n]) {
-                            let _ = socket.send_to(&echo, from).await;
+                            send_to(&socket, &link, &echo, from).await;
                         }
                         continue;
                     }
@@ -809,26 +814,37 @@ pub(crate) async fn serve(
                     match gw.hold.take() {
                         Some(delay) => {
                             let socket = std::sync::Arc::clone(&socket);
+                            let link = link.clone();
                             tokio::spawn(async move {
                                 tokio::time::sleep(delay).await;
                                 for d in datagrams {
-                                    let _ = socket.send_to(&d, from).await;
+                                    send_to(&socket, &link, &d, from).await;
                                 }
                             });
                         }
                         None => {
                             for d in datagrams {
-                                let _ = socket.send_to(&d, from).await;
+                                send_to(&socket, &link, &d, from).await;
                             }
                         }
                     }
                 }
                 _ = &mut stop, if !stopping => stopping = true,
-                _ = quiet => return gw,
+                _ = quiet => {
+                    link.close();
+                    return gw;
+                }
             }
         }
     });
     (addr, task, stop_tx)
+}
+
+/// Sends one gateway datagram and reports it to `link`.
+async fn send_to(socket: &UdpSocket, link: &Link, datagram: &[u8], to: SocketAddr) {
+    if socket.send_to(datagram, to).await.is_ok() {
+        link.gateway_sent();
+    }
 }
 
 /// Real time the scripted gateway waits for late datagrams once it is told to stop.
@@ -1077,8 +1093,7 @@ async fn silence_after_the_init_reply_restarts_within_the_budget() {
     assert!(o.result.is_ok(), "{:?}", o.result.err());
     assert_eq!(o.gateway.init_count, 2);
     // The restart waits out FIRST_AUTH_WAIT and then completes before the connect
-    // deadline (`run_with`'s 14 s). Paused time auto-advances while real socket I/O is
-    // in flight, so a tighter upper bound flakes on slow runners.
+    // deadline (`run_with`'s 14 s).
     assert!(
         o.elapsed >= FIRST_AUTH_WAIT && o.elapsed < Duration::from_secs(14),
         "{:?}",
@@ -1102,9 +1117,7 @@ async fn one_loss_on_each_exchange_still_connects() {
             o.result.err()
         );
         assert!(o.gateway.dropped, "exchange {n} was not reached");
-        // Recovered by a retransmit, not a restart. (Elapsed time is not asserted: paused
-        // time auto-advances while real socket I/O is in flight, which on slow runners
-        // adds retransmit rounds.)
+        // Recovered by a retransmit, not a restart.
         assert_eq!(o.result.unwrap().stats.attempts, 1, "exchange {n}");
     }
 }

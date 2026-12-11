@@ -92,12 +92,15 @@ impl Exchanger {
         let mut datagram = Vec::with_capacity(NON_ESP_MARKER.len() + msg.len());
         datagram.extend_from_slice(&NON_ESP_MARKER);
         datagram.extend_from_slice(msg);
-        self.socket.send(&datagram).await.map(|_| ())
+        self.send_raw(&datagram).await
     }
 
     /// Sends a raw datagram (ESP or a NAT keepalive).
     pub(crate) async fn send_raw(&self, datagram: &[u8]) -> io::Result<()> {
-        self.socket.send(datagram).await.map(|_| ())
+        let r = self.socket.send(datagram).await;
+        #[cfg(test)]
+        crate::testing::in_flight::client_sent(&r);
+        r.map(|_| ())
     }
 
     /// Sends an IKE message without waiting for socket space; for a last message on the
@@ -110,14 +113,18 @@ impl Exchanger {
     pub(crate) fn try_send_raw(&self, datagram: &[u8]) -> io::Result<()> {
         // A direct non-blocking send: tokio's `try_send` refuses without a syscall until the
         // socket has once been polled writable, which a quiet tunnel may never have been.
-        socket2::SockRef::from(&self.socket)
-            .send(datagram)
-            .map(|_| ())
+        let r = socket2::SockRef::from(&self.socket).send(datagram);
+        #[cfg(test)]
+        crate::testing::in_flight::client_sent(&r);
+        r.map(|_| ())
     }
 
     /// Receives one raw datagram of any kind.
     pub(crate) async fn recv_raw(&self, buf: &mut [u8]) -> io::Result<usize> {
-        self.socket.recv(buf).await
+        let r = self.socket.recv(buf).await;
+        #[cfg(test)]
+        crate::testing::in_flight::client_read(&r);
+        r
     }
 
     /// Receives the next IKE message (marker stripped) before `until`; datagrams without
@@ -125,7 +132,7 @@ impl Exchanger {
     pub(crate) async fn recv_until(&self, until: Instant) -> io::Result<Option<Vec<u8>>> {
         let mut buf = vec![0u8; RECV_BUF];
         loop {
-            let n = match tokio::time::timeout_at(until, self.socket.recv(&mut buf)).await {
+            let n = match tokio::time::timeout_at(until, self.recv_raw(&mut buf)).await {
                 Err(_) => return Ok(None),
                 Ok(Err(e)) if vpn_core::is_transient_udp_error(&e) => continue,
                 Ok(r) => r?,
