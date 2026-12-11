@@ -252,12 +252,15 @@ impl Staging {
         let suffix = getrandom::u64()
             .map_err(|e| Error::Io(std::io::Error::other(format!("random name: {e}"))))?;
         let path = dir.join(format!("{STAGING_PREFIX}{suffix:016x}"));
-        let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
-        {
+        let builder = {
             use std::os::unix::fs::DirBuilderExt;
+            let mut builder = std::fs::DirBuilder::new();
             builder.mode(0o700);
-        }
+            builder
+        };
+        #[cfg(not(unix))]
+        let builder = std::fs::DirBuilder::new();
         builder
             .create(&path)
             .map_err(|e| io_context(e, &path.display()))?;
