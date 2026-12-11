@@ -1,0 +1,9 @@
+protocol = "ipsec"
+
+[ipsec]
+gateway = "192.0.2.1:4500"
+gateway_id = "192.0.2.1"
+ca_file = "gw-ca.pem"
+eap_identity = "alice@example.com"
+fortigate_compat = true
+push_wait_secs = 30

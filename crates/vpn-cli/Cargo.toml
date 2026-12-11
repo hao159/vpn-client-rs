@@ -23,6 +23,12 @@ name = "vpn-client"
 path = "src/main.rs"
 doc = false
 
+# Experimental protocols the binary loads from profiles; WireGuard is always built in.
+[features]
+default = ["openvpn", "ipsec"]
+openvpn = ["vpn-client-rs/openvpn"]
+ipsec = ["vpn-client-rs/ipsec"]
+
 [dependencies]
 vpn-client-rs.workspace = true
 base64.workspace = true
@@ -47,5 +53,5 @@ windows-sys.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-vpn-client-rs = { workspace = true, features = ["mock"] }
+vpn-client-rs = { workspace = true, features = ["mock", "testing"] }
 vpn-wireguard = { workspace = true, features = ["testing"] }

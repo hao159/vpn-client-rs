@@ -48,7 +48,7 @@ async fn one_packet_echoes_through_connect_and_the_packet_channel() {
     let mut cfg = config(addr, ca.pem.clone());
     cfg.gateway_id = GATEWAY.into();
     cfg.eap_identity = IDENTITY.into();
-    cfg.eap_password = crate::config::EapPassword::new(PASSWORD.into());
+    cfg.eap_password = Some(crate::config::EapPassword::new(PASSWORD.into()));
     let engine = IpsecEngine::new(cfg).unwrap();
     assert_eq!(engine.capabilities(), IpsecEngine::static_capabilities());
     let cancel = CancellationToken::new();
@@ -162,7 +162,7 @@ async fn a_failure_after_the_handshake_deletes_the_ike_sa() {
     let mut cfg = config(addr, ca.pem.clone());
     cfg.gateway_id = GATEWAY.into();
     cfg.eap_identity = IDENTITY.into();
-    cfg.eap_password = crate::config::EapPassword::new(PASSWORD.into());
+    cfg.eap_password = Some(crate::config::EapPassword::new(PASSWORD.into()));
     let cancel = CancellationToken::new();
     let (ctx, _events) = context(&cancel);
     let r = IpsecEngine::new(cfg).unwrap().connect(ctx).await;
@@ -181,7 +181,7 @@ fn mfa_config(addr: std::net::SocketAddr, ca: &TestCa, password: &str) -> IpsecC
     let mut cfg = config(addr, ca.pem.clone());
     cfg.gateway_id = GATEWAY.into();
     cfg.eap_identity = IDENTITY.into();
-    cfg.eap_password = crate::config::EapPassword::new(password.into());
+    cfg.eap_password = Some(crate::config::EapPassword::new(password.into()));
     cfg
 }
 
@@ -230,6 +230,183 @@ async fn a_one_time_code_without_a_prompter_fails_before_any_ike_traffic() {
     assert!(matches!(r, Err(VpnError::Rejected(_))), "{:?}", r.err());
     stop.send(()).unwrap();
     assert_eq!(gateway.await.unwrap().distinct_requests, 0);
+}
+
+/// Answers each prompt in turn from `answers` (`None` dismisses it); the task returns
+/// the requests seen.
+fn answer_prompts(
+    answers: Vec<Option<&'static str>>,
+) -> (
+    std::sync::Arc<vpn_core::ChannelPrompter>,
+    tokio::task::JoinHandle<Vec<PromptRequest>>,
+) {
+    let (prompter, mut channel) = vpn_core::prompt_channel(1);
+    let task = tokio::spawn(async move {
+        let mut seen = Vec::new();
+        for answer in answers {
+            let Some(pending) = channel.requests.recv().await else {
+                break;
+            };
+            seen.push(pending.request);
+            let reply = match answer {
+                Some(text) => vpn_core::PromptAnswer::Text(text.to_string().into()),
+                None => vpn_core::PromptAnswer::Dismissed,
+            };
+            channel.answer(pending.id, reply);
+        }
+        seen
+    });
+    (std::sync::Arc::new(prompter), task)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_missing_password_is_prompted_before_any_ike_traffic() {
+    let ca = TestCa::new("engine ca");
+    let (addr, gateway, stop) = serve(Gateway::new(Behaviour::default(), &ca)).await;
+    let mut cfg = mfa_config(addr, &ca, PASSWORD);
+    cfg.eap_password = None;
+    let engine = IpsecEngine::new(cfg).unwrap();
+    assert!(engine.config.needs_prompter());
+    let (prompter, asked) = answer_prompts(vec![Some(PASSWORD)]);
+    let cancel = CancellationToken::new();
+    let (mut ctx, _events) = context(&cancel);
+    ctx.deadline =
+        vpn_core::ConnectDeadline::new(Duration::from_secs(15), Duration::from_secs(300));
+    ctx.prompter = Some(prompter);
+    let tunnel = engine.connect(ctx).await.unwrap();
+    assert_eq!(
+        asked.await.unwrap(),
+        vec![PromptRequest::Secret {
+            label: format!("IPsec password for {IDENTITY}")
+        }]
+    );
+    cancel.cancel();
+    assert!(tunnel.driver.await.unwrap().is_ok());
+    stop.send(()).unwrap();
+    assert!(gateway.await.unwrap().established);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_password_is_prompted_before_the_one_time_code() {
+    let ca = TestCa::new("engine ca");
+    let (addr, gateway, stop) = serve(Gateway::new(Behaviour::default(), &ca)).await;
+    // The gateway's password is PASSWORD; the code supplies its tail.
+    let split = PASSWORD.len() - 4;
+    let mut cfg = mfa_config(addr, &ca, PASSWORD);
+    cfg.eap_password = None;
+    cfg.otp = OtpMode::Append;
+    let (prompter, asked) =
+        answer_prompts(vec![Some(&PASSWORD[..split]), Some(&PASSWORD[split..])]);
+    let cancel = CancellationToken::new();
+    let (mut ctx, _events) = context(&cancel);
+    ctx.deadline =
+        vpn_core::ConnectDeadline::new(Duration::from_secs(15), Duration::from_secs(300));
+    ctx.prompter = Some(prompter);
+    let tunnel = IpsecEngine::new(cfg).unwrap().connect(ctx).await.unwrap();
+    let asked = asked.await.unwrap();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert!(
+        matches!(asked[0], PromptRequest::Secret { .. }),
+        "{asked:?}"
+    );
+    assert!(matches!(asked[1], PromptRequest::Otp { .. }), "{asked:?}");
+    cancel.cancel();
+    assert!(tunnel.driver.await.unwrap().is_ok());
+    stop.send(()).unwrap();
+    assert!(gateway.await.unwrap().established);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dismissed_password_prompt_cancels_before_any_ike_traffic() {
+    let ca = TestCa::new("engine ca");
+    let (addr, gateway, stop) = serve(Gateway::new(Behaviour::default(), &ca)).await;
+    let mut cfg = mfa_config(addr, &ca, PASSWORD);
+    cfg.eap_password = None;
+    cfg.otp = OtpMode::Append;
+    let (prompter, asked) = answer_prompts(vec![None]);
+    let cancel = CancellationToken::new();
+    let (mut ctx, _events) = context(&cancel);
+    ctx.deadline =
+        vpn_core::ConnectDeadline::new(Duration::from_secs(15), Duration::from_secs(300));
+    ctx.prompter = Some(prompter);
+    let r = IpsecEngine::new(cfg).unwrap().connect(ctx).await;
+    assert!(matches!(r, Err(VpnError::Cancelled)), "{:?}", r.err());
+    assert_eq!(
+        asked.await.unwrap().len(),
+        1,
+        "no code is asked after a dismissal"
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    stop.send(()).unwrap();
+    assert_eq!(gateway.await.unwrap().distinct_requests, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_missing_password_without_a_prompter_is_rejected_before_any_ike_traffic() {
+    let ca = TestCa::new("engine ca");
+    let (addr, gateway, stop) = serve(Gateway::new(Behaviour::default(), &ca)).await;
+    let mut cfg = mfa_config(addr, &ca, PASSWORD);
+    cfg.eap_password = None;
+    let cancel = CancellationToken::new();
+    let (ctx, _events) = context(&cancel);
+    let r = IpsecEngine::new(cfg).unwrap().connect(ctx).await;
+    assert!(matches!(r, Err(VpnError::Rejected(_))), "{:?}", r.err());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    stop.send(()).unwrap();
+    assert_eq!(gateway.await.unwrap().distinct_requests, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_empty_entered_password_is_rejected_before_any_ike_traffic() {
+    let ca = TestCa::new("engine ca");
+    let (addr, gateway, stop) = serve(Gateway::new(Behaviour::default(), &ca)).await;
+    let mut cfg = mfa_config(addr, &ca, PASSWORD);
+    cfg.eap_password = None;
+    let (prompter, _asked) = answer_prompts(vec![Some("")]);
+    let cancel = CancellationToken::new();
+    let (mut ctx, _events) = context(&cancel);
+    ctx.deadline =
+        vpn_core::ConnectDeadline::new(Duration::from_secs(15), Duration::from_secs(300));
+    ctx.prompter = Some(prompter);
+    let r = IpsecEngine::new(cfg).unwrap().connect(ctx).await;
+    assert!(
+        matches!(r, Err(VpnError::Rejected(ref m)) if m.contains("empty")),
+        "{:?}",
+        r.err()
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    stop.send(()).unwrap();
+    assert_eq!(gateway.await.unwrap().distinct_requests, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_gateway_host_name_is_resolved_when_connecting() {
+    let ca = TestCa::new("engine ca");
+    let (addr, gateway, stop) = serve(Gateway::new(Behaviour::default(), &ca)).await;
+    let mut cfg = mfa_config(addr, &ca, PASSWORD);
+    cfg.gateway = format!("localhost:{}", addr.port());
+    let cancel = CancellationToken::new();
+    let (ctx, _events) = context(&cancel);
+    let tunnel = IpsecEngine::new(cfg).unwrap().connect(ctx).await.unwrap();
+    cancel.cancel();
+    assert!(tunnel.driver.await.unwrap().is_ok());
+    stop.send(()).unwrap();
+    assert!(gateway.await.unwrap().established);
+}
+
+#[tokio::test]
+async fn an_unresolvable_gateway_is_a_retryable_error() {
+    let ca = TestCa::new("engine ca");
+    let mut cfg = mfa_config("127.0.0.1:9".parse().unwrap(), &ca, PASSWORD);
+    // `.invalid` never resolves (RFC 6761).
+    cfg.gateway = "gateway.invalid:4500".into();
+    let (ctx, _events) = context(&CancellationToken::new());
+    let r = IpsecEngine::new(cfg).unwrap().connect(ctx).await;
+    assert!(
+        matches!(r, Err(VpnError::Handshake(ref m)) if m.contains("gateway.invalid")),
+        "{:?}",
+        r.err()
+    );
 }
 
 #[tokio::test(start_paused = true)]

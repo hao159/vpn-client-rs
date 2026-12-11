@@ -260,11 +260,11 @@ pub(crate) fn rfc_server(identity: &str, password: &str) -> EapServer {
 /// A valid configuration for `ca_pem`; tests change single fields.
 pub(crate) fn config(gateway: SocketAddr, ca_pem: String) -> IpsecConfig {
     IpsecConfig {
-        gateway,
+        gateway: gateway.to_string(),
         ca_pem,
         gateway_id: "gw.example.test".into(),
         eap_identity: "user@example.test".into(),
-        eap_password: EapPassword::new("not-a-real-password".into()),
+        eap_password: Some(EapPassword::new("not-a-real-password".into())),
         ..IpsecConfig::default()
     }
 }

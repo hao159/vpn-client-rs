@@ -19,7 +19,7 @@ vpn-openvpn = { path = "../crates/vpn-openvpn", features = ["testing"] }
 vpn-fortissl = { path = "../crates/vpn-fortissl", features = ["testing"] }
 vpn-wireguard = { path = "../crates/vpn-wireguard", features = ["testing"] }
 vpn-netstack = { path = "../crates/vpn-netstack", features = ["testing"] }
-vpn-client-rs = { path = "../crates/vpn-client", features = ["testing", "wireguard"] }
+vpn-client-rs = { path = "../crates/vpn-client", features = ["testing", "wireguard", "openvpn", "ipsec"] }
 
 [[example]]
 name = "extract_seeds"

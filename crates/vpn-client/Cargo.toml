@@ -31,7 +31,7 @@ ipsec = ["dep:vpn-ipsec"]
 fortissl = ["dep:vpn-fortissl"]
 mock = ["vpn-core/mock"]
 # Fuzz entry points, for the fuzz crate and benchmarks.
-testing = ["vpn-wireguard?/testing"]
+testing = ["vpn-wireguard?/testing", "dep:rcgen"]
 
 [dependencies]
 vpn-core.workspace = true
@@ -40,6 +40,8 @@ vpn-wireguard = { workspace = true, optional = true }
 vpn-openvpn = { workspace = true, optional = true }
 vpn-ipsec = { workspace = true, optional = true }
 vpn-fortissl = { workspace = true, optional = true }
+# Throwaway certificates for the `testing` fixtures.
+rcgen = { workspace = true, optional = true }
 async-trait.workspace = true
 getrandom.workspace = true
 hickory-proto.workspace = true
@@ -63,6 +65,7 @@ windows-sys.workspace = true
 base64.workspace = true
 criterion.workspace = true
 dhat.workspace = true
+rcgen.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 tracing-subscriber.workspace = true
@@ -76,6 +79,10 @@ required-features = ["wireguard", "mock"]
 [[test]]
 name = "profile"
 required-features = ["wireguard"]
+
+[[test]]
+name = "profile_protocols"
+required-features = ["testing"]
 
 [[test]]
 name = "multi_session"

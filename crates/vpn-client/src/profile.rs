@@ -1,35 +1,53 @@
-//! TOML connection profiles with credentials in separate key files.
+//! TOML connection profiles with credentials in separate files.
 //!
-//! A profile is `<dir>/<name>.toml`. Keys never appear inline: the private key and the
-//! optional preshared key live in their own files, referenced by path (relative paths
-//! resolve against the profile directory). Key files must be regular files, not
-//! symlinks. On unix, the profile file, the profile directory and the key files must be
-//! owned by the current user or root; the profile file and directory must not be
-//! writable by group or others, and key files must have no group or other permission
-//! bits. On Windows, the same rules apply to the owner and the DACL (the `acl` module
-//! lists the exact rights), and key paths must be local: a profile written by someone
-//! else must not make the client open a network share or a named pipe.
+//! A profile is `<dir>/<name>.toml`. Secrets never appear inline: private keys,
+//! preshared and static keys, and passwords live in their own files, referenced by path
+//! (relative paths resolve against the profile directory). A password with no file is
+//! prompted. Secret files must be regular files, not symlinks. On unix, the profile file,
+//! the profile directory and every file it names must be owned by the current user or
+//! root; the profile file, the directory and certificate files must not be writable by
+//! group or others, and secret files must have no group or other permission bits. On
+//! Windows, the same rules apply to the owner and the DACL (the `acl` module lists the
+//! exact rights), and file paths must be local: a profile written by someone else must
+//! not make the client open a network share or a named pipe.
 
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use zeroize::Zeroizing;
 
 use crate::Error;
-#[cfg(feature = "wireguard")]
+#[cfg(any(feature = "wireguard", feature = "openvpn", feature = "ipsec"))]
 use crate::client::ConnectConfig;
 
 #[cfg(any(windows, test))]
 pub(crate) mod acl;
+mod files;
+#[cfg(feature = "ipsec")]
+mod ipsec;
+#[cfg(feature = "openvpn")]
+mod openvpn;
 #[cfg(windows)]
 pub(crate) mod windows_acl;
+mod write;
+
+#[cfg(any(feature = "openvpn", feature = "ipsec"))]
+pub(crate) use files::password_text;
+#[cfg(any(feature = "wireguard", feature = "openvpn", feature = "ipsec"))]
+use files::read_named_file;
+pub(crate) use files::{FileKind, read_private_file};
+
+#[cfg(feature = "ipsec")]
+pub use ipsec::IpsecSection;
+#[cfg(feature = "openvpn")]
+pub use openvpn::{OpenVpnSection, UserAuthSection};
+pub use write::{NewFile, write_profile};
 
 /// Longest accepted profile name.
 const MAX_NAME_LEN: usize = 64;
 /// Largest accepted profile file; real profiles are well under 4 KiB.
 const MAX_PROFILE_BYTES: u64 = 64 * 1024;
-/// Largest accepted key file: one 44-byte base64 key line plus whitespace.
-#[cfg(feature = "wireguard")]
-const MAX_KEY_FILE_BYTES: usize = 127;
 
 /// A loaded connection profile.
 pub struct Profile {
@@ -37,44 +55,108 @@ pub struct Profile {
     pub name: String,
     /// Protocol named by the profile.
     pub protocol: String,
-    #[cfg(feature = "wireguard")]
+    #[cfg_attr(
+        not(any(feature = "wireguard", feature = "openvpn", feature = "ipsec")),
+        allow(dead_code)
+    )]
     dir: PathBuf,
-    #[cfg(feature = "wireguard")]
-    wireguard: WireGuardSection,
+    section: ProfileSection,
 }
 
-/// Top level of a profile file.
-#[derive(Deserialize)]
-#[cfg_attr(feature = "wireguard", serde(deny_unknown_fields))]
-struct ProfileFile {
-    protocol: String,
+/// The protocol table of a profile, as read from or written to its file. Paths are as
+/// written in the profile: relative ones resolve against the profile directory.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ProfileSection {
+    /// `protocol = "wireguard"` with a `[wireguard]` table.
     #[cfg(feature = "wireguard")]
-    wireguard: Option<WireGuardSection>,
+    WireGuard(WireGuardSection),
+    /// `protocol = "openvpn"` with an `[openvpn]` table.
+    #[cfg(feature = "openvpn")]
+    OpenVpn(OpenVpnSection),
+    /// `protocol = "ipsec"` with an `[ipsec]` table.
+    #[cfg(feature = "ipsec")]
+    Ipsec(IpsecSection),
 }
+
+impl ProfileSection {
+    /// The `protocol` value of this section.
+    pub fn protocol(&self) -> &'static str {
+        match *self {
+            #[cfg(feature = "wireguard")]
+            ProfileSection::WireGuard(_) => "wireguard",
+            #[cfg(feature = "openvpn")]
+            ProfileSection::OpenVpn(_) => "openvpn",
+            #[cfg(feature = "ipsec")]
+            ProfileSection::Ipsec(_) => "ipsec",
+        }
+    }
+}
+
+/// The `protocol` key, read first to pick the section; the other keys are checked by
+/// the protocol's own file type.
+#[derive(Deserialize)]
+struct ProfileHead {
+    protocol: String,
+}
+
+/// A whole profile file for one protocol: `protocol` and that protocol's table, nothing
+/// else.
+macro_rules! profile_file {
+    ($file:ident, $table:ident, $section:ty, $feature:literal) => {
+        #[cfg(feature = $feature)]
+        #[derive(Deserialize, serde::Serialize)]
+        #[serde(deny_unknown_fields)]
+        struct $file {
+            protocol: String,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            $table: Option<$section>,
+        }
+    };
+}
+profile_file!(WireGuardFile, wireguard, WireGuardSection, "wireguard");
+profile_file!(OpenVpnFile, openvpn, OpenVpnSection, "openvpn");
+profile_file!(IpsecFile, ipsec, IpsecSection, "ipsec");
 
 /// `[wireguard]` table.
+#[doc(hidden)]
 #[cfg(feature = "wireguard")]
-#[derive(Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
-struct WireGuardSection {
-    private_key_file: PathBuf,
-    addresses: Vec<ipnet::IpNet>,
+pub struct WireGuardSection {
+    /// File holding the base64 private key.
+    pub private_key_file: PathBuf,
+    /// Tunnel addresses.
+    pub addresses: Vec<ipnet::IpNet>,
+    /// DNS servers inside the tunnel.
     #[serde(default)]
-    dns: Vec<std::net::IpAddr>,
-    mtu: Option<u16>,
-    peer: PeerSection,
+    pub dns: Vec<std::net::IpAddr>,
+    /// Tunnel MTU.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtu: Option<u16>,
+    /// The one peer.
+    pub peer: PeerSection,
 }
 
 /// `[wireguard.peer]` table.
+#[doc(hidden)]
 #[cfg(feature = "wireguard")]
-#[derive(Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
-struct PeerSection {
-    public_key: String,
-    preshared_key_file: Option<PathBuf>,
-    endpoint: String,
-    allowed_ips: Vec<ipnet::IpNet>,
-    persistent_keepalive: Option<u16>,
+pub struct PeerSection {
+    /// The peer's base64 public key.
+    pub public_key: String,
+    /// File holding the base64 preshared key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preshared_key_file: Option<PathBuf>,
+    /// The peer's `host:port`.
+    pub endpoint: String,
+    /// Networks routed to the peer.
+    pub allowed_ips: Vec<ipnet::IpNet>,
+    /// Seconds between keepalives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persistent_keepalive: Option<u16>,
 }
 
 impl Profile {
@@ -111,89 +193,208 @@ impl Profile {
     }
 
     /// Parses and checks the text of profile `name` from `dir`, without touching the
-    /// filesystem; key files are resolved against `dir` later.
+    /// filesystem; the files it names are resolved against `dir` later.
     pub(crate) fn from_text(dir: &Path, name: &str, text: &str) -> Result<Profile, Error> {
-        // Only key files resolve against the directory, and only WireGuard has them.
-        #[cfg(not(feature = "wireguard"))]
-        let _ = dir;
-        let file: ProfileFile = toml::from_str(text).map_err(|e| {
-            let span = e.span().unwrap_or(0..0);
-            Error::Profile(format!(
-                "invalid profile {name}: parse error at byte {}..{}",
-                span.start, span.end
-            ))
-        })?;
-        #[cfg(feature = "wireguard")]
-        if file.protocol == "wireguard" {
-            let wireguard = file.wireguard.ok_or_else(|| {
-                Error::Profile(format!("invalid profile {name}: missing [wireguard] table"))
-            })?;
-            return Ok(Profile {
-                name: name.to_owned(),
-                protocol: file.protocol,
-                dir: dir.to_owned(),
-                wireguard,
-            });
-        }
-        Err(Error::Profile(format!(
-            "unsupported protocol {:?}",
-            file.protocol
-        )))
+        let head: ProfileHead = parse(name, text)?;
+        let section: Option<ProfileSection> = match head.protocol.as_str() {
+            #[cfg(feature = "wireguard")]
+            "wireguard" => Some(ProfileSection::WireGuard(
+                parse::<WireGuardFile>(name, text)?
+                    .wireguard
+                    .ok_or_else(|| missing_table(name, "wireguard"))?,
+            )),
+            #[cfg(feature = "openvpn")]
+            "openvpn" => Some(ProfileSection::OpenVpn(
+                parse::<OpenVpnFile>(name, text)?
+                    .openvpn
+                    .ok_or_else(|| missing_table(name, "openvpn"))?,
+            )),
+            #[cfg(feature = "ipsec")]
+            "ipsec" => Some(ProfileSection::Ipsec(
+                parse::<IpsecFile>(name, text)?
+                    .ipsec
+                    .ok_or_else(|| missing_table(name, "ipsec"))?,
+            )),
+            _ => None,
+        };
+        let Some(section) = section else {
+            return Err(unknown_protocol(&head.protocol));
+        };
+        Ok(Profile {
+            name: name.to_owned(),
+            protocol: head.protocol,
+            dir: dir.to_owned(),
+            section,
+        })
     }
 
-    /// Reads the key files and builds the connect configuration.
-    #[cfg(feature = "wireguard")]
+    /// The protocol table as read from the file.
+    #[doc(hidden)]
+    pub fn section(&self) -> &ProfileSection {
+        &self.section
+    }
+
+    /// Reads the files the profile names, checking each under the rule for its kind,
+    /// and builds the connect configuration.
+    #[cfg(any(feature = "wireguard", feature = "openvpn", feature = "ipsec"))]
     pub fn into_connect_config(self) -> Result<ConnectConfig, Error> {
-        self.connect_config_with(read_key_file)
+        self.connect_config_with(&mut read_named_file)
     }
 
-    /// Builds the connect configuration, getting each key file's text from `read_key`
-    /// (path resolved against the profile directory, field name).
-    #[cfg(feature = "wireguard")]
+    /// Builds the connect configuration, getting the contents of each file the profile
+    /// names from `read` (path resolved against the profile directory, field name,
+    /// kind). `read` returns at most the kind's size limit.
+    #[cfg(any(feature = "wireguard", feature = "openvpn", feature = "ipsec"))]
     pub(crate) fn connect_config_with(
         self,
-        mut read_key: impl FnMut(&Path, &str) -> Result<zeroize::Zeroizing<String>, Error>,
+        read: &mut FileReader<'_>,
     ) -> Result<ConnectConfig, Error> {
-        use vpn_wireguard::{PeerConfig, PresharedKey, PrivateKey, PublicKey, WireGuardConfig};
-
-        let wg = self.wireguard;
-        let private_path = key_path(&self.dir, &wg.private_key_file, "private_key_file")?;
-        let private_key = PrivateKey::from_base64(&read_key(&private_path, "private_key_file")?)
-            .map_err(|_| invalid_key(&private_path))?;
-        let preshared_key = match &wg.peer.preshared_key_file {
-            Some(file) => {
-                let path = key_path(&self.dir, file, "preshared_key_file")?;
-                Some(
-                    PresharedKey::from_base64(&read_key(&path, "preshared_key_file")?)
-                        .map_err(|_| invalid_key(&path))?,
-                )
-            }
-            None => None,
+        let files = NamedFiles {
+            name: &self.name,
+            dir: &self.dir,
+            read,
         };
-        let public_key = PublicKey::from_base64(&wg.peer.public_key).map_err(|_| {
-            Error::Profile(format!(
-                "invalid profile {}: peer.public_key is not a valid base64 32-byte key",
-                self.name
-            ))
-        })?;
-        let config = WireGuardConfig {
-            private_key,
-            addresses: wg.addresses,
-            dns: wg.dns,
-            mtu: wg.mtu.unwrap_or(WireGuardConfig::DEFAULT_MTU),
-            peer: PeerConfig {
-                public_key,
-                preshared_key,
-                endpoint: wg.peer.endpoint,
-                allowed_ips: wg.peer.allowed_ips,
-                persistent_keepalive: wg.peer.persistent_keepalive,
-            },
-        };
-        config
-            .validate()
-            .map_err(|e| Error::Profile(format!("invalid profile {}: {e}", self.name)))?;
-        Ok(ConnectConfig::WireGuard(config))
+        match self.section {
+            #[cfg(feature = "wireguard")]
+            ProfileSection::WireGuard(section) => wireguard_config(files, section),
+            #[cfg(feature = "openvpn")]
+            ProfileSection::OpenVpn(section) => openvpn::connect_config(files, section),
+            #[cfg(feature = "ipsec")]
+            ProfileSection::Ipsec(section) => ipsec::connect_config(files, section),
+        }
     }
+}
+
+/// Reads the contents of one file a profile names: (resolved path, field, kind).
+pub(crate) type FileReader<'a> =
+    dyn FnMut(&Path, &str, FileKind) -> Result<Zeroizing<Vec<u8>>, Error> + 'a;
+
+/// The files of one profile being converted.
+#[cfg_attr(
+    not(any(feature = "wireguard", feature = "openvpn", feature = "ipsec")),
+    allow(dead_code)
+)]
+pub(crate) struct NamedFiles<'a, 'r> {
+    /// Profile name, for error messages.
+    pub(crate) name: &'a str,
+    dir: &'a Path,
+    read: &'a mut FileReader<'r>,
+}
+
+#[cfg_attr(
+    not(any(feature = "wireguard", feature = "openvpn", feature = "ipsec")),
+    allow(dead_code)
+)]
+impl NamedFiles<'_, '_> {
+    /// Resolves `file` (the value of `field`) and reads it as `kind`.
+    pub(crate) fn read(
+        &mut self,
+        file: &Path,
+        field: &str,
+        kind: FileKind,
+    ) -> Result<(PathBuf, Zeroizing<Vec<u8>>), Error> {
+        let path = key_path(self.dir, file, field)?;
+        let raw = (self.read)(&path, field, kind)?;
+        Ok((path, raw))
+    }
+
+    /// Reads a certificate file as text.
+    #[cfg_attr(not(any(feature = "openvpn", feature = "ipsec")), allow(dead_code))]
+    pub(crate) fn read_text(&mut self, file: &Path, field: &str) -> Result<String, Error> {
+        let (path, raw) = self.read(file, field, FileKind::Certificate)?;
+        String::from_utf8(raw.to_vec()).map_err(|_| {
+            Error::Profile(format!(
+                "certificate file {} is not UTF-8 text",
+                path.display()
+            ))
+        })
+    }
+
+    /// A profile error naming this profile.
+    pub(crate) fn invalid(&self, why: impl std::fmt::Display) -> Error {
+        Error::Profile(format!("invalid profile {}: {why}", self.name))
+    }
+}
+
+/// Builds a WireGuard configuration from its section.
+#[cfg(feature = "wireguard")]
+fn wireguard_config(
+    mut files: NamedFiles<'_, '_>,
+    wg: WireGuardSection,
+) -> Result<ConnectConfig, Error> {
+    use vpn_wireguard::{PeerConfig, PresharedKey, PrivateKey, PublicKey, WireGuardConfig};
+
+    let (private_path, raw) = files.read(
+        &wg.private_key_file,
+        "private_key_file",
+        FileKind::WireGuardKey,
+    )?;
+    let private_key = PrivateKey::from_base64(&key_text(&raw, &private_path)?)
+        .map_err(|_| invalid_key(&private_path))?;
+    let preshared_key = match &wg.peer.preshared_key_file {
+        Some(file) => {
+            let (path, raw) = files.read(file, "preshared_key_file", FileKind::WireGuardKey)?;
+            Some(
+                PresharedKey::from_base64(&key_text(&raw, &path)?)
+                    .map_err(|_| invalid_key(&path))?,
+            )
+        }
+        None => None,
+    };
+    let public_key = PublicKey::from_base64(&wg.peer.public_key)
+        .map_err(|_| files.invalid("peer.public_key is not a valid base64 32-byte key"))?;
+    let config = WireGuardConfig {
+        private_key,
+        addresses: wg.addresses,
+        dns: wg.dns,
+        mtu: wg.mtu.unwrap_or(WireGuardConfig::DEFAULT_MTU),
+        peer: PeerConfig {
+            public_key,
+            preshared_key,
+            endpoint: wg.peer.endpoint,
+            allowed_ips: wg.peer.allowed_ips,
+            persistent_keepalive: wg.peer.persistent_keepalive,
+        },
+    };
+    config.validate().map_err(|e| files.invalid(e))?;
+    Ok(ConnectConfig::WireGuard(config))
+}
+
+/// The trimmed text of a WireGuard key file.
+#[cfg(feature = "wireguard")]
+fn key_text(raw: &[u8], path: &Path) -> Result<Zeroizing<String>, Error> {
+    let text = std::str::from_utf8(raw).map_err(|_| invalid_key(path))?;
+    Ok(Zeroizing::new(text.trim().to_owned()))
+}
+
+/// Deserializes the profile text; a parse error gives its byte span, never the text.
+fn parse<T: DeserializeOwned>(name: &str, text: &str) -> Result<T, Error> {
+    toml::from_str(text).map_err(|e| {
+        let span = e.span().unwrap_or(0..0);
+        Error::Profile(format!(
+            "invalid profile {name}: parse error at byte {}..{}",
+            span.start, span.end
+        ))
+    })
+}
+
+/// The error for a profile without the table its protocol needs.
+#[cfg_attr(
+    not(any(feature = "wireguard", feature = "openvpn", feature = "ipsec")),
+    allow(dead_code)
+)]
+fn missing_table(name: &str, table: &str) -> Error {
+    Error::Profile(format!("invalid profile {name}: missing [{table}] table"))
+}
+
+/// The error for a protocol this build cannot load.
+fn unknown_protocol(protocol: &str) -> Error {
+    Error::Profile(match protocol {
+        "wireguard" | "openvpn" | "ipsec" => {
+            format!("protocol `{protocol}` is not enabled in this build")
+        }
+        _ => format!("unsupported protocol {protocol:?}"),
+    })
 }
 
 /// Refuses a profile name outside `[A-Za-z0-9_-]{1,64}`, so a name never leaves the
@@ -244,7 +445,10 @@ fn config_base() -> Option<PathBuf> {
 /// path such as a named pipe would let its server impersonate the client. The joined
 /// path is made absolute without I/O and must not resolve to a device or verbatim path
 /// either (an NT `\??\` path, a legacy device name such as `COM1`).
-#[cfg(feature = "wireguard")]
+#[cfg_attr(
+    not(any(feature = "wireguard", feature = "openvpn", feature = "ipsec")),
+    allow(dead_code)
+)]
 fn key_path(dir: &Path, file: &Path, field: &str) -> Result<PathBuf, Error> {
     #[cfg(windows)]
     {
@@ -364,8 +568,7 @@ pub(crate) fn windows_refusal(
     object: acl::Object,
     io_what: &dyn std::fmt::Display,
 ) -> Error {
-    use acl::{Object, Refusal};
-    use windows_acl::OpenError;
+    use acl::Object;
 
     let what = match object {
         Object::KeyFile => "key file",
@@ -373,6 +576,22 @@ pub(crate) fn windows_refusal(
         Object::ProfileDir => "profile directory",
         Object::RuntimeDir => "runtime directory",
     };
+    windows_refusal_as(e, path, object, what, io_what)
+}
+
+/// [`windows_refusal`] with the object called `what` (a password file is checked as a
+/// key file, a certificate file as a profile file).
+#[cfg(windows)]
+pub(crate) fn windows_refusal_as(
+    e: windows_acl::OpenError,
+    path: &Path,
+    object: acl::Object,
+    what: &str,
+    io_what: &dyn std::fmt::Display,
+) -> Error {
+    use acl::{Object, Refusal};
+    use windows_acl::OpenError;
+
     let path = path.display();
     Error::Profile(match e {
         OpenError::Io(e) => return io_context(e, io_what),
@@ -416,7 +635,10 @@ pub(crate) fn windows_refusal(
 /// The profile file or directory must belong to the current user or root, and must not
 /// be writable by group or others.
 #[cfg(unix)]
-fn check_unix_owner_and_mode(meta: &std::fs::Metadata, path: &Path) -> Result<(), Error> {
+pub(crate) fn check_unix_owner_and_mode(
+    meta: &std::fs::Metadata,
+    path: &Path,
+) -> Result<(), Error> {
     use std::os::unix::fs::PermissionsExt;
 
     check_unix_owner(meta, path)?;
@@ -464,104 +686,6 @@ fn invalid_key(path: &Path) -> Error {
     ))
 }
 
-/// Reads one trimmed key line from a regular, non-symlink, owner-only file. I/O errors
-/// name `field`, never the path.
-#[cfg(feature = "wireguard")]
-fn read_key_file(path: &Path, field: &str) -> Result<zeroize::Zeroizing<String>, Error> {
-    use zeroize::Zeroizing;
-
-    let raw = read_private_file(path, field, "key file", MAX_KEY_FILE_BYTES)?;
-    if raw.len() > MAX_KEY_FILE_BYTES {
-        return Err(Error::Profile(format!(
-            "key file {} is larger than {MAX_KEY_FILE_BYTES} bytes; it must hold one base64 key",
-            path.display()
-        )));
-    }
-    let text = std::str::from_utf8(&raw).map_err(|_| invalid_key(path))?;
-    Ok(Zeroizing::new(text.trim().to_owned()))
-}
-
-/// Reads a regular, non-symlink file that only its owner may access (the key-file rule
-/// on each OS), returning at most `max + 1` bytes so the caller can refuse a larger
-/// file. `what` names the kind of file in refusals; I/O errors name `field`, never the
-/// path.
-pub(crate) fn read_private_file(
-    path: &Path,
-    field: &str,
-    what: &str,
-    max: usize,
-) -> Result<zeroize::Zeroizing<Vec<u8>>, Error> {
-    use std::io::Read;
-
-    use zeroize::Zeroizing;
-
-    let context = |e| io_context(e, &field);
-    let not_regular =
-        || Error::Profile(format!("{what} {} must be a regular file", path.display()));
-    // Not on Windows, where every file system call on the path must go through the
-    // checked open (which refuses reparse points by handle).
-    #[cfg(not(windows))]
-    let link = {
-        let link = std::fs::symlink_metadata(path).map_err(context)?;
-        if link.file_type().is_symlink() {
-            return Err(Error::Profile(format!(
-                "{what} {} must not be a symlink",
-                path.display()
-            )));
-        }
-        // Checked before opening: opening a FIFO blocks until a writer appears.
-        if !link.is_file() {
-            return Err(not_regular());
-        }
-        link
-    };
-    // On Windows the open itself refuses reparse points and checks the owner and DACL.
-    #[cfg(windows)]
-    let file = windows_acl::open_checked(path, acl::Object::KeyFile)
-        .map_err(|e| windows_refusal(e, path, acl::Object::KeyFile, &field))?;
-    // Non-blocking and not following links: a FIFO or symlink swapped in after the
-    // check above cannot stall or redirect the open.
-    #[cfg(unix)]
-    let file = {
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
-            .open(path)
-            .map_err(context)?
-    };
-    #[cfg(not(any(unix, windows)))]
-    let file = std::fs::File::open(path).map_err(context)?;
-    let meta = file.metadata().map_err(context)?;
-    if !meta.is_file() {
-        return Err(not_regular());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-
-        // The opened file must be the one inspected above, not a swapped-in replacement.
-        if (link.dev(), link.ino()) != (meta.dev(), meta.ino()) {
-            return Err(not_regular());
-        }
-
-        if meta.permissions().mode() & 0o077 != 0 {
-            return Err(Error::Profile(format!(
-                "{what} {} must not be readable by group/others (chmod 600)",
-                path.display()
-            )));
-        }
-        check_unix_owner(&meta, path)?;
-    }
-    // Reading at most one byte past the limit into a buffer reserved for it never
-    // reallocates, so no unwiped copy of the contents is left behind.
-    let mut raw = Zeroizing::new(Vec::with_capacity(max + 1));
-    file.take(max as u64 + 1)
-        .read_to_end(&mut raw)
-        .map_err(context)?;
-    Ok(raw)
-}
-
 #[cfg(test)]
 mod tests {
     use super::owner_allowed;
@@ -597,6 +721,21 @@ mod tests {
                     .unwrap_or_else(|e| panic!("{file} in {dir}: {e}"));
             }
         }
+    }
+
+    #[test]
+    fn known_protocols_compiled_out_are_named_and_others_are_unsupported() {
+        for protocol in ["wireguard", "openvpn", "ipsec"] {
+            let text = super::unknown_protocol(protocol).to_string();
+            assert!(
+                text.contains(&format!(
+                    "protocol `{protocol}` is not enabled in this build"
+                )),
+                "{text}"
+            );
+        }
+        let text = super::unknown_protocol("pptp").to_string();
+        assert!(text.contains("unsupported protocol \"pptp\""), "{text}");
     }
 
     #[test]

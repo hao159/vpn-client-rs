@@ -15,6 +15,7 @@ use hickory_proto::serialize::binary::{BinEncodable, BinEncoder};
 
 use crate::Profile;
 use crate::dns;
+use crate::profile::FileKind;
 
 /// Name of the profile every fuzz input is parsed as.
 const PROFILE_NAME: &str = "company";
@@ -37,39 +38,51 @@ fn dns_name() -> &'static Name {
     NAME.get_or_init(|| Name::from_ascii(DNS_NAME).expect("valid name"))
 }
 
-/// A profile file and its key files, from text alone. The input is
-/// `profile NUL private-key NUL preshared-key`; a missing key part is a valid key, so
-/// the input can reach the checks after key decoding. Key text is trimmed, as when it
-/// is read from a file, and must be UTF-8.
+/// A profile file and the files it names, from bytes alone. The input is
+/// `profile NUL file NUL file ...`: each file the conversion reads takes the next part,
+/// in the order it reads them, and gets a valid file of its kind once the parts run out,
+/// so an input can reach the checks after the files are decoded. A part over the kind's
+/// size limit is refused, as when it is read from disk.
 pub fn profile_toml(data: &[u8]) {
-    let mut parts = data.splitn(3, |&b| b == 0);
-    let Some(Ok(text)) = parts.next().map(std::str::from_utf8) else {
-        return;
-    };
-    let Ok(profile) = Profile::from_text(Path::new(PROFILE_DIR), PROFILE_NAME, text) else {
-        return;
-    };
-    #[cfg(feature = "wireguard")]
+    let _ = convert_profile(data);
+}
+
+/// The configuration [`profile_toml`] builds from `data`, or `None` where it stops.
+fn convert_profile(data: &[u8]) -> Option<Result<crate::ConnectConfig, crate::Error>> {
+    let mut parts = data.split(|&b| b == 0);
+    let text = std::str::from_utf8(parts.next()?).ok()?;
+    let profile = Profile::from_text(Path::new(PROFILE_DIR), PROFILE_NAME, text).ok()?;
+    #[cfg(any(feature = "wireguard", feature = "openvpn", feature = "ipsec"))]
+    return Some(profile.connect_config_with(&mut |path, field, kind| {
+        let raw = parts.next().unwrap_or_else(|| default_file(field, kind));
+        if raw.len() > kind.limit() {
+            return Err(kind.too_large(path));
+        }
+        Ok(zeroize::Zeroizing::new(raw.to_vec()))
+    }));
+    #[cfg(not(any(feature = "wireguard", feature = "openvpn", feature = "ipsec")))]
     {
-        let private_key = parts.next().unwrap_or(DEFAULT_PRIVATE_KEY.as_bytes());
-        let preshared_key = parts.next().unwrap_or(DEFAULT_PRESHARED_KEY.as_bytes());
-        let _ = profile.connect_config_with(|_path, field| {
-            let raw = if field == "private_key_file" {
-                private_key
-            } else {
-                preshared_key
-            };
-            let text = std::str::from_utf8(raw).map_err(|_| {
-                crate::Error::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("{field}: stream did not contain valid UTF-8"),
-                ))
-            })?;
-            Ok(zeroize::Zeroizing::new(text.trim().to_owned()))
-        });
+        let _ = (profile, parts);
+        None
     }
-    #[cfg(not(feature = "wireguard"))]
-    let _ = (profile, parts);
+}
+
+/// A valid file of `kind` for `field`.
+#[cfg_attr(
+    not(any(feature = "wireguard", feature = "openvpn", feature = "ipsec")),
+    allow(dead_code)
+)]
+fn default_file(field: &str, kind: FileKind) -> &'static [u8] {
+    let pki = super::pki::profile_pki();
+    match kind {
+        FileKind::WireGuardKey if field == "private_key_file" => DEFAULT_PRIVATE_KEY.as_bytes(),
+        FileKind::WireGuardKey => DEFAULT_PRESHARED_KEY.as_bytes(),
+        FileKind::Certificate if field == "cert_file" => pki.client_cert_pem.as_bytes(),
+        FileKind::Certificate => pki.ca_pem.as_bytes(),
+        FileKind::PrivateKey => pki.client_key_pem.as_bytes(),
+        FileKind::StaticKey => pki.static_key.as_bytes(),
+        FileKind::Password { .. } => b"fuzz-password\n",
+    }
 }
 
 /// A DNS server's answer to the fixed `A` question for [`DNS_NAME`] with id [`DNS_ID`]:
@@ -104,6 +117,75 @@ persistent_keepalive = 25
 "#
     )
 }
+
+/// An OpenVPN profile with a client certificate and tls-crypt.
+const OPENVPN_SEED: &str = r#"protocol = "openvpn"
+
+[openvpn]
+remotes = ["vpn1.example.com:1194", "203.0.113.7:1194"]
+ca_file = "company-ca.pem"
+cert_file = "client.pem"
+key_file = "client.key"
+verify_x509_name = "vpn.example.com"
+tls_crypt_key_file = "tc.key"
+reneg_sec = 3600
+mtu = 1400
+"#;
+
+/// An OpenVPN profile with a username and password and no client certificate.
+const OPENVPN_USER_AUTH_SEED: &str = r#"protocol = "openvpn"
+
+[openvpn]
+remotes = ["vpn.example.com:1194"]
+ca_file = "company-ca.pem"
+verify_x509_name = "vpn.example.com"
+
+[openvpn.user_auth]
+username = "alice"
+password_file = "alice.pass"
+"#;
+
+/// An OpenVPN profile with tls-auth and a prompted password.
+const OPENVPN_TLS_AUTH_SEED: &str = r#"protocol = "openvpn"
+
+[openvpn]
+remotes = ["[2001:db8::1]:1194"]
+ca_file = "company-ca.pem"
+cert_file = "client.pem"
+key_file = "client.key"
+insecure_any_server_name = true
+tls_auth_key_file = "ta.key"
+tls_auth_digest = "SHA256"
+
+[openvpn.user_auth]
+username = "alice"
+"#;
+
+/// An IPsec profile with a password file and a one-time code.
+const IPSEC_SEED: &str = r#"protocol = "ipsec"
+
+[ipsec]
+gateway = "vpn.example.com:4500"
+gateway_id = "vpn.example.com"
+ca_file = "gw-ca.pem"
+eap_identity = "alice@example.com"
+password_file = "alice.pass"
+otp = "append"
+dpd_interval_secs = 30
+mtu = 1400
+"#;
+
+/// An IPsec profile with a prompted password and the FortiGate settings.
+const IPSEC_PROMPT_SEED: &str = r#"protocol = "ipsec"
+
+[ipsec]
+gateway = "192.0.2.1:4500"
+gateway_id = "192.0.2.1"
+ca_file = "gw-ca.pem"
+eap_identity = "alice@example.com"
+fortigate_compat = true
+push_wait_secs = 30
+"#;
 
 fn fqdn(s: &str) -> Name {
     let mut n = Name::from_ascii(s).expect("valid name");
@@ -183,6 +265,15 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
         .into_bytes(),
     ));
     out.push(("profile_toml", seed_profile("openvpn", "").into_bytes()));
+    for text in [
+        OPENVPN_SEED,
+        OPENVPN_USER_AUTH_SEED,
+        OPENVPN_TLS_AUTH_SEED,
+        IPSEC_SEED,
+        IPSEC_PROMPT_SEED,
+    ] {
+        out.push(("profile_toml", text.as_bytes().to_vec()));
+    }
     out.push((
         "profile_toml",
         b"protocol = \"wireguard\"\n\n[wireguard.peer]\npublic_key = \"SECRETMARKERxyz\"\nmtu = = 1\n"
@@ -287,21 +378,42 @@ mod tests {
         run("dns_answer", dns_answer);
     }
 
-    #[cfg(feature = "wireguard")]
+    /// Every protocol has a seed that reaches a valid configuration, so the fuzzer
+    /// starts past the file checks of each.
+    #[cfg(all(feature = "wireguard", feature = "openvpn", feature = "ipsec"))]
     #[test]
-    fn the_seed_profile_reaches_a_valid_configuration() {
-        let text = seed_profile("wireguard", "");
-        let profile = Profile::from_text(Path::new(PROFILE_DIR), PROFILE_NAME, &text).unwrap();
-        let config = profile
-            .connect_config_with(|_, field| {
-                Ok(zeroize::Zeroizing::new(if field == "private_key_file" {
-                    DEFAULT_PRIVATE_KEY.to_owned()
-                } else {
-                    DEFAULT_PRESHARED_KEY.to_owned()
-                }))
-            })
-            .unwrap();
-        assert!(matches!(config, crate::ConnectConfig::WireGuard(_)));
+    fn seeds_reach_a_valid_configuration_for_every_protocol() {
+        let mut reached = Vec::new();
+        for (_, seed) in seeds().iter().filter(|(t, _)| *t == "profile_toml") {
+            match convert_profile(seed) {
+                Some(Ok(crate::ConnectConfig::WireGuard(_))) => reached.push("wireguard"),
+                Some(Ok(crate::ConnectConfig::OpenVpn(_))) => reached.push("openvpn"),
+                Some(Ok(crate::ConnectConfig::Ipsec(_))) => reached.push("ipsec"),
+                _ => {}
+            }
+        }
+        for protocol in ["wireguard", "openvpn", "ipsec"] {
+            assert!(reached.contains(&protocol), "{protocol}: {reached:?}");
+        }
+        assert!(reached.iter().filter(|p| **p == "openvpn").count() >= 3);
+        assert!(reached.iter().filter(|p| **p == "ipsec").count() >= 2);
+    }
+
+    #[cfg(feature = "openvpn")]
+    #[test]
+    fn a_file_part_over_its_limit_is_refused() {
+        let input = [OPENVPN_USER_AUTH_SEED.as_bytes(), b"", &[b'p'; 200]].join(&0u8);
+        // The CA part is empty, so the input stops at the CA before the password.
+        assert!(matches!(convert_profile(&input), Some(Err(_))));
+        let input = [
+            OPENVPN_USER_AUTH_SEED.as_bytes(),
+            crate::testing::pki::profile_pki().ca_pem.as_bytes(),
+            &[b'p'; 200],
+        ]
+        .join(&0u8);
+        let err = convert_profile(&input).unwrap().unwrap_err().to_string();
+        assert!(err.contains("holds more than 127 bytes"), "{err}");
+        assert!(!err.contains("ppp"), "{err}");
     }
 
     #[test]

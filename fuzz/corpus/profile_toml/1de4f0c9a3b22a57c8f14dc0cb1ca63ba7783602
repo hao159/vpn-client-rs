@@ -1,0 +1,10 @@
+protocol = "openvpn"
+
+[openvpn]
+remotes = ["vpn.example.com:1194"]
+ca_file = "company-ca.pem"
+verify_x509_name = "vpn.example.com"
+
+[openvpn.user_auth]
+username = "alice"
+password_file = "alice.pass"
