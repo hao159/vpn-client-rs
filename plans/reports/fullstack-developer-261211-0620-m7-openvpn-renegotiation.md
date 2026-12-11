@@ -64,6 +64,23 @@ Commands, all passing:
 - `fuzz/Cargo.lock` is already stale on main: building the fuzz crate adds `rustix` and `linux-raw-sys`, which an earlier PR introduced. This branch does not commit that change.
 - Phase file status was not changed. Plan status is the orchestrator's (`ak plan`).
 
+## Review fixes
+
+An independent review of PR #32 found no critical or high issues. These follow-ups are now on the branch, each with tests:
+
+1. **Retry schedule respects the key's end of life.** After a failed renegotiation, the retry is at `min(established + reneg_sec, must_die - hand-window)`, and no earlier than `now + hand-window`. So a retry before expiry also happens when the client timer is off or longer than `tran-window`. Tests: `failed_renegotiation_is_retried_before_the_key_expires` (reneg_sec 0 and 7200) and `retry_before_expiry_can_replace_the_key`.
+2. **Garbage on the lame duck no longer ends the tunnel.** An exchange failure on the lame duck now drops only its control state, counted in `ControlDrops::lame_duck_failed`. Its data keys stay until its end of life, and later control packets on that key id are dropped as unknown. The current key stays fatal. Tests: `garbage_on_the_lame_duck_does_not_end_the_tunnel` and `garbage_on_the_current_key_stays_fatal`.
+3. **No panic on overflow.** `validate` now refuses a `reneg_sec` with a sub-second fraction or above `u32::MAX` seconds; the docs say so. Renegotiation deadlines use `Instant::checked_add`, and a deadline beyond the clock never fires. Tests: `reneg_sec_must_be_whole_seconds_within_u32` and `timers_beyond_the_clock_never_fire`.
+4. **The packet-id trigger honours the retry backoff.** `request_renegotiation` does nothing until a "not before" time, one hand-window after a failure. Test: `packet_id_trigger_respects_the_retry_backoff`.
+5. **The test fixtures are independent of the client code.**
+   - The test server computes key ids with its own literal wrap rule, and the shared `next_key_id` re-export is gone.
+   - A new engine-test mode holds the server's send switch back. `client_switches_to_the_new_key_on_its_timer` shows the client's timed switch working end to end through the driver.
+   - A new `TestServer::reset_on_renegotiation` mode refuses the old session's control packets after a failed renegotiation. `a_server_session_reset_expires_the_key_and_the_session_rebinds` shows data still flowing on the old key, then `TunnelLost` at expiry, then a rebind. The user's decision is kept: the client keeps the old key until it expires.
+6. **`docs/SECURITY_MODEL.md` row corrected.** A spoofed `SOFT_RESET_V1` forces one real, certificate-verified renegotiation at a time. Forcing them faster than the switch delay costs handshakes and send-key churn. Garbage on the lame duck no longer ends the tunnel.
+7. **CHANGELOG marks the new field as breaking.** The public `reneg_sec` field breaks struct literals under the experimental `openvpn` feature.
+
+Results: `cargo test -p vpn-openvpn --all-features` passes all 124 tests. The engine tests passed three more times in a row. Workspace clippy with `-D warnings` and `cargo fmt --check` are clean.
+
 ## Unresolved questions
 
 None.
