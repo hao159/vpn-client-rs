@@ -431,3 +431,135 @@ async fn without_compat_a_cbc_only_gateway_is_not_reached() {
     let gw = gateway.await.unwrap();
     assert_eq!(gw.init_count, 0, "the gateway never accepted an offer");
 }
+
+/// Hands each installed tunnel generation's packet channel to the test, as a session
+/// installs each generation's stack.
+struct Generations(tokio::sync::mpsc::UnboundedSender<vpn_core::NetstackPackets>);
+
+#[async_trait::async_trait]
+impl vpn_core::GenerationHandler for Generations {
+    async fn install(
+        &self,
+        _config: &TunnelConfig,
+        packets: vpn_core::NetstackPackets,
+    ) -> vpn_core::Result<()> {
+        self.0
+            .send(packets)
+            .map_err(|_| VpnError::Engine("test stopped".into()))
+    }
+
+    async fn retire(&self) {}
+}
+
+/// Connects a managed session whose gateway stops answering liveness checks on its
+/// first IKE SA, so the first tunnel is lost.
+async fn connect_losing_session(
+    behaviour: Behaviour,
+) -> (
+    vpn_core::TunnelSession,
+    tokio::sync::mpsc::UnboundedReceiver<vpn_core::NetstackPackets>,
+    tokio::task::JoinHandle<Gateway>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let ca = TestCa::new("engine ca");
+    let (addr, gateway, stop) = serve(Gateway::new(behaviour, &ca)).await;
+    let engine = IpsecEngine::new(mfa_config(addr, &ca, PASSWORD)).unwrap();
+    let (tx, generations) = tokio::sync::mpsc::unbounded_channel();
+    let session = vpn_core::TunnelSession::connect_managed(
+        std::sync::Arc::new(engine),
+        vpn_core::SessionOptions::default(),
+        std::sync::Arc::new(Generations(tx)),
+    )
+    .await
+    .unwrap();
+    (session, generations, gateway, stop)
+}
+
+/// Sends an ICMP echo request from `from` to the gateway's inner address and checks
+/// that the gateway's echo comes back.
+async fn icmp_echo(packets: &mut vpn_core::NetstackPackets, from: Ipv4Addr) {
+    let mut packet = vec![0u8; 84];
+    packet[0] = 0x45;
+    packet[12..16].copy_from_slice(&from.octets());
+    packet[16..20].copy_from_slice(&[10, 209, 0, 1]);
+    packet[20] = 8;
+    packets.tx.send(Bytes::from(packet)).await.unwrap();
+    let echo = packets.rx.recv().await.unwrap();
+    assert_eq!(echo[12..16], [10, 209, 0, 1]);
+    assert_eq!(echo[16..20], from.octets());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_tunnel_rebinds_with_a_new_generation() {
+    let mut behaviour = Behaviour::default();
+    behaviour.silent_liveness_first_sa = true;
+    let (mut session, mut generations, gateway, stop) = connect_losing_session(behaviour).await;
+    let mut events = session.take_events().unwrap();
+    let mut first = generations.recv().await.unwrap();
+    icmp_echo(&mut first, ASSIGNED).await;
+
+    // The unanswered liveness check ends the first tunnel; the session reconnects.
+    let mut second = generations.recv().await.unwrap();
+    let mut state = session.watch_state();
+    state
+        .wait_for(|s| *s == vpn_core::SessionState::Connected)
+        .await
+        .unwrap();
+    let mut seen = Vec::new();
+    while let Ok(e) = events.try_recv() {
+        seen.push(e);
+    }
+    assert!(
+        seen.contains(&SessionEvent::StateChanged(
+            vpn_core::SessionState::Reconnecting { attempt: 0 }
+        )),
+        "{seen:?}"
+    );
+    // The first generation's channel is closed in both directions.
+    assert!(first.tx.send(Bytes::from_static(&[0x45])).await.is_err());
+    assert!(first.rx.recv().await.is_none());
+    icmp_echo(&mut second, ASSIGNED).await;
+
+    session.disconnect().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    stop.send(()).unwrap();
+    let gw = gateway.await.unwrap();
+    assert_eq!(gw.init_count, 2, "one IKE SA per generation");
+    assert_eq!(gw.deletes, 1, "only the second IKE SA was deleted on exit");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rebind_with_another_address_fails_the_session() {
+    let mut behaviour = Behaviour::default();
+    behaviour.silent_liveness_first_sa = true;
+    behaviour.later_address = Some(Ipv4Addr::new(10, 209, 0, 3));
+    let (mut session, mut generations, gateway, stop) = connect_losing_session(behaviour).await;
+    let mut events = session.take_events().unwrap();
+    let _first = generations.recv().await.unwrap();
+
+    let mut state = session.watch_state();
+    state
+        .wait_for(|s| *s == vpn_core::SessionState::Failed)
+        .await
+        .unwrap();
+    let mut seen = Vec::new();
+    while let Ok(e) = events.try_recv() {
+        seen.push(e);
+    }
+    assert!(
+        seen.iter().any(|e| matches!(
+            e,
+            SessionEvent::Warning(w) if w.contains("negotiated tunnel configuration changed")
+        )),
+        "{seen:?}"
+    );
+    assert!(
+        generations.try_recv().is_err(),
+        "the mismatched tunnel was installed"
+    );
+    session.disconnect().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    stop.send(()).unwrap();
+    let gw = gateway.await.unwrap();
+    assert_eq!(gw.init_count, 2);
+}

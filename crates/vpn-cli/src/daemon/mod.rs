@@ -464,7 +464,7 @@ impl Daemon {
         // A stopping daemon abandons the attempt instead of adding a session after it
         // has drained its table.
         let connected = tokio::select! {
-            connected = self.client.connect(config, ConnectOptions::default()) => connected,
+            connected = connect_session(&self.client, config, ConnectOptions::default()) => connected,
             () = self.shutdown.cancelled() => {
                 audit_marker("session-end");
                 return Err(Failure::runtime("the daemon is stopping"));
@@ -655,6 +655,21 @@ impl Daemon {
         if let Some(entry) = removed {
             close(key.clone(), entry).await;
         }
+    }
+}
+
+/// Connects `config` through `client`: with session rebinding when the protocol supports
+/// it ([`ConnectConfig::supports_rebinding`]), so a lost tunnel reconnects on the same
+/// session, else with a plain connect.
+pub async fn connect_session(
+    client: &VpnClient,
+    config: ConnectConfig,
+    options: ConnectOptions,
+) -> Result<Session, Error> {
+    if config.supports_rebinding() {
+        client.connect_rebinding(config, options).await
+    } else {
+        client.connect(config, options).await
     }
 }
 
@@ -850,6 +865,75 @@ mod tests {
             transport::try_lock(&lock_path).expect("open").is_some(),
             "profile lock not released"
         );
+    }
+
+    /// A session that loses its tunnel stays listed while it reconnects
+    /// (`Reconnecting`, `Connecting`, `Connected` again) and leaves the table only once
+    /// it reaches `Failed`. The watcher here follows a scripted state sequence of the
+    /// session it guards, as a rebinding session would publish it.
+    #[tokio::test]
+    async fn reconnecting_sessions_stay_listed_until_they_fail() {
+        use vpn_client::{MockBehavior, MockEngine, TunnelConfig};
+
+        let run = tempfile::tempdir().expect("tempdir");
+        let daemon = Daemon::new(run.path().to_owned());
+        let key: Key = (run.path().to_owned(), "mock".into());
+        let lock_path = transport::profile_lock_path(run.path(), &key.1);
+        let (engine, _peers) = MockEngine::new(MockBehavior {
+            fail_first: 0,
+            connect_delay: Duration::ZERO,
+            tunnel: TunnelConfig {
+                addresses: vec!["10.99.0.2/24".parse().unwrap()],
+                dns: Vec::new(),
+                mtu: 1420,
+                routes: Vec::new(),
+            },
+            prompts: Vec::new(),
+        });
+        let config = ConnectConfig::Mock(engine);
+        assert!(
+            !config.supports_rebinding(),
+            "mock connects without rebinding"
+        );
+        let session = connect_session(&daemon.client, config, ConnectOptions::default())
+            .await
+            .expect("mock connect");
+        let id = session.id();
+        let profile_lock = transport::try_lock(&lock_path)
+            .expect("open")
+            .expect("lock");
+        daemon.insert(key.clone(), session, profile_lock, true);
+
+        let (state_tx, state_rx) = tokio::sync::watch::channel(SessionState::Connected);
+        let watcher = tokio::spawn(watch_session(
+            Arc::downgrade(&daemon),
+            key.clone(),
+            id,
+            state_rx,
+        ));
+        for state in [
+            SessionState::Reconnecting { attempt: 0 },
+            SessionState::Connecting,
+            SessionState::Reconnecting { attempt: 1 },
+            SessionState::Connecting,
+            SessionState::Connected,
+        ] {
+            state_tx.send(state).expect("watcher alive");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert_eq!(daemon.status().len(), 1, "removed while {state:?}");
+            assert!(!watcher.is_finished(), "watcher stopped at {state:?}");
+        }
+        state_tx.send(SessionState::Failed).expect("watcher alive");
+        tokio::time::timeout(Duration::from_secs(5), watcher)
+            .await
+            .expect("watcher did not stop on Failed")
+            .expect("watcher panicked");
+        assert!(daemon.status().is_empty(), "failed session still listed");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while transport::try_lock(&lock_path).expect("open").is_none() {
+            assert!(Instant::now() < deadline, "profile lock not released");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     #[test]

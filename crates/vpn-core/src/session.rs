@@ -762,20 +762,23 @@ async fn supervise_managed(
                 current_driver = new_driver;
                 current_cancel = new_cancel;
             }
-            Err(VpnError::Cancelled) => {
-                set_state(&state_tx, &events_tx, SessionState::Disconnecting);
-                set_state(&state_tx, &events_tx, SessionState::Disconnected);
-                return;
-            }
             Err(e) => {
                 if shutdown_intent.is_cancelled() {
                     set_state(&state_tx, &events_tx, SessionState::Disconnecting);
                     set_state(&state_tx, &events_tx, SessionState::Disconnected);
                     return;
                 }
+                // Without shutdown intent, `Cancelled` comes from the engine itself: the
+                // user dismissed a prompt the reconnect needed. The application did not
+                // ask for the session to end, so it fails with that reason.
+                let reason = match e {
+                    VpnError::Cancelled => "a prompt was dismissed".to_owned(),
+                    e => e.to_string(),
+                };
                 set_state(&state_tx, &events_tx, SessionState::Failed);
-                let _ =
-                    events_tx.try_send(SessionEvent::Warning(format!("tunnel rebind failed: {e}")));
+                let _ = events_tx.try_send(SessionEvent::Warning(format!(
+                    "tunnel rebind failed: {reason}"
+                )));
                 shutdown_intent.cancelled().await;
                 set_state(&state_tx, &events_tx, SessionState::Disconnected);
                 return;

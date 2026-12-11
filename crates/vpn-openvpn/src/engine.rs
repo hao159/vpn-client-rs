@@ -1,4 +1,11 @@
 //! [`vpn_core::VpnEngine`] implementation for OpenVPN over UDP.
+//!
+//! An established tunnel's driver ends with [`VpnError::TunnelLost`] when the server
+//! sends no authenticated traffic for its pushed `ping-restart` time or sends an exit
+//! notification. A session from `TunnelSession::connect_managed` (the client's
+//! `connect_rebinding`) reconnects through the same engine after either; every other
+//! driver error ends the session. The engine keeps no state between attempts, so one
+//! constructor serves both kinds of session.
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;

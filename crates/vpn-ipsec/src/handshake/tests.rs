@@ -109,6 +109,11 @@ pub(crate) struct Behaviour {
     pub(crate) cbc_only: Option<Integ>,
     /// Fragment the first IKE_AUTH response, if the client offered fragmentation.
     fragment: Option<Fragmenting>,
+    /// Never answer an INFORMATIONAL request on the first IKE SA, so the client's
+    /// liveness check fails and its tunnel is lost.
+    pub(crate) silent_liveness_first_sa: bool,
+    /// Assign this address instead of [`ASSIGNED`] on every IKE SA after the first.
+    pub(crate) later_address: Option<Ipv4Addr>,
 }
 
 struct Sa {
@@ -508,6 +513,9 @@ impl Gateway {
             }
         }
         if h.exchange == exchange::INFORMATIONAL {
+            if self.b.silent_liveness_first_sa && self.init_count == 1 {
+                return None;
+            }
             if payloads.iter().any(|p| matches!(p, Payload::Delete(_))) {
                 self.deletes += 1;
             }
@@ -618,6 +626,10 @@ impl Gateway {
                 if self.b.final_bad_auth {
                     ours[0] ^= 1;
                 }
+                let assigned = match self.b.later_address {
+                    Some(later) if self.init_count > 1 => later,
+                    _ => ASSIGNED,
+                };
                 let host = |a: Ipv4Addr| TrafficSelector {
                     ip_protocol: 0,
                     start_port: 0,
@@ -636,7 +648,7 @@ impl Gateway {
                     Payload::Cp(Configuration {
                         cfg_type: cfg::REPLY,
                         attributes: vec![
-                            (cfg::INTERNAL_IP4_ADDRESS, ASSIGNED.octets().to_vec()),
+                            (cfg::INTERNAL_IP4_ADDRESS, assigned.octets().to_vec()),
                             (cfg::INTERNAL_IP4_DNS, vec![10, 209, 0, 1]),
                         ],
                     }),
@@ -653,7 +665,7 @@ impl Gateway {
                             }])
                             .collect(),
                     }]),
-                    Payload::TsI(vec![host(ASSIGNED)]),
+                    Payload::TsI(vec![host(assigned)]),
                     Payload::TsR(vec![if self.b.tsr_ipv6_only {
                         TrafficSelector {
                             ip_protocol: 0,

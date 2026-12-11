@@ -1,4 +1,12 @@
 //! [`vpn_core::VpnEngine`] implementation for IKEv2/IPsec with UDP-encapsulated ESP.
+//!
+//! An established tunnel's driver ends with [`VpnError::TunnelLost`] when the gateway
+//! stops answering the liveness check, deletes the IKE SA or the child SA, starts a
+//! rekey the client cannot answer, or when an SA's protection fails (sequence numbers
+//! exhausted). A session from `TunnelSession::connect_managed` (the client's
+//! `connect_rebinding`) reconnects through the same engine after any of these, with a
+//! new IKE SA; every other driver error ends the session. The engine keeps no state
+//! between attempts, so one constructor serves both kinds of session.
 
 use std::net::IpAddr;
 use std::time::Duration;
