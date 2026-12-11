@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use vpn_core::{
-    GenerationHandler, NetstackPackets, SessionEvent, SessionId, SessionState, TunnelConfig,
-    TunnelSession, VpnError,
+    Capabilities, GenerationHandler, NetstackPackets, SessionEvent, SessionId, SessionState,
+    TunnelConfig, TunnelSession, VpnError,
 };
 use vpn_netstack::{NetStack, NetStackConfig, NetStackError, TcpStream, UdpSocket};
 
@@ -220,6 +220,11 @@ impl Session {
     /// Addresses, DNS servers, MTU and routes of the tunnel.
     pub fn tunnel_config(&self) -> &TunnelConfig {
         self.tunnel().tunnel_config()
+    }
+
+    /// Protocol and features of the engine behind this session.
+    pub fn capabilities(&self) -> &Capabilities {
+        self.tunnel().capabilities()
     }
 
     /// Current tunnel state.

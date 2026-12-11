@@ -107,7 +107,7 @@ pub use vpn_core::mock::{MockBehavior, MockEngine, MockPeers};
 pub use vpn_core::{
     Capabilities, ChannelPrompter, Direction, OperatingMode, OtpMode, PendingPrompt, PromptAnswer,
     PromptAnswers, PromptId, PromptRequest, Prompter, ProtocolKind, ReconnectPolicy, SessionEvent,
-    SessionId, SessionState, TunnelConfig, prompt_channel,
+    SessionId, SessionState, TunnelConfig, prompt_channel, sanitize_text,
 };
 #[cfg(feature = "fortissl")]
 pub use vpn_fortissl::{
