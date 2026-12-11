@@ -370,3 +370,54 @@ fn usage_errors_exit_2_before_any_daemon_contact() {
     let entries = std::fs::read_dir(run.path()).expect("read").count();
     assert_eq!(entries, 0, "a usage error reached the daemon");
 }
+
+/// The daemon's resident set size with 1 and 16 WireGuard sessions, and after they end.
+/// The binary has no heap profiler, so this is RSS from `/proc/<pid>/status`, not heap.
+/// It prints the samples and runs only with `VPNRS_MEMORY_PROFILE=1`, on Linux.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn daemon_resident_set_with_sixteen_sessions() {
+    if std::env::var_os("VPNRS_MEMORY_PROFILE").is_none_or(|v| v != "1") {
+        println!("daemon RSS: skipped (set VPNRS_MEMORY_PROFILE=1 to run)");
+        return;
+    }
+    fn vm_rss_kib(pid: u32) -> u64 {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).expect("status");
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix("VmRSS:"))
+            .and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok())
+            .expect("VmRSS")
+    }
+    const SESSIONS: usize = 16;
+    let run = private_dir();
+    let profiles = private_dir();
+    let mut peers = Vec::new();
+    for i in 0..SESSIONS {
+        peers.push(peer_profile(profiles.path(), &format!("p{i}")).await);
+    }
+    let mut guard = DaemonGuard::new(run.path());
+
+    assert_exit(&output(connect(run.path(), profiles.path(), "p0")).await, 0);
+    let pid = guard.record_pid().expect("daemon pid");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let one = vm_rss_kib(pid);
+    for i in 1..SESSIONS {
+        assert_exit(
+            &output(connect(run.path(), profiles.path(), &format!("p{i}"))).await,
+            0,
+        );
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let sixteen = vm_rss_kib(pid);
+    let mut all = cli(run.path(), profiles.path());
+    all.args(["disconnect", "--all"]);
+    assert_exit(&output(all).await, 0);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let ended = vm_rss_kib(pid);
+    println!(
+        "daemon RSS: 1 session {one} KiB, {SESSIONS} sessions {sixteen} KiB, \
+         per added session {} KiB, after disconnect --all {ended} KiB",
+        (sixteen.saturating_sub(one)) / (SESSIONS as u64 - 1)
+    );
+}
