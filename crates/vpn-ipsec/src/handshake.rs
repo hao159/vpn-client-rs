@@ -38,7 +38,7 @@ use crate::auth::{self, METHOD_SHARED_KEY};
 use crate::config::IpsecConfig;
 use crate::eap::{EapError, EapPeer, EapStep, Msk};
 use crate::exchange::{ExchangeError, Exchanger, SaContext, Verdict, informational};
-use crate::keys::{self, ChildKeys, DhGroup, IkeKeys, KeyShare, Prf, Secret};
+use crate::keys::{self, ChildKeys, DhGroup, IkeKeys, KeyShare, Role, Secret};
 use crate::proposal::{self, Cipher, GROUPS, IkeSuite};
 use crate::sk::{IkeSaCrypto, Reassembly};
 use crate::verifier::{GatewayId, GatewayTrust, VerifiedGateway, verify_gateway};
@@ -48,7 +48,7 @@ use crate::wire::{
 };
 
 /// Bytes of our nonce.
-const NONCE_LEN: usize = 32;
+pub(crate) const NONCE_LEN: usize = 32;
 /// Most COOKIE retries per handshake attempt.
 const MAX_COOKIES: u8 = 2;
 /// Longest cookie accepted (RFC 7296 §2.6: 1 to 64 octets).
@@ -91,8 +91,14 @@ pub(crate) struct IkeSa {
     pub(crate) next_request_id: u32,
     /// Message id the gateway's next request must carry.
     pub(crate) next_peer_request_id: u32,
-    /// The negotiated PRF.
-    pub(crate) prf: Prf,
+    /// The negotiated algorithms: SK payload protection, PRF and KE group.
+    pub(crate) suite: IkeSuite,
+    /// The ESP offer included AES-CBC/HMAC (`fortigate_compat`), so a rekey may select it.
+    pub(crate) compat: bool,
+    /// We are the original initiator of this IKE SA (RFC 7296 §2.2) and set the I flag.
+    /// True after the handshake; a rekey the gateway starts makes it the original
+    /// initiator of the new IKE SA.
+    pub(crate) original_initiator: bool,
     /// `SK_d`, for any later child SA.
     pub(crate) sk_d: Secret,
     /// The child SA.
@@ -114,7 +120,7 @@ pub(crate) struct HandshakeStats {
     pub(crate) ke_retry_group: Option<u16>,
 }
 
-/// The single child SA negotiated in `IKE_AUTH`.
+/// A child SA: the one negotiated in `IKE_AUTH`, or one that rekeyed it.
 pub(crate) struct ChildSa {
     /// SPI the gateway puts on packets to us.
     pub(crate) inbound_spi: [u8; 4],
@@ -122,8 +128,11 @@ pub(crate) struct ChildSa {
     pub(crate) outbound_spi: [u8; 4],
     /// Encryption and integrity.
     pub(crate) cipher: Cipher,
-    /// Keys: `encr_i` outbound, `encr_r` inbound.
+    /// Keys of the exchange that created the SA.
     pub(crate) keys: ChildKeys,
+    /// Our side in that exchange: as initiator we seal with `encr_i`, as responder with
+    /// `encr_r`.
+    pub(crate) role: Role,
 }
 
 /// Tunnel parameters the gateway assigned.
@@ -170,7 +179,7 @@ fn notify_name(kind: u16) -> String {
     }
 }
 
-fn random<const N: usize>(rng: &dyn SecureRandom) -> Result<[u8; N], VpnError> {
+pub(crate) fn random<const N: usize>(rng: &dyn SecureRandom) -> Result<[u8; N], VpnError> {
     let mut out = [0u8; N];
     rng.fill(&mut out)
         .map_err(|_| VpnError::Engine("random generator failed".into()))?;
@@ -179,7 +188,7 @@ fn random<const N: usize>(rng: &dyn SecureRandom) -> Result<[u8; N], VpnError> {
 
 /// A random inbound ESP SPI outside 0..=255: 0 would read as the non-ESP marker on port
 /// 4500 and 1..=255 are reserved (RFC 4303 §2.1).
-fn inbound_spi(rng: &dyn SecureRandom) -> Result<[u8; 4], VpnError> {
+pub(crate) fn inbound_spi(rng: &dyn SecureRandom) -> Result<[u8; 4], VpnError> {
     loop {
         let spi = random::<4>(rng)?;
         if u32::from_be_bytes(spi) > 255 {
@@ -913,6 +922,7 @@ impl AuthSession {
             prf,
             esp.cipher,
             &self.init.keys.sk_d,
+            None,
             &self.init.ni,
             &self.init.nr,
         )
@@ -929,13 +939,16 @@ impl AuthSession {
             crypto,
             next_request_id: self.next_id,
             next_peer_request_id: 0,
-            prf,
+            suite: self.init.suite,
+            compat: self.compat,
+            original_initiator: true,
             sk_d: std::mem::take(&mut self.init.keys.sk_d),
             child: ChildSa {
                 inbound_spi: self.inbound_spi,
                 outbound_spi: esp.peer_spi,
                 cipher: esp.cipher,
                 keys,
+                role: Role::Initiator,
             },
             tunnel,
             stats: HandshakeStats::default(),

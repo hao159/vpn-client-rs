@@ -16,7 +16,7 @@ use crate::cbc_hmac::{ENCR_AES_CBC, Integ};
 use crate::config::tests::config;
 use crate::eap::test_server::EapServer;
 use crate::esp::EspSa;
-use crate::keys::{ChildKeys, derive_child_keys, derive_ike_keys, skeyseed};
+use crate::keys::{Prf, derive_child_keys, derive_ike_keys, skeyseed};
 use crate::proposal::{ENCR_AES_GCM_16, ESN_NONE};
 use crate::verifier::tests::{GATEWAY, Leaf, TestCa};
 use crate::wire::{Proposal, Transform, payload_type, protocol, transform_type};
@@ -680,19 +680,17 @@ impl Gateway {
                 ]);
                 self.established = true;
                 let keys =
-                    derive_child_keys(sa.prf, sa.cipher, &sa.keys.sk_d, &sa.ni, &sa.nr).unwrap();
+                    derive_child_keys(sa.prf, sa.cipher, &sa.keys.sk_d, None, &sa.ni, &sa.nr)
+                        .unwrap();
                 let client_spi: [u8; 4] = sa.child_spi_i.as_deref().unwrap().try_into().unwrap();
+                // The gateway answered IKE_AUTH: it seals with the responder keys.
                 self.esp = Some(
                     EspSa::new(&ChildSa {
                         inbound_spi: [0xc1, 0xc2, 0xc3, 0xc4],
                         outbound_spi: client_spi,
                         cipher: sa.cipher,
-                        keys: ChildKeys {
-                            encr_i: keys.encr_r,
-                            integ_i: keys.integ_r,
-                            encr_r: keys.encr_i,
-                            integ_r: keys.integ_i,
-                        },
+                        keys,
+                        role: Role::Responder,
                     })
                     .unwrap(),
                 );
@@ -890,6 +888,18 @@ async fn connects_and_hands_over_the_sa() {
         );
         assert_eq!(sa.child.cipher, Cipher::Gcm { key_len: 32 });
         assert_eq!(sa.child.keys.encr_i.len(), 36);
+        assert_eq!(sa.child.role, Role::Initiator);
+        // What a later rekey needs: the negotiated suite, the offer and our role.
+        assert_eq!(
+            sa.suite,
+            IkeSuite {
+                cipher: Cipher::Gcm { key_len: 32 },
+                prf: Prf::HmacSha256,
+                group: DhGroup::Ecp256
+            }
+        );
+        assert!(sa.original_initiator);
+        assert!(!sa.compat);
         // IKE_AUTH requests: identities, [EAP Identity], MSCHAPv2 response, Success
         // acknowledgement, AUTH. The IV counter moved with the SA.
         assert_eq!(sa.next_request_id, if identity_round { 6 } else { 5 });

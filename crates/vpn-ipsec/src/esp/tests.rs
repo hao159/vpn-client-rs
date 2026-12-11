@@ -160,3 +160,49 @@ fn cbc_round_trips_with_block_padding_and_rejects_tampering() {
         assert_eq!(fresh.open(&out, now), Err(EspDrop::Authentication));
     }
 }
+
+/// A child SA the gateway created by a rekey: the gateway, as exchange initiator, seals
+/// with `encr_i`, and we, as responder, seal with `encr_r`. Same keys, mirrored roles.
+#[test]
+fn a_responder_child_seals_with_the_responder_keys() {
+    for integ in [None, Some(Integ::Sha256)] {
+        let child = |role, inbound, outbound| {
+            let mut c = match integ {
+                None => crate::testing::esp_child(inbound, outbound, 1, 2),
+                Some(i) => cbc_child(inbound, outbound, 1, 2, i),
+            };
+            c.role = role;
+            c
+        };
+        let mut ours = EspSa::new(&child(
+            crate::keys::Role::Responder,
+            CLIENT_SPI,
+            GATEWAY_SPI,
+        ))
+        .unwrap();
+        let mut gateway = EspSa::new(&child(
+            crate::keys::Role::Initiator,
+            GATEWAY_SPI,
+            CLIENT_SPI,
+        ))
+        .unwrap();
+        let now = Instant::now();
+        let mut out = Vec::new();
+        ours.seal(&ipv4(40), &mut out).unwrap();
+        assert_eq!(gateway.open(&out, now), Ok(EspInbound::Packet(ipv4(40))));
+        gateway.seal(&ipv4(41), &mut out).unwrap();
+        assert_eq!(ours.open(&out, now), Ok(EspInbound::Packet(ipv4(41))));
+        // Sealing with the initiator keys, as the old code did, fails at the gateway.
+        let mut wrong = EspSa::new(&child(
+            crate::keys::Role::Initiator,
+            CLIENT_SPI,
+            GATEWAY_SPI,
+        ))
+        .unwrap();
+        for _ in 0..2 {
+            // The second packet carries a sequence number the gateway has not seen.
+            wrong.seal(&ipv4(40), &mut out).unwrap();
+        }
+        assert_eq!(gateway.open(&out, now), Err(EspDrop::Authentication));
+    }
+}
