@@ -212,6 +212,17 @@ pub(crate) struct Context<'a> {
     pub(crate) compat: bool,
 }
 
+impl Context<'_> {
+    /// Refuses a nonce shorter than half the PRF's key size, or 16 bytes (RFC 7296 §2.10).
+    fn check_nonce(&self, nonce: &[u8]) -> Result<(), Refusal> {
+        let min = (self.suite.prf.output_len() / 2).max(*NONCE_LEN_RANGE.start());
+        if nonce.len() < min {
+            return Err(Refusal::Syntax);
+        }
+        Ok(())
+    }
+}
+
 /// Our key share for `group`, and the shared secret with the gateway's public value.
 fn exchange(
     group: DhGroup,
@@ -237,6 +248,7 @@ pub(crate) fn answer_child(
     rng: &dyn SecureRandom,
 ) -> Result<(Vec<Payload>, ChildSa), Refusal> {
     let ke_group = req.ke.as_ref().map(|ke| ke.group);
+    ctx.check_nonce(&req.ni)?;
     let choice = proposal::select_child_rekey(&req.proposals, current, ctx.compat, ke_group)?;
     let nr = random::<NONCE_LEN>(rng).map_err(|_| Refusal::TemporaryFailure)?;
     let exchanged = match (choice.group, &req.ke) {
@@ -332,6 +344,7 @@ pub(crate) fn answer_ike(
     ctx: Context<'_>,
     rng: &dyn SecureRandom,
 ) -> Result<(Vec<Payload>, NewIkeSa), Refusal> {
+    ctx.check_nonce(&req.ni)?;
     let choice = proposal::select_ike_rekey(&req.proposals, ctx.suite, ctx.compat, req.ke.group)?;
     let nr = random::<NONCE_LEN>(rng).map_err(|_| Refusal::TemporaryFailure)?;
     let (public, shared) = exchange(choice.suite.group, &req.ke, rng)?;
@@ -573,6 +586,50 @@ mod tests {
             assert_eq!(gateway.open(&out, now), Ok(EspInbound::Packet(ipv4(40))));
             gateway.seal(&ipv4(41), &mut out).unwrap();
             assert_eq!(ours.open(&out, now), Ok(EspInbound::Packet(ipv4(41))));
+        }
+    }
+
+    /// RFC 7296 §2.10: a nonce has at least 16 bytes and half the PRF's key size.
+    #[test]
+    fn nonces_shorter_than_half_the_prf_key_are_refused() {
+        let rng = SystemRandom::new();
+        for (prf, min) in [
+            (Prf::HmacSha256, 16),
+            (Prf::HmacSha384, 24),
+            (Prf::HmacSha512, 32),
+        ] {
+            let ctx = Context {
+                suite: IkeSuite { prf, ..SUITE },
+                ..ctx()
+            };
+            for (len, ok) in [(min - 1, false), (min, true)] {
+                let payloads =
+                    child_rekey_request(OLD_SPI, NEW_SPI, &vec![1; len], None, SUITE.cipher);
+                let result = match parse(&payloads) {
+                    Ok(Request::Child(req)) => {
+                        answer_child(&req, ctx, SUITE.cipher, |_| false, &rng).map(|_| ())
+                    }
+                    Ok(other) => panic!("not a child rekey: {other:?}"),
+                    Err(e) => Err(e),
+                };
+                assert_eq!(result.is_ok(), ok, "{prf:?} nonce of {len}");
+                if !ok {
+                    assert_eq!(result, Err(Refusal::Syntax));
+                }
+                let share = KeyShare::generate(DhGroup::Ecp256, &rng).unwrap();
+                let ike = ike_rekey_request(
+                    [7; 8],
+                    &vec![1; len],
+                    (DhGroup::Ecp256, share.public_value()),
+                    IkeSuite { prf, ..SUITE },
+                );
+                let result = match parse(&ike) {
+                    Ok(Request::Ike(req)) => answer_ike(&req, ctx, &rng).map(|_| ()),
+                    Ok(other) => panic!("not an IKE rekey: {other:?}"),
+                    Err(e) => Err(e),
+                };
+                assert_eq!(result.is_ok(), ok, "{prf:?} IKE nonce of {len}");
+            }
         }
     }
 

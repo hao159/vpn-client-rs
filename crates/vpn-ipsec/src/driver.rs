@@ -17,6 +17,9 @@
 //! - IKE SA: the response goes out on the old SA, the new SA starts at message id 0 in
 //!   both directions with the gateway as its original initiator, and the CHILD SA moves to
 //!   it. The old SA answers until the gateway deletes it.
+//! - A rekey the gateway abandons after our response is rolled back: a DELETE of the new
+//!   CHILD SA while the old one stands, or a request other than its DELETE on the old IKE
+//!   SA before the gateway has used the new one, makes the old SA current again.
 //!
 //! A refused rekey leaves every SA in place; the tunnel ends only when the gateway
 //! deletes the SA in use.
@@ -107,6 +110,10 @@ struct IkeEntry {
     last_response: Option<(u32, Vec<u8>)>,
     /// Set when the gateway deleted this (previous) SA: it is dropped then.
     retire_at: Option<Instant>,
+    /// The gateway has used this SA: an authenticated message arrived on it, or it deleted
+    /// the SA this one rekeyed. Until then a rekey's initiator may still have rejected our
+    /// response and gone on with the old SA.
+    confirmed: bool,
 }
 
 impl IkeEntry {
@@ -179,6 +186,7 @@ struct Counters {
     esp: [u64; 6],
     child_rekeys: u64,
     ike_rekeys: u64,
+    rekeys_rolled_back: u64,
 }
 
 /// What answering a gateway request changes once the response is sealed.
@@ -191,6 +199,9 @@ enum Effect {
     IkeRekeyed(Box<IkeEntry>),
     /// The gateway deleted the previous CHILD SA.
     PreviousChildDeleted,
+    /// The gateway deleted the CHILD SA it just created by a rekey and kept the previous
+    /// one, as after rejecting our rekey response: the previous SA is current again.
+    CurrentChildRejected,
     /// The gateway deleted the previous IKE SA.
     PreviousIkeDeleted,
 }
@@ -472,6 +483,20 @@ impl State {
             return Ok(());
         };
         self.last_rx = Instant::now();
+        let mut slot = slot;
+        if slot == Slot::Current {
+            self.ike.confirmed = true;
+        } else if !self.ike.confirmed {
+            if deletes_ike(h.exchange, &payloads) {
+                // The rekey initiator deletes the old IKE SA only once it has the new one,
+                // as its last request there (RFC 7296 §2.8).
+                self.ike.confirmed = true;
+            } else {
+                // Any other request on the old SA: the gateway did not adopt the new one.
+                self.roll_back_ike();
+                slot = Slot::Current;
+            }
+        }
         let (reply, effects) = self.answer(slot, h.exchange, &payloads);
         let entry = self.entry_mut(slot);
         entry.next_peer_request_id = h.message_id.wrapping_add(1);
@@ -495,8 +520,8 @@ impl State {
     fn answer(&self, slot: Slot, kind: u8, payloads: &[Payload]) -> (Vec<Payload>, Vec<Effect>) {
         match kind {
             exchange::INFORMATIONAL => self.answer_informational(slot, payloads),
-            // The CHILD SA moved to the new IKE SA with the rekey; the old one only waits
-            // for its DELETE.
+            // The CHILD SA moved to the new IKE SA, which the gateway has used; the old one
+            // only waits for its DELETE.
             exchange::CREATE_CHILD_SA if slot == Slot::Previous => {
                 (vec![Refusal::TemporaryFailure.notify()], Vec::new())
             }
@@ -534,21 +559,33 @@ impl State {
                 effects.push(Effect::PreviousIkeDeleted);
                 continue;
             }
-            if d.protocol != protocol::ESP {
+            // CHILD SAs belong to the current IKE SA; the old one only waits for its
+            // DELETE.
+            if d.protocol != protocol::ESP || slot != Slot::Current {
                 continue;
             }
             // The gateway names the SPIs it receives on: our outbound SPIs.
             let named = |spi: [u8; 4]| d.spis.iter().any(|s| s.as_slice() == spi);
-            if let Some(previous) = &self.previous_child
-                && previous.retire_at.is_none()
-                && named(previous.esp.outbound_spi())
+            let undeleted_previous = self
+                .previous_child
+                .as_ref()
+                .filter(|c| c.retire_at.is_none());
+            let previous_named = undeleted_previous.is_some_and(|c| named(c.esp.outbound_spi()));
+            if let Some(previous) = undeleted_previous
+                && previous_named
             {
                 ours.push(previous.esp.inbound_spi().to_vec());
                 effects.push(Effect::PreviousChildDeleted);
             }
             if named(self.child.esp.outbound_spi()) {
                 ours.push(self.child.esp.inbound_spi().to_vec());
-                effects.push(Effect::End("gateway deleted the child SA".into()));
+                // The SA the gateway just created goes while the one it rekeyed stays:
+                // the gateway rejected our rekey response, and the previous SA goes on.
+                effects.push(if undeleted_previous.is_some() && !previous_named {
+                    Effect::CurrentChildRejected
+                } else {
+                    Effect::End("gateway deleted the child SA".into())
+                });
             }
         }
         let reply = if ours.is_empty() {
@@ -614,6 +651,7 @@ impl State {
                     next_peer_request_id: 0,
                     last_response: None,
                     retire_at: None,
+                    confirmed: false,
                 };
                 Ok((reply, Effect::IkeRekeyed(Box::new(entry))))
             }
@@ -641,6 +679,14 @@ impl State {
                     }
                     self.counters.ike_rekeys += 1;
                     tracing::debug!("gateway rekeyed the IKE SA");
+                }
+                Effect::CurrentChildRejected => {
+                    if let Some(previous) = self.previous_child.take() {
+                        self.child = previous;
+                        self.outbound_on_previous = false;
+                        self.counters.rekeys_rolled_back += 1;
+                        tracing::debug!("gateway deleted the new child SA; previous restored");
+                    }
                 }
                 Effect::PreviousChildDeleted => {
                     self.outbound_on_previous = false;
@@ -672,7 +718,21 @@ impl State {
         tracing::debug!(message_id = h.message_id, "liveness check answered");
         self.pending = None;
         self.last_rx = Instant::now();
+        if slot == Slot::Current {
+            self.ike.confirmed = true;
+        }
         Ok(())
+    }
+
+    /// Makes the previous IKE SA current again, dropping the one a rekey created that the
+    /// gateway never used.
+    fn roll_back_ike(&mut self) {
+        if let Some(previous) = self.previous_ike.take() {
+            let rejected = std::mem::replace(&mut self.ike, previous);
+            self.retire_pending_on(rejected.spis());
+            self.counters.rekeys_rolled_back += 1;
+            tracing::debug!("gateway went on with the old IKE SA; rekey rolled back");
+        }
     }
 
     /// Seals `p` into `self.out` on the CHILD SA outbound traffic uses.
@@ -724,6 +784,14 @@ impl State {
             }
         }
     }
+}
+
+/// Whether a request deletes the IKE SA it arrives on.
+fn deletes_ike(exchange: u8, payloads: &[Payload]) -> bool {
+    exchange == exchange::INFORMATIONAL
+        && payloads
+            .iter()
+            .any(|p| matches!(p, Payload::Delete(d) if d.protocol == protocol::IKE))
 }
 
 /// Seals and sends a DELETE of the IKE SA without waiting for space or an answer, as the
@@ -800,6 +868,7 @@ pub(crate) async fn run(params: DriverParams) -> vpn_core::Result<()> {
             next_peer_request_id: ike.next_peer_request_id,
             last_response: None,
             retire_at: None,
+            confirmed: true,
         },
         previous_ike: None,
         child: ChildEntry {

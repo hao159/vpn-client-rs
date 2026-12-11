@@ -52,6 +52,9 @@ pub(crate) enum ProposalError {
     /// The SPI has the wrong size.
     #[error("SPI of {0} bytes")]
     SpiSize(usize),
+    /// An ESP SPI in the reserved range 0..=255 (RFC 4303 §2.1).
+    #[error("reserved ESP SPI {0}")]
+    ReservedSpi(u32),
     /// A transform type appears more than once, or a required one is missing.
     #[error("transform type {0} missing or repeated")]
     TransformCount(u8),
@@ -348,7 +351,16 @@ pub(crate) fn select_esp(sa: &[Proposal], compat: bool) -> Result<EspSuite, Prop
     }
     let mut peer_spi = [0u8; 4];
     peer_spi.copy_from_slice(&p.spi);
+    if !usable_esp_spi(peer_spi) {
+        return Err(ProposalError::ReservedSpi(u32::from_be_bytes(peer_spi)));
+    }
     Ok(EspSuite { cipher, peer_spi })
+}
+
+/// An ESP SPI outside the reserved range 0..=255 (RFC 4303 §2.1); 0 would also read as
+/// the non-ESP marker on port 4500.
+fn usable_esp_spi(spi: [u8; 4]) -> bool {
+    u32::from_be_bytes(spi) > 255
 }
 
 /// Why no proposal of a gateway's rekey request is acceptable.
@@ -515,7 +527,7 @@ pub(crate) fn select_child_rekey(
     let mut other_group = None;
     for p in offer {
         let shape = p.protocol == protocol::ESP
-            && p.spi.len() == 4
+            && <[u8; 4]>::try_from(p.spi.as_slice()).is_ok_and(usable_esp_spi)
             && only_types(
                 p,
                 &[
@@ -1217,5 +1229,28 @@ mod tests {
                 "accepted {p:?}"
             );
         }
+    }
+
+    #[test]
+    fn reserved_esp_spis_are_refused() {
+        for spi in [[0u8, 0, 0, 0], [0, 0, 0, 255]] {
+            let mut reply = esp_reply(vec![gcm(256), esn()]);
+            reply[0].spi = spi.to_vec();
+            assert_eq!(
+                select_esp_m3(&reply),
+                Err(ProposalError::ReservedSpi(u32::from(spi[3])))
+            );
+            let offer = [Proposal {
+                spi: spi.to_vec(),
+                ..child_offer(1, vec![gcm(256), esn()])
+            }];
+            assert_eq!(
+                select_child_rekey(&offer, GCM256, false, None),
+                Err(RekeyRefusal::NoProposal)
+            );
+        }
+        let mut lowest = esp_reply(vec![gcm(256), esn()]);
+        lowest[0].spi = vec![0, 0, 1, 0];
+        assert!(select_esp_m3(&lowest).is_ok());
     }
 }

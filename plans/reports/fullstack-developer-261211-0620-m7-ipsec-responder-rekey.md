@@ -56,6 +56,20 @@ The client now answers the CHILD SA and IKE SA rekeys a gateway starts instead o
 - Phase 11 runs the live check with short-lifetime strongSwan variants, with and without PFS.
 - The plan's phase status was not changed here; that is left to the orchestrator through `ak plan`.
 
+### Review fixes
+An independent review found two Medium state-machine gaps and three Lows. All are fixed on this branch, each with tests.
+- **The gateway deletes the new CHILD SA.** When a DELETE names the current CHILD SA while an undeleted previous one exists, the client rolls back. It answers with the deleted SA's inbound SPI and makes the previous SA current again. A later rekey naming the restored SPI succeeds (`a_gateway_that_deletes_the_new_child_sa_keeps_the_old_one`).
+- **A rejected IKE rekey.**
+  - A new IKE SA is unconfirmed until the gateway sends an authenticated message on it.
+  - A request other than an IKE DELETE that arrives on the old SA while the new one is unconfirmed rolls the rekey back, and the request is processed on the old SA (`a_rejected_ike_rekey_rolls_back_to_the_old_ike_sa`, covering a CHILD SA rekey and a liveness check).
+  - The review proposed that an IKE DELETE on the old SA in this state should end the tunnel. That was not applied. RFC 7296 §2.8 says the rekey initiator deletes the old IKE SA only after the new one is up, as its last request there, and strongSwan sends that DELETE before using the new SA. So the DELETE confirms the new SA (`the_old_ike_sa_delete_confirms_the_new_sa_and_its_esp_deletes_are_ignored`). Ending the tunnel there would break every normal gateway IKE rekey.
+- **An ESP DELETE on the old IKE SA** no longer acts on the CHILD SA; CHILD SAs belong to the current IKE SA (same test).
+- **Nonce minimum.** A rekey nonce must be at least max(16, PRF key size / 2) bytes (`nonces_shorter_than_half_the_prf_key_are_refused`).
+- **Reserved SPIs.** An ESP SPI of 255 or below is refused in a rekey proposal and in `select_esp`, which gained `ProposalError::ReservedSpi` (`reserved_esp_spis_are_refused`).
+- The known-answer test from a strongSwan rekey capture is left to the lab phase.
+
+`cargo test -p vpn-ipsec --all-features` (201 tests), workspace clippy with `-D warnings`, and `cargo fmt --check` all pass.
+
 ### Unresolved questions
 1. Should a strongSwan rekey capture (`ike 4` logs with a short `rekey_time`) be added as a known-answer test in phase 11? No lab capture was taken here.
 2. Should `docs/guide/library.md:141` be corrected in this PR by its owner, or in phase 8 or 12?
