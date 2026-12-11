@@ -9,11 +9,18 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use rustls::ClientConfig;
+use zeroize::Zeroizing;
 
+use crate::config::ControlAuthConfig;
 use crate::control::{ControlChannel, RekeyTimers, server_key_method_2_len};
+use crate::control_auth::ControlAuth;
 use crate::data::{DataChannel, OCC_EXIT, OCC_MAGIC, PING_MAGIC};
 use crate::push;
+use crate::static_key::StaticKey;
 use crate::testing::fixed_key_material;
+use crate::testing::{
+    SERVER_RESET_PLAIN, SERVER_RESET_TLS_AUTH, SERVER_RESET_TLS_CRYPT, UPSTREAM_KEY_PEM, hex,
+};
 use crate::tls::client_config_without_certificate;
 use crate::wire::{
     ACK_V1, CONTROL_V1, ControlPacket, HARD_RESET_CLIENT_V2, HARD_RESET_SERVER_V2, MAX_ACKS_PARSED,
@@ -65,6 +72,41 @@ pub fn openvpn_push(data: &[u8]) {
 /// plaintext only after the handshake.
 pub fn openvpn_key_method(data: &[u8]) {
     let _ = server_key_method_2_len(data);
+}
+
+/// The wrappings [`openvpn_control_auth`] tries, all with the key of openvpn's unit
+/// tests: tls-crypt and tls-auth with each digest. Built once.
+fn fuzz_control_auth_configs() -> &'static [ControlAuthConfig] {
+    static CONFIGS: OnceLock<Vec<ControlAuthConfig>> = OnceLock::new();
+    CONFIGS.get_or_init(|| {
+        let key = || StaticKey::from_pem(UPSTREAM_KEY_PEM.as_bytes()).expect("the fixed key");
+        let mut configs = vec![ControlAuthConfig::TlsCrypt(key())];
+        for (digest, _) in SERVER_RESET_TLS_AUTH {
+            configs.push(ControlAuthConfig::TlsAuth { key: key(), digest });
+        }
+        configs
+    })
+}
+
+/// Unwraps `data` as a server control datagram under each wrapping of
+/// `fuzz_control_auth_configs`, twice so the second pass meets the replay window, and
+/// decodes what authenticates. Arbitrary input almost never authenticates; the seeds
+/// (vectors wrapped outside this crate) do, and mutations of them reach every check.
+pub fn openvpn_control_auth(data: &[u8]) {
+    for config in fuzz_control_auth_configs() {
+        let mut auth = ControlAuth::new(config, 0);
+        for _ in 0..2 {
+            let mut scratch = Zeroizing::new(Vec::new());
+            if let Ok(packet) = auth.unwrap(data, &mut scratch) {
+                let _ = ControlPacket::decode(packet);
+            }
+        }
+    }
+}
+
+/// Parses `data` as an "OpenVPN Static key V1" file.
+pub fn openvpn_static_key(data: &[u8]) {
+    let _ = StaticKey::from_pem(data);
 }
 
 /// Feeds a sequence of datagrams to two control channels with a pinned local session id,
@@ -401,6 +443,14 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
         seeds.push(("openvpn_data_open", seal_first));
     }
 
+    seeds.push(("openvpn_control_auth", hex(SERVER_RESET_TLS_CRYPT)));
+    for (_, head) in SERVER_RESET_TLS_AUTH {
+        let mut wrapped = hex(head);
+        wrapped.extend_from_slice(&hex(SERVER_RESET_PLAIN)[1 + SESSION_ID_LEN..]);
+        seeds.push(("openvpn_control_auth", wrapped));
+    }
+    seeds.push(("openvpn_static_key", UPSTREAM_KEY_PEM.as_bytes().to_vec()));
+
     seeds
 }
 
@@ -441,6 +491,38 @@ mod tests {
     #[test]
     fn control_channel_survives_seeds_and_garbage() {
         run("openvpn_control", openvpn_control);
+    }
+
+    #[test]
+    fn control_auth_survives_seeds_and_garbage() {
+        run("openvpn_control_auth", openvpn_control_auth);
+        run("openvpn_static_key", openvpn_static_key);
+    }
+
+    /// Every control-auth seed authenticates under exactly one wrapping, so the fuzzer
+    /// starts past the HMAC check; the static key seed parses.
+    #[test]
+    fn control_auth_seeds_authenticate() {
+        for (name, input) in seeds() {
+            match name {
+                "openvpn_control_auth" => {
+                    let accepted = fuzz_control_auth_configs()
+                        .iter()
+                        .filter(|config| {
+                            let mut scratch = Zeroizing::new(Vec::new());
+                            ControlAuth::new(config, 0)
+                                .unwrap(&input, &mut scratch)
+                                .is_ok_and(|p| p == hex(SERVER_RESET_PLAIN))
+                        })
+                        .count();
+                    assert_eq!(accepted, 1, "{input:?}");
+                }
+                "openvpn_static_key" => {
+                    StaticKey::from_pem(&input).unwrap();
+                }
+                _ => {}
+            }
+        }
     }
 
     #[test]

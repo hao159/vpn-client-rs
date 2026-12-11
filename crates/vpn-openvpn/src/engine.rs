@@ -23,6 +23,7 @@ use vpn_core::{
 
 use crate::config::{OpenVpnConfig, parse_certs};
 use crate::control::{ControlChannel, RekeyTimers};
+use crate::control_auth::ControlAuth;
 use crate::data::{DataKeys, OVERHEAD};
 use crate::driver::{self, BUF_SIZE, DriverParams, check_io, flush_control};
 use crate::push::PushOptions;
@@ -81,6 +82,14 @@ impl OpenVpnEngine {
     }
 }
 
+/// Seconds since the Unix epoch, truncated to 32 bits as openvpn puts it in packet ids;
+/// a clock before 1970 sends 0.
+fn unix_time() -> u32 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as u32)
+}
+
 async fn connect_socket(remote: SocketAddr) -> Result<UdpSocket, VpnError> {
     let local: SocketAddr = if remote.is_ipv4() {
         (Ipv4Addr::UNSPECIFIED, 0).into()
@@ -137,7 +146,8 @@ impl VpnEngine for OpenVpnEngine {
             _ = ctx.cancel.cancelled() => return Err(VpnError::Cancelled),
             r = connect_socket(self.config.remote) => r?,
         };
-        let mut control = ControlChannel::new(self.tls.clone(), self.config.remote.ip())?;
+        let auth = ControlAuth::new(&self.config.control_auth, unix_time());
+        let mut control = ControlChannel::new(self.tls.clone(), self.config.remote.ip(), auth)?;
         control.set_rekey_timers(self.rekey);
         let mut inb = vec![0u8; BUF_SIZE];
         let mut transient = 0u64;

@@ -9,6 +9,8 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use secrecy::{ExposeSecret, SecretBox};
 use vpn_core::VpnError;
 
+use crate::static_key::StaticKey;
+
 /// Tunnel MTU used when the server pushes no `tun-mtu`.
 pub const DEFAULT_MTU: u16 = 1400;
 /// Default client renegotiation interval: openvpn's `reneg-sec` default.
@@ -40,11 +42,48 @@ impl fmt::Debug for ClientKey {
     }
 }
 
+/// Digest of tls-auth control packet HMACs: openvpn's `auth` option.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum TlsAuthDigest {
+    /// HMAC-SHA1, openvpn's default when `auth` is not set.
+    #[default]
+    Sha1,
+    /// HMAC-SHA256 (`auth SHA256`).
+    Sha256,
+    /// HMAC-SHA512 (`auth SHA512`).
+    Sha512,
+}
+
+/// Protection of the control channel with a pre-shared static key. With either mode,
+/// a control packet that fails authentication or the replay check is dropped before
+/// the reliability layer and TLS see it.
+#[derive(Debug, Default)]
+pub enum ControlAuthConfig {
+    /// No static key: control packets are neither authenticated nor encrypted.
+    #[default]
+    None,
+    /// openvpn `tls-auth <file> 1` (or `key-direction 1`): every control packet carries
+    /// an HMAC with `digest`, a packet id and a time. The client sends with the second
+    /// key set of the file and receives with the first, so the server must use key
+    /// direction 0; a server without a key direction does not interoperate.
+    TlsAuth {
+        /// The static key file shared with the server.
+        key: StaticKey,
+        /// The server's `auth` digest.
+        digest: TlsAuthDigest,
+    },
+    /// openvpn `tls-crypt <file>` (version 1): every control packet is authenticated
+    /// with HMAC-SHA256 and encrypted with AES-256-CTR. The key direction is fixed by
+    /// the role, so the same file serves the server and every client.
+    TlsCrypt(StaticKey),
+}
+
 /// Settings for one OpenVPN server reached over UDP with certificate authentication.
 ///
-/// Experimental: TLS-EKM data keys and AES-256-GCM only; no tls-auth, tls-crypt,
-/// compression or username/password authentication. Renegotiations started by either
-/// side keep the tunnel up past the server's `reneg-sec`.
+/// Experimental: TLS-EKM data keys and AES-256-GCM only; no compression or
+/// username/password authentication. Control packets can be protected with tls-auth or
+/// tls-crypt (version 1). Renegotiations started by either side keep the tunnel up
+/// past the server's `reneg-sec`.
 #[derive(Debug)]
 pub struct OpenVpnConfig {
     /// Server UDP endpoint.
@@ -72,6 +111,10 @@ pub struct OpenVpnConfig {
     /// server and the packet-id limit. Whole seconds as in openvpn, at most
     /// `u32::MAX`: a value with a sub-second fraction, or a larger one, is refused.
     pub reneg_sec: Duration,
+    /// tls-auth or tls-crypt static key; default [`ControlAuthConfig::None`]. It must
+    /// match the server's: with another key or mode every server packet is dropped and
+    /// the connect fails with a handshake timeout.
+    pub control_auth: ControlAuthConfig,
 }
 
 impl OpenVpnConfig {
@@ -128,6 +171,7 @@ mod tests {
             verify_x509_name: None,
             mtu: DEFAULT_MTU,
             reneg_sec: DEFAULT_RENEG_SEC,
+            control_auth: ControlAuthConfig::None,
         };
         assert!(matches!(cfg.validate(), Err(VpnError::Config(_))));
     }
@@ -143,6 +187,7 @@ mod tests {
             verify_x509_name: None,
             mtu: DEFAULT_MTU,
             reneg_sec: Duration::from_millis(500),
+            control_auth: ControlAuthConfig::None,
         };
         for bad in [
             Duration::from_millis(500),

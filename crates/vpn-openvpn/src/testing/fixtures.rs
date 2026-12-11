@@ -1,8 +1,11 @@
 //! In-test OpenVPN server: just enough of the server side (reset, TLS with client
-//! certificates, key method 2, push, renegotiation) to drive the client offline. It
-//! shares the wire and reliability code with the client, so it proves internal
-//! consistency only; the lab server provides the independent evidence.
+//! certificates, key method 2, push, renegotiation, tls-auth and tls-crypt) to drive
+//! the client offline. It shares the wire and reliability code with the client, so it
+//! proves internal consistency only there; its tls-auth and tls-crypt wrapping
+//! ([`ServerWrap`]) is written separately. The lab server provides the independent
+//! evidence.
 
+use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::sync::Arc;
 use std::time::Instant;
@@ -78,6 +81,147 @@ impl Pki {
     }
 }
 
+/// How the test server protects control packets.
+#[derive(Clone, Copy)]
+pub(crate) enum ServerWrapMode {
+    /// tls-crypt v1: HMAC-SHA256 tag, AES-256-CTR with the tag as IV.
+    TlsCrypt,
+    /// tls-auth with this HMAC.
+    TlsAuth(ring::hmac::Algorithm),
+}
+
+/// Server side of tls-auth or tls-crypt, written out from the openvpn 2.6 sources
+/// (`tls_crypt.c:146-320`, `ssl_pkt.c:60-243`, `crypto.c:247-277`) without the client's
+/// `control_auth` code, so a layout or key-direction mistake on either side shows up
+/// as a mismatch. It enforces the wrapping: a client datagram that does not verify, or
+/// repeats a packet id, is dropped and counted.
+pub(crate) struct ServerWrap {
+    mode: ServerWrapMode,
+    key: Zeroizing<[u8; 256]>,
+    /// Key set the server sends with: `keys[0]` (openvpn's normal key direction).
+    send_set: usize,
+    /// Key set the server receives with: `keys[1]`.
+    recv_set: usize,
+    last_sent_id: u32,
+    time: u32,
+    seen: HashSet<(u32, u32)>,
+    /// Packet ids of the authenticated client datagrams, in arrival order.
+    pub(crate) received_ids: Vec<u32>,
+    /// Packet ids the server sent, in order.
+    pub(crate) sent_ids: Vec<u32>,
+    /// Client datagrams dropped for failing authentication or the replay check.
+    pub(crate) rejected: u32,
+}
+
+impl ServerWrap {
+    pub(crate) fn new(mode: ServerWrapMode, key: [u8; 256]) -> Self {
+        Self {
+            mode,
+            key: Zeroizing::new(key),
+            send_set: 0,
+            recv_set: 1,
+            last_sent_id: 0,
+            time: 0x6000_0000,
+            seen: HashSet::new(),
+            received_ids: Vec::new(),
+            sent_ids: Vec::new(),
+            rejected: 0,
+        }
+    }
+
+    /// A server with the key directions the wrong way round (as the client's).
+    pub(crate) fn reversed(mut self) -> Self {
+        std::mem::swap(&mut self.send_set, &mut self.recv_set);
+        self
+    }
+
+    fn cipher_key(&self, set: usize) -> &[u8] {
+        &self.key[set * 128..set * 128 + 32]
+    }
+
+    fn hmac_key(&self, set: usize) -> ring::hmac::Key {
+        let algorithm = match self.mode {
+            ServerWrapMode::TlsCrypt => ring::hmac::HMAC_SHA256,
+            ServerWrapMode::TlsAuth(a) => a,
+        };
+        let len = algorithm.digest_algorithm().output_len();
+        ring::hmac::Key::new(algorithm, &self.key[set * 128 + 64..set * 128 + 64 + len])
+    }
+
+    fn ctr(&self, set: usize, tag: &[u8]) -> ctr::Ctr128BE<aes::Aes256> {
+        use ctr::cipher::KeyIvInit;
+        ctr::Ctr128BE::<aes::Aes256>::new_from_slices(self.cipher_key(set), &tag[..16])
+            .expect("32-byte key and 16-byte iv")
+    }
+
+    /// Wraps one encoded control packet.
+    pub(crate) fn wrap(&mut self, packet: &[u8]) -> Vec<u8> {
+        use ctr::cipher::StreamCipher;
+        self.last_sent_id += 1;
+        self.sent_ids.push(self.last_sent_id);
+        let mut pid = self.last_sent_id.to_be_bytes().to_vec();
+        pid.extend_from_slice(&self.time.to_be_bytes());
+        let (head, body) = packet.split_at(9);
+        let key = self.hmac_key(self.send_set);
+        match self.mode {
+            ServerWrapMode::TlsCrypt => {
+                let tag = ring::hmac::sign(&key, &[head, &pid, body].concat());
+                let mut ct = body.to_vec();
+                self.ctr(self.send_set, tag.as_ref())
+                    .apply_keystream(&mut ct);
+                [head, &pid, tag.as_ref(), &ct].concat()
+            }
+            ServerWrapMode::TlsAuth(_) => {
+                let tag = ring::hmac::sign(&key, &[&pid, head, body].concat());
+                [head, tag.as_ref(), &pid, body].concat()
+            }
+        }
+    }
+
+    /// Verifies and unwraps one client datagram; `None` when it is dropped.
+    pub(crate) fn unwrap(&mut self, datagram: &[u8]) -> Option<Vec<u8>> {
+        use ctr::cipher::StreamCipher;
+        let key = self.hmac_key(self.recv_set);
+        let tag_len = key.algorithm().digest_algorithm().output_len();
+        if datagram.len() < 9 + 8 + tag_len {
+            self.rejected += 1;
+            return None;
+        }
+        let head = &datagram[..9];
+        let (pid, plain) = match self.mode {
+            ServerWrapMode::TlsCrypt => {
+                let pid = &datagram[9..17];
+                let tag = &datagram[17..49];
+                let mut body = datagram[49..].to_vec();
+                self.ctr(self.recv_set, tag).apply_keystream(&mut body);
+                if ring::hmac::verify(&key, &[head, pid, &body].concat(), tag).is_err() {
+                    self.rejected += 1;
+                    return None;
+                }
+                (pid, [head, &body].concat())
+            }
+            ServerWrapMode::TlsAuth(_) => {
+                let tag = &datagram[9..9 + tag_len];
+                let pid = &datagram[9 + tag_len..17 + tag_len];
+                let body = &datagram[17 + tag_len..];
+                if ring::hmac::verify(&key, &[pid, head, body].concat(), tag).is_err() {
+                    self.rejected += 1;
+                    return None;
+                }
+                (pid, [head, body].concat())
+            }
+        };
+        let id = u32::from_be_bytes(pid[..4].try_into().unwrap());
+        let time = u32::from_be_bytes(pid[4..].try_into().unwrap());
+        if id == 0 || !self.seen.insert((id, time)) {
+            self.rejected += 1;
+            return None;
+        }
+        self.received_ids.push(id);
+        Some(plain)
+    }
+}
+
 /// Server state of one key id.
 struct ServerSlot {
     key_id: u8,
@@ -116,6 +260,8 @@ pub(crate) struct TestServer {
     /// Data keys are the caller's and keep working.
     pub(crate) reset_on_renegotiation: bool,
     session_reset: bool,
+    /// tls-auth or tls-crypt on every control packet, both ways.
+    pub(crate) wrap: Option<ServerWrap>,
 }
 
 impl TestServer {
@@ -136,6 +282,7 @@ impl TestServer {
             ignore_renegotiation: false,
             reset_on_renegotiation: false,
             session_reset: false,
+            wrap: None,
         }
     }
 
@@ -189,6 +336,18 @@ impl TestServer {
 
     /// Processes one datagram from the client. Errors are test failures.
     pub(crate) fn handle(&mut self, datagram: &[u8]) -> Result<(), String> {
+        let unwrapped;
+        let datagram = match self.wrap.as_mut() {
+            None => datagram,
+            Some(wrap) => match wrap.unwrap(datagram) {
+                // Dropped and counted, as openvpn drops it.
+                None => return Ok(()),
+                Some(plain) => {
+                    unwrapped = plain;
+                    &unwrapped[..]
+                }
+            },
+        };
         let p = ControlPacket::decode(datagram).map_err(|e| e.to_string())?;
         if p.opcode == HARD_RESET_CLIENT_V2 && self.client_sid.is_none() {
             self.client_sid = Some(p.session_id);
@@ -259,12 +418,16 @@ impl TestServer {
         if self.session_reset {
             return None;
         }
-        self.slots.iter_mut().find_map(|s| {
+        let out = self.slots.iter_mut().find_map(|s| {
             s.reliable.poll_transmit(now).map(|p| {
                 let mut out = Vec::new();
                 p.encode(&mut out);
                 out
             })
+        })?;
+        Some(match self.wrap.as_mut() {
+            Some(wrap) => wrap.wrap(&out),
+            None => out,
         })
     }
 

@@ -238,6 +238,7 @@ impl ControlChannel {
             self.local_sid,
             Some(remote),
             key_id,
+            self.auth.overhead(),
             now,
         )?;
         self.rekey.next_key_id = next_key_id(key_id);

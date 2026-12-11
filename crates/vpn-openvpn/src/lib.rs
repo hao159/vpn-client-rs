@@ -4,16 +4,19 @@
 //! The control channel (`control`) is sans-I/O; the engine owns the UDP socket and
 //! moves decrypted IP packets over the packet channel to an in-process network stack.
 //! Renegotiations started by either side replace the data channel keys in place.
-//! Compression, tls-auth/tls-crypt, TCP transport and username/password
+//! Control packets can be protected with a static key: tls-auth or tls-crypt v1
+//! (`control_auth`). Compression, tls-crypt-v2, TCP transport and username/password
 //! authentication are not supported; see ADR 0006.
 
 mod config;
 mod control;
+mod control_auth;
 mod data;
 mod driver;
 mod engine;
 mod push;
 mod reliable;
+mod static_key;
 mod tls;
 mod wire;
 
@@ -21,5 +24,8 @@ mod wire;
 #[doc(hidden)]
 pub mod testing;
 
-pub use config::{ClientKey, DEFAULT_MTU, DEFAULT_RENEG_SEC, OpenVpnConfig};
+pub use config::{
+    ClientKey, ControlAuthConfig, DEFAULT_MTU, DEFAULT_RENEG_SEC, OpenVpnConfig, TlsAuthDigest,
+};
 pub use engine::OpenVpnEngine;
+pub use static_key::StaticKey;
