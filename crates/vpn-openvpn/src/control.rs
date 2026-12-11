@@ -2,8 +2,12 @@
 //!
 //! Takes UDP datagrams from `HARD_RESET_CLIENT_V2` through TLS, key method 2 and
 //! `PUSH_REQUEST`/`PUSH_REPLY` to a validated [`PushOptions`] plus 256 bytes of TLS-EKM
-//! key material, then keeps running for the lifetime of the tunnel (ACKs, repeated
-//! pushes, `RESTART`/`HALT`, renegotiations).
+//! key material, then keeps running for the lifetime of the tunnel (ACKs, pushes after
+//! setup, `AUTH_FAILED`/`RESTART`/`HALT`, renegotiations).
+//!
+//! Key method 2 carries the session's [`Credentials`] when it has any: the password,
+//! or the server's `auth-token` once one is pushed (see `user_auth`). A `PUSH_REPLY`
+//! after setup only updates that token; the tunnel never changes.
 //!
 //! Every key id has its own [`KeySlot`]: a reliability layer whose message ids start at
 //! 0, a TLS session and a key method 2 exchange. The first slot is key id 0; each
@@ -30,7 +34,7 @@ use vpn_core::VpnError;
 use zeroize::Zeroizing;
 
 use crate::control_auth::{ControlAuth, UnwrapError};
-use crate::push::{self, CIPHER, PushOptions};
+use crate::push::{self, AuthTokenPush, CIPHER, PushOptions};
 use crate::reliable::{Received, Reliable};
 use crate::wire::{
     CONTROL_V1, ControlPacket, HARD_RESET_CLIENT_V2, HARD_RESET_SERVER_V2, Reader, SOFT_RESET_V1,
@@ -38,8 +42,10 @@ use crate::wire::{
 };
 
 mod rekey;
+mod user_auth;
 
 pub(crate) use rekey::{KeyEvent, RekeyTimers};
+pub(crate) use user_auth::Credentials;
 
 /// Size of the TLS-EKM output: 2 x (cipher 64 + hmac 64).
 pub(crate) const KEY_MATERIAL_LEN: usize = 256;
@@ -110,6 +116,8 @@ pub(crate) struct ControlDrops {
     pub(crate) unauthenticated: u64,
     /// Authentic datagrams whose tls-auth or tls-crypt packet id was replayed.
     pub(crate) replayed: u64,
+    /// Options other than the session token in `PUSH_REPLY`s after setup, ignored.
+    pub(crate) push_options_ignored: u64,
 }
 
 /// Why processing a key slot failed.
@@ -119,6 +127,9 @@ enum SlotError {
     /// This key's TLS or key method exchange failed: fatal on key id 0, the end of that
     /// attempt on a renegotiation.
     Exchange(VpnError),
+    /// The server sent `AUTH_FAILED` with this sanitized reason: a refusal during the
+    /// first exchange, a lost tunnel once the session was established.
+    AuthFailed(String),
 }
 
 impl From<VpnError> for SlotError {
@@ -150,6 +161,10 @@ struct KeySlot {
     established: Option<Established>,
     /// Data keys of a renegotiated key, until handed out.
     keys: Option<KeyMaterial>,
+    /// Our key method 2 carried the `auth-token` rather than the password.
+    sent_token: bool,
+    /// Token options of a push on this key, until the channel takes them.
+    auth_token: Option<AuthTokenPush>,
 }
 
 /// Maps a rustls failure.
@@ -199,9 +214,11 @@ fn write_string(out: &mut Vec<u8>, s: &str) {
 }
 
 /// The client's key method 2 message (openvpn `key_method_2_write`): u32 zero, method
-/// 2, pre-master 48, random1 32, random2 32, options, empty username and password,
-/// peer info. The randoms are unused with TLS-EKM but must be present.
-fn key_method_2() -> Result<Zeroizing<Vec<u8>>, VpnError> {
+/// 2, pre-master 48, random1 32, random2 32, options, username and password, peer info.
+/// The randoms are unused with TLS-EKM but must be present. Without credentials the
+/// username and password are absent: length 0 and no bytes. Also returns whether the
+/// password string carried the `auth-token`.
+fn key_method_2(credentials: Option<&Credentials>) -> Result<(Zeroizing<Vec<u8>>, bool), VpnError> {
     let mut randoms = Zeroizing::new([0u8; 48 + 32 + 32]);
     getrandom::fill(randoms.as_mut()).map_err(|e| VpnError::Engine(format!("rng: {e}")))?;
     let mut m = Zeroizing::new(Vec::with_capacity(512));
@@ -209,10 +226,16 @@ fn key_method_2() -> Result<Zeroizing<Vec<u8>>, VpnError> {
     m.push(2);
     m.extend_from_slice(randoms.as_ref());
     write_string(&mut m, OCC_OPTIONS);
-    m.extend_from_slice(&0u16.to_be_bytes());
-    m.extend_from_slice(&0u16.to_be_bytes());
+    let sent_token = match credentials {
+        Some(c) => c.write(&mut m),
+        None => {
+            m.extend_from_slice(&0u16.to_be_bytes());
+            m.extend_from_slice(&0u16.to_be_bytes());
+            false
+        }
+    };
     write_string(&mut m, &peer_info());
-    Ok(m)
+    Ok((m, sent_token))
 }
 
 /// Length of a complete server key method 2 message at the start of `buf`, `Ok(None)`
@@ -279,6 +302,8 @@ impl KeySlot {
             push_request_at: None,
             established: None,
             keys: None,
+            sent_token: false,
+            auth_token: None,
         })
     }
 
@@ -298,6 +323,7 @@ impl KeySlot {
         p: ControlPacket,
         now: Instant,
         drops: &mut ControlDrops,
+        credentials: Option<&Credentials>,
     ) -> Result<bool, SlotError> {
         self.reliable.on_acks(&p.acks);
         if let Some(id) = p.message_id
@@ -330,19 +356,20 @@ impl KeySlot {
                     self.read_plaintext(state.plaintext_bytes_to_read())?;
                     // Parse per record so the size cap applies to one message, not
                     // to a batch released by a filled receive gap.
-                    self.process_messages(now)?;
+                    self.process_messages(now, drops)?;
                 }
             }
         }
         if self.phase == Phase::Tls && !self.tls.is_handshaking() {
-            let km2 = key_method_2()?;
+            let (km2, sent_token) = key_method_2(credentials)?;
             self.tls
                 .writer()
                 .write_all(&km2)
                 .map_err(|e| VpnError::Handshake(format!("tls write: {e}")))?;
+            self.sent_token = sent_token;
             self.phase = Phase::KeyMethod;
         }
-        self.process_messages(now)?;
+        self.process_messages(now, drops)?;
         if self.phase != Phase::Reset {
             // Our ClientHello follows the server's reset, never precedes it.
             self.flush_tls()?;
@@ -363,7 +390,11 @@ impl KeySlot {
     }
 
     /// Parses complete plaintext messages for the current phase.
-    fn process_messages(&mut self, now: Instant) -> Result<(), SlotError> {
+    fn process_messages(
+        &mut self,
+        now: Instant,
+        drops: &mut ControlDrops,
+    ) -> Result<(), SlotError> {
         loop {
             match self.phase {
                 Phase::Reset | Phase::Tls => return Ok(()),
@@ -397,7 +428,7 @@ impl KeySlot {
                     }
                     let msg: Vec<u8> = self.plaintext.drain(..=end).take(end).collect();
                     let text = String::from_utf8_lossy(&msg);
-                    self.handle_text(&text)?;
+                    self.handle_text(&text, drops)?;
                 }
             }
         }
@@ -409,11 +440,12 @@ impl KeySlot {
             .map_err(|e| tls_error(e, false))
     }
 
-    fn handle_text(&mut self, text: &str) -> Result<(), SlotError> {
+    fn handle_text(&mut self, text: &str, drops: &mut ControlDrops) -> Result<(), SlotError> {
         let name = text.split([',', ' ', ':']).next().unwrap_or_default();
         match name {
             "PUSH_REPLY" if self.phase == Phase::Push => {
-                let push = push::parse(text).map_err(VpnError::from)?;
+                let mut push = push::parse(text).map_err(VpnError::from)?;
+                self.auth_token = Some(std::mem::take(&mut push.auth_token));
                 let keys = self.export_keys()?;
                 self.established = Some(Established {
                     push,
@@ -423,13 +455,49 @@ impl KeySlot {
                 self.phase = Phase::Established;
                 self.push_request_at = None;
             }
-            "PUSH_REPLY" => tracing::debug!("ignoring repeated PUSH_REPLY"),
+            // A repeated reply, or the server's token refresh after a renegotiation:
+            // only the token is taken, never a change to the tunnel.
+            "PUSH_REPLY" => match push::parse_update(text) {
+                Ok(update) => {
+                    if update.ignored > 0 {
+                        // Warn once per session: a server that answers a retried
+                        // PUSH_REQUEST twice repeats its whole reply.
+                        let first = drops.push_options_ignored == 0;
+                        drops.push_options_ignored += u64::from(update.ignored);
+                        const MSG: &str = "ignoring options of a PUSH_REPLY after setup; the tunnel does not change";
+                        if first {
+                            tracing::warn!(
+                                ignored = update.ignored,
+                                total = drops.push_options_ignored,
+                                "{MSG}"
+                            );
+                        } else {
+                            tracing::debug!(
+                                ignored = update.ignored,
+                                total = drops.push_options_ignored,
+                                "{MSG}"
+                            );
+                        }
+                    }
+                    self.auth_token = Some(update.auth_token);
+                }
+                Err(e) => tracing::warn!(error = %e, "ignoring a malformed PUSH_REPLY after setup"),
+            },
             "AUTH_FAILED" => {
                 let reason = text.strip_prefix("AUTH_FAILED").unwrap_or_default();
-                return Err(SlotError::Server(VpnError::Rejected(format!(
-                    "server: AUTH_FAILED{}",
-                    sanitize(reason)
-                ))));
+                if reason.trim_start_matches([',', ' ']).starts_with("CRV1") {
+                    // The challenge text names the user and a server state: not echoed.
+                    return Err(SlotError::Server(VpnError::Rejected(
+                        "server asked for challenge authentication (CRV1), which is not supported"
+                            .into(),
+                    )));
+                }
+                return Err(SlotError::AuthFailed(sanitize(reason)));
+            }
+            "AUTH_PENDING" => {
+                return Err(SlotError::Server(VpnError::Rejected(
+                    "server asked for pending (web) authentication, which is not supported".into(),
+                )));
             }
             "HALT" => {
                 return Err(SlotError::Server(VpnError::Rejected(format!(
@@ -533,6 +601,8 @@ pub(crate) struct ControlChannel {
     auth: ControlAuth,
     rekey: rekey::Rekey,
     drops: ControlDrops,
+    /// Username and password or token for every key method 2; `None` sends none.
+    credentials: Option<Credentials>,
 }
 
 impl ControlChannel {
@@ -607,7 +677,24 @@ impl ControlChannel {
             auth,
             rekey: rekey::Rekey::new(),
             drops: ControlDrops::default(),
+            credentials: None,
         })
+    }
+
+    /// Sends `credentials` in every key method 2 from now on; call before the handshake.
+    pub(crate) fn set_credentials(&mut self, credentials: Credentials) {
+        self.credentials = Some(credentials);
+    }
+
+    /// The session's credentials, for tests.
+    #[cfg(test)]
+    pub(crate) fn credentials(&self) -> Option<&Credentials> {
+        self.credentials.as_ref()
+    }
+
+    /// True until a valid server reset arrives: nothing authenticated the server yet.
+    pub(crate) fn awaiting_server(&self) -> bool {
+        self.remote_sid.is_none()
     }
 
     /// True once the push is accepted and keys are exported.
@@ -731,14 +818,16 @@ impl ControlChannel {
             self.drops.malformed += 1;
             return Ok(false);
         }
-        match slot.receive(p, now, &mut self.drops) {
+        match slot.receive(p, now, &mut self.drops, self.credentials.as_ref()) {
             Ok(authenticated) => {
+                self.take_auth_tokens();
                 if !was_established && self.is_established() {
                     self.on_first_key(now);
                 }
                 self.promote(now);
                 Ok(authenticated)
             }
+            Err(SlotError::AuthFailed(reason)) => Err(self.auth_failed(was_established, &reason)),
             Err(SlotError::Exchange(e)) if pending => {
                 self.fail_renegotiation(now, &e);
                 Ok(false)
@@ -749,6 +838,36 @@ impl ControlChannel {
             }
             Err(SlotError::Server(e) | SlotError::Exchange(e)) => Err(e),
         }
+    }
+
+    /// Applies the token options any key received to the credentials. Without
+    /// credentials a token is dropped: there is no password for it to replace.
+    fn take_auth_tokens(&mut self) {
+        let slots = std::iter::once(&mut self.current)
+            .chain(self.lame_duck.as_mut())
+            .chain(self.pending.as_mut());
+        for slot in slots {
+            if let (Some(push), Some(credentials)) = (slot.auth_token.take(), &mut self.credentials)
+            {
+                credentials.apply(push);
+            }
+        }
+    }
+
+    /// Maps the server's `AUTH_FAILED`. During the first exchange it is a refusal.
+    /// Later, on a renegotiation, the token or the password stopped being accepted:
+    /// the tunnel is lost, and a fresh connect attempt starts over with the configured
+    /// password or a new prompt.
+    fn auth_failed(&self, was_established: bool, reason: &str) -> VpnError {
+        if !was_established {
+            return VpnError::Rejected(format!("server: AUTH_FAILED{reason}"));
+        }
+        let newest = self.pending.as_ref().unwrap_or(&self.current);
+        VpnError::TunnelLost(if newest.sent_token {
+            "auth-token rejected".into()
+        } else {
+            "credentials rejected on renegotiation".into()
+        })
     }
 
     /// Next datagram to send at `now`; call until `None`. Also retries `PUSH_REQUEST`.

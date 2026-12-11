@@ -2,18 +2,88 @@
 //! framing (compression), weaken key derivation (no TLS-EKM) or leave the tunnel
 //! ambiguous (duplicate or missing address, cipher or peer id).
 //!
-//! Unknown options are logged by name only: pushed values such as `auth-token` are
-//! secrets and never reach logs or errors.
+//! Unknown options are logged by name only, and `auth-token` values are held in
+//! [`PushedSecret`]: pushed secrets never reach logs or errors.
+//!
+//! A `PUSH_REPLY` after setup goes through [`parse_update`] instead, which takes only
+//! the session token and never changes the tunnel.
 
+use std::fmt;
 use std::net::{IpAddr, Ipv4Addr};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use ipnet::Ipv4Net;
 use vpn_core::VpnError;
+use zeroize::Zeroizing;
+
+use crate::config::MAX_CREDENTIAL_LEN;
 
 /// The only data-channel cipher this client offers.
 pub(crate) const CIPHER: &str = "AES-256-GCM";
 /// Largest valid peer id plus one (24-bit field).
 const PEER_ID_LIMIT: u32 = 1 << 24;
+/// Longest accepted `auth-token`: openvpn's largest `USER_PASS_LEN` (4096, in builds
+/// with PKCS#11) without the NUL. The server that issues a token also accepts it back.
+pub(crate) const MAX_TOKEN_LEN: usize = 4095;
+
+/// A secret value from a push (`auth-token`, or the decoded `auth-token-user`):
+/// zeroized on drop and never printed.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct PushedSecret(pub(crate) Zeroizing<String>);
+
+impl fmt::Debug for PushedSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PushedSecret(<redacted>)")
+    }
+}
+
+/// The session token options of a push: `auth-token` and `auth-token-user`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct AuthTokenPush {
+    /// `auth-token`: sent instead of the password from the next key method 2 on.
+    pub(crate) token: Option<PushedSecret>,
+    /// `auth-token-user`, base64-decoded: the username sent with the token.
+    pub(crate) user: Option<PushedSecret>,
+}
+
+impl AuthTokenPush {
+    /// Takes `auth-token` or `auth-token-user`; false for any other option. Values are
+    /// checked, never echoed.
+    fn take(&mut self, name: &str, value: Option<&str>) -> Result<bool, PushError> {
+        match name {
+            "auth-token" => {
+                let token = value
+                    .filter(|t| t.len() <= MAX_TOKEN_LEN && t.bytes().all(|b| b.is_ascii_graphic()))
+                    .ok_or_else(|| invalid("auth-token: malformed value"))?;
+                set_once(
+                    &mut self.token,
+                    PushedSecret(Zeroizing::new(token.to_owned())),
+                    "auth-token",
+                )?;
+            }
+            "auth-token-user" => {
+                let bad = || invalid("auth-token-user: malformed value");
+                let decoded =
+                    Zeroizing::new(STANDARD.decode(value.ok_or_else(bad)?).map_err(|_| bad())?);
+                let user = std::str::from_utf8(&decoded).map_err(|_| bad())?;
+                if user.is_empty()
+                    || user.len() > MAX_CREDENTIAL_LEN
+                    || user.chars().any(char::is_control)
+                {
+                    return Err(bad());
+                }
+                set_once(
+                    &mut self.user,
+                    PushedSecret(Zeroizing::new(user.to_owned())),
+                    "auth-token-user",
+                )?;
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+}
 
 /// Validated options from one `PUSH_REPLY`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +104,19 @@ pub(crate) struct PushOptions {
     pub(crate) ping_restart: Option<u32>,
     /// `tun-mtu`, if pushed.
     pub(crate) tun_mtu: Option<u16>,
+    /// `auth-token` and `auth-token-user`, if pushed.
+    pub(crate) auth_token: AuthTokenPush,
+}
+
+/// What a `PUSH_REPLY` after setup carries: the server sends one with a fresh
+/// `auth-token` after each renegotiation.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct PushUpdate {
+    /// `auth-token` and `auth-token-user`, if pushed.
+    pub(crate) auth_token: AuthTokenPush,
+    /// Options other than `auth-token`, `auth-token-user` and `peer-id`, which are
+    /// ignored: the tunnel never changes after setup.
+    pub(crate) ignored: u32,
 }
 
 /// Why a push was refused.
@@ -107,10 +190,15 @@ pub(crate) fn parse(message: &str) -> Result<PushOptions, PushError> {
     let mut ekm = false;
     let mut routes = Vec::new();
     let mut dns = Vec::new();
+    let mut auth_token = AuthTokenPush::default();
 
     for option in body.split(',').map(str::trim).filter(|o| !o.is_empty()) {
         let mut words = option.split_ascii_whitespace();
         let Some(name) = words.next() else { continue };
+        refuse_challenge(name)?;
+        if auth_token.take(name, words.clone().next())? {
+            continue;
+        }
         match name {
             "redirect-gateway" => {
                 // Only the pushed routes reach the tunnel; ignoring this would drop
@@ -241,7 +329,44 @@ pub(crate) fn parse(message: &str) -> Result<PushOptions, PushError> {
         ping,
         ping_restart,
         tun_mtu,
+        auth_token,
     })
+}
+
+/// Refuses the challenge and pending-authentication options by name: this client
+/// answers neither, and going on without them would fail later with a vaguer error.
+fn refuse_challenge(name: &str) -> Result<(), PushError> {
+    if name.starts_with("CRV1") {
+        return Err(refused(
+            "server asked for challenge authentication (CRV1), which is not supported",
+        ));
+    }
+    match name {
+        "auth-pending" | "static-challenge" => Err(refused(format!(
+            "server pushed `{name}`; challenge and pending authentication are not supported"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// Parses the text of a `PUSH_REPLY` received after setup. Takes `auth-token` and
+/// `auth-token-user`, accepts `peer-id` without applying it (the data channel keeps its
+/// peer id), and counts every other option as ignored, logged by name only.
+pub(crate) fn parse_update(message: &str) -> Result<PushUpdate, PushError> {
+    let body = message
+        .strip_prefix("PUSH_REPLY")
+        .ok_or_else(|| invalid("not a PUSH_REPLY"))?;
+    let mut update = PushUpdate::default();
+    for option in body.split(',').map(str::trim).filter(|o| !o.is_empty()) {
+        let mut words = option.split_ascii_whitespace();
+        let Some(name) = words.next() else { continue };
+        if update.auth_token.take(name, words.next())? || name == "peer-id" {
+            continue;
+        }
+        update.ignored += 1;
+        tracing::debug!(option = name, "ignoring option pushed after setup");
+    }
+    Ok(update)
 }
 
 #[cfg(test)]
@@ -407,14 +532,79 @@ mod tests {
         let secret = "SESS_ID_AT_c2VjcmV0LXRva2Vu";
         tracing::subscriber::with_default(subscriber, || {
             let p = parse(&with(&format!(
-                "auth-token {secret},auth-token-user dXNlcg=="
+                "auth-token {secret},auth-token-user ZGVjb2RlZC14OQ==,x-unknown 1"
             )));
             let p = p.unwrap();
             tracing::debug!(?p, "parsed");
+            let u = parse_update(&format!("PUSH_REPLY,auth-token {secret},route 1.2.3.4"));
+            tracing::debug!(?u, "parsed update");
         });
         let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
-        assert!(log.contains("auth-token"), "option name is logged: {log}");
+        assert!(log.contains("x-unknown"), "option name is logged: {log}");
+        assert!(log.contains("<redacted>"), "{log}");
         assert!(!log.contains(secret));
-        assert!(!log.contains("dXNlcg=="));
+        assert!(!log.contains("ZGVjb2RlZC14OQ=="));
+        assert!(
+            !log.contains("decoded-x9"),
+            "decoded auth-token-user: {log}"
+        );
+    }
+
+    #[test]
+    fn auth_token_and_user_are_taken_from_the_first_push() {
+        let p = parse(&with("auth-token SESS_ID_AT_abc,auth-token-user dmVyeQ==")).unwrap();
+        assert_eq!(p.auth_token.token.unwrap().0.as_str(), "SESS_ID_AT_abc");
+        assert_eq!(p.auth_token.user.unwrap().0.as_str(), "very");
+        assert_eq!(parse(BASE).unwrap().auth_token, AuthTokenPush::default());
+        for bad in [
+            "auth-token",
+            "auth-token a,auth-token b",
+            "auth-token-user !!!",
+            "auth-token-user AA==",
+            "auth-token-user",
+        ] {
+            assert!(
+                matches!(parse(&with(bad)), Err(PushError::Invalid(_))),
+                "{bad}"
+            );
+        }
+        let long = "t".repeat(MAX_TOKEN_LEN + 1);
+        assert!(parse(&with(&format!("auth-token {long}"))).is_err());
+        let longest = "t".repeat(MAX_TOKEN_LEN);
+        assert!(parse(&with(&format!("auth-token {longest}"))).is_ok());
+    }
+
+    #[test]
+    fn challenge_and_pending_authentication_are_refused_by_name() {
+        for option in [
+            "auth-pending 60",
+            "static-challenge Enter_PIN 1",
+            "CRV1:R,E:c3RhdGU=:dXNlcg==:Enter code",
+        ] {
+            let err = VpnError::from(parse(&with(option)).unwrap_err());
+            assert!(
+                matches!(&err, VpnError::Rejected(m) if m.contains("not supported")),
+                "{option}: {err}"
+            );
+            assert!(!err.to_string().contains("c3RhdGU"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_push_after_setup_takes_only_the_token() {
+        let u = parse_update(&format!(
+            "{BASE},auth-token SESS_ID_AT_new,auth-token-user dXNlcg=="
+        ))
+        .unwrap();
+        assert_eq!(u.auth_token.token.unwrap().0.as_str(), "SESS_ID_AT_new");
+        assert_eq!(u.auth_token.user.unwrap().0.as_str(), "user");
+        // Every option of BASE but peer-id is ignored.
+        assert_eq!(u.ignored, 9);
+        let u = parse_update("PUSH_REPLY,auth-token SESS_ID_AT_x,peer-id 9").unwrap();
+        assert_eq!(u.ignored, 0);
+        let u = parse_update("PUSH_REPLY,route 10.0.0.0 255.0.0.0,redirect-gateway def1").unwrap();
+        assert_eq!((u.auth_token, u.ignored), (AuthTokenPush::default(), 2));
+        assert!(parse_update("PUSH_REPLY,auth-token").is_err());
+        assert!(parse_update("AUTH_FAILED").is_err());
     }
 }

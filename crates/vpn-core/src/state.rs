@@ -89,6 +89,13 @@ pub enum SessionEvent {
         /// What the user should expect, sanitized.
         message: String,
     },
+    /// The engine resolved one of its configured servers and is about to send to it.
+    /// Emitted once for each server a connect attempt tries, so the last one before
+    /// [`HandshakeCompleted`](Self::HandshakeCompleted) names the server in use.
+    RemoteSelected {
+        /// Resolved UDP or TCP endpoint of the server.
+        remote: std::net::SocketAddr,
+    },
 }
 
 #[cfg(test)]

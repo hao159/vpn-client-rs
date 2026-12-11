@@ -23,6 +23,8 @@ struct Observed {
     pings: u32,
     exit_notifications: u32,
     client_datagrams: u32,
+    /// Key id, username and password of each client key method 2.
+    credentials: Vec<(u8, String, String)>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -64,11 +66,28 @@ async fn spawn_wrapped_server(
     behavior: Behavior,
     wrap: Option<ServerWrap>,
 ) -> (SocketAddr, Arc<Mutex<Observed>>) {
-    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let addr = socket.local_addr().unwrap();
     let mut server = TestServer::new(pki.server_config(&[&TLS13], None));
     server.push_reply = push;
     server.wrap = wrap;
+    spawn_test_server(server, behavior).await
+}
+
+/// Runs `server` on a localhost UDP socket with `behavior`.
+async fn spawn_test_server(
+    server: TestServer,
+    behavior: Behavior,
+) -> (SocketAddr, Arc<Mutex<Observed>>) {
+    spawn_test_server_at(server, behavior, "127.0.0.1:0".parse().unwrap()).await
+}
+
+/// [`spawn_test_server`] on the UDP address `bind`.
+async fn spawn_test_server_at(
+    mut server: TestServer,
+    behavior: Behavior,
+    bind: SocketAddr,
+) -> (SocketAddr, Arc<Mutex<Observed>>) {
+    let socket = tokio::net::UdpSocket::bind(bind).await.unwrap();
+    let addr = socket.local_addr().unwrap();
     let observed = Arc::new(Mutex::new(Observed::default()));
     let obs = observed.clone();
     tokio::spawn(async move {
@@ -141,6 +160,7 @@ async fn spawn_wrapped_server(
                     continue;
                 }
                 server.handle(d).unwrap();
+                obs.lock().unwrap().credentials = server.credentials_seen.clone();
                 if data.is_none()
                     && let Some(k) = &server.keys
                 {
@@ -177,17 +197,27 @@ fn engine_with(
     remote: SocketAddr,
     control_auth: crate::ControlAuthConfig,
 ) -> OpenVpnEngine {
-    OpenVpnEngine::new(OpenVpnConfig {
-        remote,
+    let mut config = config(pki, vec![remote.to_string()]);
+    config.control_auth = control_auth;
+    OpenVpnEngine::new(config).unwrap()
+}
+
+/// Certificate authentication against `remotes`, pinned to the test server's name.
+fn config(pki: &Pki, remotes: Vec<String>) -> OpenVpnConfig {
+    OpenVpnConfig {
+        remotes,
         ca_pem: pki.ca.pem.clone(),
-        cert_chain_pem: pki.client.pem.clone(),
-        client_key: ClientKey::from_pem(pki.client.key.serialize_pem().into_bytes()),
+        client_cert: Some(crate::ClientCert {
+            cert_chain_pem: pki.client.pem.clone(),
+            key: ClientKey::from_pem(pki.client.key.serialize_pem().into_bytes()),
+        }),
+        user_auth: None,
         verify_x509_name: Some("server".into()),
+        insecure_any_server_name: false,
         mtu: crate::DEFAULT_MTU,
         reneg_sec: crate::DEFAULT_RENEG_SEC,
-        control_auth,
-    })
-    .unwrap()
+        control_auth: crate::ControlAuthConfig::None,
+    }
 }
 
 fn ctx(
@@ -253,6 +283,10 @@ async fn ip_packet_is_echoed_through_the_engine() {
     assert_eq!(
         t.config.routes,
         vec!["10.208.0.0/24".parse::<IpNet>().unwrap()]
+    );
+    assert_eq!(
+        events.recv().await,
+        Some(SessionEvent::RemoteSelected { remote: addr })
     );
     assert_eq!(events.recv().await, Some(SessionEvent::HandshakeCompleted));
 
@@ -495,6 +529,26 @@ async fn spawn_reconnecting_server_with(
     pushes: Vec<String>,
     configure: fn(&mut TestServer),
 ) -> (SocketAddr, Arc<tokio::sync::Notify>, Arc<Mutex<u32>>) {
+    let (addr, exit, accepted, _) = spawn_logging_reconnecting_server(pki, pushes, configure).await;
+    (addr, exit, accepted)
+}
+
+/// Key id, username and password of each client key method 2, per connection.
+type CredentialLog = Arc<Mutex<Vec<Vec<(u8, String, String)>>>>;
+
+/// [`spawn_reconnecting_server_with`] that also logs the credentials of each connection.
+async fn spawn_logging_reconnecting_server(
+    pki: &Pki,
+    pushes: Vec<String>,
+    configure: fn(&mut TestServer),
+) -> (
+    SocketAddr,
+    Arc<tokio::sync::Notify>,
+    Arc<Mutex<u32>>,
+    CredentialLog,
+) {
+    let log = CredentialLog::default();
+    let log_tx = log.clone();
     let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let addr = socket.local_addr().unwrap();
     let config = pki.server_config(&[&TLS13], None);
@@ -552,6 +606,12 @@ async fn spawn_reconnecting_server_with(
                 }
             } else {
                 conn.server.handle(d).unwrap();
+                {
+                    let mut log = log_tx.lock().unwrap();
+                    let len = log.len().max(index + 1);
+                    log.resize(len, Vec::new());
+                    log[index] = conn.server.credentials_seen.clone();
+                }
                 if conn.data.is_none()
                     && let Some(k) = &conn.server.keys
                 {
@@ -563,7 +623,7 @@ async fn spawn_reconnecting_server_with(
             }
         }
     });
-    (addr, exit, accepted)
+    (addr, exit, accepted, log)
 }
 
 /// Hands each installed tunnel generation's packet channel to the test, as a session
@@ -939,3 +999,6 @@ async fn wrong_tls_auth_key_direction_times_out_the_connect() {
         "reset retransmitted"
     );
 }
+
+mod failover;
+mod user_auth;

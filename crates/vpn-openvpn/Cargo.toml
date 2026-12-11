@@ -1,6 +1,6 @@
 [package]
 name = "vpn-openvpn"
-description = "Experimental OpenVPN (UDP, certificate auth) tunnel backend for vpn-client-rs"
+description = "Experimental OpenVPN (UDP, certificate and username/password auth) tunnel backend for vpn-client-rs"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -18,6 +18,7 @@ testing = []
 vpn-core.workspace = true
 aes.workspace = true
 async-trait.workspace = true
+base64.workspace = true
 bytes.workspace = true
 ctr.workspace = true
 getrandom.workspace = true

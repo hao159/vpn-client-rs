@@ -1,12 +1,11 @@
 //! Connection settings for one OpenVPN server.
 
 use std::fmt;
-use std::net::SocketAddr;
 use std::time::Duration;
 
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use secrecy::{ExposeSecret, SecretBox};
+use secrecy::{ExposeSecret, SecretBox, SecretString};
 use vpn_core::VpnError;
 
 use crate::static_key::StaticKey;
@@ -78,30 +77,84 @@ pub enum ControlAuthConfig {
     TlsCrypt(StaticKey),
 }
 
-/// Settings for one OpenVPN server reached over UDP with certificate authentication.
+/// Most remotes one configuration may list.
+pub const MAX_REMOTES: usize = 8;
+/// Longest username or password in bytes: openvpn's `USER_PASS_LEN` (128 with the NUL)
+/// in builds without PKCS#11, the common server build.
+pub const MAX_CREDENTIAL_LEN: usize = 127;
+
+/// Client certificate authentication: openvpn `cert` and `key`.
+#[derive(Debug)]
+pub struct ClientCert {
+    /// PEM client certificate, followed by any intermediates.
+    pub cert_chain_pem: String,
+    /// Private key matching the first certificate of `cert_chain_pem`.
+    pub key: ClientKey,
+}
+
+/// Username and password authentication: openvpn `auth-user-pass`.
 ///
-/// Experimental: TLS-EKM data keys and AES-256-GCM only; no compression or
-/// username/password authentication. Control packets can be protected with tls-auth or
-/// tls-crypt (version 1). Renegotiations started by either side keep the tunnel up
-/// past the server's `reneg-sec`.
+/// The password is sent in key method 2 of the handshake and of every renegotiation
+/// until the server pushes an `auth-token`, which then replaces it.
+pub struct UserAuth {
+    /// Username, sent as is: printable characters, at most [`MAX_CREDENTIAL_LEN`] bytes.
+    pub username: String,
+    /// Password, at most [`MAX_CREDENTIAL_LEN`] bytes and no NUL. `None` asks for it
+    /// through the session's prompter (`PromptRequest::Secret`) once per connect attempt.
+    pub password: Option<SecretString>,
+}
+
+impl fmt::Debug for UserAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let password = if self.password.is_some() {
+            "<redacted>"
+        } else {
+            "<prompt>"
+        };
+        f.debug_struct("UserAuth")
+            .field("username", &self.username)
+            .field("password", &password)
+            .finish()
+    }
+}
+
+/// Settings for one OpenVPN server reached over UDP.
+///
+/// Experimental: TLS-EKM data keys and AES-256-GCM only, no compression. The client
+/// authenticates with a certificate, a username and password, or both. Control packets
+/// can be protected with tls-auth or tls-crypt (version 1). Renegotiations started by
+/// either side keep the tunnel up past the server's `reneg-sec`.
 #[derive(Debug)]
 pub struct OpenVpnConfig {
-    /// Server UDP endpoint.
-    pub remote: SocketAddr,
+    /// Server UDP endpoints as `host:port` (`[v6]:port` for an IPv6 literal); 1 to
+    /// [`MAX_REMOTES`]. Each is resolved again on every attempt, and every address it
+    /// resolves to is tried. An attempt walks the list from where the previous one left
+    /// off: the remote that last connected, or the one after those that failed.
+    ///
+    /// A rebinding session can reconnect to another remote than the one it started
+    /// with. That reconnect survives only if the new server hands out the same address,
+    /// routes, DNS servers and MTU; otherwise the session ends as `Failed` ("negotiated
+    /// tunnel configuration changed"). List remotes of one service that share its
+    /// address pool, or pin clients to fixed addresses.
+    pub remotes: Vec<String>,
     /// PEM certificate(s) of the CA that signed the server certificate. Only this CA
     /// is trusted; the system trust store is never used.
     pub ca_pem: String,
-    /// PEM client certificate, followed by any intermediates.
-    pub cert_chain_pem: String,
-    /// Client private key matching the first certificate of `cert_chain_pem`.
-    pub client_key: ClientKey,
+    /// Client certificate and key; `None` for a server that asks for no certificate
+    /// (`verify-client-cert none`), which then needs `user_auth`.
+    pub client_cert: Option<ClientCert>,
+    /// Username and password; `None` sends none.
+    pub user_auth: Option<UserAuth>,
     /// When set, the server certificate's subject common name must equal this value
     /// (openvpn `verify-x509-name <name> name`). Unset, as in openvpn, any server
     /// certificate the configured CA issued is accepted, so every server that CA ever
     /// certified can impersonate this one; set it unless the CA certifies only this
     /// server. [`OpenVpnEngine::new`](crate::OpenVpnEngine::new) logs a warning when it
-    /// is unset.
+    /// is unset. Required with `user_auth`, so the password never goes to another
+    /// server of the same CA, unless `insecure_any_server_name` is set.
     pub verify_x509_name: Option<String>,
+    /// Allows `user_auth` without `verify_x509_name`. Default false.
+    pub insecure_any_server_name: bool,
     /// Tunnel MTU when the server pushes no `tun-mtu`; default [`DEFAULT_MTU`].
     pub mtu: u16,
     /// Client renegotiation interval (openvpn `reneg-sec`), counted from the
@@ -118,11 +171,49 @@ pub struct OpenVpnConfig {
 }
 
 impl OpenVpnConfig {
-    /// Parses the certificates and key; fails on anything unusable.
+    /// Parses the certificates and key and checks every field; fails on anything
+    /// unusable. A password never reaches the error.
     pub fn validate(&self) -> Result<(), VpnError> {
+        if self.remotes.is_empty() || self.remotes.len() > MAX_REMOTES {
+            return Err(VpnError::Config(format!(
+                "remotes: 1 to {MAX_REMOTES} required, got {}",
+                self.remotes.len()
+            )));
+        }
+        for remote in &self.remotes {
+            validate_remote(remote)?;
+        }
         parse_certs(&self.ca_pem, "ca")?;
-        parse_certs(&self.cert_chain_pem, "client certificate")?;
-        self.client_key.to_der()?;
+        if let Some(cert) = &self.client_cert {
+            parse_certs(&cert.cert_chain_pem, "client certificate")?;
+            cert.key.to_der()?;
+        }
+        match &self.user_auth {
+            None if self.client_cert.is_none() => {
+                return Err(VpnError::Config(
+                    "a client certificate, user_auth, or both are required".into(),
+                ));
+            }
+            None => {}
+            Some(auth) => {
+                validate_username(&auth.username)?;
+                if let Some(password) = &auth.password {
+                    validate_password(password.expose_secret())?;
+                }
+                let pinned = self
+                    .verify_x509_name
+                    .as_deref()
+                    .is_some_and(|n| !n.trim().is_empty());
+                if !pinned && !self.insecure_any_server_name {
+                    return Err(VpnError::Config(
+                        "user_auth sends a password: set verify_x509_name to the server \
+                         certificate's common name (not empty), or \
+                         insecure_any_server_name = true"
+                            .into(),
+                    ));
+                }
+            }
+        }
         if !(576..=9000).contains(&self.mtu) {
             return Err(VpnError::Config(format!(
                 "mtu {} outside 576..=9000",
@@ -138,6 +229,65 @@ impl OpenVpnConfig {
         }
         Ok(())
     }
+
+    /// True when a connect attempt asks the user for the password.
+    pub fn needs_prompter(&self) -> bool {
+        self.user_auth
+            .as_ref()
+            .is_some_and(|a| a.password.is_none())
+    }
+}
+
+/// `host:port` with a non-empty host of printable ASCII and a non-zero port; an IPv6
+/// literal is bracketed. Resolution happens on each connect attempt.
+fn validate_remote(remote: &str) -> Result<(), VpnError> {
+    let bad = || {
+        VpnError::Config(format!(
+            "remote {:?}: expected host:port",
+            vpn_core::sanitize_text(remote.as_bytes(), 64)
+        ))
+    };
+    let (host, port) = remote.rsplit_once(':').ok_or_else(bad)?;
+    let host = match host.strip_prefix('[') {
+        Some(rest) => {
+            let v6 = rest.strip_suffix(']').ok_or_else(bad)?;
+            v6.parse::<std::net::Ipv6Addr>().map_err(|_| bad())?;
+            v6
+        }
+        None if host.contains(':') => return Err(bad()),
+        None => host,
+    };
+    let printable = host.bytes().all(|b| (0x21..=0x7e).contains(&b));
+    if host.is_empty() || host.len() > 253 || !printable {
+        return Err(bad());
+    }
+    match port.parse::<u16>() {
+        Ok(p) if p != 0 => Ok(()),
+        _ => Err(bad()),
+    }
+}
+
+/// Non-empty, no control characters, at most [`MAX_CREDENTIAL_LEN`] bytes.
+fn validate_username(username: &str) -> Result<(), VpnError> {
+    if username.is_empty()
+        || username.len() > MAX_CREDENTIAL_LEN
+        || username.chars().any(char::is_control)
+    {
+        return Err(VpnError::Config(format!(
+            "username: 1 to {MAX_CREDENTIAL_LEN} bytes without control characters required"
+        )));
+    }
+    Ok(())
+}
+
+/// At most [`MAX_CREDENTIAL_LEN`] bytes and no NUL; the value never reaches the error.
+pub(crate) fn validate_password(password: &str) -> Result<(), VpnError> {
+    if password.len() > MAX_CREDENTIAL_LEN || password.contains('\0') {
+        return Err(VpnError::Config(format!(
+            "password: at most {MAX_CREDENTIAL_LEN} bytes and no NUL"
+        )));
+    }
+    Ok(())
 }
 
 /// Parses every certificate in `pem`; at least one is required.
@@ -161,14 +311,50 @@ mod tests {
         assert_eq!(format!("{k:?}"), "ClientKey(<redacted>)");
     }
 
+    /// A valid certificate-only configuration for `pki`.
+    fn valid(pki: &crate::testing::Pki) -> OpenVpnConfig {
+        OpenVpnConfig {
+            remotes: vec!["127.0.0.1:1194".into()],
+            ca_pem: pki.ca.pem.clone(),
+            client_cert: Some(ClientCert {
+                cert_chain_pem: pki.client.pem.clone(),
+                key: ClientKey::from_pem(pki.client.key.serialize_pem().into_bytes()),
+            }),
+            user_auth: None,
+            verify_x509_name: None,
+            insecure_any_server_name: false,
+            mtu: DEFAULT_MTU,
+            reneg_sec: DEFAULT_RENEG_SEC,
+            control_auth: ControlAuthConfig::None,
+        }
+    }
+
+    fn user(username: &str, password: Option<&str>) -> Option<UserAuth> {
+        Some(UserAuth {
+            username: username.into(),
+            password: password.map(SecretString::from),
+        })
+    }
+
+    fn config_error(cfg: &OpenVpnConfig) -> String {
+        match cfg.validate() {
+            Err(VpnError::Config(m)) => m,
+            other => panic!("expected a configuration error, got {other:?}"),
+        }
+    }
+
     #[test]
     fn garbage_is_rejected() {
         let cfg = OpenVpnConfig {
-            remote: "127.0.0.1:1194".parse().unwrap(),
+            remotes: vec!["127.0.0.1:1194".into()],
             ca_pem: "not pem".into(),
-            cert_chain_pem: String::new(),
-            client_key: ClientKey::from_pem(Vec::new()),
+            client_cert: Some(ClientCert {
+                cert_chain_pem: String::new(),
+                key: ClientKey::from_pem(Vec::new()),
+            }),
+            user_auth: None,
             verify_x509_name: None,
+            insecure_any_server_name: false,
             mtu: DEFAULT_MTU,
             reneg_sec: DEFAULT_RENEG_SEC,
             control_auth: ControlAuthConfig::None,
@@ -177,18 +363,120 @@ mod tests {
     }
 
     #[test]
+    fn remotes_must_be_one_to_eight_host_port_strings() {
+        let pki = crate::testing::Pki::new();
+        let mut cfg = valid(&pki);
+        for ok in [
+            "vpn.example.net:1194",
+            "10.0.0.1:443",
+            "[2001:db8::1]:1194",
+            "localhost:65535",
+        ] {
+            cfg.remotes = vec![ok.into()];
+            cfg.validate().unwrap();
+        }
+        for bad in [
+            "",
+            "vpn.example.net",
+            ":1194",
+            "host:0",
+            "host:65536",
+            "host:port",
+            "2001:db8::1:1194",
+            "[not-v6]:1194",
+            "two words:1194",
+            "tab\there:1194",
+        ] {
+            cfg.remotes = vec![bad.into()];
+            assert!(config_error(&cfg).contains("expected host:port"), "{bad:?}");
+        }
+        cfg.remotes = Vec::new();
+        assert!(config_error(&cfg).contains("remotes"));
+        cfg.remotes = vec!["127.0.0.1:1194".to_owned(); MAX_REMOTES];
+        cfg.validate().unwrap();
+        cfg.remotes.push("127.0.0.1:1194".into());
+        assert!(config_error(&cfg).contains("remotes"));
+    }
+
+    #[test]
+    fn certificate_or_user_auth_is_required() {
+        let pki = crate::testing::Pki::new();
+        let mut cfg = valid(&pki);
+        cfg.client_cert = None;
+        assert!(config_error(&cfg).contains("client certificate, user_auth"));
+        cfg.user_auth = user("alice", Some("secret"));
+        cfg.verify_x509_name = Some("server".into());
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn user_auth_requires_a_pinned_server_name_unless_waived() {
+        let pki = crate::testing::Pki::new();
+        let mut cfg = valid(&pki);
+        cfg.user_auth = user("alice", Some("secret"));
+        assert!(config_error(&cfg).contains("verify_x509_name"));
+        cfg.insecure_any_server_name = true;
+        cfg.validate().unwrap();
+        cfg.insecure_any_server_name = false;
+        for empty in ["", "  "] {
+            cfg.verify_x509_name = Some(empty.into());
+            assert!(config_error(&cfg).contains("verify_x509_name"), "{empty:?}");
+        }
+        cfg.verify_x509_name = Some("server".into());
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn credentials_are_bounded_and_printable_and_never_echoed() {
+        let pki = crate::testing::Pki::new();
+        let mut cfg = valid(&pki);
+        cfg.verify_x509_name = Some("server".into());
+        let longest = "u".repeat(MAX_CREDENTIAL_LEN);
+        for (username, password) in [
+            ("alice", Some("")),
+            ("alice smith", Some("pa ss,word\u{e9}")),
+            (longest.as_str(), Some(longest.as_str())),
+            ("alice", None),
+        ] {
+            cfg.user_auth = user(username, password);
+            cfg.validate().unwrap();
+        }
+        let too_long = "u".repeat(MAX_CREDENTIAL_LEN + 1);
+        for username in ["", "ali\nce", "ali\0ce", "\u{7f}", too_long.as_str()] {
+            cfg.user_auth = user(username, Some("secret"));
+            assert!(config_error(&cfg).contains("username"), "{username:?}");
+        }
+        for password in ["sec\0ret-NUL", &format!("{too_long}-LONG")] {
+            cfg.user_auth = user("alice", Some(password));
+            let m = config_error(&cfg);
+            assert!(m.contains("password") && !m.contains("ret-") && !m.contains("LONG"));
+        }
+    }
+
+    #[test]
+    fn debug_never_shows_the_password() {
+        let auth = user("alice", Some("hunter2")).unwrap();
+        let shown = format!("{auth:?}");
+        assert!(shown.contains("alice") && shown.contains("<redacted>"));
+        assert!(!shown.contains("hunter2"));
+        assert!(format!("{:?}", user("alice", None).unwrap()).contains("<prompt>"));
+    }
+
+    #[test]
+    fn a_missing_password_needs_a_prompter() {
+        let pki = crate::testing::Pki::new();
+        let mut cfg = valid(&pki);
+        assert!(!cfg.needs_prompter());
+        cfg.user_auth = user("alice", Some("secret"));
+        assert!(!cfg.needs_prompter());
+        cfg.user_auth = user("alice", None);
+        assert!(cfg.needs_prompter());
+    }
+
+    #[test]
     fn reneg_sec_must_be_whole_seconds_within_u32() {
         let pki = crate::testing::Pki::new();
-        let mut cfg = OpenVpnConfig {
-            remote: "127.0.0.1:1194".parse().unwrap(),
-            ca_pem: pki.ca.pem.clone(),
-            cert_chain_pem: pki.client.pem.clone(),
-            client_key: ClientKey::from_pem(pki.client.key.serialize_pem().into_bytes()),
-            verify_x509_name: None,
-            mtu: DEFAULT_MTU,
-            reneg_sec: Duration::from_millis(500),
-            control_auth: ControlAuthConfig::None,
-        };
+        let mut cfg = valid(&pki);
         for bad in [
             Duration::from_millis(500),
             Duration::from_millis(1500),

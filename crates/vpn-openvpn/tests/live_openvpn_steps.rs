@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use vpn_core::{EngineContext, EstablishedTunnel, SessionEvent, VpnEngine};
 use vpn_openvpn::{
-    ClientKey, ControlAuthConfig, DEFAULT_MTU, DEFAULT_RENEG_SEC, OpenVpnConfig, OpenVpnEngine,
+    ClientCert, ClientKey, ControlAuthConfig, DEFAULT_MTU, DEFAULT_RENEG_SEC, OpenVpnConfig,
+    OpenVpnEngine,
 };
 
 fn env(name: &str) -> String {
@@ -20,14 +21,19 @@ fn read(path: &str) -> Vec<u8> {
 }
 
 async fn connect() -> (EstablishedTunnel, CancellationToken, Duration) {
+    let remote: std::net::SocketAddr = env("VPNRS_OVPN_REMOTE")
+        .parse()
+        .expect("VPNRS_OVPN_REMOTE is ip:port");
     let config = OpenVpnConfig {
-        remote: env("VPNRS_OVPN_REMOTE")
-            .parse()
-            .expect("VPNRS_OVPN_REMOTE is ip:port"),
+        remotes: vec![remote.to_string()],
         ca_pem: String::from_utf8(read(&env("VPNRS_OVPN_CA"))).unwrap(),
-        cert_chain_pem: String::from_utf8(read(&env("VPNRS_OVPN_CERT"))).unwrap(),
-        client_key: ClientKey::from_pem(read(&env("VPNRS_OVPN_KEY"))),
+        client_cert: Some(ClientCert {
+            cert_chain_pem: String::from_utf8(read(&env("VPNRS_OVPN_CERT"))).unwrap(),
+            key: ClientKey::from_pem(read(&env("VPNRS_OVPN_KEY"))),
+        }),
+        user_auth: None,
         verify_x509_name: None,
+        insecure_any_server_name: false,
         mtu: DEFAULT_MTU,
         reneg_sec: DEFAULT_RENEG_SEC,
         control_auth: ControlAuthConfig::None,
@@ -47,6 +53,10 @@ async fn connect() -> (EstablishedTunnel, CancellationToken, Duration) {
         .await
         .expect("connect to the lab server");
     let elapsed = started.elapsed();
+    assert_eq!(
+        events_rx.recv().await,
+        Some(SessionEvent::RemoteSelected { remote })
+    );
     assert_eq!(
         events_rx.recv().await,
         Some(SessionEvent::HandshakeCompleted)

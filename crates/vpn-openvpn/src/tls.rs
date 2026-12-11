@@ -215,36 +215,13 @@ fn common_name(mut name: &[u8]) -> Option<&[u8]> {
 
 /// TLS client configuration for one OpenVPN connection: ring provider, TLS 1.3 and
 /// 1.2, Extended Master Secret required for 1.2, no resumption (every key negotiation
-/// authenticates in full), client certificate authentication, and [`ServerVerifier`].
+/// authenticates in full), and [`ServerVerifier`]. With `client_cert` (chain and key)
+/// the client authenticates with that certificate; without it, a server that requests
+/// a certificate gets an empty one, as from openvpn without `cert` and `key`.
 pub(crate) fn client_config(
     ca: &[CertificateDer<'static>],
-    chain: Vec<CertificateDer<'static>>,
-    key: PrivateKeyDer<'static>,
+    client_cert: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>,
     expected_cn: Option<String>,
-) -> Result<Arc<ClientConfig>, VpnError> {
-    build_client_config(ca, expected_cn, |b| {
-        b.with_client_auth_cert(chain, key)
-            .map_err(|e| VpnError::Config(format!("client certificate or key: {e}")))
-    })
-}
-
-/// [`client_config`] without a client certificate, for fuzzing the server-side
-/// messages without a PKI. A server that requests a certificate gets an empty one.
-#[cfg(any(test, feature = "testing"))]
-pub(crate) fn client_config_without_certificate(
-    ca: &[CertificateDer<'static>],
-    expected_cn: Option<String>,
-) -> Result<Arc<ClientConfig>, VpnError> {
-    build_client_config(ca, expected_cn, |b| Ok(b.with_no_client_auth()))
-}
-
-/// The shared policy of [`client_config`]; `client_auth` chooses the client credentials.
-fn build_client_config(
-    ca: &[CertificateDer<'static>],
-    expected_cn: Option<String>,
-    client_auth: impl FnOnce(
-        rustls::ConfigBuilder<ClientConfig, rustls::client::WantsClientCert>,
-    ) -> Result<ClientConfig, VpnError>,
 ) -> Result<Arc<ClientConfig>, VpnError> {
     let provider = provider();
     let verifier = Arc::new(ServerVerifier::new(ca, expected_cn, &provider)?);
@@ -253,7 +230,12 @@ fn build_client_config(
         .map_err(|e| VpnError::Config(format!("tls: {e}")))?
         .dangerous()
         .with_custom_certificate_verifier(verifier);
-    let mut cfg = client_auth(builder)?;
+    let mut cfg = match client_cert {
+        Some((chain, key)) => builder
+            .with_client_auth_cert(chain, key)
+            .map_err(|e| VpnError::Config(format!("client certificate or key: {e}")))?,
+        None => builder.with_no_client_auth(),
+    };
     cfg.resumption = Resumption::disabled();
     cfg.require_ems = true;
     cfg.enable_sni = false;

@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::timeout;
 use vpn_client::{
-    ClientKey, ConnectConfig, ConnectOptions, OpenVpnConfig, ReconnectPolicy, SessionState,
-    VpnClient,
+    ClientCert, ClientKey, ConnectConfig, ConnectOptions, OpenVpnConfig, ReconnectPolicy,
+    SessionState, VpnClient,
 };
 
 #[path = "support/audit.rs"]
@@ -57,14 +57,19 @@ async fn live_openvpn_echo() {
         .with_env_filter("vpn_openvpn=debug")
         .with_test_writer()
         .try_init();
+    let remote: std::net::SocketAddr = env("VPNRS_OVPN_REMOTE")
+        .parse()
+        .expect("VPNRS_OVPN_REMOTE is ip:port");
     let config = OpenVpnConfig {
-        remote: env("VPNRS_OVPN_REMOTE")
-            .parse()
-            .expect("VPNRS_OVPN_REMOTE is ip:port"),
+        remotes: vec![remote.to_string()],
         ca_pem: String::from_utf8(read(&env("VPNRS_OVPN_CA"))).unwrap(),
-        cert_chain_pem: String::from_utf8(read(&env("VPNRS_OVPN_CERT"))).unwrap(),
-        client_key: read_key(&env("VPNRS_OVPN_KEY")),
+        client_cert: Some(ClientCert {
+            cert_chain_pem: String::from_utf8(read(&env("VPNRS_OVPN_CERT"))).unwrap(),
+            key: read_key(&env("VPNRS_OVPN_KEY")),
+        }),
+        user_auth: None,
         verify_x509_name: None,
+        insecure_any_server_name: false,
         // Used only when the server pushes no tun-mtu.
         mtu: 1400,
         // openvpn's reneg-sec default.
@@ -78,7 +83,7 @@ async fn live_openvpn_echo() {
     };
     options.session.connect_timeout = Duration::from_secs(15);
 
-    audit(&format!("endpoint/{}", config.remote));
+    audit(&format!("endpoint/{remote}"));
     audit("session-begin");
     let client = VpnClient::new();
     let started = Instant::now();

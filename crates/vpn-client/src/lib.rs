@@ -104,7 +104,7 @@ pub use vpn_fortissl::{
 pub use vpn_ipsec::{EapPassword, IpsecConfig};
 pub use vpn_netstack::{TcpStream, UdpSocket};
 #[cfg(feature = "openvpn")]
-pub use vpn_openvpn::{ClientKey, OpenVpnConfig};
+pub use vpn_openvpn::{ClientCert, ClientKey, OpenVpnConfig, UserAuth};
 #[cfg(feature = "wireguard")]
 pub use vpn_wireguard::{PeerConfig, PresharedKey, PrivateKey, PublicKey, WireGuardConfig};
 

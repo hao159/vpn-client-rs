@@ -21,7 +21,7 @@ use crate::testing::fixed_key_material;
 use crate::testing::{
     SERVER_RESET_PLAIN, SERVER_RESET_TLS_AUTH, SERVER_RESET_TLS_CRYPT, UPSTREAM_KEY_PEM, hex,
 };
-use crate::tls::client_config_without_certificate;
+use crate::tls::client_config;
 use crate::wire::{
     ACK_V1, CONTROL_V1, ControlPacket, HARD_RESET_CLIENT_V2, HARD_RESET_SERVER_V2, MAX_ACKS_PARSED,
     SESSION_ID_LEN, SOFT_RESET_V1, SessionId,
@@ -51,7 +51,7 @@ fn fuzz_client_config() -> Arc<ClientConfig> {
     static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
     CONFIG
         .get_or_init(|| {
-            client_config_without_certificate(&[], None)
+            client_config(&[], None, None)
                 .expect("the fixed TLS policy builds with the ring provider")
         })
         .clone()
@@ -63,9 +63,11 @@ pub fn openvpn_packet(data: &[u8]) {
 }
 
 /// Parses `data` as the text of a `PUSH_REPLY` (lossy UTF-8, as the control channel
-/// does before calling the parser).
+/// does before calling the parser), as the first push and as a push after setup.
 pub fn openvpn_push(data: &[u8]) {
-    let _ = push::parse(&String::from_utf8_lossy(data));
+    let text = String::from_utf8_lossy(data);
+    let _ = push::parse(&text);
+    let _ = push::parse_update(&text);
 }
 
 /// Runs the server key method 2 length parser on `data`; in production it sees TLS
@@ -412,6 +414,10 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
         format!("{lab},route 1.2.3.0 255.255.255.0 net_gateway,dhcp-option DNS fd00::53"),
         format!("{lab},push-continuation 1"),
         format!("{lab},redirect-gateway def1"),
+        format!("{lab},auth-token SESS_ID_AT_c2VjcmV0,auth-token-user dXNlcg=="),
+        "PUSH_REPLY,auth-token SESS_ID_AT_bmV4dA==,peer-id 0".to_owned(),
+        "PUSH_REPLY,auth-token-user !!,route 10.0.0.0 255.0.0.0".to_owned(),
+        format!("{lab},auth-pending 60"),
         "PUSH_REQUEST".to_owned(),
     ] {
         seeds.push(("openvpn_push", reply.into_bytes()));
