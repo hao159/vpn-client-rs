@@ -126,9 +126,16 @@ impl fmt::Debug for UserAuth {
 /// either side keep the tunnel up past the server's `reneg-sec`.
 #[derive(Debug)]
 pub struct OpenVpnConfig {
-    /// Server UDP endpoints as `host:port` (`[v6]:port` for an IPv6 literal), tried in
-    /// order on each connect attempt; 1 to [`MAX_REMOTES`]. Each is resolved again on
-    /// every attempt.
+    /// Server UDP endpoints as `host:port` (`[v6]:port` for an IPv6 literal); 1 to
+    /// [`MAX_REMOTES`]. Each is resolved again on every attempt, and every address it
+    /// resolves to is tried. An attempt walks the list from where the previous one left
+    /// off: the remote that last connected, or the one after those that failed.
+    ///
+    /// A rebinding session can reconnect to another remote than the one it started
+    /// with. That reconnect survives only if the new server hands out the same address,
+    /// routes, DNS servers and MTU; otherwise the session ends as `Failed` ("negotiated
+    /// tunnel configuration changed"). List remotes of one service that share its
+    /// address pool, or pin clients to fixed addresses.
     pub remotes: Vec<String>,
     /// PEM certificate(s) of the CA that signed the server certificate. Only this CA
     /// is trusted; the system trust store is never used.
@@ -193,10 +200,15 @@ impl OpenVpnConfig {
                 if let Some(password) = &auth.password {
                     validate_password(password.expose_secret())?;
                 }
-                if self.verify_x509_name.is_none() && !self.insecure_any_server_name {
+                let pinned = self
+                    .verify_x509_name
+                    .as_deref()
+                    .is_some_and(|n| !n.trim().is_empty());
+                if !pinned && !self.insecure_any_server_name {
                     return Err(VpnError::Config(
                         "user_auth sends a password: set verify_x509_name to the server \
-                         certificate's common name, or insecure_any_server_name = true"
+                         certificate's common name (not empty), or \
+                         insecure_any_server_name = true"
                             .into(),
                     ));
                 }
@@ -406,6 +418,10 @@ mod tests {
         cfg.insecure_any_server_name = true;
         cfg.validate().unwrap();
         cfg.insecure_any_server_name = false;
+        for empty in ["", "  "] {
+            cfg.verify_x509_name = Some(empty.into());
+            assert!(config_error(&cfg).contains("verify_x509_name"), "{empty:?}");
+        }
         cfg.verify_x509_name = Some("server".into());
         cfg.validate().unwrap();
     }

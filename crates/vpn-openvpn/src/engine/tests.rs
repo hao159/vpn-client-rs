@@ -74,10 +74,19 @@ async fn spawn_wrapped_server(
 
 /// Runs `server` on a localhost UDP socket with `behavior`.
 async fn spawn_test_server(
-    mut server: TestServer,
+    server: TestServer,
     behavior: Behavior,
 ) -> (SocketAddr, Arc<Mutex<Observed>>) {
-    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    spawn_test_server_at(server, behavior, "127.0.0.1:0".parse().unwrap()).await
+}
+
+/// [`spawn_test_server`] on the UDP address `bind`.
+async fn spawn_test_server_at(
+    mut server: TestServer,
+    behavior: Behavior,
+    bind: SocketAddr,
+) -> (SocketAddr, Arc<Mutex<Observed>>) {
+    let socket = tokio::net::UdpSocket::bind(bind).await.unwrap();
     let addr = socket.local_addr().unwrap();
     let observed = Arc::new(Mutex::new(Observed::default()));
     let obs = observed.clone();

@@ -106,7 +106,7 @@ orchestrator:
   `TunnelLost`.
 - **The ICMP cap** (two errors before the server reset) is not covered by a test that
   sends exactly one error; `every_remote_down_is_a_retryable_error` and the eight-remote
-  test show that two errors move on.
+  test show that two errors move on. (Since resolved: see Review fixes.)
 
 ### Next Steps
 - The IPsec engine should emit `SessionEvent::RemoteSelected` too when the profiles and
@@ -118,3 +118,45 @@ orchestrator:
 
 ### Unresolved questions
 - None blocking.
+
+### Review fixes
+Every fix comes with a test. All 187 vpn-openvpn tests pass, workspace clippy
+`-D warnings` is clean, and `cargo fmt --all --check` is clean.
+- **Remotes past silent ones were unreachable.** `OpenVpnEngine` now keeps a rotating
+  start index (`AtomicUsize`). The next attempt, retry or rebind starts at the remote
+  that last connected or refused. After a failure it starts past the remotes that
+  failed, and a remote the deadline cut off before trying is the next start. The
+  module doc describes this.
+  - Test: `later_attempts_reach_the_remotes_past_silent_ones`. Seven bound sockets drop
+    everything and one live server sits last. The test uses `TunnelSession::connect`
+    with the default `SessionOptions` (15 s, three attempts). The session connects on
+    its second attempt and no remote is tried twice.
+- **Every resolved address is tried.** The new `connect_addresses` tries each
+  `lookup_host` result within the remote's slice. On an I/O error, the ICMP cutoff or
+  silence, it moves to the next address. A refusal or cancel still stops it.
+  `RemoteSelected` is emitted per address.
+  - Test: `an_unusable_first_address_gives_way_to_the_next` (a closed port first, then a
+    live server).
+- **Rebind onto another remote.** The `OpenVpnConfig::remotes` rustdoc, the
+  PROTOCOL_MATRIX failover row and the CHANGELOG now say this survives only with the
+  same address, routes, DNS servers and MTU. Otherwise the session ends `Failed`
+  ("negotiated tunnel configuration changed"). The existing test
+  `a_rebind_with_another_address_fails_the_session` covers this.
+- **Token refresh on the old key.** A new fixture option, `TestServer::token_on_old_key`,
+  sends the post-renegotiation `PUSH_REPLY,auth-token` on the previous key, as openvpn
+  2.6 `send_push_reply_auth_token` does.
+  - Test: `a_token_refresh_on_the_old_key_during_a_renegotiation_is_taken` checks three
+    things. The token is taken while the new key is still pending, the key switch
+    completes, and the next renegotiation sends that token.
+- **Repeated PUSH_REPLY logging.** Only the first post-setup PUSH_REPLY with ignored
+  options in a session logs at warn; later ones log at debug.
+  - Test: `ignored_push_options_warn_once_per_session` captures tracing at warn level.
+- **Empty pin.** `validate()` rejects an empty or blank `verify_x509_name` when it is
+  what satisfies the user_auth pinning rule. This is covered by an extension of
+  `user_auth_requires_a_pinned_server_name_unless_waived`.
+- **One ICMP error.** The new test `one_icmp_error_does_not_move_to_the_next_remote`
+  covers it. The first remote's port is closed for the first reset (one ICMP error),
+  then a server binds there before the retransmission. The client connects to it and
+  never sends to the second remote. I checked the test against a cutoff of 1: it fails.
+- **Kept as decided:** a Rejected push stops failover, and the auth-token does not
+  survive across attempts.

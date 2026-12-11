@@ -330,6 +330,9 @@ pub(crate) struct TestServer {
     pub(crate) wrap: Option<ServerWrap>,
     /// Check the username and password of every key method 2; `None` accepts any.
     pub(crate) auth: Option<ServerAuth>,
+    /// Send the token refresh after a renegotiation on the previous key rather than the
+    /// new one.
+    pub(crate) token_on_old_key: bool,
     /// Key id, username and password of every client key method 2, in order. An absent
     /// string (length 0) reads as empty.
     pub(crate) credentials_seen: Vec<(u8, String, String)>,
@@ -355,6 +358,7 @@ impl TestServer {
             session_reset: false,
             wrap: None,
             auth: None,
+            token_on_old_key: false,
             credentials_seen: Vec::new(),
         }
     }
@@ -480,7 +484,22 @@ impl TestServer {
                     self.renegotiated.push((slot.key_id, slot.export()?));
                     if let Some(a) = self.auth.as_mut().filter(|a| a.gen_token) {
                         let text = format!("PUSH_REPLY,auth-token {}", a.issue());
-                        slot.write_text(&text);
+                        let new_key = slot.key_id;
+                        let old = self
+                            .slots
+                            .iter()
+                            .rposition(|s| s.km2_done && s.key_id != new_key)
+                            .filter(|_| self.token_on_old_key);
+                        match old {
+                            // As openvpn 2.6 `send_push_reply_auth_token`: on the
+                            // primary key, which is still the old one.
+                            Some(old) => {
+                                let strip_ems = &mut self.strip_ems;
+                                self.slots[old].write_text(&text);
+                                self.slots[old].flush(strip_ems);
+                            }
+                            None => self.slots[index].write_text(&text),
+                        }
                     }
                 } else {
                     slot.write_text("AUTH_FAILED,token expired");

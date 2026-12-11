@@ -460,12 +460,24 @@ impl KeySlot {
             "PUSH_REPLY" => match push::parse_update(text) {
                 Ok(update) => {
                     if update.ignored > 0 {
+                        // Warn once per session: a server that answers a retried
+                        // PUSH_REQUEST twice repeats its whole reply.
+                        let first = drops.push_options_ignored == 0;
                         drops.push_options_ignored += u64::from(update.ignored);
-                        tracing::warn!(
-                            ignored = update.ignored,
-                            total = drops.push_options_ignored,
-                            "ignoring options of a PUSH_REPLY after setup; the tunnel does not change"
-                        );
+                        const MSG: &str = "ignoring options of a PUSH_REPLY after setup; the tunnel does not change";
+                        if first {
+                            tracing::warn!(
+                                ignored = update.ignored,
+                                total = drops.push_options_ignored,
+                                "{MSG}"
+                            );
+                        } else {
+                            tracing::debug!(
+                                ignored = update.ignored,
+                                total = drops.push_options_ignored,
+                                "{MSG}"
+                            );
+                        }
                     }
                     self.auth_token = Some(update.auth_token);
                 }

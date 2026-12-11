@@ -74,6 +74,12 @@ impl Credentials {
         self.token.is_some()
     }
 
+    /// The latest token.
+    #[cfg(test)]
+    pub(crate) fn token(&self) -> Option<&str> {
+        self.token.as_deref().map(String::as_str)
+    }
+
     /// True while the password is held.
     #[cfg(test)]
     pub(crate) fn has_password(&self) -> bool {

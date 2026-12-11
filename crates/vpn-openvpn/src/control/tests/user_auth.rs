@@ -157,3 +157,78 @@ fn a_client_without_a_certificate_completes_the_handshake() {
     run_handshake(&mut c, &mut s, 0, 100).unwrap();
     assert_eq!(s.credentials_seen, [seen(0, "s3cret")]);
 }
+
+/// openvpn 2.6 sends the token refresh on its primary key, which is still the old one
+/// while the client's renegotiation waits for the server's key method 2: the token is
+/// taken from the old key, and the next renegotiation sends it.
+#[test]
+fn a_token_refresh_on_the_old_key_during_a_renegotiation_is_taken() {
+    let (mut c, mut s, t0) = established_with_auth(|a| a.gen_token = true);
+    s.token_on_old_key = true;
+    s.start_renegotiation();
+    let mut taken_while_pending = false;
+    for _ in 0..200 {
+        let mut idle = true;
+        while let Some(d) = c.poll_transmit(t0).unwrap() {
+            idle = false;
+            s.handle(&d).unwrap();
+        }
+        while let Some(d) = s.poll_transmit(t0) {
+            idle = false;
+            c.handle_datagram(&d, t0).unwrap();
+            let token = c.credentials().unwrap().token();
+            if token == Some("SESS_ID_AT_2") && c.pending_key_id().is_some() {
+                taken_while_pending = true;
+            }
+        }
+        if idle {
+            break;
+        }
+    }
+    assert!(
+        taken_while_pending,
+        "the refresh arrived after the new key was ready"
+    );
+    assert_eq!(c.current_key_id(), 1);
+    s.start_renegotiation();
+    exchange(&mut c, &mut s, t0).unwrap();
+    assert_eq!(s.credentials_seen.last(), Some(&seen(2, "SESS_ID_AT_2")));
+}
+
+/// Writes tracing output into a shared buffer.
+#[derive(Clone, Default)]
+struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Capture {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn ignored_push_options_warn_once_per_session() {
+    let (mut c, mut s, now) = established();
+    let capture = Capture::default();
+    let writer = capture.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(move || writer.clone())
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        for _ in 0..3 {
+            s.send_text(crate::testing::PUSH_REPLY);
+            deliver(&mut c, &mut s, now).unwrap();
+        }
+    });
+    let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    assert_eq!(
+        log.matches("ignoring options of a PUSH_REPLY").count(),
+        1,
+        "{log}"
+    );
+    assert_eq!(c.drops().push_options_ignored, 27);
+}

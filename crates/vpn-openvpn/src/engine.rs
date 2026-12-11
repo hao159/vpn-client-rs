@@ -1,11 +1,18 @@
 //! [`vpn_core::VpnEngine`] implementation for OpenVPN over UDP.
 //!
-//! Each connect attempt tries the configured remotes in order. A remote is resolved
-//! afresh, gets its own socket and control channel, and has a slice of what is left of
-//! the attempt's deadline: `max(3 s, remaining / remotes left)`. A remote that cannot be
+//! Each connect attempt tries the configured remotes in turn, as openvpn walks its
+//! connection list. A remote is resolved afresh and has a slice of what is left of the
+//! attempt's deadline: `max(3 s, remaining / remotes left)`. Each address it resolves to
+//! gets its own socket and control channel, within that slice. A remote that cannot be
 //! resolved, does not answer in its slice, or reports two ICMP errors before its server
-//! reset, gives way to the next one; a refusal ([`VpnError::Rejected`]) ends the
-//! attempt at once, as another remote of the same service would refuse it too.
+//! reset on every address, gives way to the next one; a refusal
+//! ([`VpnError::Rejected`]) ends the attempt at once, as another remote of the same
+//! service would refuse it too.
+//!
+//! The engine remembers where to start: the next attempt, retry or rebind begins at the
+//! remote that last connected, or past the remotes the previous attempt tried in vain.
+//! So when silent remotes use up one attempt's deadline, the following attempts still
+//! reach the remotes after them.
 //!
 //! An established tunnel's driver ends with [`VpnError::TunnelLost`] when the server
 //! sends no authenticated traffic for its pushed `ping-restart` time, sends an exit
@@ -13,13 +20,14 @@
 //! replaces the data channel key before it expires (`tran-window` after the first
 //! attempt to replace it). A session from `TunnelSession::connect_managed` (the client's
 //! `connect_rebinding`) reconnects through the same engine after any of these; every
-//! other driver error ends the session. The engine keeps no state between attempts:
-//! a pushed `auth-token` dies with its attempt, and the next attempt starts over with
-//! the configured password or a new prompt. One constructor serves both kinds of
-//! session.
+//! other driver error ends the session. Apart from where to start in the remote list,
+//! the engine keeps no state between attempts: a pushed `auth-token` dies with its
+//! attempt, and the next attempt starts over with the configured password or a new
+//! prompt. One constructor serves both kinds of session.
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use ipnet::IpNet;
@@ -57,6 +65,8 @@ pub struct OpenVpnEngine {
     config: OpenVpnConfig,
     tls: Arc<rustls::ClientConfig>,
     rekey: RekeyTimers,
+    /// Index of the remote the next connect attempt starts with.
+    next_remote: AtomicUsize,
 }
 
 impl OpenVpnEngine {
@@ -82,7 +92,12 @@ impl OpenVpnEngine {
             config.verify_x509_name.clone(),
         )?;
         let rekey = RekeyTimers::new(config.reneg_sec);
-        Ok(Self { config, tls, rekey })
+        Ok(Self {
+            config,
+            tls,
+            rekey,
+            next_remote: AtomicUsize::new(0),
+        })
     }
 
     /// Capabilities of every OpenVPN engine; needs no instance.
@@ -132,23 +147,64 @@ impl OpenVpnEngine {
         Ok(Some(password))
     }
 
-    /// Resolves `remote` within `until`; the first address is used.
+    /// Resolves `remote` within `until` to its addresses, in resolver order.
     async fn resolve(
         remote: &str,
         until: Instant,
         ctx: &EngineContext,
-    ) -> Result<SocketAddr, VpnError> {
-        tokio::select! {
+    ) -> Result<Vec<SocketAddr>, VpnError> {
+        let addrs: Vec<SocketAddr> = tokio::select! {
             biased;
-            _ = ctx.cancel.cancelled() => Err(VpnError::Cancelled),
-            _ = tokio::time::sleep_until(until) => Err(VpnError::Handshake(format!(
+            _ = ctx.cancel.cancelled() => return Err(VpnError::Cancelled),
+            _ = tokio::time::sleep_until(until) => return Err(VpnError::Handshake(format!(
                 "remote {remote}: name resolution timed out"
             ))),
             r = tokio::net::lookup_host(remote) => r
                 .map_err(|e| VpnError::Handshake(format!("remote {remote}: {e}")))?
-                .next()
-                .ok_or_else(|| VpnError::Handshake(format!("remote {remote}: no address"))),
+                .collect(),
+        };
+        if addrs.is_empty() {
+            return Err(VpnError::Handshake(format!("remote {remote}: no address")));
         }
+        Ok(addrs)
+    }
+
+    /// Tries each of `addrs` in order until `until`: an address that fails (a socket
+    /// error, the ICMP cutoff, or silence) gives way to the next while time is left.
+    async fn connect_addresses(
+        &self,
+        addrs: &[SocketAddr],
+        until: Instant,
+        password: Option<&Zeroizing<String>>,
+        ctx: &EngineContext,
+    ) -> Result<(ControlChannel, UdpSocket, SocketAddr), VpnError> {
+        let mut last = None;
+        for &addr in addrs {
+            if last.is_some() && Instant::now() >= until {
+                break;
+            }
+            let _ = ctx
+                .events
+                .try_send(SessionEvent::RemoteSelected { remote: addr });
+            tracing::debug!(%addr, "trying openvpn server address");
+            // Each address starts from the configured password: a token is bound to
+            // the server that issued it.
+            let credentials = self
+                .config
+                .user_auth
+                .as_ref()
+                .zip(password)
+                .map(|(a, p)| Credentials::new(a.username.clone(), p.clone()));
+            match self.handshake(addr, until, credentials, ctx).await {
+                Ok((control, socket)) => return Ok((control, socket, addr)),
+                Err(e @ (VpnError::Rejected(_) | VpnError::Cancelled)) => return Err(e),
+                Err(e) => {
+                    tracing::debug!(%addr, error = %e, "openvpn server address failed");
+                    last = Some(e);
+                }
+            }
+        }
+        Err(last.unwrap_or_else(|| VpnError::Handshake("no address to try".into())))
     }
 
     /// Runs reset, TLS, key method 2 and the push against one server until `until`.
@@ -215,38 +271,41 @@ impl OpenVpnEngine {
     ) -> Result<(ControlChannel, UdpSocket, SocketAddr), VpnError> {
         let password = self.password(ctx).await?;
         let remotes = &self.config.remotes;
+        let n = remotes.len();
+        let start = self.next_remote.load(Ordering::Relaxed) % n;
         let mut last = None;
-        for (i, remote) in remotes.iter().enumerate() {
+        for step in 0..n {
+            let i = (start + step) % n;
+            let remote = &remotes[i];
             let now = Instant::now();
             let end = deadline.instant();
             if now >= end {
+                // Not tried: the next attempt starts here.
+                self.next_remote.store(i, Ordering::Relaxed);
                 break;
             }
-            let left = u32::try_from(remotes.len() - i).unwrap_or(u32::MAX);
+            let left = u32::try_from(n - step).unwrap_or(u32::MAX);
             let slice = MIN_REMOTE_SLICE.max((end - now) / left);
             let until = (now + slice).min(end);
+            tracing::debug!(remote = %remote, index = i, "trying openvpn remote");
             let attempt = async {
-                let addr = Self::resolve(remote, until, ctx).await?;
-                let _ = ctx
-                    .events
-                    .try_send(SessionEvent::RemoteSelected { remote: addr });
-                tracing::debug!(%addr, index = i, "trying openvpn remote");
-                // Each remote starts from the configured password: a token is bound to
-                // the server that issued it.
-                let credentials = self
-                    .config
-                    .user_auth
-                    .as_ref()
-                    .zip(password.as_ref())
-                    .map(|(a, p)| Credentials::new(a.username.clone(), p.clone()));
-                let (control, socket) = self.handshake(addr, until, credentials, ctx).await?;
-                Ok::<_, VpnError>((control, socket, addr))
+                let addrs = Self::resolve(remote, until, ctx).await?;
+                self.connect_addresses(&addrs, until, password.as_ref(), ctx)
+                    .await
             };
             match attempt.await {
-                Ok(done) => return Ok(done),
-                Err(e @ (VpnError::Rejected(_) | VpnError::Cancelled)) => return Err(e),
+                Ok(done) => {
+                    // Rebinds and retries start with the remote in use.
+                    self.next_remote.store(i, Ordering::Relaxed);
+                    return Ok(done);
+                }
+                Err(e @ (VpnError::Rejected(_) | VpnError::Cancelled)) => {
+                    self.next_remote.store(i, Ordering::Relaxed);
+                    return Err(e);
+                }
                 Err(e) => {
                     tracing::debug!(remote = %remote, error = %e, "openvpn remote failed");
+                    self.next_remote.store((i + 1) % n, Ordering::Relaxed);
                     last = Some(e);
                 }
             }
