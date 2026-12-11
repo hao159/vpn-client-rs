@@ -1,7 +1,7 @@
 ---
 phase: 2
 title: "Control daemon and IPC"
-status: pending
+status: completed
 priority: P1
 effort: "24h"
 dependencies: [1]

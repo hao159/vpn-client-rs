@@ -1,7 +1,7 @@
 ---
 phase: 5
 title: "Lab VM interop and leak re-runs"
-status: pending
+status: completed
 priority: P1
 effort: "16h"
 dependencies: [1]

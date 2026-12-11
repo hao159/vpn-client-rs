@@ -20,7 +20,9 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
-use vpn_client::{ConnectOptions, Error, Profile, Session, SessionId, SessionState, VpnClient};
+use vpn_client::{
+    ConnectConfig, ConnectOptions, Error, Profile, Session, SessionId, SessionState, VpnClient,
+};
 
 use self::protocol::{
     Drops, ErrorClass, FrameError, ProfileRef, Request, Response, SessionInfo, read_frame,
@@ -351,11 +353,18 @@ impl Daemon {
         let config = Profile::load(&key.0, &key.1)
             .and_then(Profile::into_connect_config)
             .map_err(|e| Failure::from_client(&e))?;
+        if let ConnectConfig::WireGuard(wg) = &config {
+            audit_marker(&format!("endpoint/{}", wg.peer.endpoint));
+        }
+        audit_marker("session-begin");
         let session = self
             .client
             .connect(config, ConnectOptions::default())
             .await
-            .map_err(|e| Failure::from_client(&e))?;
+            .map_err(|e| {
+                audit_marker("session-end");
+                Failure::from_client(&e)
+            })?;
         tracing::info!(profile = %key.1, session = %session.id(), "session connected");
         let info = self.insert(key, session, profile_lock, pin);
         Ok((info, false))
@@ -551,6 +560,26 @@ async fn futures_join_all(
     while set.join_next().await.is_some() {}
 }
 
+/// Environment variable that turns on the leak-audit markers.
+const AUDIT_MARKERS_ENV: &str = "VPNRS_AUDIT_MARKERS";
+
+/// Leak-audit hook for `scripts/leak/audit.sh --daemon`: with `VPNRS_AUDIT_MARKERS=1`
+/// on Linux, opens the marker path `/vpnrs-audit/<marker>` that the strace checker
+/// (`scripts/leak/check-trace.py`) reads, as the library's tests do. The open fails
+/// harmlessly; strace records its path. It does nothing else, and nothing at all
+/// without the variable or on other systems.
+fn audit_marker(marker: &str) {
+    #[cfg(target_os = "linux")]
+    {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *ENABLED.get_or_init(|| std::env::var_os(AUDIT_MARKERS_ENV).is_some_and(|v| v == "1")) {
+            let _ = File::open(format!("/vpnrs-audit/{marker}"));
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (marker, AUDIT_MARKERS_ENV);
+}
+
 /// Stops the attached proxies, waits for them to release the session, then disconnects
 /// it. The per-profile lock is released last.
 async fn close(key: Key, entry: Entry) {
@@ -565,6 +594,7 @@ async fn close(key: Key, entry: Entry) {
                 } else {
                     tracing::info!(profile = %key.1, session = %entry.id, "session disconnected");
                 }
+                audit_marker("session-end");
                 break;
             }
             Err(shared) if Instant::now() >= deadline => {
@@ -665,7 +695,7 @@ mod tests {
     /// lock, and a new session can take the key.
     #[tokio::test]
     async fn ended_sessions_are_removed_and_release_their_profile_lock() {
-        use vpn_client::{ConnectConfig, MockBehavior, MockEngine, TunnelConfig};
+        use vpn_client::{MockBehavior, MockEngine, TunnelConfig};
 
         let run = tempfile::tempdir().expect("tempdir");
         let daemon = Daemon::new(run.path().to_owned());

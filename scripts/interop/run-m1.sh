@@ -74,7 +74,7 @@ run_exact_live_test() {
 check_no_key_leaks() {
     local dir
     local leaks
-    leaks="$(git grep --untracked -nE '[A-Za-z0-9+/]{42}[AEIMQUYcgkosw480]=' -- crates docs scripts plans Cargo.toml || true)"
+    leaks="$(key_shaped_strings)"
     if [ -n "$leaks" ]; then
         echo "run-m1: base64 key-shaped strings found in tree: $(printf '%s\n' "$leaks" | cut -d: -f1,2 | tr '\n' ' ')" >&2
         return 1

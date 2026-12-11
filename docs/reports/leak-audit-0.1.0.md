@@ -48,7 +48,18 @@ The checker's synthetic self-test also catches 12 violations, covering every rul
 
 `run-m1.sh` (WireGuard, `live_tunnel_dns`) now applies the same checker. `run-m2.sh --leak-audit echo` (OpenVPN, `live_openvpn_echo`) and `run-m3.sh --leak-audit echo` (IPsec, `live_ipsec_echo`) run the echo case under it. Each run compares host snapshots before and after.
 
-**Not run yet:** the lab VM (`VPNRS_VM` and its SSH identity) was not configured in the session that built the audit, so the live runs are open. Run ids and results go here when they are done. Fortinet is out of scope until a FortiGate licence is available.
+Run on 2026-12-10 against the lab VM (Ubuntu 22.04, kernel 5.15) from an unprivileged client on Debian 13. The WireGuard, OpenVPN and IPsec runs are on commit `13ef770`. Their runners fail when the host network snapshot changes, and each left it unchanged. The daemon run predates that merge; it ran on the branch before main was merged in; the merge changed no Linux daemon or checker code.
+
+| Engine / entry point | Run | Checker verdict |
+| --- | --- | --- |
+| WireGuard, `run-m1.sh all` (`live_tunnel_dns` under strace) | `m1-20261211005915-1305812-d84c24c0` | clean; only the two peer endpoints reached (`10.222.1.115:32908`, `:32909`). Every other M1 case passed in the same run. |
+| OpenVPN, `run-m2.sh --leak-audit echo` | `m2-20261211011557-1312589-9f74695e` | clean; only the server endpoint reached (`10.222.1.115:32913`) |
+| IKEv2/IPsec, `run-m3.sh --leak-audit echo` | `m3-20261211011514-1311085-651e671a` | clean; only the gateway endpoint reached (`10.222.1.115:32912`); ESP ran in userspace and the VM's loaded kernel modules were unchanged |
+| CLI daemon, `audit.sh --daemon` (`vpn-client connect` through the per-user daemon, traced with `strace -f` from daemon start) | `20261210T163252Z-1195461` | clean; only the peer endpoint reached (`10.222.1.115:51900`) |
+
+The daemon's negative control, a profile whose endpoint is a hostname (`audit.sh --daemon ... --expect-leak`, run `20261210T163253Z-1195543`), failed the checker as it must: the host resolver socket `/var/run/nscd/socket` was contacted. The daemon run brought two checker changes, each with a self-test case: replies on loopback connections that the process accepted on its own listener are allowed (the daemon answers its CLI clients), and an endpoint marker that is not `ip:port` is ignored, so a hostname endpoint fails as "no endpoint marker" unless the DNS rules catch it first.
+
+Earlier attempts in the same session are not counted. One M1 run failed its key-shape scan on test constants, fixed by excluding the fuzz seeds, test PEM fixtures and `go.sum`. Another failed `live_session_rebind` on a lost DNS reply, fixed by the resolver's UDP resend. Neither failure involved a checker verdict, which passed in both. Fortinet is out of scope until a FortiGate licence is available.
 
 ## Limits
 

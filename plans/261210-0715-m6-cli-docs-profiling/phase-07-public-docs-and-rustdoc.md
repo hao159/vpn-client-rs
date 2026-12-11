@@ -1,7 +1,7 @@
 ---
 phase: 7
 title: "Public docs and rustdoc"
-status: pending
+status: completed
 priority: P2
 effort: "12h"
 dependencies: [3]
