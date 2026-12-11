@@ -24,6 +24,9 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --workspace --all-features
+      # With default features the IPsec test lifetimes hook must not exist; a
+      # compile_fail doctest proves it.
+      - run: cargo test -p vpn-ipsec --doc
       # The daemon tests start real `vpn-client daemon` processes; none may outlive them.
       - name: No vpn-client process left behind
         shell: pwsh

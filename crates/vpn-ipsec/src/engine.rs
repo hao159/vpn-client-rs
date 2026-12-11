@@ -78,13 +78,22 @@ impl IpsecEngine {
 
     /// Rekeys the CHILD SA after `child` and the IKE SA after `ike`, without jitter, for
     /// tests against a lab gateway. Not a stable API; production lifetimes are fixed.
+    ///
+    /// Each lifetime must be at least one second; a shorter one is a
+    /// [`VpnError::Config`]. A lifetime too long for the clock never comes due.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
-    pub fn with_test_lifetimes(self, child: Duration, ike: Duration) -> Self {
-        Self {
+    pub fn with_test_lifetimes(self, child: Duration, ike: Duration) -> Result<Self, VpnError> {
+        const MIN: Duration = Duration::from_secs(1);
+        if child < MIN || ike < MIN {
+            return Err(VpnError::Config(
+                "test lifetimes must be at least one second".into(),
+            ));
+        }
+        Ok(Self {
             lifetimes: Lifetimes::fixed(child, ike),
             ..self
-        }
+        })
     }
 
     /// Capabilities of every IPsec engine; needs no instance.

@@ -102,6 +102,14 @@ pub(crate) const CHILD_PACKET_LIMIT: u64 = 1 << 31;
 const MIN_REKEY_RETRY: Duration = Duration::from_secs(2);
 /// Exit reason when the gateway's authentication lifetime is nearly over.
 pub(crate) const REAUTHENTICATION_DUE: &str = "gateway authentication lifetime";
+/// The earliest a gateway authentication lifetime ends the tunnel, so a tiny or zero
+/// lifetime cannot make the session reconnect in a tight loop.
+pub(crate) const MIN_REAUTHENTICATION: Duration = Duration::from_secs(60);
+/// Stands in for a time later than the clock can hold.
+const FAR_FUTURE: Duration = Duration::from_secs(30 * 365 * 86_400);
+/// Exit reason when the gateway answered our IKE SA rekey with a response we cannot use;
+/// the gateway deletes the old IKE SA anyway, so the tunnel cannot go on.
+pub(crate) const IKE_REKEY_REJECTED: &str = "gateway IKE rekey response rejected";
 /// Exit reasons after which the gateway holds no IKE SA worth deleting (it deleted it) or
 /// cannot be reached (it stopped answering).
 const GATEWAY_DELETED_IKE_SA: &str = "gateway deleted the IKE SA";
@@ -192,8 +200,8 @@ impl Schedule {
         };
         let now = Instant::now();
         Self {
-            rekey_at: now + interval,
-            expire_at: now + interval + interval / 10,
+            rekey_at: later(now, interval),
+            expire_at: later(now, interval.saturating_add(interval / 10)),
         }
     }
 
@@ -455,9 +463,15 @@ fn rng_failed(_: crate::keys::KeyError) -> VpnError {
 }
 
 /// When the tunnel ends for a gateway authentication lifetime received now: at 90 % of
-/// it, or never if that lies beyond what the clock can hold.
+/// it but not before [`MIN_REAUTHENTICATION`], or never if that lies beyond what the clock
+/// can hold.
 fn reauthentication_time(lifetime: Duration) -> Option<Instant> {
-    Instant::now().checked_add(lifetime / 10 * 9)
+    Instant::now().checked_add((lifetime / 10 * 9).max(MIN_REAUTHENTICATION))
+}
+
+/// `now + d`, or a time decades away when the clock cannot hold it.
+fn later(now: Instant, d: Duration) -> Instant {
+    now.checked_add(d).unwrap_or_else(|| now + FAR_FUTURE)
 }
 
 /// A DELETE payload for the CHILD SA we receive on `spi`.
@@ -566,11 +580,28 @@ impl State {
     }
 
     /// Drops our outstanding request if it was sent on the IKE SA `spis`, which will
-    /// never answer it.
+    /// never answer it. A CHILD SA it was deleting still gets its linger.
     fn retire_pending_on(&mut self, spis: IkeSpis) {
         if self.pending.as_ref().is_some_and(|p| p.spis == spis) {
             tracing::debug!("request on a deleted IKE SA retired");
-            self.pending = None;
+            if let Some(Pending {
+                purpose: Purpose::DeleteChild(spi),
+                ..
+            }) = self.pending.take()
+            {
+                self.linger_previous_child(spi);
+            }
+        }
+    }
+
+    /// The previous CHILD SA, which we receive on `spi` and have deleted, still receives
+    /// packets in flight for a while.
+    fn linger_previous_child(&mut self, spi: [u8; 4]) {
+        if let Some(previous) = &mut self.previous_child
+            && previous.esp.inbound_spi() == spi
+            && previous.retire_at.is_none()
+        {
+            previous.retire_at = Some(Instant::now() + RETIRED_SA_LINGER);
         }
     }
 
@@ -993,10 +1024,22 @@ impl State {
     }
 
     /// Answers a `CREATE_CHILD_SA` request on the current IKE SA: a rekey of the CHILD SA
-    /// or of the IKE SA. Additional CHILD SAs are refused.
+    /// or of the IKE SA. Additional CHILD SAs are refused, and so is a rekey of the other
+    /// kind than ours while ours is outstanding (RFC 7296 §2.25.2); a rekey of the same
+    /// kind is a collision, resolved when ours is answered.
     fn answer_create_child(&self, payloads: &[Payload]) -> Result<(Vec<Payload>, Effect), Refusal> {
         let ctx = self.context(Slot::Current);
-        match rekey::parse(payloads)? {
+        let request = rekey::parse(payloads)?;
+        let ours = self.pending.as_ref().map(|p| &p.purpose);
+        match (&request, ours) {
+            (Request::Ike(_), Some(Purpose::ChildRekey(_)))
+            | (Request::Child(_) | Request::NewChild, Some(Purpose::IkeRekey(_))) => {
+                tracing::debug!("gateway rekey of the other kind refused while ours is out");
+                return Err(Refusal::TemporaryFailure);
+            }
+            _ => {}
+        }
+        match request {
             Request::NewChild => Err(Refusal::NoAdditionalSas),
             Request::Child(req) => {
                 if req.spi != self.child.esp.outbound_spi() {
@@ -1127,13 +1170,7 @@ impl State {
         match pending.purpose {
             Purpose::Liveness => Ok(()),
             Purpose::DeleteChild(spi) => {
-                // The SA our rekey replaced still receives packets in flight for a while.
-                if let Some(previous) = &mut self.previous_child
-                    && previous.esp.inbound_spi() == spi
-                    && previous.retire_at.is_none()
-                {
-                    previous.retire_at = Some(Instant::now() + RETIRED_SA_LINGER);
-                }
+                self.linger_previous_child(spi);
                 Ok(())
             }
             Purpose::DeleteIke => {
@@ -1191,6 +1228,18 @@ impl State {
                 tracing::debug!(?why, "child SA rekey declined");
                 if still_current {
                     self.child.schedule.retry(Instant::now());
+                }
+                if matches!(why, Declined::Malformed(_)) {
+                    // The gateway may have created the SA its response describes; delete
+                    // it by the SPI we would receive on (RFC 7296 §3.11).
+                    let spi = offer.spi;
+                    self.send_request(
+                        Slot::Current,
+                        exchange::INFORMATIONAL,
+                        &delete_child(spi),
+                        Purpose::DeleteChild(spi),
+                    )
+                    .await?;
                 }
                 Ok(())
             }
@@ -1309,6 +1358,11 @@ impl State {
                     Purpose::IkeRekey(Box::new(offer)),
                 )
                 .await
+            }
+            Err(Declined::Malformed(why)) => {
+                // The gateway installed an IKE SA we cannot derive and will delete the
+                // old one; nothing can carry on.
+                Err(VpnError::TunnelLost(format!("{IKE_REKEY_REJECTED}: {why}")))
             }
             Err(why) => {
                 self.counters.our_rekeys_declined += 1;

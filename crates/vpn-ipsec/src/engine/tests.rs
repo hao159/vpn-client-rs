@@ -620,7 +620,8 @@ async fn test_lifetimes_shorten_the_rekey_time() {
     let (addr, gateway, stop) = serve(Gateway::new(Behaviour::default(), &ca)).await;
     let engine = IpsecEngine::new(mfa_config(addr, &ca, PASSWORD))
         .unwrap()
-        .with_test_lifetimes(Duration::from_secs(30), Duration::from_secs(3600));
+        .with_test_lifetimes(Duration::from_secs(30), Duration::from_secs(3600))
+        .unwrap();
     let cancel = CancellationToken::new();
     let (ctx, _events) = context(&cancel);
     let tunnel = engine.connect(ctx).await.unwrap();
@@ -632,4 +633,35 @@ async fn test_lifetimes_shorten_the_rekey_time() {
     stop.send(()).unwrap();
     let gw = gateway.await.unwrap();
     assert!(gw.create_child_requests >= 1, "no CHILD SA rekey request");
+}
+
+/// The test hook refuses a lifetime under a second, and one too long for the clock
+/// neither panics nor rekeys.
+#[cfg(feature = "testing")]
+#[tokio::test(start_paused = true)]
+async fn test_lifetimes_refuse_zero_and_survive_the_longest() {
+    let ca = TestCa::new("engine ca");
+    let (addr, gateway, stop) = serve(Gateway::new(Behaviour::default(), &ca)).await;
+    let second = Duration::from_secs(1);
+    for (child, ike) in [(Duration::ZERO, second), (second, Duration::ZERO)] {
+        assert!(matches!(
+            IpsecEngine::new(mfa_config(addr, &ca, PASSWORD))
+                .unwrap()
+                .with_test_lifetimes(child, ike),
+            Err(VpnError::Config(_))
+        ));
+    }
+    let engine = IpsecEngine::new(mfa_config(addr, &ca, PASSWORD))
+        .unwrap()
+        .with_test_lifetimes(Duration::MAX, Duration::MAX)
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let (ctx, _events) = context(&cancel);
+    let tunnel = engine.connect(ctx).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert!(!tunnel.driver.is_finished());
+    cancel.cancel();
+    assert!(tunnel.driver.await.unwrap().is_ok());
+    stop.send(()).unwrap();
+    assert_eq!(gateway.await.unwrap().create_child_requests, 0);
 }
