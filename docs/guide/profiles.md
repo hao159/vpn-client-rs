@@ -1,6 +1,6 @@
 # Profiles
 
-A profile is a TOML file `<name>.toml` in a profiles directory. Profiles describe WireGuard tunnels only: OpenVPN, IPsec and Fortinet SSL VPN are reachable through the library's `ConnectConfig`, not through profile files ([`profile.rs`](../../crates/vpn-client/src/profile.rs), [ADR 0005](../adr/0005-profiles-and-credentials.md)). Keys are never written inline; they live in separate key files that the profile references by path.
+A profile is a TOML file `<name>.toml` in a profiles directory. Profiles describe WireGuard, OpenVPN and IPsec tunnels; Fortinet SSL VPN is reachable only through the library's `ConnectConfig` ([`profile.rs`](../../crates/vpn-client/src/profile.rs), [ADR 0005](../adr/0005-profiles-and-credentials.md), [ADR 0011](../adr/0011-production-openvpn-and-ipsec.md)). Secrets are never written inline: keys and passwords live in separate files that the profile references by path. OpenVPN and IPsec are experimental and need the `openvpn` and `ipsec` features, which the `vpn-client` binary enables by default; a profile for a protocol compiled out is refused with ``protocol `openvpn` is not enabled in this build``.
 
 ## Where profiles live
 
@@ -41,7 +41,7 @@ Unknown fields are refused, so a typo is an error rather than a silently ignored
 
 | Field | Required | Meaning |
 | --- | --- | --- |
-| `protocol` | yes | Must be `"wireguard"`. Any other value is `unsupported protocol`. |
+| `protocol` | yes | `"wireguard"` for this table; `"openvpn"` and `"ipsec"` are described below. Any other value is `unsupported protocol`. |
 | `[wireguard]` | yes | The interface table; missing it is `missing [wireguard] table`. |
 | `private_key_file` | yes | Path to a file holding the base64 private key (one 44-character line). |
 | `addresses` | yes | Tunnel addresses in CIDR form: at least one, at most one IPv4 and one IPv6 network. |
@@ -54,11 +54,84 @@ Unknown fields are refused, so a typo is an error rather than a silently ignored
 | `allowed_ips` | yes | Networks routed to the peer and accepted from it; at least one. Traffic to other addresses is not sent; packets from other sources are dropped. |
 | `persistent_keepalive` | no | Seconds between keepalives when idle; off when absent. |
 
-Relative key paths resolve against the profiles directory, not the working directory. Absolute paths are used as written. On Windows, a key path must be a drive path (`C:\...`) or relative: network (`\\server\share`), device, `\\?\` and `\??\` paths are refused before any file is opened, because a profile written by someone else must not make the client send your credentials to a share or a pipe.
+## OpenVPN
+
+```toml
+# office.toml
+protocol = "openvpn"
+
+[openvpn]
+remotes = ["vpn1.example.com:1194", "203.0.113.7:1194"]
+ca_file = "office-ca.pem"
+cert_file = "office.pem"               # optional: omit both for username-only servers
+key_file = "office.key"                # secret
+verify_x509_name = "vpn.example.com"   # required with user_auth unless insecure_any_server_name = true
+tls_crypt_key_file = "office-tc.key"   # secret; or tls_auth_key_file + tls_auth_digest
+reneg_sec = 3600                       # optional
+mtu = 1400                             # optional
+
+[openvpn.user_auth]                    # optional
+username = "alice"
+password_file = "alice.pass"           # secret; omit to be prompted
+```
+
+Field rules come from [`profile/openvpn.rs`](../../crates/vpn-client/src/profile/openvpn.rs) and `OpenVpnConfig::validate` in [`crates/vpn-openvpn/src/config.rs`](../../crates/vpn-openvpn/src/config.rs). Unknown fields are refused, including an inline `password`.
+
+| Field | Required | Meaning |
+| --- | --- | --- |
+| `remotes` | yes | 1 to 8 server UDP endpoints as `host:port` (`[v6]:port` for an IPv6 literal), tried in order. Host names are resolved on each connect attempt by the operating system's resolver. |
+| `ca_file` | yes | PEM certificate(s) of the CA that signed the server certificate; the system trust store is never used. |
+| `cert_file`, `key_file` | together | The PEM client certificate chain and its private key (secret). Omit both for a server with `verify-client-cert none`, which then needs `user_auth`. |
+| `verify_x509_name` | with `user_auth` | The common name the server certificate must carry (openvpn `verify-x509-name <name> name`). Without it, any server certificate from the CA is accepted, so a profile that sends a password is refused unless it sets `insecure_any_server_name = true`. |
+| `insecure_any_server_name` | no | `true` allows `user_auth` without `verify_x509_name`; default `false`. |
+| `tls_crypt_key_file` | no | An "OpenVPN Static key V1" file for tls-crypt (secret). |
+| `tls_auth_key_file` | no | A static key file for tls-auth (secret); the client uses key direction 1, so the server must use 0. Not with `tls_crypt_key_file`. |
+| `tls_auth_digest` | no | The server's `auth` digest for tls-auth: `SHA1` (default), `SHA256` or `SHA512`. Only with `tls_auth_key_file`. |
+| `reneg_sec` | no | Seconds between client-started renegotiations; default 3600, `0` leaves them to the server. |
+| `mtu` | no | Tunnel MTU when the server pushes none, 576 to 9000; default 1400. |
+| `[openvpn.user_auth]` | no | `username` (1 to 127 bytes, no control characters) and `password_file` (secret). Without `password_file`, the password is asked through the prompter on each connect attempt. |
+
+## IPsec
+
+```toml
+# gateway.toml
+protocol = "ipsec"
+
+[ipsec]
+gateway = "vpn.example.com:4500"
+gateway_id = "vpn.example.com"
+ca_file = "gw-ca.pem"
+eap_identity = "alice@example.com"
+password_file = "alice.pass"           # secret; omit to be prompted
+otp = "append"                         # optional: "none" (default) or "append"
+dpd_interval_secs = 30                 # optional
+mtu = 1400                             # optional
+```
+
+Field rules come from [`profile/ipsec.rs`](../../crates/vpn-client/src/profile/ipsec.rs) and `IpsecConfig::validate` in [`crates/vpn-ipsec/src/config.rs`](../../crates/vpn-ipsec/src/config.rs).
+
+| Field | Required | Meaning |
+| --- | --- | --- |
+| `gateway` | yes | The gateway's UDP endpoint as `host:port`, normally port 4500. A host name is resolved on each connect attempt; its first IPv4 address is used, or its first address when it has none. |
+| `gateway_id` | yes | The gateway's identity, a DNS name or IP address; it must match the gateway's IDr and a subjectAltName of its certificate. |
+| `ca_file` | yes | PEM certificate(s) of the CA that signed the gateway certificate. |
+| `eap_identity` | yes | The EAP-MSCHAPv2 identity, `user@domain`. |
+| `password_file` | no | The EAP password (secret). Without it, the password is asked through the prompter on each connect attempt, before any one-time code. |
+| `otp` | no | `"append"` asks for a one-time code on each attempt and appends it to the password; default `"none"`. |
+| `dpd_interval_secs` | no | Seconds without traffic from the gateway before the client checks it is alive, 10 to 3600; default 30. |
+| `mtu` | no | Tunnel MTU, 576 to 9000; default 1400. |
+| `fortigate_compat` | no | `true` also offers AES-CBC and accepts the legacy RSA AUTH of FortiGate gateways ([ADR 0008](../adr/0008-fortinet.md)); default `false`. |
+| `push_wait_secs` | no | Seconds, 5 to 120, to wait for an out-of-band push approval after the password. |
+
+## Paths and password files
+
+A password file holds one line: a trailing newline (`\n` or `\r\n`) is dropped. An empty file, a NUL byte, a second line, text that is not UTF-8, and a password over 127 bytes (OpenVPN) or 255 bytes (IPsec) are refused. Prompting needs a prompter: the library's `ConnectOptions` prompter (see [library.md](library.md)); without one, the connect fails with `interactive auth required`.
+
+Relative paths resolve against the profiles directory, not the working directory. Absolute paths are used as written. On Windows, a path must be a drive path (`C:\...`) or relative: network (`\\server\share`), device, `\\?\` and `\??\` paths are refused before any file is opened, because a profile written by someone else must not make the client send your credentials to a share or a pipe.
 
 ## File permission rules
 
-The client checks every file it reads before it trusts it ([SECURITY_MODEL](../SECURITY_MODEL.md), "Key file tampering or disclosure"). Every OS: a profile over 64 KiB and a key file over 127 bytes are refused before parsing, and key files must be regular files, not symlinks.
+The client checks every file it reads before it trusts it ([SECURITY_MODEL](../SECURITY_MODEL.md), "Key file tampering or disclosure"). Every OS: files over their limit are refused before parsing (a profile or a certificate file 64 KiB, a WireGuard key file 127 bytes, a private key file 16 KiB, a static key file 4 KiB, a password file the password's limit plus a line ending), and secret files (keys, static keys, passwords) must be regular files, not symlinks. Certificate files follow the profile-file rules.
 
 ### Linux and macOS
 
@@ -66,7 +139,8 @@ The client checks every file it reads before it trusts it ([SECURITY_MODEL](../S
 | --- | --- | --- |
 | Profiles directory | Owned by you or root; not writable by group or others | `chmod go-w <dir>` |
 | Profile file | A regular file owned by you or root; not writable by group or others | `chmod go-w <file>` |
-| Key and preshared key files | Owned by you or root; no group or other permission bits (mode 0600) | `chmod 600 <file>` |
+| Certificate files (`ca_file`, `cert_file`) | A regular file owned by you or root; not writable by group or others | `chmod go-w <file>` |
+| Secret files (key, preshared key, static key and password files) | Owned by you or root; no group or other permission bits (mode 0600) | `chmod 600 <file>` |
 
 Tests: `profile_rejects_world_readable_key`, `profile_rejects_world_readable_psk`, `profile_rejects_symlinked_key`, `profile_rejects_fifo_key`, `profile_rejects_group_writable_dir`, `profile_rejects_oversized_profile` and `profile_rejects_oversized_key_file` in [`crates/vpn-client/tests/profile.rs`](../../crates/vpn-client/tests/profile.rs).
 
@@ -104,6 +178,9 @@ error: invalid value 'bad name' for '--profile <NAME>': invalid profile name "ba
 | `must be owned by you or root` | Another user owns the file; they could replace it. |
 | `must not be a symlink` / `must be a regular file` | Point the profile at the real file. |
 | `is not a valid base64 32-byte key` | The key file does not hold one WireGuard key. |
+| `password file ... holds more than N bytes` / `is empty` / `must hold one line` | The password file breaks the one-line rule above. |
+| `user_auth sends a password: set verify_x509_name ...` | An OpenVPN profile with `user_auth` names no server; set `verify_x509_name`. |
+| ``protocol `X` is not enabled in this build`` | The binary or library was built without that protocol's feature. |
 | `parse error at byte A..B` | The TOML does not parse or has an unknown field; the bytes locate it. |
 | `invalid profile <name>: invalid configuration: ...` (for example `mtu 9000 outside 1280..=1500`) | A field breaks a rule in the table above. |
 | Windows: `only you, SYSTEM and Administrators may access it (cmd.exe: icacls ...)` | The DACL grants someone else; the message gives the `icacls` command that fixes it. |

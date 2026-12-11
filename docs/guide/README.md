@@ -5,7 +5,7 @@ How to build, configure and run vpn-client-rs, and how to use it as a library. T
 | Page | For |
 | --- | --- |
 | [install.md](install.md) | Toolchain, building the CLI, the library as a git dependency, feature flags and their stability |
-| [profiles.md](profiles.md) | The WireGuard profile format, file-permission rules on each OS, refusal messages |
+| [profiles.md](profiles.md) | The WireGuard, OpenVPN and IPsec profile formats, file-permission rules on each OS, refusal messages |
 | [cli.md](cli.md) | Every `vpn-client` subcommand and flag, exit codes, `status --json`, the per-user daemon, `proxy` safety |
 | [library.md](library.md) | Connecting from Rust: TCP, UDP, DNS, events, rebinding, interactive authentication, timeouts, many sessions |
 | [troubleshooting.md](troubleshooting.md) | Handshake timeouts, permission refusals, DNS, MTU, daemon problems, collecting logs safely |
