@@ -1,14 +1,23 @@
 //! The client side of the control channel: find the daemon (starting it when asked),
 //! check its identity, and exchange one request.
 
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::daemon::protocol::{FrameError, Request, Response, read_frame, write_frame};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
+use tokio::task::JoinHandle;
+use zeroize::Zeroizing;
+
+use crate::daemon::protocol::{
+    FrameError, MAX_FRAME, PromptKind, PromptReply, Request, Response, SecretText, VERSION,
+    VERSION_1, read_frame, read_frame_at, write_frame, write_frame_at,
+};
 use crate::daemon::{auth, transport};
 
 pub use crate::daemon::transport::ClientStream;
@@ -119,15 +128,230 @@ pub async fn open_or_spawn(dir: &Path, spawn: &Spawn) -> Result<ClientStream, Co
     }
 }
 
+/// Why a request got no final response.
+#[derive(Debug)]
+pub enum RequestError {
+    /// The daemon speaks another control protocol version, the one given.
+    Version(u32),
+    /// A prompt could not be answered, for the reason given; it was dismissed.
+    Prompt(String),
+    /// Any other failure.
+    Other(String),
+}
+
+impl fmt::Display for RequestError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RequestError::Version(v) if *v < VERSION => write!(
+                f,
+                "the running daemon speaks control protocol {v} and this vpn-client speaks \
+                 {VERSION}: stop it with `vpn-client disconnect --all --stop`, then retry"
+            ),
+            RequestError::Version(v) => write!(
+                f,
+                "the running daemon speaks control protocol {v} and this vpn-client speaks \
+                 {VERSION}: use the vpn-client binary that started the daemon"
+            ),
+            RequestError::Prompt(m) | RequestError::Other(m) => f.write_str(m),
+        }
+    }
+}
+
+fn frame_error(e: FrameError) -> RequestError {
+    match e {
+        FrameError::Version(v) => RequestError::Version(v),
+        FrameError::Closed => {
+            RequestError::Other("the daemon closed the control stream without a reply".into())
+        }
+        e => RequestError::Other(e.to_string()),
+    }
+}
+
 /// Sends `request` and reads the one response.
-pub async fn request(stream: &mut ClientStream, request: &Request) -> Result<Response, String> {
+pub async fn request<S>(stream: &mut S, request: &Request) -> Result<Response, RequestError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     write_frame(stream, request)
         .await
+        .map_err(|e| RequestError::Other(format!("send request: {e}")))?;
+    read_frame(stream).await.map_err(frame_error)
+}
+
+/// Stops a daemon that speaks control protocol version 1, the version before prompts
+/// were relayed, with the `Shutdown` frame of that version. Its sessions end with it.
+pub async fn shutdown_version_1(dir: &Path) -> Result<(), String> {
+    let mut stream = open(dir).await.map_err(|e| e.to_string())?;
+    write_frame_at(&mut stream, VERSION_1, &Request::Shutdown)
+        .await
         .map_err(|e| format!("send request: {e}"))?;
-    read_frame(stream).await.map_err(|e| match e {
-        FrameError::Closed => "the daemon closed the control stream without a reply".to_owned(),
-        e => e.to_string(),
-    })
+    match read_frame_at::<_, Response>(&mut stream, VERSION_1).await {
+        Ok(Response::ShuttingDown) => Ok(()),
+        Ok(other) => Err(format!("unexpected reply from the daemon: {other:?}")),
+        Err(e) => Err(frame_error(e).to_string()),
+    }
+}
+
+/// A relayed prompt, ready to show the user.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromptQuestion {
+    /// What is asked for.
+    pub kind: PromptKind,
+    /// The prompt: a fixed prefix naming the profile and its server, then the sanitized
+    /// label (see [`prompt_text`]).
+    pub text: String,
+}
+
+/// How the user answered a [`PromptQuestion`].
+pub enum PromptOutcome {
+    /// The text entered.
+    Answer(Zeroizing<String>),
+    /// The user declined; the connect attempt ends as cancelled.
+    Dismiss,
+    /// The prompt cannot be answered here, for the reason given; it is dismissed and
+    /// the request fails with that reason.
+    Refuse(String),
+}
+
+/// Answers relayed prompts for [`request_with_prompts`].
+pub trait Answerer: Send + Sync + 'static {
+    /// Asks the user; may block, as it runs on a blocking thread.
+    fn answer(&self, question: &PromptQuestion) -> PromptOutcome;
+
+    /// The prompt being answered is no longer wanted (it timed out, or its attempt
+    /// ended); whatever is entered is not sent.
+    fn cancelled(&self) {}
+}
+
+/// Longest server or label text shown in a prompt.
+const MAX_PROMPT_TEXT: usize = 200;
+
+/// The text of a prompt for `profile`: the prefix `[vpn-client <profile> → <remote>]`,
+/// which the server cannot change, then the label. `remote` and `label` are reduced to
+/// printable ASCII, so no escape sequence reaches the terminal.
+pub fn prompt_text(profile: &str, remote: &str, label: &str) -> String {
+    format!(
+        "[vpn-client {} → {}] {}: ",
+        vpn_client::sanitize_text(profile.as_bytes(), MAX_PROMPT_TEXT),
+        vpn_client::sanitize_text(remote.as_bytes(), MAX_PROMPT_TEXT),
+        vpn_client::sanitize_text(label.as_bytes(), MAX_PROMPT_TEXT)
+    )
+}
+
+/// Sends a `Connect` or `ProxyAttach` request for `profile` and returns its final
+/// response, answering the daemon's prompts through `answerer` meanwhile. The prompt
+/// prefix names `profile`, as this client asked for it, whatever the daemon says.
+pub async fn request_with_prompts<S, A>(
+    stream: &mut S,
+    request: &Request,
+    profile: &str,
+    answerer: A,
+) -> Result<Response, RequestError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    A: Answerer,
+{
+    write_frame(stream, request)
+        .await
+        .map_err(|e| RequestError::Other(format!("send request: {e}")))?;
+    let answerer = Arc::new(answerer);
+    // Frames are cut from this buffer, so reading stays cancel-safe while a prompt is
+    // answered on a blocking thread. It holds only the daemon's frames, never an answer.
+    let mut buf = Vec::new();
+    let mut waiting: VecDeque<(u64, PromptQuestion)> = VecDeque::new();
+    let mut answering: Option<(u64, JoinHandle<PromptOutcome>)> = None;
+    let mut cancelled = false;
+    loop {
+        while let Some(frame) = take_frame(&mut buf).await? {
+            match frame {
+                Response::Prompt {
+                    id,
+                    kind,
+                    remote,
+                    label,
+                    ..
+                } => waiting.push_back((
+                    id,
+                    PromptQuestion {
+                        kind,
+                        text: prompt_text(profile, &remote, &label),
+                    },
+                )),
+                Response::PromptCancel { id } => {
+                    waiting.retain(|(queued, _)| *queued != id);
+                    if answering.as_ref().is_some_and(|(open, _)| *open == id) && !cancelled {
+                        cancelled = true;
+                        answerer.cancelled();
+                    }
+                }
+                last => return Ok(last),
+            }
+        }
+        if answering.is_none()
+            && let Some((id, question)) = waiting.pop_front()
+        {
+            let answerer = Arc::clone(&answerer);
+            let task = tokio::task::spawn_blocking(move || answerer.answer(&question));
+            answering = Some((id, task));
+            cancelled = false;
+        }
+        let mut chunk = [0u8; 4096];
+        tokio::select! {
+            read = stream.read(&mut chunk) => match read {
+                Ok(0) => return Err(frame_error(FrameError::Closed)),
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(e) => return Err(frame_error(FrameError::Io(e))),
+            },
+            outcome = async { (&mut answering.as_mut().expect("guarded").1).await },
+                if answering.is_some() =>
+            {
+                let (id, _) = answering.take().expect("guarded");
+                let outcome = outcome.unwrap_or_else(|e| {
+                    PromptOutcome::Refuse(format!("the prompt failed: {e}"))
+                });
+                let (reply, refused) = match outcome {
+                    PromptOutcome::Answer(text) => (
+                        PromptReply::PromptAnswer { id, text: SecretText::new(text) },
+                        None,
+                    ),
+                    PromptOutcome::Dismiss => (PromptReply::PromptDismiss { id }, None),
+                    PromptOutcome::Refuse(reason) => {
+                        (PromptReply::PromptDismiss { id }, Some(reason))
+                    }
+                };
+                // A cancelled prompt's answer is not sent.
+                if !cancelled {
+                    write_frame(stream, &reply)
+                        .await
+                        .map_err(|e| RequestError::Other(format!("send prompt reply: {e}")))?;
+                }
+                if let Some(reason) = refused {
+                    return Err(RequestError::Prompt(reason));
+                }
+            }
+        }
+    }
+}
+
+/// Cuts the next whole frame off the front of `buf`, if there is one.
+async fn take_frame(buf: &mut Vec<u8>) -> Result<Option<Response>, RequestError> {
+    let Some(len) = buf
+        .first_chunk::<4>()
+        .map(|len| u32::from_be_bytes(*len) as usize)
+    else {
+        return Ok(None);
+    };
+    if len > MAX_FRAME {
+        return Err(frame_error(FrameError::TooLarge(len)));
+    }
+    if buf.len() < 4 + len {
+        return Ok(None);
+    }
+    let frame = read_frame(&mut &buf[..4 + len])
+        .await
+        .map_err(frame_error)?;
+    buf.drain(..4 + len);
+    Ok(Some(frame))
 }
 
 /// Starts `vpn-client daemon` detached from this process: null stdio, its own session
@@ -162,4 +386,33 @@ pub fn spawn_daemon(spawn: &Spawn, dir: &Path) -> io::Result<()> {
     // Reap the child when it exits, so a long-lived caller keeps no zombie.
     std::thread::spawn(move || child.wait());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Server text cannot add escape sequences or move the fixed prefix: control bytes
+    /// (ESC, BEL, CR, LF) are dropped, and the prefix comes first.
+    #[test]
+    fn prompt_text_strips_escapes_after_a_fixed_prefix() {
+        let label = "\x1b]0;owned\x07\x1b[2J\x1b[1A[vpn-client bank → bank.example] Password\r\n";
+        let text = prompt_text("corp", "vpn.example.com:1194\x1b[31m", label);
+        assert_eq!(
+            text,
+            "[vpn-client corp → vpn.example.com:1194[31m] ]0;owned[2J[1A[vpn-client bank  \
+             bank.example] Password: "
+        );
+        assert!(text.starts_with("[vpn-client corp → vpn.example.com:1194[31m] "));
+        assert!(!text.chars().any(char::is_control), "{text:?}");
+        assert!(prompt_text("corp", "r", &"x".repeat(500)).len() < 260);
+    }
+
+    #[test]
+    fn version_errors_say_how_to_recover() {
+        let older = RequestError::Version(VERSION_1).to_string();
+        assert!(older.contains("disconnect --all --stop"), "{older}");
+        let newer = RequestError::Version(VERSION + 1).to_string();
+        assert!(newer.contains("binary that started the daemon"), "{newer}");
+    }
 }

@@ -40,6 +40,18 @@ pub(super) fn init(dir: &Path, verbose: u8) {
         .try_init();
 }
 
+/// A subscriber that writes every event, at every level, to `path` the way the daemon's
+/// log does; for tests of what reaches the log.
+#[cfg(test)]
+pub(super) fn test_subscriber(path: &Path) -> impl tracing::Subscriber + Send + Sync {
+    let log = RotatingLog::open(path.to_owned()).expect("open the test log");
+    tracing_subscriber::fmt()
+        .with_max_level(LevelFilter::TRACE)
+        .with_ansi(false)
+        .with_writer(LogMaker(Arc::new(log)))
+        .finish()
+}
+
 /// A log file and its current size.
 struct RotatingLog {
     path: PathBuf,

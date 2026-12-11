@@ -28,6 +28,9 @@ doc = false
 default = ["openvpn", "ipsec"]
 openvpn = ["vpn-client-rs/openvpn"]
 ipsec = ["vpn-client-rs/ipsec"]
+# A daemon entry point whose sessions come from a configuration factory instead of
+# profiles, for the prompt relay tests with the mock engine.
+testing = ["vpn-client-rs/mock"]
 
 [dependencies]
 vpn-client-rs.workspace = true
@@ -35,6 +38,8 @@ base64.workspace = true
 clap.workspace = true
 getrandom.workspace = true
 ring.workspace = true
+rpassword.workspace = true
+secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
@@ -49,9 +54,12 @@ rustix.workspace = true
 [target.'cfg(windows)'.dependencies]
 interprocess.workspace = true
 widestring.workspace = true
+rpassword.workspace = true
+secrecy.workspace = true
 windows-sys.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 vpn-client-rs = { workspace = true, features = ["mock", "testing"] }
 vpn-wireguard = { workspace = true, features = ["testing"] }

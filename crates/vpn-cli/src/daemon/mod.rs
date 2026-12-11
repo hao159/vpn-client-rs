@@ -17,17 +17,23 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use vpn_client::{
-    ConnectConfig, ConnectOptions, Error, Profile, Session, SessionId, SessionState, VpnClient,
+    ConnectConfig, ConnectOptions, Error, Profile, Prompter, ProtocolKind, Session, SessionEvent,
+    SessionId, SessionState, VpnClient,
 };
 
+use self::prompt_relay::{Conversation, Notes, SessionPrompter};
 use self::protocol::{
-    Drops, ErrorClass, FrameError, ProfileRef, Request, Response, SessionInfo, read_frame,
-    write_frame,
+    Drops, ErrorClass, FrameError, ProfileRef, Request, Response, SessionInfo, VERSION, read_frame,
+    write_frame, write_frame_at,
 };
+
+mod prompt_relay;
+#[cfg(test)]
+mod relay_tests;
 
 /// Environment variable that overrides the idle timeout, in seconds (1-3600).
 pub const IDLE_ENV: &str = "VPNRS_DAEMON_IDLE_SECS";
@@ -113,6 +119,26 @@ fn parse_idle(value: Option<&str>) -> Duration {
 /// Serves the control channel until a shutdown request, a signal, the idle timeout, or
 /// the loss of the runtime directory; then disconnects every session.
 async fn serve(dir: PathBuf, idle: Duration) -> Result<(), String> {
+    let daemon = Daemon::new(dir.clone());
+    serve_daemon(dir, idle, daemon).await
+}
+
+/// Serves the control channel of `dir` as [`main`] does, without the instance lock and
+/// the log file, with sessions built by `factory` instead of loaded from profiles. For
+/// tests of the prompt relay with the mock engine.
+#[cfg(feature = "testing")]
+#[doc(hidden)]
+pub async fn serve_with_factory(
+    dir: PathBuf,
+    idle: Duration,
+    factory: ConfigFactory,
+) -> Result<(), String> {
+    transport::prepare_runtime_dir(&dir)?;
+    let daemon = Daemon::with_factory(dir.clone(), factory);
+    serve_daemon(dir, idle, daemon).await
+}
+
+async fn serve_daemon(dir: PathBuf, idle: Duration, daemon: Arc<Daemon>) -> Result<(), String> {
     // The pid file goes first: it marks this daemon as the directory's owner, so an
     // older daemon whose directory was replaced sees the change before it can remove
     // anything of this one's.
@@ -136,7 +162,6 @@ async fn serve(dir: PathBuf, idle: Duration) -> Result<(), String> {
             ));
         }
     };
-    let daemon = Daemon::new(dir.clone());
     tracing::info!(pid = std::process::id(), dir = %dir.display(), "daemon started");
 
     let ctrl_c = tokio::signal::ctrl_c();
@@ -273,9 +298,28 @@ struct Entry {
     attaches: usize,
     /// Cancels the attached proxies when the session is disconnected.
     stop: CancellationToken,
+    /// The session's protocol, as `status` names it.
+    protocol: String,
+    /// Why the session failed, once it has.
+    notes: Arc<Notes>,
+    /// The session's prompter, which holds a relayed password for the session's life.
+    /// The session's options hold it too; this reference is for tests.
+    _prompter: Option<Arc<SessionPrompter>>,
     /// The per-profile lock, held while the session lives.
     _profile_lock: File,
 }
+
+/// A session that failed on its own: `status` lists it, with its last error, until the
+/// profile is connected or disconnected again.
+struct Ended {
+    info: SessionInfo,
+    notes: Arc<Notes>,
+}
+
+/// Builds the connect configuration of a profile in place of [`load_connect_config`],
+/// so tests can run sessions of the mock engine through the daemon.
+#[cfg(any(test, feature = "testing"))]
+pub type ConfigFactory = Arc<dyn Fn(&Path, &str) -> Result<ConnectConfig, Error> + Send + Sync>;
 
 /// A failed request, with the CLI exit class it maps to.
 struct Failure {
@@ -319,12 +363,17 @@ struct Daemon {
     runtime_dir: PathBuf,
     client: VpnClient,
     sessions: Mutex<HashMap<Key, Entry>>,
+    /// Sessions that failed, kept for `status`; they do not keep the daemon from idling.
+    ended: Mutex<HashMap<Key, Ended>>,
     /// Serializes connects of one profile name, so concurrent connects make one session.
+    /// It stays held while a prompt is open, so a second command for the profile waits.
     name_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     attached: AtomicUsize,
     /// Requests read and not yet answered; the daemon is not idle while one runs.
     in_flight: AtomicUsize,
     shutdown: CancellationToken,
+    #[cfg(any(test, feature = "testing"))]
+    config_factory: Option<ConfigFactory>,
 }
 
 /// Counts one request in [`Daemon::in_flight`] until dropped.
@@ -353,11 +402,33 @@ impl Daemon {
             runtime_dir,
             client: VpnClient::new(),
             sessions: Mutex::new(HashMap::new()),
+            ended: Mutex::new(HashMap::new()),
             name_locks: Mutex::new(HashMap::new()),
             attached: AtomicUsize::new(0),
             in_flight: AtomicUsize::new(0),
             shutdown: CancellationToken::new(),
+            #[cfg(any(test, feature = "testing"))]
+            config_factory: None,
         })
+    }
+
+    /// A daemon whose sessions come from `factory` instead of profiles.
+    #[cfg(any(test, feature = "testing"))]
+    fn with_factory(runtime_dir: PathBuf, factory: ConfigFactory) -> Arc<Self> {
+        let mut daemon = Daemon::new(runtime_dir);
+        Arc::get_mut(&mut daemon)
+            .expect("a new daemon is not shared")
+            .config_factory = Some(factory);
+        daemon
+    }
+
+    /// The connect configuration of profile `name` in `dir`.
+    fn load_config(&self, dir: &Path, name: &str) -> Result<ConnectConfig, Error> {
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(factory) = &self.config_factory {
+            return factory(dir, name);
+        }
+        load_connect_config(dir, name)
     }
 
     fn is_idle(&self) -> bool {
@@ -369,7 +440,7 @@ impl Daemon {
     /// Authenticates to the client, then serves one request.
     async fn handle<S>(self: Arc<Self>, mut stream: S, secret: &[u8])
     where
-        S: AsyncRead + AsyncWrite + Unpin + Send,
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         if let Err(e) = auth::prove(&mut stream, secret).await {
             tracing::debug!(error = %e, "client left before the identity proof");
@@ -378,6 +449,22 @@ impl Daemon {
         let request: Request = match read_frame(&mut stream).await {
             Ok(request) => request,
             Err(FrameError::Closed | FrameError::Io(_)) => return,
+            Err(FrameError::Version(v)) => {
+                tracing::info!(version = v, "refused a client of another protocol version");
+                // An older client reads only frames of its own version.
+                let reply_version = if v < VERSION { v } else { VERSION };
+                let message = format!(
+                    "the running daemon speaks control protocol {VERSION} and this client \
+                     speaks {v}: use the vpn-client binary that matches the daemon"
+                );
+                let _ = write_frame_at(
+                    &mut stream,
+                    reply_version,
+                    &Failure::usage(message).into_response(),
+                )
+                .await;
+                return;
+            }
             Err(e) => {
                 tracing::info!(error = %e, "refused a malformed request");
                 let _ =
@@ -387,10 +474,19 @@ impl Daemon {
         };
         let _in_flight = InFlight::new(&self);
         let response = match request {
-            Request::Connect { target } => match self.connect(&target, true).await {
-                Ok((session, already)) => Response::Connected { session, already },
-                Err(f) => f.into_response(),
-            },
+            Request::Connect { target } => {
+                let mut conversation = Conversation::new(stream, &target.profile);
+                let relay = conversation.relay();
+                let response = match conversation
+                    .relay_while(self.connect(&target, true, Some(relay)))
+                    .await
+                {
+                    Ok((session, already)) => Response::Connected { session, already },
+                    Err(f) => f.into_response(),
+                };
+                let _ = conversation.respond(&response).await;
+                return;
+            }
             Request::Status => Response::Sessions {
                 sessions: self.status(),
             },
@@ -422,11 +518,13 @@ impl Daemon {
     }
 
     /// Connects `target`, or returns its session when it is already up (`true`).
-    /// `pin` marks the session as wanted by `connect`, so no proxy detach ends it.
+    /// `pin` marks the session as wanted by `connect`, so no proxy detach ends it. The
+    /// prompts of a new session go to `relay`, the issuing client, until it connects.
     async fn connect(
         self: &Arc<Self>,
         target: &ProfileRef,
         pin: bool,
+        relay: Option<Arc<prompt_relay::Relay>>,
     ) -> Result<(SessionInfo, bool), Failure> {
         let key = session_key(target)?;
         let name_lock = self.name_lock(&key.1);
@@ -454,46 +552,77 @@ impl Daemon {
                     key.1
                 ))
             })?;
-        let config = load_connect_config(&key.0, &key.1).map_err(|e| Failure::from_client(&e))?;
+        // A new attempt replaces the record of an earlier failure.
+        lock(&self.ended).remove(&key);
+        let config = self
+            .load_config(&key.0, &key.1)
+            .map_err(|e| Failure::from_client(&e))?;
+        // WireGuard has one fixed endpoint and reports no remote; the other engines name
+        // the server they use in a session event (see `follow_events`).
         if let ConnectConfig::WireGuard(wg) = &config {
             audit_marker(&format!("endpoint/{}", wg.peer.endpoint));
         }
+        let notes = Arc::new(Notes::default());
+        let prompter = config.needs_prompter().then(|| {
+            Arc::new(SessionPrompter::new(
+                &key.1,
+                remote_label(&config),
+                relay,
+                Arc::clone(&notes),
+            ))
+        });
+        let mut options = ConnectOptions::default();
+        options.session.prompter = prompter.clone().map(|p| p as Arc<dyn Prompter>);
         audit_marker("session-begin");
         // A stopping daemon abandons the attempt instead of adding a session after it
         // has drained its table.
         let connected = tokio::select! {
-            connected = connect_session(&self.client, config, ConnectOptions::default()) => connected,
-            () = self.shutdown.cancelled() => {
-                audit_marker("session-end");
-                return Err(Failure::runtime("the daemon is stopping"));
-            }
+            connected = connect_session(&self.client, config, options) => Some(connected),
+            () = self.shutdown.cancelled() => None,
+        };
+        // Later prompts (a reconnect's) are answered without the issuing client.
+        if let Some(prompter) = &prompter {
+            prompter.detach();
+        }
+        let Some(connected) = connected else {
+            audit_marker("session-end");
+            return Err(Failure::runtime("the daemon is stopping"));
         };
         let session = connected.map_err(|e| {
             audit_marker("session-end");
             Failure::from_client(&e)
         })?;
         tracing::info!(profile = %key.1, session = %session.id(), "session connected");
-        let info = self.insert(key, session, profile_lock, pin);
+        let info = self.insert(key, session, profile_lock, pin, prompter, notes);
         Ok((info, false))
     }
 
-    /// Adds a connected session and starts the watcher that removes it once it ends.
+    /// Adds a connected session and starts the tasks that follow its events and remove
+    /// it once it ends.
     fn insert(
         self: &Arc<Self>,
         key: Key,
-        session: Session,
+        mut session: Session,
         profile_lock: File,
         pinned: bool,
+        prompter: Option<Arc<SessionPrompter>>,
+        notes: Arc<Notes>,
     ) -> SessionInfo {
         let id = session.id();
         let state = session.watch_state();
+        if let Some(events) = session.take_events() {
+            tokio::spawn(follow_events(events, key.1.clone(), Arc::clone(&notes)));
+        }
         let entry = Entry {
+            protocol: protocol_name(session.capabilities().protocol),
             session: Arc::new(session),
             id,
             started: Instant::now(),
             pinned,
             attaches: 0,
             stop: CancellationToken::new(),
+            notes,
+            _prompter: prompter,
             _profile_lock: profile_lock,
         };
         let info = info(&key, &entry);
@@ -502,8 +631,10 @@ impl Daemon {
         info
     }
 
-    /// Removes the entry for `key` if it still holds session `id`.
-    fn remove_ended(&self, key: &Key, id: SessionId) {
+    /// Removes the entry for `key` if it still holds session `id`, which its watcher saw
+    /// reach the terminal `state`. A failed session is kept for `status` with its last
+    /// error.
+    fn remove_ended(&self, key: &Key, id: SessionId, state: SessionState) {
         let removed = {
             let mut sessions = lock(&self.sessions);
             match sessions.get(key) {
@@ -515,36 +646,64 @@ impl Daemon {
             tracing::info!(
                 profile = %key.1,
                 session = %id,
-                state = state_name(entry.session.state()),
+                state = state_name(state),
                 "session ended; removed"
             );
+            if state == SessionState::Failed {
+                // A snapshot: its uptime stops at the failure.
+                let info = SessionInfo {
+                    state: state_name(state).to_owned(),
+                    ..info(key, &entry)
+                };
+                let notes = Arc::clone(&entry.notes);
+                lock(&self.ended).insert(key.clone(), Ended { info, notes });
+            }
             entry.stop.cancel();
         }
     }
 
     fn status(&self) -> Vec<SessionInfo> {
-        let sessions = lock(&self.sessions);
-        let mut list: Vec<SessionInfo> = sessions.iter().map(|(k, e)| info(k, e)).collect();
+        let mut list: Vec<SessionInfo> = lock(&self.sessions)
+            .iter()
+            .map(|(k, e)| info(k, e))
+            .collect();
+        list.extend(lock(&self.ended).values().map(|ended| SessionInfo {
+            last_error: ended.notes.last_error(),
+            ..ended.info.clone()
+        }));
         list.sort_by(|a, b| (&a.profile, &a.profiles_dir).cmp(&(&b.profile, &b.profiles_dir)));
         list
     }
 
-    /// Disconnects one profile, or every session when `target` is `None`.
+    /// Disconnects one profile, or every session when `target` is `None`. A failed
+    /// session's record is cleared and named as disconnected.
     async fn disconnect(&self, target: Option<&ProfileRef>) -> Result<Vec<String>, Failure> {
-        let removed: Vec<(Key, Entry)> = {
+        let (removed, cleared): (Vec<(Key, Entry)>, Vec<Key>) = {
             let mut sessions = lock(&self.sessions);
+            let mut ended = lock(&self.ended);
             match target {
                 Some(target) => {
                     let key = lookup_key(target);
-                    let entry = sessions.remove(&key).ok_or_else(|| {
-                        Failure::runtime(format!("not connected: {}", target.profile))
-                    })?;
-                    vec![(key, entry)]
+                    let entry = sessions.remove(&key);
+                    let failed = ended.remove(&key).is_some();
+                    match entry {
+                        Some(entry) => (vec![(key, entry)], Vec::new()),
+                        None if failed => (Vec::new(), vec![key]),
+                        None => {
+                            return Err(Failure::runtime(format!(
+                                "not connected: {}",
+                                target.profile
+                            )));
+                        }
+                    }
                 }
-                None => sessions.drain().collect(),
+                None => (
+                    sessions.drain().collect(),
+                    ended.drain().map(|(key, _)| key).collect(),
+                ),
             }
         };
-        let mut names = Vec::new();
+        let mut names: Vec<String> = cleared.into_iter().map(|(_, name)| name).collect();
         let closing = removed.into_iter().map(|(key, entry)| {
             names.push(key.1.clone());
             close(key, entry)
@@ -568,16 +727,21 @@ impl Daemon {
         remote: SocketAddr,
         max_connections: NonZeroU16,
     ) where
-        S: AsyncRead + AsyncWrite + Unpin + Send,
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         if let Err(e) = vpn_client::proxy::ensure_loopback(listen) {
             let _ = write_frame(&mut stream, &Failure::from_client(&e).into_response()).await;
             return;
         }
-        let info = match self.connect(target, false).await {
+        let mut conversation = Conversation::new(stream, &target.profile);
+        let relay = conversation.relay();
+        let info = match conversation
+            .relay_while(self.connect(target, false, Some(relay)))
+            .await
+        {
             Ok((info, _)) => info,
             Err(f) => {
-                let _ = write_frame(&mut stream, &f.into_response()).await;
+                let _ = conversation.respond(&f.into_response()).await;
                 return;
             }
         };
@@ -591,7 +755,7 @@ impl Daemon {
         };
         let Some((session, stop, id)) = attached else {
             let failure = Failure::runtime(format!("session for {} ended", target.profile));
-            let _ = write_frame(&mut stream, &failure.into_response()).await;
+            let _ = conversation.respond(&failure.into_response()).await;
             return;
         };
         self.attached.fetch_add(1, Ordering::SeqCst);
@@ -604,13 +768,11 @@ impl Daemon {
                     listen: addr,
                     session: info,
                 };
-                if write_frame(&mut stream, &reply).await.is_ok() {
+                if conversation.respond(&reply).await.is_ok() {
                     tracing::info!(profile = %key.1, %addr, %remote, "proxy attached");
-                    let closed = async {
-                        // Any byte or the end of the stream detaches the proxy.
-                        let mut byte = [0u8; 1];
-                        let _ = stream.read(&mut byte).await;
-                    };
+                    // The end of the stream, or any byte after the late prompt replies
+                    // are drained, detaches the proxy.
+                    let closed = conversation.closed();
                     let shutdown = self.shutdown.clone();
                     crate::relay::serve(&listener, &session, remote, max_connections, async {
                         tokio::select! {
@@ -625,7 +787,7 @@ impl Daemon {
             }
             Err(e) => {
                 let failure = Failure::runtime(format!("bind {listen}: {e}"));
-                let _ = write_frame(&mut stream, &failure.into_response()).await;
+                let _ = conversation.respond(&failure.into_response()).await;
             }
         }
         drop(session);
@@ -656,18 +818,64 @@ impl Daemon {
     }
 }
 
-/// Loads profile `name` from `dir` into a connect configuration. The CLI has no way to
-/// prompt yet, so a profile that would need a password or one-time code is refused
-/// before any connect attempt with what to change.
+/// Loads profile `name` from `dir` into a connect configuration. A profile without a
+/// password file, or with a one-time code, needs a prompter
+/// ([`ConnectConfig::needs_prompter`]).
 pub fn load_connect_config(dir: &Path, name: &str) -> Result<ConnectConfig, Error> {
-    let config = Profile::load(dir, name).and_then(Profile::into_connect_config)?;
-    if config.needs_prompter() {
-        return Err(Error::Profile(format!(
-            "profile {name} needs a password_file (or a one-time code), and vpn-client \
-             cannot prompt yet"
-        )));
+    Profile::load(dir, name).and_then(Profile::into_connect_config)
+}
+
+/// The server a configuration names, for the prefix of its prompts: the configured
+/// remotes or gateway, not a server-supplied value.
+pub fn remote_label(config: &ConnectConfig) -> String {
+    match config {
+        ConnectConfig::WireGuard(c) => c.peer.endpoint.to_string(),
+        #[cfg(feature = "openvpn")]
+        ConnectConfig::OpenVpn(c) => c.remotes.join(", "),
+        #[cfg(feature = "ipsec")]
+        ConnectConfig::Ipsec(c) => c.gateway.clone(),
+        #[cfg(any(test, feature = "testing"))]
+        ConnectConfig::Mock(_) => "mock".to_owned(),
+        _ => "the configured server".to_owned(),
     }
-    Ok(config)
+}
+
+/// The name `status` gives a protocol, as in a profile's `protocol` key.
+fn protocol_name(protocol: ProtocolKind) -> String {
+    match protocol {
+        ProtocolKind::WireGuard => "wireguard".to_owned(),
+        ProtocolKind::OpenVpn => "openvpn".to_owned(),
+        ProtocolKind::Ipsec => "ipsec".to_owned(),
+        ProtocolKind::FortiSsl => "fortissl".to_owned(),
+        other => format!("{other:?}").to_ascii_lowercase(),
+    }
+}
+
+/// Follows a session's events for its whole life: the server an engine selects becomes
+/// a leak-audit endpoint marker, warnings are logged, and a warning after the session
+/// failed is its last error.
+async fn follow_events(
+    mut events: tokio::sync::mpsc::Receiver<SessionEvent>,
+    profile: String,
+    notes: Arc<Notes>,
+) {
+    let mut failed = false;
+    while let Some(event) = events.recv().await {
+        match event {
+            SessionEvent::RemoteSelected { remote } => {
+                audit_marker(&format!("endpoint/{remote}"));
+                tracing::info!(%profile, %remote, "server selected");
+            }
+            SessionEvent::StateChanged(state) => failed |= state == SessionState::Failed,
+            SessionEvent::Warning(warning) => {
+                tracing::warn!(%profile, %warning, "session warning");
+                if failed {
+                    notes.record(warning);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Connects `config` through `client`: with session rebinding when the protocol supports
@@ -754,19 +962,17 @@ async fn watch_session(
     id: SessionId,
     mut state: tokio::sync::watch::Receiver<SessionState>,
 ) {
-    loop {
-        if matches!(
-            *state.borrow_and_update(),
-            SessionState::Disconnected | SessionState::Failed
-        ) {
-            break;
+    let ended = loop {
+        let current = *state.borrow_and_update();
+        if matches!(current, SessionState::Disconnected | SessionState::Failed) {
+            break current;
         }
         if state.changed().await.is_err() {
-            break;
+            break current;
         }
-    }
+    };
     if let Some(daemon) = daemon.upgrade() {
-        daemon.remove_ended(&key, id);
+        daemon.remove_ended(&key, id, ended);
     }
 }
 
@@ -806,6 +1012,8 @@ fn info(key: &Key, entry: &Entry) -> SessionInfo {
         state: state_name(entry.session.state()).to_owned(),
         uptime_s: entry.started.elapsed().as_secs(),
         netstack_drops: Drops { inbound, outbound },
+        protocol: entry.protocol.clone(),
+        last_error: entry.notes.last_error(),
     }
 }
 
@@ -828,11 +1036,11 @@ fn state_name(state: SessionState) -> &'static str {
 mod tests {
     use super::*;
 
-    /// The CLI cannot prompt yet: a profile that would need a password or one-time code
-    /// is refused before connecting, saying what to change.
+    /// A profile without a password file loads; its connects prompt, and the prompts
+    /// name the configured gateway.
     #[cfg(feature = "ipsec")]
     #[test]
-    fn a_profile_that_needs_a_prompt_is_refused_with_what_to_change() {
+    fn a_profile_that_needs_a_prompt_loads_and_names_its_gateway() {
         let dir = tempfile::tempdir().unwrap();
         #[cfg(unix)]
         {
@@ -853,12 +1061,9 @@ mod tests {
                 std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
             }
         }
-        let err = load_connect_config(dir.path(), "gw").unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "profile error: profile gw needs a password_file (or a one-time code), and \
-             vpn-client cannot prompt yet"
-        );
+        let config = load_connect_config(dir.path(), "gw").expect("load");
+        assert!(config.needs_prompter());
+        assert_eq!(remote_label(&config), "192.0.2.1:4500");
     }
 
     /// A session that ends on its own (here: its parent token is cancelled, as a failed
@@ -895,7 +1100,14 @@ mod tests {
         let profile_lock = transport::try_lock(&lock_path)
             .expect("open")
             .expect("lock");
-        daemon.insert(key.clone(), session, profile_lock, true);
+        daemon.insert(
+            key.clone(),
+            session,
+            profile_lock,
+            true,
+            None,
+            Arc::default(),
+        );
         assert_eq!(daemon.status().len(), 1);
         assert!(transport::try_lock(&lock_path).expect("open").is_none());
 
@@ -914,7 +1126,8 @@ mod tests {
 
     /// A session that loses its tunnel stays listed while it reconnects
     /// (`Reconnecting`, `Connecting`, `Connected` again) and leaves the table only once
-    /// it reaches `Failed`. The watcher here follows a scripted state sequence of the
+    /// it reaches `Failed`, after which `status` reports it as failed. The watcher here
+    /// follows a scripted state sequence of the
     /// session it guards, as a rebinding session would publish it.
     #[tokio::test]
     async fn reconnecting_sessions_stay_listed_until_they_fail() {
@@ -947,7 +1160,14 @@ mod tests {
         let profile_lock = transport::try_lock(&lock_path)
             .expect("open")
             .expect("lock");
-        daemon.insert(key.clone(), session, profile_lock, true);
+        daemon.insert(
+            key.clone(),
+            session,
+            profile_lock,
+            true,
+            None,
+            Arc::default(),
+        );
 
         let (state_tx, state_rx) = tokio::sync::watch::channel(SessionState::Connected);
         let watcher = tokio::spawn(watch_session(
@@ -973,7 +1193,15 @@ mod tests {
             .await
             .expect("watcher did not stop on Failed")
             .expect("watcher panicked");
-        assert!(daemon.status().is_empty(), "failed session still listed");
+        assert!(
+            lock(&daemon.sessions).is_empty(),
+            "failed session still live"
+        );
+        // `status` keeps reporting it as failed, without holding the daemon up.
+        let status = daemon.status();
+        assert_eq!(status.len(), 1);
+        assert_eq!(status[0].state, "failed");
+        assert!(daemon.is_idle());
         let deadline = Instant::now() + Duration::from_secs(5);
         while transport::try_lock(&lock_path).expect("open").is_none() {
             assert!(Instant::now() < deadline, "profile lock not released");

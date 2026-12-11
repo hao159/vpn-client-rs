@@ -129,9 +129,11 @@ async fn connect_twice_then_status_json_reports_one_session_in_the_schema() {
     assert_eq!(
         keys,
         [
+            "last_error",
             "netstack_drops",
             "profile",
             "profiles_dir",
+            "protocol",
             "session_id",
             "state",
             "uptime_s"
@@ -139,6 +141,8 @@ async fn connect_twice_then_status_json_reports_one_session_in_the_schema() {
     );
     assert_eq!(session["profile"], "corp");
     assert_eq!(session["state"], "connected");
+    assert_eq!(session["protocol"], "wireguard");
+    assert!(session["last_error"].is_null());
     assert!(session["uptime_s"].is_u64());
     let drops = session["netstack_drops"].as_object().expect("drops");
     assert!(
@@ -151,7 +155,9 @@ async fn connect_twice_then_status_json_reports_one_session_in_the_schema() {
     human.arg("status");
     let out = output(human).await;
     assert_exit(&out, 0);
-    assert!(text(&out.stdout).starts_with("corp\tconnected\tsession-"));
+    let line = text(&out.stdout);
+    assert!(line.starts_with("corp\tconnected\tsession-"), "{line}");
+    assert!(line.ends_with("\twireguard\n"), "{line}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -356,6 +362,134 @@ async fn one_profile_never_runs_in_the_daemon_and_a_foreground_proxy_at_once() {
     );
     proxy.kill().expect("kill proxy");
     let _ = proxy.wait();
+}
+
+/// Without a terminal on stdin, a profile that prompts for its password fails with what
+/// to do, through the daemon and in the foreground, and no session is left.
+#[cfg(feature = "ipsec")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prompted_profile_without_a_terminal_is_refused_with_what_to_do() {
+    let run = private_dir();
+    let profiles = private_dir();
+    prompted_ipsec_profile(profiles.path(), "gw");
+    let _guard = DaemonGuard::new(run.path());
+    let expected = "error: profile needs a password; run in a terminal or add password_file";
+
+    // `output` gives the child a null stdin.
+    let out = output(connect(run.path(), profiles.path(), "gw")).await;
+    assert_exit(&out, 1);
+    assert_eq!(text(&out.stderr).trim_end(), expected);
+
+    let mut foreground = cli(run.path(), profiles.path());
+    foreground.args([
+        "proxy",
+        "--foreground",
+        "--profile",
+        "gw",
+        "--listen",
+        "127.0.0.1:0",
+        "--remote",
+        "10.99.0.1:7",
+    ]);
+    let out = output(foreground).await;
+    assert_exit(&out, 1);
+    assert_eq!(text(&out.stderr).trim_end(), expected);
+
+    let mut status = cli(run.path(), profiles.path());
+    status.arg("status");
+    let ended = wait_for(Duration::from_secs(10), || {
+        let out = status.output().expect("status");
+        text(&out.stdout) == "no sessions\n"
+    })
+    .await;
+    assert!(ended, "a session was left");
+}
+
+/// A daemon of the build before prompts were relayed answers every request at version
+/// 1, as that build did, and records what it was sent.
+fn version_1_daemon(dir: &Path) -> std::thread::JoinHandle<Vec<String>> {
+    use vpn_cli::daemon::auth;
+    use vpn_cli::daemon::protocol::{
+        ErrorClass, FrameError, Request, Response, VERSION_1, read_frame_at, write_frame_at,
+    };
+
+    transport::prepare_runtime_dir(dir).expect("runtime dir");
+    let secret = auth::write_secret(dir).expect("secret");
+    let dir = dir.to_owned();
+    let (ready_tx, ready) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async move {
+            let listener = transport::bind(&dir).expect("bind");
+            ready_tx.send(()).expect("ready");
+            let mut seen = Vec::new();
+            loop {
+                let mut stream = listener.accept().await.expect("accept");
+                auth::prove(&mut stream, &secret).await.expect("prove");
+                match read_frame_at::<_, Request>(&mut stream, VERSION_1).await {
+                    Ok(Request::Shutdown) => {
+                        seen.push("shutdown".to_owned());
+                        write_frame_at(&mut stream, VERSION_1, &Response::ShuttingDown)
+                            .await
+                            .expect("reply");
+                        transport::remove_endpoint(&dir);
+                        return seen;
+                    }
+                    Ok(other) => seen.push(format!("{other:?}")),
+                    Err(FrameError::Version(v)) => {
+                        seen.push(format!("refused version {v}"));
+                        let refusal = Response::Error {
+                            class: ErrorClass::Usage,
+                            message: format!(
+                                "unsupported control protocol version {v} (this build speaks 1)"
+                            ),
+                        };
+                        write_frame_at(&mut stream, VERSION_1, &refusal)
+                            .await
+                            .expect("reply");
+                    }
+                    Err(e) => seen.push(format!("error: {e}")),
+                }
+            }
+        })
+    });
+    ready
+        .recv_timeout(Duration::from_secs(10))
+        .expect("listening");
+    server
+}
+
+/// Against a daemon of an older build, commands say how to recover, and
+/// `disconnect --all --stop` still stops it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_daemon_of_the_older_protocol_is_reported_and_can_still_be_stopped() {
+    let run = private_dir();
+    let profiles = private_dir();
+    let old = version_1_daemon(run.path());
+
+    let mut status = cli(run.path(), profiles.path());
+    status.arg("status");
+    let out = output(status).await;
+    assert_exit(&out, 1);
+    let err = text(&out.stderr);
+    assert!(
+        err.contains("speaks control protocol 1") && err.contains("disconnect --all --stop"),
+        "{err}"
+    );
+
+    let mut stop = cli(run.path(), profiles.path());
+    stop.args(["disconnect", "--all", "--stop"]);
+    let out = output(stop).await;
+    assert_exit(&out, 0);
+    assert_eq!(text(&out.stdout), "daemon stopping\n");
+
+    let seen = tokio::task::spawn_blocking(move || old.join().expect("old daemon"))
+        .await
+        .expect("join");
+    assert_eq!(seen, ["refused version 2", "refused version 2", "shutdown"]);
 }
 
 #[test]

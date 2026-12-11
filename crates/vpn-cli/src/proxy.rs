@@ -1,21 +1,27 @@
 //! `proxy` subcommand: a loopback TCP listener relayed through one session, held by the
 //! daemon by default or by this process with `--foreground`.
 
+use std::future::Future;
 use std::net::SocketAddr;
 use std::num::NonZeroU16;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use clap::Args;
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
-use vpn_cli::control::{self, ControlError};
-use vpn_cli::daemon::protocol::{Request, Response};
-use vpn_cli::daemon::{connect_session, transport};
-use vpn_client::{ConnectOptions, Session, VpnClient};
+use vpn_cli::control::{self, Answerer, ControlError, PromptOutcome, PromptQuestion};
+use vpn_cli::daemon::protocol::{PromptKind, Request, Response, SecretText};
+use vpn_cli::daemon::{connect_session, remote_label, transport};
+use vpn_client::{
+    ConnectOptions, PromptAnswer, PromptId, PromptRequest, Prompter, Session, VpnClient,
+};
 
-use crate::session_cmds::{control_failure, exchange, profile_ref, runtime_dir, spawn};
+use crate::session_cmds::{
+    TerminalAnswerer, control_failure, exchange_prompting, profile_ref, runtime_dir, spawn,
+};
 use crate::{EXIT_RUNTIME, EXIT_USAGE, failure, profiles_dir};
 
 /// Arguments of `vpn-client proxy`.
@@ -85,7 +91,7 @@ async fn attached(dir: Option<PathBuf>, verbose: u8, args: ProxyArgs) -> ExitCod
         remote: args.remote,
         max_connections: args.max_connections,
     };
-    match exchange(&mut stream, &request).await {
+    match exchange_prompting(&mut stream, &request, &args.profile).await {
         Ok(Response::ProxyListening { listen, session }) => {
             eprintln!("connected {}", session.session_id);
             eprintln!("listening on {listen}");
@@ -125,10 +131,33 @@ async fn foreground(dir: Option<PathBuf>, args: ProxyArgs) -> ExitCode {
         Ok(config) => config,
         Err(e) => return failure(&e),
     };
+    let prompter = Arc::new(TerminalPrompter {
+        profile: args.profile.clone(),
+        remote: remote_label(&config),
+        refused: Mutex::new(None),
+    });
+    let mut options = ConnectOptions::default();
+    if config.needs_prompter() {
+        options.session.prompter = Some(Arc::clone(&prompter) as Arc<dyn Prompter>);
+    }
     let client = VpnClient::new();
-    let session = match connect_session(&client, config, ConnectOptions::default()).await {
+    let session = match connect_session(&client, config, options).await {
         Ok(session) => session,
-        Err(e) => return failure(&e),
+        Err(e) => {
+            // A prompt this process could not show explains the failure better.
+            let refused = prompter
+                .refused
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            return match refused {
+                Some(reason) => {
+                    eprintln!("error: {reason}");
+                    ExitCode::from(EXIT_RUNTIME)
+                }
+                None => failure(&e),
+            };
+        }
     };
     eprintln!("connected {}", session.id());
 
@@ -204,6 +233,54 @@ fn profile_lock(run: &std::path::Path, name: &str) -> Result<std::fs::File, Exit
             "profile {name} is already in use by the daemon or another `proxy --foreground`"
         ))),
         Err(e) => Err(fail(format!("{}: {e}", path.display()))),
+    }
+}
+
+/// Answers a foreground session's prompts on this process's terminal, with the same
+/// prefix as relayed prompts. Each prompt is asked anew, a reconnect's too.
+struct TerminalPrompter {
+    profile: String,
+    remote: String,
+    /// Why a prompt could not be shown, for the error message.
+    refused: Mutex<Option<String>>,
+}
+
+impl TerminalPrompter {
+    async fn ask(&self, request: PromptRequest) -> PromptAnswer {
+        let (kind, label) = match request {
+            PromptRequest::Secret { label } => (PromptKind::Secret, label),
+            PromptRequest::Otp { message } => (PromptKind::Otp, message),
+            _ => return PromptAnswer::Dismissed,
+        };
+        let question = PromptQuestion {
+            kind,
+            text: control::prompt_text(&self.profile, &self.remote, &label),
+        };
+        let asked = tokio::task::spawn_blocking(move || TerminalAnswerer.answer(&question)).await;
+        let refused = match asked {
+            Ok(PromptOutcome::Answer(text)) => {
+                return PromptAnswer::Text(SecretText::new(text).to_secret());
+            }
+            Ok(PromptOutcome::Dismiss) => return PromptAnswer::Dismissed,
+            Ok(PromptOutcome::Refuse(reason)) => reason,
+            Err(e) => format!("the prompt failed: {e}"),
+        };
+        *self.refused.lock().unwrap_or_else(PoisonError::into_inner) = Some(refused);
+        PromptAnswer::Dismissed
+    }
+}
+
+impl Prompter for TerminalPrompter {
+    fn prompt<'life0, 'async_trait>(
+        &'life0 self,
+        _id: PromptId,
+        request: PromptRequest,
+    ) -> Pin<Box<dyn Future<Output = PromptAnswer> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(self.ask(request))
     }
 }
 
