@@ -5,8 +5,8 @@
 //!   client's [`PromptReply`] frames to the handler, which writes the prompt frames and
 //!   answers a [`ChannelPrompter`].
 //! - [`SessionPrompter`] is the session's prompter for its whole life. It relays while
-//!   the issuing stream is attached, keeps the first password it relayed and answers
-//!   later password prompts (a reconnect's) with it, and dismisses any other prompt
+//!   the issuing stream is attached, keeps each password it relayed and answers a later
+//!   prompt with the same label (a reconnect's) with it, and dismisses any other prompt
 //!   once the stream is gone, which ends the session as needing reauthentication.
 
 use std::collections::HashMap;
@@ -84,7 +84,9 @@ pub(super) struct Relay {
 pub(super) struct SessionPrompter {
     profile: String,
     relay: Mutex<Option<Arc<Relay>>>,
-    password: Mutex<Option<SecretString>>,
+    /// The passwords relayed for this session, by prompt label: a reconnect asks with
+    /// the same label, and a different secret prompt is relayed rather than answered.
+    passwords: Mutex<HashMap<String, SecretString>>,
     notes: Arc<Notes>,
 }
 
@@ -94,8 +96,11 @@ impl fmt::Debug for SessionPrompter {
             .field("profile", &self.profile)
             .field("attached", &lock(&self.relay).is_some())
             .field(
-                "password",
-                &lock(&self.password).as_ref().map(|_| "<redacted>"),
+                "passwords",
+                &lock(&self.passwords)
+                    .keys()
+                    .map(|label| (label.clone(), "<redacted>"))
+                    .collect::<Vec<_>>(),
             )
             .finish()
     }
@@ -116,7 +121,7 @@ impl SessionPrompter {
         SessionPrompter {
             profile: profile.to_owned(),
             relay: Mutex::new(relay),
-            password: Mutex::new(None),
+            passwords: Mutex::new(HashMap::new()),
             notes,
         }
     }
@@ -127,9 +132,12 @@ impl SessionPrompter {
     }
 
     async fn ask(&self, id: PromptId, request: PromptRequest) -> PromptAnswer {
-        let secret = matches!(request, PromptRequest::Secret { .. });
-        if secret {
-            let kept = lock(&self.password).clone();
+        let label = match &request {
+            PromptRequest::Secret { label } => Some(label.clone()),
+            _ => None,
+        };
+        if let Some(label) = &label {
+            let kept = lock(&self.passwords).get(label).cloned();
             if let Some(password) = kept {
                 tracing::info!(
                     profile = %self.profile,
@@ -148,8 +156,10 @@ impl SessionPrompter {
             return PromptAnswer::Dismissed;
         };
         let answer = relay.prompter.prompt(id, request).await;
-        if let (true, PromptAnswer::Text(text)) = (secret, &answer) {
-            lock(&self.password).get_or_insert_with(|| text.clone());
+        if let (Some(label), PromptAnswer::Text(text)) = (label, &answer) {
+            lock(&self.passwords)
+                .entry(label)
+                .or_insert_with(|| text.clone());
         }
         answer
     }
@@ -247,8 +257,20 @@ where
 
     /// Sends the final response. Late replies are discarded from now on, and after
     /// [`LATE_REPLY_DRAIN`] any byte from the client ends [`closed`](Self::closed).
+    /// Prompts still open are cancelled on the stream first, so the client never waits on
+    /// a prompt after the request is over.
     pub(super) async fn respond(&mut self, response: &Response) -> io::Result<()> {
-        self.client_left_open_prompts();
+        while let Ok(prompt) = self.cancels.try_recv() {
+            self.cancel(prompt).await;
+        }
+        let mut open: Vec<u64> = self.open.keys().copied().collect();
+        open.sort_unstable();
+        for id in open {
+            if let Some(prompt) = self.open.get(&id).copied() {
+                self.cancel(prompt).await;
+                self.answers.answer(prompt, PromptAnswer::Dismissed);
+            }
+        }
         self.replies.close();
         *lock(&self.detach_after) = Some(Instant::now() + LATE_REPLY_DRAIN);
         write_frame(&mut self.writer, response).await
@@ -270,6 +292,10 @@ where
                 return;
             }
         };
+        // Cancelled while it waited in the queue: the client never sees it.
+        if !self.answers.is_open(pending.id) {
+            return;
+        }
         if !self.attached {
             self.answers.answer(pending.id, PromptAnswer::Dismissed);
             return;

@@ -60,14 +60,30 @@ struct Harness {
     _peers: Arc<StdMutex<Vec<MockPeers>>>,
 }
 
+/// How long the first tunnel of a [`Harness::losing_tunnels`] session stays up.
+const LOST_AFTER: Duration = Duration::from_millis(200);
+
 impl Harness {
     fn new(prompts: fn(&str) -> Vec<PromptRequest>) -> Self {
+        Self::build(prompts, false)
+    }
+
+    /// Sessions that rebind as the CLI's real engines do: the first tunnel of each is
+    /// lost [`LOST_AFTER`] it is up, and the session reconnects through the same engine.
+    fn losing_tunnels(prompts: fn(&str) -> Vec<PromptRequest>) -> Self {
+        Self::build(prompts, true)
+    }
+
+    fn build(prompts: fn(&str) -> Vec<PromptRequest>, rebinding: bool) -> Self {
         let run = tempfile::tempdir().expect("runtime dir");
         let profiles = tempfile::tempdir().expect("profiles dir");
         let peers: Arc<StdMutex<Vec<MockPeers>>> = Arc::default();
         let kept = Arc::clone(&peers);
         let factory: ConfigFactory = Arc::new(move |_dir: &Path, name: &str| {
-            let (engine, peer) = MockEngine::new(behavior(prompts(name)));
+            let (mut engine, peer) = MockEngine::new(behavior(prompts(name)));
+            if rebinding {
+                engine = engine.rebinding(1, LOST_AFTER);
+            }
             lock(&kept).push(peer);
             Ok(ConnectConfig::Mock(engine))
         });
@@ -168,7 +184,7 @@ async fn reconnect(h: &Harness, name: &str, prompts: Vec<PromptRequest>) -> Resu
 }
 
 #[tokio::test]
-async fn a_relayed_password_connects_and_a_reconnect_reuses_it_without_prompting() {
+async fn a_relayed_password_connects_and_the_connect_stream_then_closes() {
     let h = Harness::new(|name| vec![password(name)]);
     let mut client = h.connect("a").await;
     let (id, label) = prompt(&mut client, PromptKind::Secret, "a").await;
@@ -185,12 +201,106 @@ async fn a_relayed_password_connects_and_a_reconnect_reuses_it_without_prompting
         read_frame::<_, Response>(&mut client).await,
         Err(FrameError::Closed)
     ));
+}
 
-    let again = reconnect(&h, "a", vec![password("a")])
+#[tokio::test]
+async fn a_kept_password_answers_only_a_prompt_with_its_own_label() {
+    let h = Harness::new(|name| vec![password(name)]);
+    let mut client = h.connect("a").await;
+    let (id, _) = prompt(&mut client, PromptKind::Secret, "a").await;
+    write_frame(&mut client, &answer(id, PASSWORD))
         .await
-        .expect("the kept password answers the reconnect");
-    again.disconnect().await.unwrap();
-    assert_eq!(h.daemon.status()[0].last_error, None);
+        .unwrap();
+    connected(next(&mut client).await);
+    drop(client);
+
+    let other = PromptRequest::Secret {
+        label: "Private key passphrase".into(),
+    };
+    let Err(err) = reconnect(&h, "a", vec![password("a"), other]).await else {
+        panic!("the password must not answer a different secret prompt");
+    };
+    assert!(err.to_string().contains("cancelled"), "{err}");
+    let entry = &h.daemon.status()[0];
+    assert_eq!(entry.last_error, Some(reauth_message("a")));
+}
+
+/// Waits until `status` lists `name` in `state`, and returns that entry.
+async fn wait_for_state(h: &Harness, name: &str, state: &str) -> SessionInfo {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let status = h.daemon.status();
+        if let Some(entry) = status
+            .iter()
+            .find(|e| e.profile == name && e.state == state)
+        {
+            return entry.clone();
+        }
+        assert!(Instant::now() < deadline, "never {state}: {status:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_lost_tunnel_reconnects_with_the_relayed_password_and_asks_the_client_nothing() {
+    let h = Harness::losing_tunnels(|name| vec![password(name)]);
+    let mut client = h.connect("a").await;
+    let (id, _) = prompt(&mut client, PromptKind::Secret, "a").await;
+    write_frame(&mut client, &answer(id, PASSWORD))
+        .await
+        .unwrap();
+    connected(next(&mut client).await);
+
+    // The first tunnel is lost; the session establishes a second one on its own.
+    let mut peers = lock(&h._peers).pop().expect("the session's engine");
+    let deadline = Duration::from_secs(10);
+    let first = tokio::time::timeout(deadline, peers.rx.recv()).await;
+    assert!(matches!(first, Ok(Some(_))), "no first tunnel");
+    let second = tokio::time::timeout(deadline, peers.rx.recv()).await;
+    assert!(matches!(second, Ok(Some(_))), "the session did not rebind");
+    let entry = wait_for_state(&h, "a", "connected").await;
+    assert_eq!(entry.last_error, None);
+    // The reconnect's password prompt was answered in the daemon: the client got no
+    // frame after its response.
+    assert!(matches!(
+        read_frame::<_, Response>(&mut client).await,
+        Err(FrameError::Closed)
+    ));
+    h.daemon
+        .disconnect(Some(&h.target("a")))
+        .await
+        .ok()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_lost_tunnel_that_needs_a_new_one_time_code_ends_failed_with_reauthentication() {
+    let h = Harness::losing_tunnels(|name| vec![password(name), otp()]);
+    let mut client = h.connect("a").await;
+    let (id, _) = prompt(&mut client, PromptKind::Secret, "a").await;
+    write_frame(&mut client, &answer(id, PASSWORD))
+        .await
+        .unwrap();
+    let (code, _) = prompt(&mut client, PromptKind::Otp, "a").await;
+    write_frame(&mut client, &answer(code, "s3cret-123456"))
+        .await
+        .unwrap();
+    connected(next(&mut client).await);
+    drop(client);
+
+    // The session fails, then warns that the prompt was dismissed: the warning must not
+    // replace the reason the user can act on.
+    let entry = wait_for_state(&h, "a", "failed").await;
+    assert_eq!(entry.last_error, Some(reauth_message("a")));
+    assert!(h.daemon.is_idle());
+    let names = h
+        .daemon
+        .disconnect(Some(&h.target("a")))
+        .await
+        .ok()
+        .unwrap();
+    assert_eq!(names, ["a"]);
+    assert!(h.daemon.status().is_empty());
 }
 
 #[tokio::test]
@@ -241,6 +351,74 @@ async fn an_unanswered_prompt_is_cancelled_at_the_interactive_timeout() {
         .await
         .unwrap();
     assert!(matches!(next(&mut client).await, Response::Error { .. }));
+}
+
+#[tokio::test]
+async fn an_open_prompt_is_cancelled_before_the_final_response() {
+    let h = Harness::new(|name| vec![password(name)]);
+    let mut client = h.connect("a").await;
+    let (id, _) = prompt(&mut client, PromptKind::Secret, "a").await;
+    // The daemon stops while the prompt is open: the connect ends without an answer.
+    h.daemon.shutdown.cancel();
+    assert_eq!(next(&mut client).await, Response::PromptCancel { id });
+    assert!(matches!(next(&mut client).await, Response::Error { .. }));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_prompt_cancelled_before_it_was_relayed_never_reaches_the_client() {
+    let h = Harness::new(|_| Vec::new());
+    let (mut client, server) = tokio::io::duplex(64 * 1024);
+    let mut conversation = Conversation::new(server, "a");
+    let prompter = SessionPrompter::new(
+        "a",
+        "mock".to_owned(),
+        Some(conversation.relay()),
+        Arc::default(),
+    );
+    let (engine, peers) = MockEngine::new(behavior(vec![password("a")]));
+    lock(&h._peers).push(peers);
+    let mut options = ConnectOptions::default();
+    options.session.prompter = Some(Arc::new(prompter) as Arc<dyn Prompter>);
+    let timeout = options.session.interactive_timeout;
+    let daemon = Arc::clone(&h.daemon);
+    let attempt = tokio::spawn(async move {
+        daemon
+            .client
+            .connect(ConnectConfig::Mock(engine), options)
+            .await
+            .is_ok()
+    });
+    // Nobody relays yet: the first prompt waits in the queue until it times out, and
+    // the retry queues a new one behind it.
+    tokio::time::sleep(timeout + Duration::from_secs(1)).await;
+    let answering = tokio::spawn(async move {
+        let mut prompts = 0;
+        loop {
+            match read_frame::<_, Response>(&mut client)
+                .await
+                .expect("a frame")
+            {
+                Response::Prompt { id, .. } => {
+                    prompts += 1;
+                    write_frame(&mut client, &PromptReply::PromptDismiss { id })
+                        .await
+                        .unwrap();
+                }
+                Response::PromptCancel { id } => panic!("prompt {id} was relayed and cancelled"),
+                _ => return prompts,
+            }
+        }
+    });
+    let connected = conversation.relay_while(attempt).await.unwrap();
+    assert!(!connected, "the dismissed retry ends the connect");
+    conversation
+        .respond(&Response::Error {
+            class: ErrorClass::Runtime,
+            message: "connect cancelled".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(answering.await.unwrap(), 1, "only the retry is relayed");
 }
 
 #[tokio::test]
@@ -328,55 +506,6 @@ async fn late_replies_after_proxy_listening_are_drained_without_detaching() {
         assert!(Instant::now() < deadline, "the proxy outlived its detach");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-}
-
-#[tokio::test]
-async fn a_reconnect_that_needs_a_one_time_code_fails_with_reauthentication_in_status() {
-    let h = Harness::new(|name| vec![password(name), otp()]);
-    let mut client = h.connect("a").await;
-    let (id, _) = prompt(&mut client, PromptKind::Secret, "a").await;
-    write_frame(&mut client, &answer(id, PASSWORD))
-        .await
-        .unwrap();
-    let (code, label) = prompt(&mut client, PromptKind::Otp, "a").await;
-    assert_eq!(label, "One-time code");
-    write_frame(&mut client, &answer(code, "s3cret-123456"))
-        .await
-        .unwrap();
-    connected(next(&mut client).await);
-    drop(client);
-
-    // The kept password answers, but nobody can enter a new code: the attempt fails.
-    let Err(err) = reconnect(&h, "a", vec![password("a"), otp()]).await else {
-        panic!("a one-time code cannot be reused");
-    };
-    assert!(err.to_string().contains("cancelled"), "{err}");
-
-    // A rebinding session then ends `Failed`; its watcher reports that state.
-    let key = h.key("a");
-    let id = lock(&h.daemon.sessions)[&key].id;
-    let (state_tx, state_rx) = tokio::sync::watch::channel(SessionState::Connected);
-    let watcher = tokio::spawn(watch_session(Arc::downgrade(&h.daemon), key, id, state_rx));
-    state_tx.send(SessionState::Failed).unwrap();
-    watcher.await.unwrap();
-    let status = h.daemon.status();
-    assert_eq!(status.len(), 1);
-    assert_eq!(status[0].state, "failed");
-    assert_eq!(
-        status[0].last_error.as_deref(),
-        Some("reauthentication needed: run vpn-client connect --profile a")
-    );
-    assert_eq!(status[0].last_error, Some(reauth_message("a")));
-    // The record goes with the next disconnect, and the daemon may idle out meanwhile.
-    assert!(h.daemon.is_idle());
-    let names = h
-        .daemon
-        .disconnect(Some(&h.target("a")))
-        .await
-        .ok()
-        .unwrap();
-    assert_eq!(names, ["a"]);
-    assert!(h.daemon.status().is_empty());
 }
 
 #[tokio::test]
