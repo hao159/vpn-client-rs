@@ -91,6 +91,32 @@ Field rules come from [`profile/openvpn.rs`](../../crates/vpn-client/src/profile
 | `mtu` | no | Tunnel MTU when the server pushes none, 576 to 9000; default 1400. |
 | `[openvpn.user_auth]` | no | `username` (1 to 127 bytes, no control characters) and `password_file` (secret). Without `password_file`, the password is asked through the prompter on each connect attempt. |
 
+### Importing an `.ovpn` file
+
+`vpn-client profiles import <file.ovpn> --name <name>` writes an OpenVPN profile and its files from a `.ovpn` client configuration ([cli.md](cli.md#profiles-import)). The runtime loads only TOML profiles. A `.ovpn` is treated as untrusted input: every directive is accepted, ignored with a warning, or refused by name ([`profile/ovpn.rs`](../../crates/vpn-client/src/profile/ovpn.rs), following OpenVPN 3's client option policy). The result is checked as `Profile::load` checks a profile, so a written profile loads.
+
+| Directive | Becomes |
+| --- | --- |
+| `client`, `pull`, `tls-client`, `nobind`, `dev tun`, `proto udp`/`udp4`/`udp6` | Accepted; the client is always a UDP tun client. |
+| `remote host [port] [udp*]` (1 to 8, in order), `port` | `remotes`; a remote without a port takes `port`, default 1194. An IPv6 literal becomes `[v6]:port`. |
+| `ca`, `cert`, `key`, `tls-crypt` (inline block or file) | `ca_file`, `cert_file`, `key_file`, `tls_crypt_key_file`, written as `<name>.ca.crt`, `<name>.crt`, `<name>.key`, `<name>.tc.key`. Without `cert` and `key` the profile has no client certificate. |
+| `tls-auth` with key direction 1 (on its line or as `key-direction 1`), `auth` | `tls_auth_key_file` (`<name>.ta.key`) and `tls_auth_digest` (SHA1, SHA256 or SHA512). Key direction 0, or none, is refused. Without `tls-auth`, `auth` and `key-direction` are ignored with a warning. |
+| `verify-x509-name <name> name` | `verify_x509_name`. |
+| `remote-cert-tls server` | Accepted: the client always requires the serverAuth key usage. |
+| `cipher`, `data-ciphers` | Accepted when the list includes AES-256-GCM, the only data cipher. |
+| `tls-version-min 1.0`/`1.1`/`1.2` [`or-highest`] | Accepted: the client negotiates TLS 1.2 or 1.3. |
+| `auth-user-pass [file]` | `[openvpn.user_auth]` with the file's first line as `username` (or `--username`), and no `password_file`. |
+| `auth-nocache`, `reneg-sec`, `tun-mtu` | Accepted; `reneg_sec` and `mtu`. |
+| `keepalive`, `explicit-exit-notify`, `persist-*`, `resolv-retry`, `verb`, `mute`, `mute-replay-warnings`, `sndbuf`, `rcvbuf`, `allow-compression`, `comp-lzo no`, `compress` [`stub`/`stub-v2`], `setenv` (other than `setenv opt`); scripts and hooks: `script-security`, `up`, `down`, `down-pre`, `up-delay`, `up-restart`, `route-up`, `route-pre-down`, `ipchange`, `plugin` | Ignored with a warning: they have no effect on an in-process client, which runs no scripts. A server that uses compression framing is refused at connect. |
+| `proto tcp*`, `dev tap`, `tls-crypt-v2`, `secret`, `<connection>`, `http-proxy*`, `socks-proxy*`, `pkcs11-*`, `pkcs12`, `cryptoapicert`, `static-challenge`, compression with an algorithm, `verify-x509-name` with the type `subject` (the default) or `name-prefix`, push-only options (`ifconfig`, `route-gateway`, `peer-id`, `auth-token`, ...) | Refused by name. |
+| Anything else | Refused, unless `ignore-unknown-option <directive>` or `setenv opt <directive>` covers it; then ignored with a warning. Neither covers a security setting (`verify-*`, `remote-cert-*`, `tls-*`, `auth-user-pass`, `cipher`, `data-ciphers*`, `ca`, `cert`, `key`, `auth`, `key-direction`, ...), which stays refused. |
+
+Messages name the line and the directive, never a value, and never quote an inline block.
+
+Files named by path are read only from the `.ovpn`'s directory: absolute paths, `..` components, drive, UNC and device paths are refused before any read, and a symlink anywhere on the path is refused when read. The import lists each file it reads on stderr.
+
+A password is never copied, so an imported `auth-user-pass` profile prompts for its password. A prompted password is kept in memory only, zeroized when it is dropped, and resent on renegotiations until the server pushes an `auth-token`, which replaces it; `auth-nocache` is therefore accepted. The CLI cannot prompt yet, so for the CLI add a `password_file` under `[openvpn.user_auth]` (see [Paths and password files](#paths-and-password-files)). A profile with `auth-user-pass` must also set `verify-x509-name <name> name`; otherwise the import is refused unless `--insecure-any-server-name` is passed, which sets `insecure_any_server_name = true`.
+
 ## IPsec
 
 ```toml

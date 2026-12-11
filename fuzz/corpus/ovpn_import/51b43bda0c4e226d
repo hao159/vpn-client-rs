@@ -1,0 +1,16 @@
+﻿# provider profile
+--client
+dev tun
+port 443
+remote "vpn.example.com" ; comment
+ca 'ca.crt'
+tls-auth ta.key 1
+auth SHA256
+auth-user-pass creds\\login.txt
+auth-nocache
+verify-x509-name "vpn.example.com" name
+tun-mtu 1400
+setenv opt block-outside-dns
+ignore-unknown-option register-dns
+register-dns
+comp-lzo no

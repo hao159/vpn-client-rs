@@ -1,0 +1,20 @@
+client
+dev tun
+proto udp
+remote vpn1.example.com 1194
+remote 203.0.113.7 1195 udp
+remote 2001:db8::1 1194 udp6
+resolv-retry infinite
+nobind
+persist-key
+persist-tun
+ca ca.crt
+cert client.crt
+key keys/client.key
+tls-crypt tc.key
+remote-cert-tls server
+verify-x509-name vpn.example.com name
+data-ciphers AES-256-GCM:CHACHA20-POLY1305
+tls-version-min 1.2
+reneg-sec 0
+verb 3
