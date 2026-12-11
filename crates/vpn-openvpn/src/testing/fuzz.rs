@@ -6,11 +6,11 @@
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rustls::ClientConfig;
 
-use crate::control::{ControlChannel, server_key_method_2_len};
+use crate::control::{ControlChannel, RekeyTimers, server_key_method_2_len};
 use crate::data::{DataChannel, OCC_EXIT, OCC_MAGIC, PING_MAGIC};
 use crate::push;
 use crate::testing::fixed_key_material;
@@ -67,35 +67,73 @@ pub fn openvpn_key_method(data: &[u8]) {
     let _ = server_key_method_2_len(data);
 }
 
-/// Feeds a sequence of datagrams to a fresh control channel with a pinned local session
-/// id, draining its transmit queue after each.
+/// Feeds a sequence of datagrams to two control channels with a pinned local session id,
+/// draining the transmit queue after each datagram:
+///
+/// 1. a fresh channel at a fixed time, which sees the handshake path;
+/// 2. a channel whose first key counts as established with the server session pinned
+///    to the seeds' `REMOTE_SID`, so soft resets reach renegotiation and key ids 1..=7.
+///    Arbitrary input cannot complete TLS, so this pass is the only way there. Its clock
+///    advances one second per datagram under short renegotiation timers
+///    (`FUZZ_REKEY`), so the client's own renegotiation, the hand-window failure and
+///    the key's expiry all happen within `MAX_DATAGRAMS`.
 ///
 /// Framing: each datagram is a big-endian u16 length followed by that many bytes; a
 /// missing or overlong length makes the rest of the input the last datagram. At most
 /// `MAX_DATAGRAMS` are fed. In every datagram whose ACK array is non-empty, the
 /// acknowledged session id is overwritten with the pinned local id, because the
 /// protocol requires that echo before anything reaches the reliability layer or TLS.
-/// Packets with an empty ACK array are left alone. The first error ends the input, as
-/// the engine would end the session.
+/// Packets with an empty ACK array are left alone. The first error ends a pass, as the
+/// engine would end the session.
 pub fn openvpn_control(data: &[u8]) {
+    let datagrams: Vec<&[u8]> = split_datagrams(data)
+        .into_iter()
+        .take(MAX_DATAGRAMS)
+        .collect();
     let now = base_instant();
-    let Ok(mut channel) = ControlChannel::with_pinned_session_id(
+    if let Ok(channel) = ControlChannel::with_pinned_session_id(
         fuzz_client_config(),
         IpAddr::V4(Ipv4Addr::LOCALHOST),
         LOCAL_SID,
-    ) else {
-        return;
-    };
+    ) {
+        feed(channel, &datagrams, |_| now);
+    }
+    if let Ok(channel) = ControlChannel::established_for_fuzzing(
+        fuzz_client_config(),
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        LOCAL_SID,
+        REMOTE_SID,
+        FUZZ_REKEY,
+        now,
+    ) {
+        feed(channel, &datagrams, |i| now + Duration::from_secs(i as u64));
+    }
+}
+
+/// Renegotiation timers of the established pass, in datagrams (one second each).
+const FUZZ_REKEY: RekeyTimers = RekeyTimers {
+    reneg: Some(Duration::from_secs(4)),
+    hand_window: Duration::from_secs(2),
+    tran_window: Duration::from_secs(16),
+};
+
+/// Feeds `datagrams` to `channel`, the i-th at `clock(i)` after running its timers.
+fn feed(mut channel: ControlChannel, datagrams: &[&[u8]], clock: impl Fn(usize) -> Instant) {
     // Send the client reset first, as the engine does.
-    if !drain(&mut channel, now) {
+    if !drain(&mut channel, clock(0)) {
         return;
     }
-    for datagram in split_datagrams(data).into_iter().take(MAX_DATAGRAMS) {
+    for (i, datagram) in datagrams.iter().enumerate() {
+        let now = clock(i);
         let mut datagram = datagram.to_vec();
         echo_local_sid(&mut datagram);
-        if channel.handle_datagram(&datagram, now).is_err() || !drain(&mut channel, now) {
+        if channel.handle_timeout(now).is_err()
+            || channel.handle_datagram(&datagram, now).is_err()
+            || !drain(&mut channel, now)
+        {
             return;
         }
+        while channel.poll_key_event().is_some() {}
     }
 }
 
@@ -216,10 +254,23 @@ fn packet(
     message_id: Option<u32>,
     payload: &[u8],
 ) -> Vec<u8> {
+    let key_id = if opcode == SOFT_RESET_V1 { 1 } else { 0 };
+    packet_on_key(key_id, opcode, session_id, acks, message_id, payload)
+}
+
+/// Encodes one control packet of `key_id`.
+fn packet_on_key(
+    key_id: u8,
+    opcode: u8,
+    session_id: SessionId,
+    acks: &[u32],
+    message_id: Option<u32>,
+    payload: &[u8],
+) -> Vec<u8> {
     let mut out = Vec::new();
     ControlPacket {
         opcode,
-        key_id: if opcode == SOFT_RESET_V1 { 1 } else { 0 },
+        key_id,
         session_id,
         acks: acks.to_vec(),
         ack_session_id: (!acks.is_empty()).then_some(LOCAL_SID),
@@ -281,6 +332,30 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
             packet(CONTROL_V1, REMOTE_SID, &[], Some(2), &alert),
             packet(CONTROL_V1, REMOTE_SID, &[], Some(1), &[]),
         ],
+        // Renegotiation, reached in the established pass: the server's soft reset on the
+        // next key id, its acknowledgement of ours, a TLS alert on that key, then a soft
+        // reset on the key id after it.
+        vec![
+            packet_on_key(1, SOFT_RESET_V1, REMOTE_SID, &[], Some(0), &[]),
+            packet_on_key(1, ACK_V1, REMOTE_SID, &[0, 1], None, &[]),
+            packet_on_key(1, CONTROL_V1, REMOTE_SID, &[], Some(1), &alert),
+            packet_on_key(2, SOFT_RESET_V1, REMOTE_SID, &[], Some(0), &[]),
+        ],
+        // A replayed soft reset and unexpected key ids, then quiet datagrams while the
+        // client's own renegotiations time out and the key expires.
+        [
+            packet_on_key(1, SOFT_RESET_V1, REMOTE_SID, &[], Some(0), &[]),
+            packet_on_key(1, SOFT_RESET_V1, REMOTE_SID, &[], Some(0), &[]),
+            packet_on_key(7, SOFT_RESET_V1, REMOTE_SID, &[], Some(0), &[]),
+            packet_on_key(0, SOFT_RESET_V1, REMOTE_SID, &[], Some(0), &[]),
+            packet_on_key(3, CONTROL_V1, REMOTE_SID, &[], Some(1), &[]),
+        ]
+        .into_iter()
+        .chain(std::iter::repeat_n(
+            packet_on_key(0, ACK_V1, REMOTE_SID, &[0], None, &[]),
+            20,
+        ))
+        .collect(),
     ];
     for datagrams in &control {
         seeds.push(("openvpn_control", frame(datagrams)));
@@ -443,5 +518,37 @@ mod tests {
             results[1]
         );
         assert_eq!(channel.drops().foreign_session, 0);
+    }
+
+    /// The established pass opens a renegotiation on a server soft reset and sends our
+    /// reset and ClientHello on key id 1; its key expires within one input.
+    #[test]
+    fn established_pass_reaches_renegotiation() {
+        let now = base_instant();
+        let mut channel = ControlChannel::established_for_fuzzing(
+            fuzz_client_config(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            LOCAL_SID,
+            REMOTE_SID,
+            FUZZ_REKEY,
+            now,
+        )
+        .unwrap();
+        let reset = packet_on_key(1, SOFT_RESET_V1, REMOTE_SID, &[], Some(0), &[]);
+        assert!(!channel.handle_datagram(&reset, now).unwrap());
+        let sent: Vec<ControlPacket> = std::iter::from_fn(|| channel.poll_transmit(now).unwrap())
+            .map(|d| ControlPacket::decode(&d).unwrap())
+            .collect();
+        assert!(
+            sent.iter()
+                .any(|p| (p.key_id, p.opcode) == (1, SOFT_RESET_V1))
+        );
+        assert!(sent.iter().any(|p| (p.key_id, p.opcode) == (1, CONTROL_V1)));
+        assert!(FUZZ_REKEY.tran_window < Duration::from_secs(MAX_DATAGRAMS as u64));
+        assert!(
+            channel
+                .handle_timeout(now + FUZZ_REKEY.tran_window)
+                .is_err()
+        );
     }
 }

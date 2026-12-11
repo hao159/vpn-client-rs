@@ -4,7 +4,9 @@ use rustls::ProtocolVersion;
 use rustls::version::{TLS12, TLS13};
 use vpn_core::VpnError;
 
+use super::rekey::{HAND_WINDOW, TRAN_WINDOW};
 use super::*;
+use crate::data::{DataChannel, DataKeys, RENEGOTIATE_AT_PACKET_ID};
 use crate::testing::{Pki, TestServer, run_handshake};
 use crate::wire::{ACK_V1, ControlPacket};
 
@@ -221,16 +223,18 @@ fn raw_with(
     out
 }
 
+/// A server renegotiation starts with message 0 of the next key id; any other soft
+/// reset is dropped without ending the tunnel.
 #[test]
-fn soft_reset_on_pinned_session_names_the_renegotiation_limit() {
+fn soft_reset_other_than_message_zero_is_dropped() {
     let (mut c, s, now) = established();
-    let err = c
-        .handle_datagram(&raw(SOFT_RESET_V1, s.sid, &[], None, Some(9)), now)
-        .unwrap_err();
     assert!(
-        matches!(&err, VpnError::TunnelLost(m) if m.contains("reneg-sec")),
-        "{err:?}"
+        !c.handle_datagram(&raw(SOFT_RESET_V1, s.sid, &[], None, Some(9)), now)
+            .unwrap()
     );
+    assert_eq!(c.drops().unknown_key, 1);
+    assert_eq!(c.pending_key_id(), None);
+    assert!(c.is_established());
 }
 
 #[test]
@@ -406,4 +410,372 @@ fn alert_before_server_authentication_is_retryable() {
 fn alert_after_the_handshake_stays_terminal() {
     let alert = rustls::Error::AlertReceived(rustls::AlertDescription::HandshakeFailure);
     assert!(matches!(tls_error(alert, false), VpnError::Rejected(_)));
+}
+
+const SEC: Duration = Duration::from_secs(1);
+
+/// Established client and server with the client's renegotiation timers set first.
+fn established_with(timers: RekeyTimers) -> (ControlChannel, TestServer, Instant) {
+    let pki = Pki::new();
+    let mut c = client(&pki);
+    c.set_rekey_timers(timers);
+    let mut s = TestServer::new(pki.server_config(&[&TLS13], None));
+    let now = run_handshake(&mut c, &mut s, 0, 100).unwrap();
+    c.take_established().unwrap();
+    (c, s, now)
+}
+
+/// No client timer: only the server or the test starts renegotiations.
+fn no_client_timer() -> RekeyTimers {
+    RekeyTimers::new(Duration::ZERO)
+}
+
+/// Runs the client's timers at `now`, then exchanges datagrams both ways until neither
+/// side has anything to send.
+fn exchange(c: &mut ControlChannel, s: &mut TestServer, now: Instant) -> Result<(), VpnError> {
+    c.handle_timeout(now)?;
+    for _ in 0..200 {
+        let mut idle = true;
+        while let Some(d) = c.poll_transmit(now)? {
+            idle = false;
+            s.handle(&d).expect("server rejected a client datagram");
+        }
+        while let Some(d) = s.poll_transmit(now) {
+            idle = false;
+            c.handle_datagram(&d, now)?;
+        }
+        if idle {
+            return Ok(());
+        }
+    }
+    panic!("the exchange did not settle");
+}
+
+/// Key events so far as (kind, key id); every installed key must equal the server's.
+fn key_events(c: &mut ControlChannel, s: &TestServer) -> Vec<(&'static str, u8)> {
+    std::iter::from_fn(|| c.poll_key_event())
+        .map(|e| match e {
+            KeyEvent::Install { key_id, keys } => {
+                let server = s.keys_for(key_id).expect("the server has the key");
+                assert_eq!(**keys, **server, "both sides export the same EKM");
+                ("install", key_id)
+            }
+            KeyEvent::Switch { key_id } => ("switch", key_id),
+            KeyEvent::Retire { key_id } => ("retire", key_id),
+        })
+        .collect()
+}
+
+/// Applies key events to a data channel, as the driver does.
+fn apply(c: &mut ControlChannel, data: &mut DataKeys) {
+    while let Some(e) = c.poll_key_event() {
+        match e {
+            KeyEvent::Install { key_id, keys } => data.install(key_id, &keys),
+            KeyEvent::Switch { key_id } => data.switch_to(key_id),
+            KeyEvent::Retire { key_id } => data.retire(key_id),
+        }
+    }
+}
+
+fn soft_reset(sid: SessionId, key_id: u8, message_id: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    ControlPacket {
+        opcode: SOFT_RESET_V1,
+        key_id,
+        session_id: sid,
+        acks: Vec::new(),
+        ack_session_id: None,
+        message_id: Some(message_id),
+        payload: Vec::new(),
+    }
+    .encode(&mut out);
+    out
+}
+
+#[test]
+fn server_started_renegotiation_replaces_the_key() {
+    let (mut c, mut s, t0) = established_with(no_client_timer());
+    assert_eq!(s.start_renegotiation(), 1);
+    exchange(&mut c, &mut s, t0).unwrap();
+    assert_eq!(key_events(&mut c, &s), [("install", 1)]);
+    assert_eq!(
+        (c.current_key_id(), c.lame_duck_key_id(), c.pending_key_id()),
+        (1, Some(0), None)
+    );
+    assert!(c.is_established());
+    // Sending moves to the new key one hand-window after the start.
+    exchange(&mut c, &mut s, t0 + HAND_WINDOW - SEC).unwrap();
+    assert!(key_events(&mut c, &s).is_empty());
+    exchange(&mut c, &mut s, t0 + HAND_WINDOW).unwrap();
+    assert_eq!(key_events(&mut c, &s), [("switch", 1)]);
+    // The old key is retired tran-window after the start.
+    exchange(&mut c, &mut s, t0 + TRAN_WINDOW - SEC).unwrap();
+    assert!(key_events(&mut c, &s).is_empty());
+    exchange(&mut c, &mut s, t0 + TRAN_WINDOW).unwrap();
+    assert_eq!(key_events(&mut c, &s), [("retire", 0)]);
+    assert_eq!(c.lame_duck_key_id(), None);
+    assert_eq!(c.next_timeout(), None, "nothing left to do");
+}
+
+#[test]
+fn client_starts_a_renegotiation_when_reneg_sec_elapses() {
+    let (mut c, mut s, t0) = established_with(RekeyTimers::new(100 * SEC));
+    exchange(&mut c, &mut s, t0 + 99 * SEC).unwrap();
+    assert_eq!(c.pending_key_id(), None);
+    assert_eq!(c.next_timeout(), Some(t0 + 100 * SEC));
+    let t1 = t0 + 100 * SEC;
+    c.handle_timeout(t1).unwrap();
+    assert_eq!(c.pending_key_id(), Some(1));
+    let d = c.poll_transmit(t1).unwrap().unwrap();
+    let p = ControlPacket::decode(&d).unwrap();
+    assert_eq!(
+        (p.opcode, p.key_id, p.message_id, p.session_id),
+        (SOFT_RESET_V1, 1, Some(0), c.local_sid)
+    );
+    s.handle(&d).unwrap();
+    exchange(&mut c, &mut s, t1).unwrap();
+    assert_eq!(key_events(&mut c, &s), [("install", 1)]);
+    assert_eq!(s.renegotiated.len(), 1);
+    // The switch comes min(hand-window, reneg-sec / 2) = 50 s after the start.
+    exchange(&mut c, &mut s, t1 + 49 * SEC).unwrap();
+    assert!(key_events(&mut c, &s).is_empty());
+    exchange(&mut c, &mut s, t1 + 50 * SEC).unwrap();
+    assert_eq!(key_events(&mut c, &s), [("switch", 1)]);
+}
+
+#[test]
+fn eight_renegotiations_wrap_the_key_id_from_seven_to_one() {
+    let (mut c, mut s, t0) = established_with(no_client_timer());
+    let mut now = t0;
+    let mut current = Vec::new();
+    let mut events = Vec::new();
+    for round in 0..8 {
+        now += 10 * SEC;
+        if round % 2 == 0 {
+            s.start_renegotiation();
+        } else {
+            c.request_renegotiation(now).unwrap();
+        }
+        exchange(&mut c, &mut s, now).unwrap();
+        current.push(c.current_key_id());
+        events.extend(key_events(&mut c, &s));
+    }
+    assert_eq!(current, [1, 2, 3, 4, 5, 6, 7, 1]);
+    // Each new key retires the lame duck before it, so at most two keys are live.
+    let mut expected = vec![("install", 1)];
+    for (old, new) in [(0, 2), (1, 3), (2, 4), (3, 5), (4, 6), (5, 7), (6, 1)] {
+        expected.extend([("retire", old), ("install", new)]);
+    }
+    assert_eq!(events, expected);
+    assert_eq!(c.lame_duck_key_id(), Some(7));
+}
+
+#[test]
+fn old_key_packets_open_until_tran_window_ends() {
+    let (mut c, mut s, t0) = established_with(no_client_timer());
+    let first = s.keys.as_ref().unwrap().clone();
+    let mut data = DataKeys::new(&first, 3, true);
+    let mut server_old = DataChannel::new(&first, 3, false);
+    s.start_renegotiation();
+    exchange(&mut c, &mut s, t0).unwrap();
+    apply(&mut c, &mut data);
+    let mut out = Vec::new();
+    server_old.seal(b"old", &mut out).unwrap();
+    assert!(data.open(&out, t0 + TRAN_WINDOW - SEC).is_ok());
+    exchange(&mut c, &mut s, t0 + TRAN_WINDOW).unwrap();
+    apply(&mut c, &mut data);
+    server_old.seal(b"late", &mut out).unwrap();
+    assert_eq!(
+        data.open(&out, t0 + TRAN_WINDOW),
+        Err(crate::data::DropReason::Header)
+    );
+    let mut server_new = DataChannel::for_key(1, s.keys_for(1).unwrap(), 3, false);
+    server_new.seal(b"new", &mut out).unwrap();
+    assert!(data.open(&out, t0 + TRAN_WINDOW).is_ok());
+}
+
+#[test]
+fn failed_renegotiation_keeps_the_old_key_until_it_expires() {
+    let (mut c, mut s, t0) = established_with(RekeyTimers::new(100 * SEC));
+    s.ignore_renegotiation = true;
+    let start = t0 + 100 * SEC;
+    let mut now = start;
+    let mut attempts = 0;
+    let mut running = false;
+    let err = loop {
+        if let Err(e) = exchange(&mut c, &mut s, now) {
+            break e;
+        }
+        match c.pending_key_id() {
+            Some(id) => {
+                assert_eq!(id, 1, "an unanswered key id is offered again");
+                attempts += u32::from(!running);
+                running = true;
+            }
+            None => running = false,
+        }
+        assert_eq!(c.current_key_id(), 0);
+        assert!(c.is_established());
+        now += 10 * SEC;
+        assert!(now <= start + TRAN_WINDOW, "the key outlived tran-window");
+    };
+    assert!(
+        matches!(&err, VpnError::TunnelLost(m) if m.contains("tran-window")),
+        "{err:?}"
+    );
+    assert_eq!(now, start + TRAN_WINDOW);
+    // One attempt per two hand-windows: an attempt, then a hand-window of rest.
+    assert!(attempts >= 20, "{attempts}");
+    assert!(key_events(&mut c, &s).is_empty(), "no key was replaced");
+}
+
+#[test]
+fn failed_renegotiation_is_retried_and_can_succeed() {
+    let (mut c, mut s, t0) = established_with(RekeyTimers::new(100 * SEC));
+    s.ignore_renegotiation = true;
+    let start = t0 + 100 * SEC;
+    exchange(&mut c, &mut s, start).unwrap();
+    exchange(&mut c, &mut s, start + HAND_WINDOW).unwrap();
+    assert_eq!(c.pending_key_id(), None);
+    s.ignore_renegotiation = false;
+    exchange(&mut c, &mut s, start + 2 * HAND_WINDOW).unwrap();
+    assert_eq!(key_events(&mut c, &s), [("install", 1)]);
+    // The old key dies tran-window after the first attempt, not the successful one.
+    exchange(&mut c, &mut s, start + TRAN_WINDOW).unwrap();
+    assert!(key_events(&mut c, &s).contains(&("retire", 0)));
+}
+
+#[test]
+fn replayed_or_unexpected_soft_resets_are_ignored() {
+    let (mut c, mut s, t0) = established_with(no_client_timer());
+    s.start_renegotiation();
+    let reset = s.poll_transmit(t0).unwrap();
+    c.handle_datagram(&reset, t0).unwrap();
+    exchange(&mut c, &mut s, t0).unwrap();
+    assert_eq!(key_events(&mut c, &s), [("install", 1)]);
+    let t1 = t0 + SEC;
+    // The replayed reset is a duplicate on key 1: acknowledged again, nothing restarts.
+    assert!(!c.handle_datagram(&reset, t1).unwrap());
+    assert_eq!((c.current_key_id(), c.pending_key_id()), (1, None));
+    let ack = ControlPacket::decode(&c.poll_transmit(t1).unwrap().unwrap()).unwrap();
+    assert_eq!((ack.opcode, ack.key_id, ack.acks), (ACK_V1, 1, vec![0]));
+    // Not the next key id, not message 0, or key id 0: dropped.
+    let before = c.drops();
+    for (key_id, id) in [(3, 0), (2, 5), (0, 0)] {
+        assert!(
+            !c.handle_datagram(&soft_reset(s.sid, key_id, id), t1)
+                .unwrap()
+        );
+    }
+    let after = c.drops();
+    assert_eq!(after.unknown_key - before.unknown_key, 2);
+    assert_eq!(after.malformed - before.malformed, 1);
+    assert_eq!(c.pending_key_id(), None);
+    assert!(c.poll_transmit(t1).unwrap().is_none());
+    assert!(key_events(&mut c, &s).is_empty());
+}
+
+#[test]
+fn simultaneous_starts_merge_into_one_key() {
+    let (mut c, mut s, t0) = established_with(RekeyTimers::new(100 * SEC));
+    let t1 = t0 + 100 * SEC;
+    c.handle_timeout(t1).unwrap();
+    assert_eq!(s.start_renegotiation(), 1);
+    // Both soft resets are on the wire before either side sees the other's.
+    let from_client: Vec<_> = std::iter::from_fn(|| c.poll_transmit(t1).unwrap()).collect();
+    let from_server: Vec<_> = std::iter::from_fn(|| s.poll_transmit(t1)).collect();
+    for d in &from_server {
+        c.handle_datagram(d, t1).unwrap();
+    }
+    for d in &from_client {
+        s.handle(d).unwrap();
+    }
+    exchange(&mut c, &mut s, t1).unwrap();
+    assert_eq!(key_events(&mut c, &s), [("install", 1)]);
+    assert_eq!(s.renegotiated.len(), 1);
+    // Both sides expect key id 2 next.
+    assert_eq!(s.start_renegotiation(), 2);
+    exchange(&mut c, &mut s, t1 + SEC).unwrap();
+    assert_eq!(key_events(&mut c, &s), [("retire", 0), ("install", 2)]);
+}
+
+#[test]
+fn server_started_renegotiation_restarts_the_client_timer() {
+    let (mut c, mut s, t0) = established_with(RekeyTimers::new(100 * SEC));
+    let t1 = t0 + 90 * SEC;
+    s.start_renegotiation();
+    exchange(&mut c, &mut s, t1).unwrap();
+    assert_eq!(c.current_key_id(), 1);
+    // The first key's timer would have fired at t0 + 100 s; the new key's counts from t1.
+    exchange(&mut c, &mut s, t0 + 100 * SEC).unwrap();
+    assert_eq!(c.pending_key_id(), None);
+    exchange(&mut c, &mut s, t1 + 99 * SEC).unwrap();
+    assert_eq!(c.pending_key_id(), None);
+    c.handle_timeout(t1 + 100 * SEC).unwrap();
+    assert_eq!(c.pending_key_id(), Some(2));
+}
+
+#[test]
+fn packet_id_trigger_starts_one_renegotiation() {
+    let (mut c, mut s, t0) = established_with(no_client_timer());
+    let mut data = DataKeys::new(s.keys.as_ref().unwrap(), 3, true);
+    data.set_next_packet_id(RENEGOTIATE_AT_PACKET_ID);
+    let mut out = Vec::new();
+    data.seal(b"x", &mut out).unwrap();
+    assert!(data.wants_renegotiation());
+    c.request_renegotiation(t0).unwrap();
+    c.request_renegotiation(t0).unwrap();
+    assert_eq!(c.pending_key_id(), Some(1));
+    exchange(&mut c, &mut s, t0).unwrap();
+    apply(&mut c, &mut data);
+    assert_eq!(c.current_key_id(), 1);
+    assert!(!data.wants_renegotiation());
+}
+
+#[test]
+fn renegotiation_is_not_started_before_the_session_is_established() {
+    let pki = Pki::new();
+    let mut c = client(&pki);
+    let now = Instant::now();
+    c.request_renegotiation(now).unwrap();
+    assert_eq!(c.pending_key_id(), None);
+    c.handle_timeout(now + TRAN_WINDOW).unwrap();
+    assert_eq!(c.pending_key_id(), None);
+}
+
+/// A TLS failure on the renegotiation's key ends that attempt only.
+#[test]
+fn tls_failure_during_renegotiation_keeps_the_current_key() {
+    let (mut c, s, t0) = established_with(no_client_timer());
+    c.handle_datagram(&soft_reset(s.sid, 1, 0), t0).unwrap();
+    assert_eq!(c.pending_key_id(), Some(1));
+    let alert = [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28];
+    let mut d = Vec::new();
+    ControlPacket {
+        opcode: CONTROL_V1,
+        key_id: 1,
+        session_id: s.sid,
+        acks: Vec::new(),
+        ack_session_id: None,
+        message_id: Some(1),
+        payload: alert.to_vec(),
+    }
+    .encode(&mut d);
+    assert!(!c.handle_datagram(&d, t0).unwrap());
+    assert_eq!((c.current_key_id(), c.pending_key_id()), (0, None));
+    assert!(c.is_established());
+}
+
+#[test]
+fn renegotiation_over_tls12_replaces_the_key() {
+    let pki = Pki::new();
+    let mut c = client(&pki);
+    c.set_rekey_timers(no_client_timer());
+    let mut s = TestServer::new(pki.server_config(&[&TLS12], None));
+    let t0 = run_handshake(&mut c, &mut s, 0, 100).unwrap();
+    c.take_established().unwrap();
+    s.start_renegotiation();
+    exchange(&mut c, &mut s, t0).unwrap();
+    assert_eq!(key_events(&mut c, &s), [("install", 1)]);
+    assert_eq!(c.current_key_id(), 1);
 }

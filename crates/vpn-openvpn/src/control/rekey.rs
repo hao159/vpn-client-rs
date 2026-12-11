@@ -1,0 +1,347 @@
+//! Renegotiation: key slots after the first, the client's triggers, the send-key switch
+//! and key retirement (openvpn 2.6 `ssl.c`: `key_state_soft_reset`,
+//! `tls_select_encryption_key`, `lame_duck_must_die`).
+//!
+//! Either side starts a renegotiation with `SOFT_RESET_V1` on the next key id (1..=7,
+//! wrapping from 7 to 1; 0 is the first key only), a fresh reliability layer, a fresh
+//! TLS session and key method 2 without `PUSH_REQUEST`, on the same session ids. The
+//! client starts one when `reneg-sec` has passed since the current key was established,
+//! or when the data channel's packet ids reach their trigger. A server `SOFT_RESET_V1`
+//! for the next key id opens the same slot; one that crosses ours on the wire is simply
+//! the server's first message on that slot, so a simultaneous start yields one key.
+//!
+//! Starting a renegotiation sets the current key's end of life `tran-window` later. When
+//! the new key is ready it becomes current and the old one the lame duck, which keeps
+//! opening inbound packets until that end of life. Sending moves to the new key
+//! `min(hand-window, reneg-sec / 2)` after the renegotiation started, or earlier when the
+//! first authenticated packet arrives on it (`DataKeys`). A renegotiation not ready
+//! within `hand-window`, or whose exchange fails, is dropped and retried later while the
+//! current key stays in use; when that key's end of life passes without a successor the
+//! tunnel ends with `TunnelLost`, and a rebinding session reconnects.
+
+use std::collections::VecDeque;
+use std::fmt::Display;
+use std::time::{Duration, Instant};
+
+use vpn_core::VpnError;
+
+use super::{ControlChannel, KeyMaterial, KeySlot, Phase};
+use crate::config::DEFAULT_RENEG_SEC;
+use crate::wire::{ControlPacket, SOFT_RESET_V1};
+
+/// openvpn `hand-window` default: a renegotiation must finish this long after it starts.
+pub(crate) const HAND_WINDOW: Duration = Duration::from_secs(60);
+/// openvpn `tran-window` default: a replaced key stays usable this long after the
+/// renegotiation that replaces it starts.
+pub(crate) const TRAN_WINDOW: Duration = Duration::from_secs(3600);
+
+/// Renegotiation timers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RekeyTimers {
+    /// Client-started renegotiation interval, counted from each key's establishment;
+    /// `None` leaves renegotiation to the server and the packet-id trigger.
+    pub(crate) reneg: Option<Duration>,
+    /// Deadline of one renegotiation.
+    pub(crate) hand_window: Duration,
+    /// Lifetime of a key after a renegotiation to replace it started.
+    pub(crate) tran_window: Duration,
+}
+
+impl RekeyTimers {
+    /// openvpn's `hand-window` and `tran-window` defaults with the client's `reneg_sec`;
+    /// zero disables the client timer.
+    pub(crate) fn new(reneg_sec: Duration) -> Self {
+        Self {
+            reneg: (!reneg_sec.is_zero()).then_some(reneg_sec),
+            hand_window: HAND_WINDOW,
+            tran_window: TRAN_WINDOW,
+        }
+    }
+
+    /// Delay from the start of a renegotiation to sending on its key (openvpn
+    /// `auth_deferred_expire`).
+    fn switch_delay(&self) -> Duration {
+        self.reneg
+            .map_or(self.hand_window, |r| self.hand_window.min(r / 2))
+    }
+}
+
+impl Default for RekeyTimers {
+    fn default() -> Self {
+        Self::new(DEFAULT_RENEG_SEC)
+    }
+}
+
+/// A change of the data channel's keys, for the driver to apply in order.
+pub(crate) enum KeyEvent {
+    /// Keys of a completed renegotiation: open inbound packets on them at once.
+    Install { key_id: u8, keys: Box<KeyMaterial> },
+    /// Send on `key_id` from now on.
+    Switch { key_id: u8 },
+    /// Drop `key_id`: its end of life passed, or a newer key replaced it.
+    Retire { key_id: u8 },
+}
+
+/// The key id after `key_id`: 1..=7, wrapping from 7 to 1.
+pub(crate) fn next_key_id(key_id: u8) -> u8 {
+    if key_id >= 7 { 1 } else { key_id + 1 }
+}
+
+/// Renegotiation state of a session.
+pub(super) struct Rekey {
+    timers: RekeyTimers,
+    /// Key id of the next renegotiation, whoever starts it.
+    next_key_id: u8,
+    /// When the client starts the next renegotiation; `None` while one runs or when
+    /// the timer is disabled.
+    reneg_at: Option<Instant>,
+    /// Pending timed send-key switch.
+    switch_at: Option<(u8, Instant)>,
+    events: VecDeque<KeyEvent>,
+}
+
+impl Rekey {
+    pub(super) fn new() -> Self {
+        Self {
+            timers: RekeyTimers::default(),
+            next_key_id: 1,
+            reneg_at: None,
+            switch_at: None,
+            events: VecDeque::new(),
+        }
+    }
+}
+
+impl ControlChannel {
+    /// Sets the renegotiation timers; call before the handshake completes.
+    pub(crate) fn set_rekey_timers(&mut self, timers: RekeyTimers) {
+        self.rekey.timers = timers;
+    }
+
+    /// Next change of the data channel's keys.
+    pub(crate) fn poll_key_event(&mut self) -> Option<KeyEvent> {
+        self.rekey.events.pop_front()
+    }
+
+    /// Starts a renegotiation now, for the data channel's packet-id trigger. Does
+    /// nothing while one runs or before the session is established.
+    pub(crate) fn request_renegotiation(&mut self, now: Instant) -> Result<(), VpnError> {
+        self.open_slot(now)
+    }
+
+    /// Runs the renegotiation timers: the send-key switch, lame-duck retirement, the
+    /// `hand-window` deadline and the client's `reneg-sec` trigger. Fails with
+    /// `TunnelLost` when the current key's end of life passed without a successor.
+    pub(crate) fn handle_timeout(&mut self, now: Instant) -> Result<(), VpnError> {
+        if let Some((key_id, at)) = self.rekey.switch_at
+            && at <= now
+        {
+            self.rekey.switch_at = None;
+            self.rekey.events.push_back(KeyEvent::Switch { key_id });
+        }
+        if self
+            .lame_duck
+            .as_ref()
+            .is_some_and(|s| s.must_die.is_some_and(|t| t <= now))
+            && let Some(old) = self.lame_duck.take()
+        {
+            tracing::debug!(key_id = old.key_id, "openvpn lame-duck key expired");
+            self.rekey
+                .events
+                .push_back(KeyEvent::Retire { key_id: old.key_id });
+        }
+        let hand_window = self.rekey.timers.hand_window;
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|s| s.opened + hand_window <= now)
+        {
+            self.fail_renegotiation(
+                now,
+                &format_args!(
+                    "not complete within {}s (hand-window)",
+                    hand_window.as_secs()
+                ),
+            );
+        }
+        if self.current.must_die.is_some_and(|t| t <= now) {
+            return Err(VpnError::TunnelLost(
+                "the data channel key expired (tran-window) before a renegotiation replaced it"
+                    .into(),
+            ));
+        }
+        if self.rekey.reneg_at.is_some_and(|t| t <= now) {
+            self.open_slot(now)?;
+        }
+        Ok(())
+    }
+
+    /// Earliest renegotiation deadline.
+    pub(super) fn rekey_timeout(&self) -> Option<Instant> {
+        let hand_window = self.rekey.timers.hand_window;
+        [
+            self.rekey.switch_at.map(|(_, t)| t),
+            self.lame_duck.as_ref().and_then(|s| s.must_die),
+            self.pending.as_ref().map(|s| s.opened + hand_window),
+            self.current.must_die,
+            self.rekey.reneg_at,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    /// True for a server `SOFT_RESET_V1` that starts a renegotiation: message 0 of the
+    /// next key id, on an established session with no renegotiation running.
+    pub(super) fn accepts_soft_reset(&self, p: &ControlPacket) -> bool {
+        p.opcode == SOFT_RESET_V1
+            && p.message_id == Some(0)
+            && p.key_id == self.rekey.next_key_id
+            && self.pending.is_none()
+            && self.is_established()
+    }
+
+    /// Opens the slot of the next key id and queues our `SOFT_RESET_V1`. Does nothing
+    /// while a renegotiation runs or before the session is established.
+    pub(super) fn open_slot(&mut self, now: Instant) -> Result<(), VpnError> {
+        let Some(remote) = self.remote_sid else {
+            return Ok(());
+        };
+        if self.pending.is_some() || !self.is_established() {
+            return Ok(());
+        }
+        let key_id = self.rekey.next_key_id;
+        let slot = KeySlot::new(
+            self.tls_config.clone(),
+            self.server,
+            self.local_sid,
+            Some(remote),
+            key_id,
+            now,
+        )?;
+        self.rekey.next_key_id = next_key_id(key_id);
+        self.rekey.reneg_at = None;
+        let tran_window = self.rekey.timers.tran_window;
+        self.current.must_die.get_or_insert(now + tran_window);
+        self.pending = Some(slot);
+        tracing::debug!(key_id, "openvpn renegotiation started");
+        Ok(())
+    }
+
+    /// Key id 0 is established: arm the client timer.
+    pub(super) fn on_first_key(&mut self, now: Instant) {
+        self.current.established_at = Some(now);
+        self.rekey.reneg_at = self.rekey.timers.reneg.map(|r| now + r);
+    }
+
+    /// Makes a renegotiation whose keys are exported the current key, and the current
+    /// one the lame duck.
+    pub(super) fn promote(&mut self, now: Instant) {
+        if !self
+            .pending
+            .as_ref()
+            .is_some_and(|s| s.phase == Phase::Established)
+        {
+            return;
+        }
+        let Some(mut new) = self.pending.take() else {
+            return;
+        };
+        let Some(keys) = new.keys.take() else {
+            debug_assert!(false, "an established renegotiation has keys");
+            return;
+        };
+        new.established_at = Some(now);
+        let key_id = new.key_id;
+        let switch = new.opened + self.rekey.timers.switch_delay();
+        if let Some(old) = self.lame_duck.take() {
+            self.rekey
+                .events
+                .push_back(KeyEvent::Retire { key_id: old.key_id });
+        }
+        let mut old = std::mem::replace(&mut self.current, new);
+        let tran_window = self.rekey.timers.tran_window;
+        old.must_die.get_or_insert(now + tran_window);
+        self.lame_duck = Some(old);
+        self.rekey.events.push_back(KeyEvent::Install {
+            key_id,
+            keys: Box::new(keys),
+        });
+        if switch <= now {
+            self.rekey.switch_at = None;
+            self.rekey.events.push_back(KeyEvent::Switch { key_id });
+        } else {
+            self.rekey.switch_at = Some((key_id, switch));
+        }
+        self.rekey.reneg_at = self.rekey.timers.reneg.map(|r| now + r);
+        tracing::debug!(key_id, "openvpn renegotiation completed");
+    }
+
+    /// Drops the running renegotiation; the current key stays in use. The client retries
+    /// at its next trigger, no earlier than one `hand-window` from now.
+    pub(super) fn fail_renegotiation(&mut self, now: Instant, reason: &dyn Display) {
+        let Some(slot) = self.pending.take() else {
+            return;
+        };
+        if slot.delivered == 0 {
+            // The server never answered, so it still expects this key id.
+            self.rekey.next_key_id = slot.key_id;
+        }
+        let retry = now + self.rekey.timers.hand_window;
+        let established = self.current.established_at;
+        self.rekey.reneg_at = self
+            .rekey
+            .timers
+            .reneg
+            .map(|r| established.map_or(retry, |t| (t + r).max(retry)));
+        tracing::warn!(
+            key_id = slot.key_id,
+            %reason,
+            "openvpn renegotiation failed; the current key stays in use"
+        );
+    }
+}
+
+/// Key ids of the live slots, for tests.
+#[cfg(test)]
+impl ControlChannel {
+    pub(crate) fn current_key_id(&self) -> u8 {
+        self.current.key_id
+    }
+
+    pub(crate) fn lame_duck_key_id(&self) -> Option<u8> {
+        self.lame_duck.as_ref().map(|s| s.key_id)
+    }
+
+    pub(crate) fn pending_key_id(&self) -> Option<u8> {
+        self.pending.as_ref().map(|s| s.key_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_ids_wrap_from_seven_to_one_never_zero() {
+        let mut id = 0;
+        let seq: Vec<u8> = (0..9)
+            .map(|_| {
+                id = next_key_id(id);
+                id
+            })
+            .collect();
+        assert_eq!(seq, vec![1, 2, 3, 4, 5, 6, 7, 1, 2]);
+    }
+
+    #[test]
+    fn switch_delay_is_the_shorter_of_hand_window_and_half_reneg_sec() {
+        assert_eq!(RekeyTimers::default().switch_delay(), HAND_WINDOW);
+        assert_eq!(
+            RekeyTimers::new(Duration::from_secs(60)).switch_delay(),
+            Duration::from_secs(30)
+        );
+        assert_eq!(RekeyTimers::new(Duration::ZERO).switch_delay(), HAND_WINDOW);
+        assert_eq!(RekeyTimers::new(Duration::ZERO).reneg, None);
+    }
+}

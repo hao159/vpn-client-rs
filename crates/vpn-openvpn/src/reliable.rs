@@ -55,7 +55,8 @@ pub(crate) struct ReliableStats {
     pub(crate) out_of_window: u64,
 }
 
-/// Reliable message state for one control session.
+/// Reliable message state for one key id of a control session. Every key id has its own
+/// instance, so message ids restart at 0 with each renegotiation.
 #[derive(Debug)]
 pub(crate) struct Reliable {
     local_sid: SessionId,
@@ -70,12 +71,21 @@ pub(crate) struct Reliable {
 }
 
 impl Reliable {
-    /// Creates the state for `local_sid`; the remote session id is set once known.
+    /// Creates the state of key id 0 for `local_sid`; the remote session id is set once
+    /// known.
+    #[cfg(test)]
     pub(crate) fn new(local_sid: SessionId) -> Self {
+        Self::for_key(local_sid, 0)
+    }
+
+    /// Creates the state of `key_id` (0..=7) for `local_sid`; every packet it builds
+    /// carries that key id.
+    pub(crate) fn for_key(local_sid: SessionId, key_id: u8) -> Self {
+        debug_assert!(key_id < 8, "key ids are three bits");
         Self {
             local_sid,
             remote_sid: None,
-            key_id: 0,
+            key_id,
             next_send_id: 0,
             unacked: VecDeque::new(),
             next_recv_id: 0,
@@ -344,6 +354,25 @@ mod tests {
         assert_eq!(sent[0].acks, vec![0, 1, 2, 3]);
         assert_eq!(sent[1].opcode, ACK_V1);
         assert_eq!(sent[1].acks, vec![4, 5]);
+    }
+
+    #[test]
+    fn packets_carry_the_instance_key_id() {
+        let now = Instant::now();
+        let mut r = Reliable::for_key(LOCAL, 5);
+        r.set_remote_session(REMOTE);
+        r.queue(crate::wire::SOFT_RESET_V1, Vec::new());
+        r.on_message(0, Vec::new());
+        let sent = drain(&mut r, now);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            (sent[0].opcode, sent[0].key_id, sent[0].message_id),
+            (crate::wire::SOFT_RESET_V1, 5, Some(0))
+        );
+        assert_eq!(sent[0].acks, vec![0]);
+        r.on_message(1, Vec::new());
+        let ack = drain(&mut r, now);
+        assert_eq!((ack[0].opcode, ack[0].key_id), (ACK_V1, 5));
     }
 
     /// Two endpoints over a pipe that drops every other datagram still deliver

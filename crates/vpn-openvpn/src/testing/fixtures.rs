@@ -1,7 +1,7 @@
 //! In-test OpenVPN server: just enough of the server side (reset, TLS with client
-//! certificates, key method 2, push) to drive the client offline. It shares the wire
-//! and reliability code with the client, so it proves internal consistency only; the
-//! lab server provides the independent evidence.
+//! certificates, key method 2, push, renegotiation) to drive the client offline. It
+//! shares the wire and reliability code with the client, so it proves internal
+//! consistency only; the lab server provides the independent evidence.
 
 use std::io::{Read, Write};
 use std::sync::Arc;
@@ -17,7 +17,9 @@ use crate::control::{KEY_MATERIAL_LEN, KeyMaterial};
 use crate::reliable::Reliable;
 use crate::tls::provider;
 use crate::tls::tests::{Leaf, TestCa};
-use crate::wire::{CONTROL_V1, ControlPacket, HARD_RESET_CLIENT_V2, HARD_RESET_SERVER_V2, Reader};
+use crate::wire::{
+    CONTROL_V1, ControlPacket, HARD_RESET_CLIENT_V2, HARD_RESET_SERVER_V2, Reader, SOFT_RESET_V1,
+};
 
 /// Push reply of the lab server's shape for `10.208.0.2/24`, peer id 3.
 pub(crate) const PUSH_REPLY: &str = "PUSH_REPLY,route-gateway 10.208.0.1,topology subnet,\
@@ -76,15 +78,25 @@ impl Pki {
     }
 }
 
-/// Server half of one session.
-pub(crate) struct TestServer {
-    pub(crate) sid: [u8; 8],
-    client_sid: Option<[u8; 8]>,
+/// Server state of one key id.
+struct ServerSlot {
+    key_id: u8,
     reliable: Reliable,
     tls: ServerConnection,
     plaintext: Vec<u8>,
     delivered: u64,
     km2_done: bool,
+}
+
+/// Server half of one session. Key id 0 starts with the client's hard reset; every later
+/// key id with a `SOFT_RESET_V1` from either side, as openvpn does.
+pub(crate) struct TestServer {
+    pub(crate) sid: [u8; 8],
+    client_sid: Option<[u8; 8]>,
+    config: Arc<ServerConfig>,
+    /// Slots by age; a slot is dropped only when its key id is reused.
+    slots: Vec<ServerSlot>,
+    next_key_id: u8,
     reset_sent: bool,
     /// Text sent in reply to each `PUSH_REQUEST`.
     pub(crate) push_reply: String,
@@ -94,6 +106,11 @@ pub(crate) struct TestServer {
     pub(crate) strip_ems: bool,
     /// Server-side TLS-EKM output after the push.
     pub(crate) keys: Option<KeyMaterial>,
+    /// Key id and TLS-EKM output of each completed renegotiation, in order.
+    pub(crate) renegotiated: Vec<(u8, KeyMaterial)>,
+    /// Silently drop every packet of a key id other than 0, as a server that never
+    /// answers a renegotiation.
+    pub(crate) ignore_renegotiation: bool,
 }
 
 impl TestServer {
@@ -102,24 +119,63 @@ impl TestServer {
         Self {
             sid,
             client_sid: None,
-            reliable: Reliable::new(sid),
-            tls: ServerConnection::new(config).unwrap(),
-            plaintext: Vec::new(),
-            delivered: 0,
-            km2_done: false,
+            slots: vec![ServerSlot::new(&config, sid, 0)],
+            config,
+            next_key_id: 1,
             reset_sent: false,
             push_reply: PUSH_REPLY.to_owned(),
             pushes_sent: 0,
             strip_ems: false,
             keys: None,
+            renegotiated: Vec::new(),
+            ignore_renegotiation: false,
         }
     }
 
-    /// Queues a text control message (`RESTART`, `HALT`, another push, ...).
+    /// Starts a renegotiation on the next key id and returns that key id.
+    pub(crate) fn start_renegotiation(&mut self) -> u8 {
+        self.open_slot()
+    }
+
+    fn open_slot(&mut self) -> u8 {
+        let key_id = self.next_key_id;
+        self.next_key_id = crate::control::next_key_id(key_id);
+        let mut slot = ServerSlot::new(&self.config, self.sid, key_id);
+        if let Some(c) = self.client_sid {
+            slot.reliable.set_remote_session(c);
+        }
+        slot.reliable.queue(SOFT_RESET_V1, Vec::new());
+        // After a wrap from 7 to 1 the key id names the new slot, not the old one.
+        self.slots.retain(|s| s.key_id != key_id);
+        self.slots.push(slot);
+        key_id
+    }
+
+    /// Server keys of `key_id`, once negotiated.
+    pub(crate) fn keys_for(&self, key_id: u8) -> Option<&KeyMaterial> {
+        if key_id == 0 {
+            return self.keys.as_ref();
+        }
+        self.renegotiated
+            .iter()
+            .rev()
+            .find(|(id, _)| *id == key_id)
+            .map(|(_, k)| k)
+    }
+
+    /// Queues a text control message (`RESTART`, `HALT`, another push, ...) on the
+    /// newest key whose exchange completed.
     pub(crate) fn send_text(&mut self, text: &str) {
-        self.tls.writer().write_all(text.as_bytes()).unwrap();
-        self.tls.writer().write_all(&[0]).unwrap();
-        self.flush();
+        let strip_ems = &mut self.strip_ems;
+        let slot = self
+            .slots
+            .iter_mut()
+            .rev()
+            .find(|s| s.km2_done)
+            .expect("an established key");
+        slot.tls.writer().write_all(text.as_bytes()).unwrap();
+        slot.tls.writer().write_all(&[0]).unwrap();
+        slot.flush(strip_ems);
     }
 
     /// Processes one datagram from the client. Errors are test failures.
@@ -127,19 +183,92 @@ impl TestServer {
         let p = ControlPacket::decode(datagram).map_err(|e| e.to_string())?;
         if p.opcode == HARD_RESET_CLIENT_V2 && self.client_sid.is_none() {
             self.client_sid = Some(p.session_id);
-            self.reliable.set_remote_session(p.session_id);
+            self.slots[0].reliable.set_remote_session(p.session_id);
         }
         if Some(p.session_id) != self.client_sid {
             return Err("unexpected client session".into());
         }
-        self.reliable.on_acks(&p.acks);
-        if let Some(id) = p.message_id {
-            self.reliable.on_message(id, p.payload);
+        if p.key_id != 0 && self.ignore_renegotiation {
+            return Ok(());
         }
-        if !self.reset_sent {
-            self.reliable.queue(HARD_RESET_SERVER_V2, Vec::new());
+        let index = if p.opcode == SOFT_RESET_V1 && p.key_id == self.next_key_id {
+            // The client starts a renegotiation.
+            self.open_slot();
+            self.slots.len() - 1
+        } else {
+            self.slots
+                .iter()
+                .position(|s| s.key_id == p.key_id)
+                .ok_or_else(|| format!("unexpected key id {}", p.key_id))?
+        };
+        let slot = &mut self.slots[index];
+        slot.reliable.on_acks(&p.acks);
+        if let Some(id) = p.message_id {
+            slot.reliable.on_message(id, p.payload);
+        }
+        if slot.key_id == 0 && !self.reset_sent {
+            slot.reliable.queue(HARD_RESET_SERVER_V2, Vec::new());
             self.reset_sent = true;
         }
+        slot.receive()?;
+        let slot = &mut self.slots[index];
+        if !slot.km2_done && slot.parse_key_method()? {
+            let keys = slot.export()?;
+            if slot.key_id != 0 {
+                // A renegotiation has no push: its keys exist once key method 2 is done.
+                self.renegotiated.push((slot.key_id, keys));
+            }
+        }
+        let slot = &mut self.slots[index];
+        while slot.km2_done
+            && let Some(end) = slot.plaintext.iter().position(|b| *b == 0)
+        {
+            let msg: Vec<u8> = slot.plaintext.drain(..=end).take(end).collect();
+            if msg == b"PUSH_REQUEST" {
+                let reply = self.push_reply.clone();
+                slot.tls.writer().write_all(reply.as_bytes()).unwrap();
+                slot.tls.writer().write_all(&[0]).unwrap();
+                self.pushes_sent += 1;
+                self.keys = Some(slot.export()?);
+            }
+        }
+        slot.flush(&mut self.strip_ems);
+        Ok(())
+    }
+
+    pub(crate) fn poll_transmit(&mut self, now: Instant) -> Option<Vec<u8>> {
+        self.slots.iter_mut().find_map(|s| {
+            s.reliable.poll_transmit(now).map(|p| {
+                let mut out = Vec::new();
+                p.encode(&mut out);
+                out
+            })
+        })
+    }
+
+    /// Earliest retransmission deadline over all key ids.
+    pub(crate) fn next_timeout(&self) -> Option<Instant> {
+        self.slots
+            .iter()
+            .filter_map(|s| s.reliable.next_timeout())
+            .min()
+    }
+}
+
+impl ServerSlot {
+    fn new(config: &Arc<ServerConfig>, sid: [u8; 8], key_id: u8) -> Self {
+        Self {
+            key_id,
+            reliable: Reliable::for_key(sid, key_id),
+            tls: ServerConnection::new(config.clone()).unwrap(),
+            plaintext: Vec::new(),
+            delivered: 0,
+            km2_done: false,
+        }
+    }
+
+    /// Feeds in-order messages after the client's reset to TLS.
+    fn receive(&mut self) -> Result<(), String> {
         while let Some(payload) = self.reliable.pop_in_order() {
             self.delivered += 1;
             if self.delivered == 1 {
@@ -160,75 +289,57 @@ impl TestServer {
                 }
             }
         }
-        self.process_plaintext()?;
-        self.flush();
         Ok(())
     }
 
-    fn process_plaintext(&mut self) -> Result<(), String> {
-        if !self.km2_done {
-            let mut r = Reader(&self.plaintext);
-            if r.take(4 + 1 + 48 + 64).is_err() {
-                return Ok(());
-            }
-            for _ in 0..4 {
-                let Ok(len) = r.u16() else { return Ok(()) };
-                if r.take(usize::from(len)).is_err() {
-                    return Ok(());
-                }
-            }
-            let used = self.plaintext.len() - r.0.len();
-            self.plaintext.drain(..used);
-            let mut m = vec![0, 0, 0, 0, 2];
-            m.extend_from_slice(&[0x77; 64]);
-            let options = b"V4,dev-type tun,tls-server\0";
-            m.extend_from_slice(&(options.len() as u16).to_be_bytes());
-            m.extend_from_slice(options);
-            m.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
-            self.tls.writer().write_all(&m).unwrap();
-            self.km2_done = true;
+    /// Consumes the client's key method 2 message and answers with the server's; true
+    /// when that happened now.
+    fn parse_key_method(&mut self) -> Result<bool, String> {
+        let mut r = Reader(&self.plaintext);
+        if r.take(4 + 1 + 48 + 64).is_err() {
+            return Ok(false);
         }
-        while let Some(end) = self.plaintext.iter().position(|b| *b == 0) {
-            let msg: Vec<u8> = self.plaintext.drain(..=end).take(end).collect();
-            if msg == b"PUSH_REQUEST" {
-                let reply = self.push_reply.clone();
-                self.tls.writer().write_all(reply.as_bytes()).unwrap();
-                self.tls.writer().write_all(&[0]).unwrap();
-                self.pushes_sent += 1;
-                let keys = self
-                    .tls
-                    .export_keying_material(
-                        Zeroizing::new([0u8; KEY_MATERIAL_LEN]),
-                        b"EXPORTER-OpenVPN-datakeys",
-                        None,
-                    )
-                    .map_err(|e| e.to_string())?;
-                self.keys = Some(keys);
+        for _ in 0..4 {
+            let Ok(len) = r.u16() else { return Ok(false) };
+            if r.take(usize::from(len)).is_err() {
+                return Ok(false);
             }
         }
-        Ok(())
+        let used = self.plaintext.len() - r.0.len();
+        self.plaintext.drain(..used);
+        let mut m = vec![0, 0, 0, 0, 2];
+        m.extend_from_slice(&[0x77; 64]);
+        let options = b"V4,dev-type tun,tls-server\0";
+        m.extend_from_slice(&(options.len() as u16).to_be_bytes());
+        m.extend_from_slice(options);
+        m.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+        self.tls.writer().write_all(&m).unwrap();
+        self.km2_done = true;
+        Ok(true)
     }
 
-    fn flush(&mut self) {
+    fn export(&self) -> Result<KeyMaterial, String> {
+        self.tls
+            .export_keying_material(
+                Zeroizing::new([0u8; KEY_MATERIAL_LEN]),
+                b"EXPORTER-OpenVPN-datakeys",
+                None,
+            )
+            .map_err(|e| e.to_string())
+    }
+
+    fn flush(&mut self, strip_ems: &mut bool) {
         let mut out = Vec::new();
         while self.tls.wants_write() {
             self.tls.write_tls(&mut out).unwrap();
         }
-        if self.strip_ems && !out.is_empty() {
+        if *strip_ems && !out.is_empty() {
             strip_ems_from_server_hello(&mut out);
-            self.strip_ems = false;
+            *strip_ems = false;
         }
         for chunk in out.chunks(1100) {
             self.reliable.queue(CONTROL_V1, chunk.to_vec());
         }
-    }
-
-    pub(crate) fn poll_transmit(&mut self, now: Instant) -> Option<Vec<u8>> {
-        self.reliable.poll_transmit(now).map(|p| {
-            let mut out = Vec::new();
-            p.encode(&mut out);
-            out
-        })
     }
 }
 
@@ -302,7 +413,7 @@ pub(crate) fn run_handshake(
             }
             return Ok(now);
         }
-        let next = [client.next_timeout(), server.reliable.next_timeout()]
+        let next = [client.next_timeout(), server.next_timeout()]
             .into_iter()
             .flatten()
             .min();
