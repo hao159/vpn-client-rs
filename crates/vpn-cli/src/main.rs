@@ -74,7 +74,13 @@ fn main() -> ExitCode {
         .enable_all()
         .build()
     {
-        Ok(runtime) => runtime.block_on(run(cli)),
+        Ok(runtime) => {
+            let code = runtime.block_on(run(cli));
+            // A prompt's read may still block on the terminal after the command is over;
+            // exiting must not wait for it.
+            runtime.shutdown_background();
+            code
+        }
         Err(e) => {
             eprintln!("error: tokio runtime: {e}");
             ExitCode::from(EXIT_RUNTIME)

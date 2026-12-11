@@ -218,9 +218,36 @@ pub trait Answerer: Send + Sync + 'static {
     /// Asks the user; may block, as it runs on a blocking thread.
     fn answer(&self, question: &PromptQuestion) -> PromptOutcome;
 
-    /// The prompt being answered is no longer wanted (it timed out, or its attempt
-    /// ended); whatever is entered is not sent.
+    /// The prompt being answered is no longer wanted; whatever is entered is not sent,
+    /// and the next prompt is asked once this answer returns. Neither the daemon nor the
+    /// engine says why (a deadline, or the end of its attempt).
     fn cancelled(&self) {}
+
+    /// The request ended while a prompt was being answered: the answer is left behind,
+    /// unanswered, and the process may exit without waiting for it. Put the terminal
+    /// back as it was before the prompt.
+    fn abandon(&self) {}
+}
+
+/// The prompt being answered on a blocking thread. Dropped while the answer is still
+/// pending, it abandons that answer, so no return path leaves the terminal mid-prompt.
+struct Answering<A: Answerer> {
+    answerer: Arc<A>,
+    open: Option<(u64, JoinHandle<PromptOutcome>)>,
+    /// The daemon cancelled the open prompt.
+    cancelled: bool,
+}
+
+impl<A: Answerer> Drop for Answering<A> {
+    fn drop(&mut self) {
+        if self
+            .open
+            .as_ref()
+            .is_some_and(|(_, task)| !task.is_finished())
+        {
+            self.answerer.abandon();
+        }
+    }
 }
 
 /// Longest server or label text shown in a prompt.
@@ -241,6 +268,10 @@ pub fn prompt_text(profile: &str, remote: &str, label: &str) -> String {
 /// Sends a `Connect` or `ProxyAttach` request for `profile` and returns its final
 /// response, answering the daemon's prompts through `answerer` meanwhile. The prompt
 /// prefix names `profile`, as this client asked for it, whatever the daemon says.
+///
+/// It returns as soon as the request is over, even while an answer is still pending
+/// (see [`Answerer::abandon`]); the caller's runtime must not wait for that blocking
+/// thread on its way out.
 pub async fn request_with_prompts<S, A>(
     stream: &mut S,
     request: &Request,
@@ -254,13 +285,15 @@ where
     write_frame(stream, request)
         .await
         .map_err(|e| RequestError::Other(format!("send request: {e}")))?;
-    let answerer = Arc::new(answerer);
+    let mut answering = Answering {
+        answerer: Arc::new(answerer),
+        open: None,
+        cancelled: false,
+    };
     // Frames are cut from this buffer, so reading stays cancel-safe while a prompt is
     // answered on a blocking thread. It holds only the daemon's frames, never an answer.
     let mut buf = Vec::new();
     let mut waiting: VecDeque<(u64, PromptQuestion)> = VecDeque::new();
-    let mut answering: Option<(u64, JoinHandle<PromptOutcome>)> = None;
-    let mut cancelled = false;
     loop {
         while let Some(frame) = take_frame(&mut buf).await? {
             match frame {
@@ -279,21 +312,23 @@ where
                 )),
                 Response::PromptCancel { id } => {
                     waiting.retain(|(queued, _)| *queued != id);
-                    if answering.as_ref().is_some_and(|(open, _)| *open == id) && !cancelled {
-                        cancelled = true;
-                        answerer.cancelled();
+                    if answering.open.as_ref().is_some_and(|(open, _)| *open == id)
+                        && !answering.cancelled
+                    {
+                        answering.cancelled = true;
+                        answering.answerer.cancelled();
                     }
                 }
                 last => return Ok(last),
             }
         }
-        if answering.is_none()
+        if answering.open.is_none()
             && let Some((id, question)) = waiting.pop_front()
         {
-            let answerer = Arc::clone(&answerer);
+            let answerer = Arc::clone(&answering.answerer);
             let task = tokio::task::spawn_blocking(move || answerer.answer(&question));
-            answering = Some((id, task));
-            cancelled = false;
+            answering.open = Some((id, task));
+            answering.cancelled = false;
         }
         let mut chunk = [0u8; 4096];
         tokio::select! {
@@ -302,10 +337,10 @@ where
                 Ok(n) => buf.extend_from_slice(&chunk[..n]),
                 Err(e) => return Err(frame_error(FrameError::Io(e))),
             },
-            outcome = async { (&mut answering.as_mut().expect("guarded").1).await },
-                if answering.is_some() =>
+            outcome = async { (&mut answering.open.as_mut().expect("guarded").1).await },
+                if answering.open.is_some() =>
             {
-                let (id, _) = answering.take().expect("guarded");
+                let (id, _) = answering.open.take().expect("guarded");
                 let outcome = outcome.unwrap_or_else(|e| {
                     PromptOutcome::Refuse(format!("the prompt failed: {e}"))
                 });
@@ -320,7 +355,7 @@ where
                     }
                 };
                 // A cancelled prompt's answer is not sent.
-                if !cancelled {
+                if !answering.cancelled {
                     write_frame(stream, &reply)
                         .await
                         .map_err(|e| RequestError::Other(format!("send prompt reply: {e}")))?;
@@ -406,6 +441,79 @@ mod tests {
         assert!(text.starts_with("[vpn-client corp → vpn.example.com:1194[31m] "));
         assert!(!text.chars().any(char::is_control), "{text:?}");
         assert!(prompt_text("corp", "r", &"x".repeat(500)).len() < 260);
+    }
+
+    /// Blocks in `answer` until released, and records what it was told.
+    struct Stuck {
+        started: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+        abandoned: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Answerer for Stuck {
+        fn answer(&self, _: &PromptQuestion) -> PromptOutcome {
+            if let Some(started) = self.started.lock().unwrap().take() {
+                let _ = started.send(());
+            }
+            let _ = self
+                .release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(30));
+            PromptOutcome::Dismiss
+        }
+
+        fn abandon(&self) {
+            self.abandoned
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_final_response_returns_without_waiting_for_a_pending_answer() {
+        let (mut client, mut daemon) = tokio::io::duplex(64 * 1024);
+        let (started_tx, started) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let abandoned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let answerer = Stuck {
+            started: std::sync::Mutex::new(Some(started_tx)),
+            release: std::sync::Mutex::new(release_rx),
+            abandoned: Arc::clone(&abandoned),
+        };
+        let final_response = Response::Error {
+            class: crate::daemon::protocol::ErrorClass::Runtime,
+            message: "the daemon is shutting down".into(),
+        };
+        let expected = final_response.clone();
+        let fake = tokio::spawn(async move {
+            let _: Request = read_frame(&mut daemon).await.unwrap();
+            let prompt = Response::Prompt {
+                id: 1,
+                kind: PromptKind::Secret,
+                profile: "corp".into(),
+                remote: "vpn.example.com".into(),
+                label: "Password".into(),
+            };
+            write_frame(&mut daemon, &prompt).await.unwrap();
+            started.await.unwrap();
+            write_frame(&mut daemon, &final_response).await.unwrap();
+            daemon
+        });
+        let request = Request::Status;
+        let got = tokio::time::timeout(
+            Duration::from_secs(5),
+            request_with_prompts(&mut client, &request, "corp", answerer),
+        )
+        .await
+        .expect("the request waited for the pending answer");
+        assert_eq!(got.ok(), Some(expected));
+        assert!(
+            abandoned.load(std::sync::atomic::Ordering::SeqCst),
+            "the terminal was not put back"
+        );
+        // Let the blocking thread end, so the test runtime can shut down.
+        release.send(()).unwrap();
+        drop(fake.await.unwrap());
     }
 
     #[test]

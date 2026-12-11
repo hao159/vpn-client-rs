@@ -130,7 +130,9 @@ pub(crate) async fn exchange_prompting(
     request: &Request,
     profile: &str,
 ) -> Result<Response, ExitCode> {
-    outcome(control::request_with_prompts(stream, request, profile, TerminalAnswerer).await)
+    outcome(
+        control::request_with_prompts(stream, request, profile, TerminalAnswerer::default()).await,
+    )
 }
 
 /// Why a prompt cannot be answered without a terminal.
@@ -144,14 +146,29 @@ pub(crate) fn no_terminal(kind: PromptKind) -> String {
 }
 
 /// Answers prompts on the terminal without echo; refuses when stdin is not a terminal.
-pub(crate) struct TerminalAnswerer;
+#[derive(Default)]
+pub(crate) struct TerminalAnswerer {
+    /// The terminal settings from before the prompt being read, if any.
+    saved: std::sync::Mutex<Option<SavedTerminal>>,
+}
+
+impl TerminalAnswerer {
+    fn saved(&self) -> std::sync::MutexGuard<'_, Option<SavedTerminal>> {
+        self.saved
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
 
 impl Answerer for TerminalAnswerer {
     fn answer(&self, question: &PromptQuestion) -> PromptOutcome {
         if !std::io::stdin().is_terminal() {
             return PromptOutcome::Refuse(no_terminal(question.kind));
         }
-        match rpassword::prompt_password(&question.text) {
+        *self.saved() = SavedTerminal::save();
+        let read = rpassword::prompt_password(&question.text);
+        self.saved().take();
+        match read {
             Ok(text) => PromptOutcome::Answer(Zeroizing::new(text)),
             Err(e) => PromptOutcome::Refuse(format!("cannot read the answer: {e}")),
         }
@@ -159,8 +176,55 @@ impl Answerer for TerminalAnswerer {
 
     fn cancelled(&self) {
         eprintln!();
-        eprintln!("the prompt is no longer wanted (it timed out); press Enter");
+        eprintln!("the prompt is no longer wanted; press Enter");
     }
+
+    fn abandon(&self) {
+        if let Some(saved) = self.saved().take() {
+            saved.restore();
+        }
+        eprintln!();
+    }
+}
+
+/// The terminal's settings, saved before a no-echo read so that an abandoned read does
+/// not leave it without echo.
+#[cfg(unix)]
+struct SavedTerminal {
+    tty: std::fs::File,
+    termios: rustix::termios::Termios,
+}
+
+#[cfg(unix)]
+impl SavedTerminal {
+    /// The settings of `/dev/tty`, which is the terminal the prompt reads.
+    fn save() -> Option<Self> {
+        let tty = std::fs::File::open("/dev/tty").ok()?;
+        let termios = rustix::termios::tcgetattr(&tty).ok()?;
+        Some(SavedTerminal { tty, termios })
+    }
+
+    fn restore(self) {
+        let _ = rustix::termios::tcsetattr(
+            &self.tty,
+            rustix::termios::OptionalActions::Now,
+            &self.termios,
+        );
+    }
+}
+
+/// Not saved on Windows: putting the console mode back takes the console API through
+/// raw FFI, which this crate does not use for prompts.
+#[cfg(not(unix))]
+struct SavedTerminal;
+
+#[cfg(not(unix))]
+impl SavedTerminal {
+    fn save() -> Option<Self> {
+        None
+    }
+
+    fn restore(self) {}
 }
 
 fn unexpected(response: &Response) -> ExitCode {

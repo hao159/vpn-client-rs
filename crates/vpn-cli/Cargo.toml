@@ -49,13 +49,12 @@ tracing-subscriber.workspace = true
 zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-rustix.workspace = true
+# termios: put the terminal back when a prompt's read is abandoned.
+rustix = { workspace = true, features = ["termios"] }
 
 [target.'cfg(windows)'.dependencies]
 interprocess.workspace = true
 widestring.workspace = true
-rpassword.workspace = true
-secrecy.workspace = true
 windows-sys.workspace = true
 
 [dev-dependencies]
