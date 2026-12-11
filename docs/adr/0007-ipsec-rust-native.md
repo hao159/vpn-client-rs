@@ -127,3 +127,7 @@ License statements below are a reading of license text, not legal advice. The de
 - **strongSwan as a separate process with a custom packet-bridge plugin.** Not chosen: without the plugin the data plane is kernel XFRM or a TUN device. With it, we would maintain a C plugin under the GPL and ship charon per operating system, and the Windows story is weak.
 - **libreswan, Linux XFRM directly, Windows RAS IKEv2, and Apple Personal VPN (`NEVPNProtocolIKEv2`).** Not chosen: each places packets in the operating system's network stack and needs privileges or a system tunnel, so none satisfies Mode A.
 - **Depending on `ryke`.** Not chosen because of RUSTSEC-2023-0071 through `rsa` 0.9, blocking I/O, the missing replay window and the project's maturity. Its documented interop lessons are reference reading.
+
+## Amendment, 2026-12-11: rekeying and profiles
+
+[ADR 0011](0011-production-openvpn-and-ipsec.md) takes up CHILD SA and IKE SA rekeying (as responder and initiator), the `AUTH_LIFETIME` reconnect, a prompted EAP password, a gateway given by host name, TOML profiles, CLI support and session rebinding in M7. A gateway `CREATE_CHILD_SA` is no longer answered with `NO_ADDITIONAL_SAS`. The decisions above stay as the record of the prototype.

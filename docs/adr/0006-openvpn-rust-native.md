@@ -75,3 +75,6 @@ Amendment recorded after the prototype ran; the sections above are unchanged.
 
 **Recommendation for production.** Continue on this path. The production milestone should, in order: add renegotiation (`SOFT_RESET_V1`, key ids 1–7) so tunnels outlive `reneg-sec`; add tls-crypt and tls-auth to authenticate control packets; add the remaining data-channel ciphers; add TCP transport, `auth-user-pass` and `.ovpn` profile loading; fuzz the wire, push and key method parsers; and put the server certificate verifier on the security review list.
 
+## Amendment, 2026-12-11: production follow-ups
+
+[ADR 0011](0011-production-openvpn-and-ipsec.md) takes up these follow-ups in M7: renegotiation, tls-crypt and tls-auth, `auth-user-pass` with `auth-token`, an optional client certificate, several remotes, TOML profiles with an `.ovpn` importer, CLI support and session rebinding. The decisions above stay as the record of the prototype.

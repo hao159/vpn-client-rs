@@ -2,7 +2,7 @@
 
 Current state: experimental WireGuard, plus experimental OpenVPN and IKEv2/IPsec prototypes (non-default features), Mode A. See [PROTOCOL_MATRIX.md](PROTOCOL_MATRIX.md) for feature verification and platform limits.
 
-Milestones are ordered; each starts only after the previous one meets its exit criteria. None has a date. Two exceptions, both by user decision on 2026-12-09: M5 runs in parallel with M4 while M4's live steps wait for a FortiGate licence, and M6 starts while M4 waits for that licence and M5's `0.1.0` tag waits for M4.
+Milestones are ordered; each starts only after the previous one meets its exit criteria. None has a date. Three exceptions, by user decision: M5 runs in parallel with M4 while M4's live steps wait for a FortiGate licence (2026-12-09), M6 starts while M4 waits for that licence and M5's `0.1.0` tag waits for M4 (2026-12-09), and M7 starts while both still wait (2026-12-11).
 
 ## M1 — Multi-session hardening (master prompt Phase 3)
 
@@ -61,3 +61,21 @@ Milestones are ordered; each starts only after the previous one meets its exit c
   - The guide covers install, profiles, CLI, library and troubleshooting; rustdoc and doctests run in CI with warnings denied.
   - The daemon security review has every finding fixed with a test or rejected with a source, and CI is green on all three OSes.
 - **Status:** completed 2026-12-10. Plan: [M6 — CLI, docs and profiling](../plans/261210-0715-m6-cli-docs-profiling/plan.md). Evidence: [ADR 0010](adr/0010-cli-control-daemon.md) (Accepted, with its Result), [M6 interop](reports/interop-wireguard-m6-2026-12.md), [leak audit live results](reports/leak-audit-0.1.0.md#live-results), [memory profile](reports/memory-profile-0.1.0.md), the [user guide](guide/README.md), and the [daemon security review](../plans/reports/security-review-261209-m6-daemon.md) with its dispositions in the [security model](SECURITY_MODEL.md#control-daemon).
+
+## M7 — Production OpenVPN and IPsec
+
+- **Goal:** take the OpenVPN and IKEv2/IPsec prototypes to sessions that last past the server's rekey and that profiles and the CLI can use.
+- **Scope:**
+  - Session rebinding for OpenVPN and IPsec, used by the CLI for every protocol.
+  - OpenVPN: renegotiation, tls-crypt and tls-auth, `auth-user-pass` with `auth-token`, an optional client certificate, and failover across remotes.
+  - IPsec: CHILD SA and IKE SA rekeying as responder and initiator, and a reconnect before a gateway's `AUTH_LIFETIME` ends.
+  - TOML profiles for both protocols, and `vpn-client profiles import` for `.ovpn` files.
+  - A daemon prompt relay for passwords and one-time codes.
+  - Live UDP and tunnel DNS checks for both engines, and leak audits.
+- **Exit criteria:** the success criteria of the [M7 plan](../plans/261211-1127-m7-production-openvpn-ipsec/plan.md), including:
+  - ADR 0011 is Accepted;
+  - renegotiation and rekey soaks pass against OpenVPN 2.6.23 and strongSwan 6.0.1;
+  - the CLI works with both protocols and relayed prompts;
+  - leak audits are clean;
+  - CI is green on all three OSes.
+- **Status:** in progress. Decision: [ADR 0011](adr/0011-production-openvpn-and-ipsec.md) (Proposed).

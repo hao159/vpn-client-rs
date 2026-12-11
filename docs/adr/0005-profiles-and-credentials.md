@@ -46,3 +46,6 @@ Profiles may be written by someone else, so neither a profile's author nor a wri
 - On Windows, a key path must be a drive path or relative. UNC, device, `\\?\` and NT `\??\` paths, and joined paths that resolve to a device, are refused before any file system call, because opening one sends the user's credentials to a remote host or lets a named-pipe server impersonate the client. Key files are then touched only through the checked open, at identification-level impersonation. Local absolute paths and `..` remain allowed on every OS. A symlink in an intermediate folder can still lead a drive path to a share; creating one needs Developer Mode or the symlink privilege, and this is a known limit.
 - A profile over 64 KiB and a key file over 127 bytes are refused.
 
+## Amendment, 2026-12-11: OpenVPN and IPsec profiles
+
+M7 extends these rules to OpenVPN and IPsec profiles ([ADR 0011](0011-production-openvpn-and-ipsec.md)). A client key, a static tls-crypt or tls-auth key and a password are secrets: each lives in its own file under the key-file rules above. A CA or client certificate is public and follows the profile-file rules. A profile without a password file is prompted for the password. `.ovpn` files are only imported into this format; the runtime never reads them.
