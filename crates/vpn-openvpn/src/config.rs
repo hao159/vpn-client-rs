@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -10,6 +11,10 @@ use vpn_core::VpnError;
 
 /// Tunnel MTU used when the server pushes no `tun-mtu`.
 pub const DEFAULT_MTU: u16 = 1400;
+/// Default client renegotiation interval: openvpn's `reneg-sec` default.
+pub const DEFAULT_RENEG_SEC: Duration = Duration::from_secs(3600);
+/// Largest accepted `reneg_sec`, as in openvpn's 32-bit option.
+const MAX_RENEG_SEC: Duration = Duration::from_secs(u32::MAX as u64);
 
 /// PEM-encoded client private key. Held in a [`secrecy::SecretBox`] that is zeroized
 /// on drop and never printed. Zeroization is partial: rustls and ring keep their own
@@ -38,7 +43,8 @@ impl fmt::Debug for ClientKey {
 /// Settings for one OpenVPN server reached over UDP with certificate authentication.
 ///
 /// Experimental: TLS-EKM data keys and AES-256-GCM only; no tls-auth, tls-crypt,
-/// compression, renegotiation or username/password authentication.
+/// compression or username/password authentication. Renegotiations started by either
+/// side keep the tunnel up past the server's `reneg-sec`.
 #[derive(Debug)]
 pub struct OpenVpnConfig {
     /// Server UDP endpoint.
@@ -59,6 +65,13 @@ pub struct OpenVpnConfig {
     pub verify_x509_name: Option<String>,
     /// Tunnel MTU when the server pushes no `tun-mtu`; default [`DEFAULT_MTU`].
     pub mtu: u16,
+    /// Client renegotiation interval (openvpn `reneg-sec`), counted from the
+    /// establishment of each data channel key: when it passes, the client starts a
+    /// renegotiation unless the server already did. Default [`DEFAULT_RENEG_SEC`];
+    /// [`Duration::ZERO`] disables the client timer and leaves renegotiation to the
+    /// server and the packet-id limit. Whole seconds as in openvpn, at most
+    /// `u32::MAX`: a value with a sub-second fraction, or a larger one, is refused.
+    pub reneg_sec: Duration,
 }
 
 impl OpenVpnConfig {
@@ -71,6 +84,13 @@ impl OpenVpnConfig {
             return Err(VpnError::Config(format!(
                 "mtu {} outside 576..=9000",
                 self.mtu
+            )));
+        }
+        if self.reneg_sec.subsec_nanos() != 0 || self.reneg_sec > MAX_RENEG_SEC {
+            return Err(VpnError::Config(format!(
+                "reneg_sec {:?} must be whole seconds, at most {} s; zero disables",
+                self.reneg_sec,
+                MAX_RENEG_SEC.as_secs()
             )));
         }
         Ok(())
@@ -107,7 +127,43 @@ mod tests {
             client_key: ClientKey::from_pem(Vec::new()),
             verify_x509_name: None,
             mtu: DEFAULT_MTU,
+            reneg_sec: DEFAULT_RENEG_SEC,
         };
         assert!(matches!(cfg.validate(), Err(VpnError::Config(_))));
+    }
+
+    #[test]
+    fn reneg_sec_must_be_whole_seconds_within_u32() {
+        let pki = crate::testing::Pki::new();
+        let mut cfg = OpenVpnConfig {
+            remote: "127.0.0.1:1194".parse().unwrap(),
+            ca_pem: pki.ca.pem.clone(),
+            cert_chain_pem: pki.client.pem.clone(),
+            client_key: ClientKey::from_pem(pki.client.key.serialize_pem().into_bytes()),
+            verify_x509_name: None,
+            mtu: DEFAULT_MTU,
+            reneg_sec: Duration::from_millis(500),
+        };
+        for bad in [
+            Duration::from_millis(500),
+            Duration::from_millis(1500),
+            MAX_RENEG_SEC + Duration::from_secs(1),
+            Duration::MAX,
+        ] {
+            cfg.reneg_sec = bad;
+            assert!(
+                matches!(cfg.validate(), Err(VpnError::Config(m)) if m.contains("reneg_sec")),
+                "{bad:?}"
+            );
+        }
+        for ok in [
+            Duration::ZERO,
+            Duration::from_secs(1),
+            DEFAULT_RENEG_SEC,
+            MAX_RENEG_SEC,
+        ] {
+            cfg.reneg_sec = ok;
+            cfg.validate().unwrap();
+        }
     }
 }

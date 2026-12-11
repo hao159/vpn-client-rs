@@ -11,13 +11,15 @@ use vpn_core::{EngineContext, SessionEvent, VpnEngine, VpnError};
 
 use super::*;
 use crate::config::ClientKey;
-use crate::data::{DataChannel, Inbound, OCC_EXIT};
+use crate::data::{DataChannel, DataKeys, Inbound, OCC_EXIT};
 use crate::testing::{PUSH_REPLY, Pki, TestServer};
 
 /// What the server saw and how it behaves.
 #[derive(Default)]
 struct Observed {
     data_packets: Vec<Vec<u8>>,
+    /// Key id of each client data packet carrying an IP packet.
+    data_key_ids: Vec<u8>,
     pings: u32,
     exit_notifications: u32,
     client_datagrams: u32,
@@ -33,6 +35,12 @@ struct Behavior {
     mute: bool,
     /// Send a second PUSH_REPLY after the first data packet.
     repeat_push: bool,
+    /// Start a renegotiation after the first data packet, and send on its key as soon
+    /// as it is ready.
+    renegotiate: bool,
+    /// Send on a renegotiated key only this long after it is ready (or once a client
+    /// packet arrives on it), instead of at once.
+    server_switch_delay: Option<Duration>,
 }
 
 fn swap_addresses(p: &mut [u8]) {
@@ -54,8 +62,11 @@ async fn spawn_server(
     let obs = observed.clone();
     tokio::spawn(async move {
         let mut buf = vec![0u8; 70_000];
-        let mut data: Option<DataChannel> = None;
+        let mut data: Option<DataKeys> = None;
         let mut repeated = false;
+        let mut renegotiated = false;
+        let mut installed = 0;
+        let mut switch_due: Option<(u8, std::time::Instant)> = None;
         let mut out = Vec::new();
         let mut peer: Option<SocketAddr> = None;
         loop {
@@ -74,6 +85,12 @@ async fn spawn_server(
                 }
             };
             peer = Some(from);
+            if let (Some(dc), Some((key_id, at))) = (data.as_mut(), switch_due)
+                && at <= std::time::Instant::now()
+            {
+                switch_due = None;
+                dc.switch_to(key_id);
+            }
             let d = &buf[..n];
             let count = {
                 let mut o = obs.lock().unwrap();
@@ -87,13 +104,21 @@ async fn spawn_server(
                 let Some(dc) = data.as_mut() else { continue };
                 match dc.open(d, std::time::Instant::now()) {
                     Ok(Inbound::Packet(mut p)) => {
-                        obs.lock().unwrap().data_packets.push(p.clone());
+                        {
+                            let mut o = obs.lock().unwrap();
+                            o.data_packets.push(p.clone());
+                            o.data_key_ids.push(crate::wire::split_header(d[0]).1);
+                        }
                         swap_addresses(&mut p);
                         dc.seal(&p, &mut out).unwrap();
                         socket.send_to(&out, from).await.unwrap();
                         if behavior.repeat_push && !repeated {
                             repeated = true;
                             server.send_text(PUSH_REPLY);
+                        }
+                        if behavior.renegotiate && !renegotiated {
+                            renegotiated = true;
+                            server.start_renegotiation();
                         }
                     }
                     Ok(Inbound::Ping) => obs.lock().unwrap().pings += 1,
@@ -108,7 +133,20 @@ async fn spawn_server(
                 if data.is_none()
                     && let Some(k) = &server.keys
                 {
-                    data = Some(DataChannel::new(k, 3, false));
+                    data = Some(DataKeys::new(k, 3, false));
+                }
+                if let (Some(dc), Some((key_id, keys))) =
+                    (data.as_mut(), server.renegotiated.last())
+                    && installed < server.renegotiated.len()
+                {
+                    installed = server.renegotiated.len();
+                    dc.install(*key_id, keys);
+                    match behavior.server_switch_delay {
+                        Some(delay) => {
+                            switch_due = Some((*key_id, std::time::Instant::now() + delay));
+                        }
+                        None => dc.switch_to(*key_id),
+                    }
                 }
             }
             while let Some(d) = server.poll_transmit(std::time::Instant::now()) {
@@ -127,6 +165,7 @@ fn engine(pki: &Pki, remote: SocketAddr) -> OpenVpnEngine {
         client_key: ClientKey::from_pem(pki.client.key.serialize_pem().into_bytes()),
         verify_x509_name: Some("server".into()),
         mtu: crate::DEFAULT_MTU,
+        reneg_sec: crate::DEFAULT_RENEG_SEC,
     })
     .unwrap()
 }
@@ -427,6 +466,15 @@ async fn spawn_reconnecting_server(
     pki: &Pki,
     pushes: Vec<String>,
 ) -> (SocketAddr, Arc<tokio::sync::Notify>, Arc<Mutex<u32>>) {
+    spawn_reconnecting_server_with(pki, pushes, |_| {}).await
+}
+
+/// [`spawn_reconnecting_server`] with `configure` applied to each new connection.
+async fn spawn_reconnecting_server_with(
+    pki: &Pki,
+    pushes: Vec<String>,
+    configure: fn(&mut TestServer),
+) -> (SocketAddr, Arc<tokio::sync::Notify>, Arc<Mutex<u32>>) {
     let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let addr = socket.local_addr().unwrap();
     let config = pki.server_config(&[&TLS13], None);
@@ -464,6 +512,7 @@ async fn spawn_reconnecting_server(
                 Some(i) => i,
                 None => {
                     let mut server = TestServer::new(config.clone());
+                    configure(&mut server);
                     server.push_reply = pushes[connections.len().min(pushes.len() - 1)].clone();
                     connections.push((from, Connection { server, data: None }));
                     *count.lock().unwrap() += 1;
@@ -628,4 +677,153 @@ async fn a_rebind_with_another_address_fails_the_session() {
     );
     assert_eq!(*accepted.lock().unwrap(), 2);
     session.disconnect().await.unwrap();
+}
+
+/// The server renegotiates after the first packet: the client keeps sending on the old
+/// key, which the server still opens, until the first packet on the new key arrives.
+#[tokio::test]
+async fn server_renegotiation_moves_traffic_to_the_new_key() {
+    let pki = Pki::new();
+    let behavior = Behavior {
+        renegotiate: true,
+        ..Behavior::default()
+    };
+    let (addr, obs) = spawn_server(&pki, PUSH_REPLY.into(), behavior).await;
+    let (ctx, cancel, _events) = ctx(Duration::from_secs(10));
+    let mut t = engine(&pki, addr).connect(ctx).await.unwrap();
+    for _ in 0..3 {
+        t.packets.tx.send(ip(ME, SERVER, 40).into()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), t.packets.rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    let ids = obs.lock().unwrap().data_key_ids.clone();
+    assert_eq!(ids, [0, 0, 1]);
+    assert!(!t.driver.is_finished());
+    cancel.cancel();
+    t.driver.await.unwrap().unwrap();
+}
+
+/// A server that never answers a renegotiation: the first key carries traffic until its
+/// tran-window ends, then the tunnel is lost and the session rebinds.
+#[tokio::test]
+async fn an_unanswered_renegotiation_expires_the_key_and_the_session_rebinds() {
+    failed_renegotiation_expires_the_key_and_rebinds(|s| s.ignore_renegotiation = true).await;
+}
+
+/// A server that resets its session when the renegotiation fails, refusing the old
+/// session's control packets while the old data key lives on: the same outcome.
+#[tokio::test]
+async fn a_server_session_reset_expires_the_key_and_the_session_rebinds() {
+    failed_renegotiation_expires_the_key_and_rebinds(|s| s.reset_on_renegotiation = true).await;
+}
+
+/// The client keeps data on the old key while it works, and the session rebinds once
+/// the key expires.
+async fn failed_renegotiation_expires_the_key_and_rebinds(configure: fn(&mut TestServer)) {
+    let pki = Pki::new();
+    let (addr, _exit, accepted) =
+        spawn_reconnecting_server_with(&pki, vec![PUSH_REPLY.into()], configure).await;
+    let timers = RekeyTimers {
+        reneg: Some(Duration::from_secs(1)),
+        hand_window: Duration::from_millis(500),
+        tran_window: Duration::from_secs(2),
+    };
+    let (tx, mut generations) = mpsc::unbounded_channel();
+    let mut session = vpn_core::TunnelSession::connect_managed(
+        Arc::new(engine(&pki, addr).with_rekey_timers(timers)),
+        vpn_core::SessionOptions::default(),
+        Arc::new(Generations(tx)),
+    )
+    .await
+    .unwrap();
+    let connected = std::time::Instant::now();
+    let mut events = session.take_events().unwrap();
+    let mut first = generations.recv().await.unwrap();
+    // The first attempt starts 1 s after connect and fails 0.5 s later; the old key
+    // still works.
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    echo(&mut first, ME).await;
+    // Its end of life is tran-window (2 s) after the first attempt.
+    let mut second = tokio::time::timeout(Duration::from_secs(10), generations.recv())
+        .await
+        .expect("no second generation")
+        .unwrap();
+    assert!(
+        connected.elapsed() >= Duration::from_millis(2900),
+        "{:?}",
+        connected.elapsed()
+    );
+    let mut state = session.watch_state();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        state.wait_for(|s| *s == vpn_core::SessionState::Connected),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let seen = drain_events(&mut events);
+    assert!(
+        seen.contains(&SessionEvent::StateChanged(
+            vpn_core::SessionState::Reconnecting { attempt: 0 }
+        )),
+        "{seen:?}"
+    );
+    echo(&mut second, ME).await;
+    assert!(*accepted.lock().unwrap() >= 2);
+    session.disconnect().await.unwrap();
+}
+
+/// The server holds its send switch back, so nothing arrives on the new key: the client
+/// moves sending to it on its own timer, hand-window after the start, and echoes keep
+/// flowing throughout.
+#[tokio::test]
+async fn client_switches_to_the_new_key_on_its_timer() {
+    let pki = Pki::new();
+    let behavior = Behavior {
+        renegotiate: true,
+        server_switch_delay: Some(Duration::from_secs(10)),
+        ..Behavior::default()
+    };
+    let (addr, obs) = spawn_server(&pki, PUSH_REPLY.into(), behavior).await;
+    let (ctx, cancel, _events) = ctx(Duration::from_secs(10));
+    // No client timer: the switch delay is the whole hand-window.
+    let timers = RekeyTimers {
+        reneg: None,
+        hand_window: Duration::from_secs(1),
+        tran_window: Duration::from_secs(30),
+    };
+    let mut t = engine(&pki, addr)
+        .with_rekey_timers(timers)
+        .connect(ctx)
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    let mut switched_after = None;
+    for _ in 0..12 {
+        t.packets.tx.send(ip(ME, SERVER, 40).into()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), t.packets.rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if switched_after.is_none() && obs.lock().unwrap().data_key_ids.last() == Some(&1) {
+            switched_after = Some(started.elapsed());
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let ids = obs.lock().unwrap().data_key_ids.clone();
+    assert_eq!(ids.len(), 12);
+    // The renegotiation starts after the first echo; the switch comes a hand-window later.
+    let switched_after = switched_after.expect("the client never switched");
+    assert!(
+        switched_after >= Duration::from_millis(900) && switched_after < Duration::from_secs(3),
+        "{switched_after:?} {ids:?}"
+    );
+    let first_new = ids.iter().position(|id| *id == 1).unwrap();
+    assert!(ids[..first_new].iter().all(|id| *id == 0), "{ids:?}");
+    assert!(ids[first_new..].iter().all(|id| *id == 1), "{ids:?}");
+    cancel.cancel();
+    t.driver.await.unwrap().unwrap();
 }

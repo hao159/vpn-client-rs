@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use tokio_util::sync::CancellationToken;
 use vpn_core::{EngineContext, EstablishedTunnel, SessionEvent, VpnEngine};
-use vpn_openvpn::{ClientKey, DEFAULT_MTU, OpenVpnConfig, OpenVpnEngine};
+use vpn_openvpn::{ClientKey, DEFAULT_MTU, DEFAULT_RENEG_SEC, OpenVpnConfig, OpenVpnEngine};
 
 fn env(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"))
@@ -27,6 +27,7 @@ async fn connect() -> (EstablishedTunnel, CancellationToken, Duration) {
         client_key: ClientKey::from_pem(read(&env("VPNRS_OVPN_KEY"))),
         verify_x509_name: None,
         mtu: DEFAULT_MTU,
+        reneg_sec: DEFAULT_RENEG_SEC,
     };
     let engine = OpenVpnEngine::new(config).unwrap();
     let cancel = CancellationToken::new();

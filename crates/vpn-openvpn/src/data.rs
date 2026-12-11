@@ -3,11 +3,16 @@
 //! Packet layout (openvpn `crypto.c`, `ssl.c`): `[DATA_V2 << 3 | key_id][peer_id:24]
 //! [packet_id:32][tag:16][ciphertext]`. Nonce = `packet_id ‖ implicit_iv(8)`; additional
 //! data = the first four header bytes ‖ `packet_id`. The tag precedes the ciphertext.
+//!
+//! [`DataChannel`] is one key id. [`DataKeys`] holds the keys of a session across
+//! renegotiations: each with its own replay window, inbound accepted on every installed
+//! key, outbound on one key chosen by the renegotiation rules.
 
 use std::time::{Duration, Instant};
 
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, Tag, UnboundKey};
 use vpn_core::{ReplayWindow, VpnError};
+use zeroize::Zeroize;
 
 use crate::control::{KEY_MATERIAL_LEN, KeyMaterial};
 use crate::wire::{DATA_V2, split_header};
@@ -31,8 +36,12 @@ pub(crate) const OVERHEAD: usize = HEADER + TAG;
 /// Late packets (openvpn default `replay-window 64 15`; the 64-packet window is
 /// [`vpn_core::REPLAY_WINDOW`]) are accepted only this long after a higher packet id arrived.
 const REPLAY_TIME: Duration = Duration::from_secs(15);
+/// Outbound packet id from which the client asks for a renegotiation (openvpn
+/// `packet_id.h`, `PACKET_ID_WRAP_TRIGGER`), well before the id would wrap.
+pub(crate) const RENEGOTIATE_AT_PACKET_ID: u32 = 0xFF00_0000;
 
-/// One direction's key: cipher key and implicit IV.
+/// One direction's key: cipher key and implicit IV. The implicit IV is zeroized on drop;
+/// ring keeps its expanded AES key schedule in memory it does not zeroize.
 struct DirectionKey {
     key: LessSafeKey,
     implicit_iv: [u8; 8],
@@ -59,6 +68,12 @@ impl DirectionKey {
     }
 }
 
+impl Drop for DirectionKey {
+    fn drop(&mut self) {
+        self.implicit_iv.zeroize();
+    }
+}
+
 /// What an accepted data packet carried.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Inbound {
@@ -81,8 +96,9 @@ pub(crate) enum DropReason {
     Auth,
 }
 
-/// Data channel of one session (key id 0).
+/// Data channel of one key id.
 pub(crate) struct DataChannel {
+    key_id: u8,
     tx: DirectionKey,
     rx: DirectionKey,
     peer_id: u32,
@@ -91,8 +107,15 @@ pub(crate) struct DataChannel {
 }
 
 impl DataChannel {
-    /// Splits the TLS-EKM block: client→server keys first. `client` selects our side.
+    /// Splits the TLS-EKM block of key id 0: client→server keys first. `client` selects
+    /// our side.
     pub(crate) fn new(keys: &KeyMaterial, peer_id: u32, client: bool) -> Self {
+        Self::for_key(0, keys, peer_id, client)
+    }
+
+    /// [`DataChannel::new`] for key id `key_id` (0..=7).
+    pub(crate) fn for_key(key_id: u8, keys: &KeyMaterial, peer_id: u32, client: bool) -> Self {
+        debug_assert!(key_id < 8, "key ids are three bits");
         let half = KEY_MATERIAL_LEN / 2;
         let (c2s, s2c) = (
             DirectionKey::new(&keys[..half]),
@@ -100,6 +123,7 @@ impl DataChannel {
         );
         let (tx, rx) = if client { (c2s, s2c) } else { (s2c, c2s) };
         Self {
+            key_id: key_id & 0x07,
             tx,
             rx,
             peer_id: peer_id & 0x00ff_ffff,
@@ -110,16 +134,26 @@ impl DataChannel {
 
     fn header(&self) -> [u8; 4] {
         let mut h = (self.peer_id).to_be_bytes();
-        h[0] = DATA_V2 << 3;
+        h[0] = (DATA_V2 << 3) | self.key_id;
         h
+    }
+
+    /// True once the next packet id reached [`RENEGOTIATE_AT_PACKET_ID`].
+    pub(crate) fn wants_renegotiation(&self) -> bool {
+        self.next_tx_id >= RENEGOTIATE_AT_PACKET_ID
+    }
+
+    /// True when every packet id is used: [`DataChannel::seal`] fails from now on.
+    fn exhausted(&self) -> bool {
+        self.next_tx_id == u32::MAX
     }
 
     /// Encrypts `plaintext` into `out` (cleared first). Fails with `TunnelLost` before
     /// the 32-bit packet id would wrap: the key must not be reused.
     pub(crate) fn seal(&mut self, plaintext: &[u8], out: &mut Vec<u8>) -> Result<(), VpnError> {
-        if self.next_tx_id == u32::MAX {
+        if self.exhausted() {
             return Err(VpnError::TunnelLost(
-                "data channel packet ids exhausted; renegotiation is not supported".into(),
+                "data channel packet ids exhausted before a renegotiation replaced the key".into(),
             ));
         }
         let id = self.next_tx_id;
@@ -149,7 +183,7 @@ impl DataChannel {
         let (opcode, key_id) = split_header(datagram[0]);
         let peer = u32::from_be_bytes([0, datagram[1], datagram[2], datagram[3]]);
         let id = u32::from_be_bytes(datagram[4..8].try_into().expect("4 bytes"));
-        if opcode != DATA_V2 || key_id != 0 || peer != self.peer_id || id == 0 {
+        if opcode != DATA_V2 || key_id != self.key_id || peer != self.peer_id || id == 0 {
             return Err(DropReason::Header);
         }
         if !self.replay.check(id, now) {
@@ -173,6 +207,135 @@ impl DataChannel {
         } else {
             Inbound::Packet(buf)
         })
+    }
+}
+
+/// Most keys held at once: the current key, the lame duck and a key that was just
+/// installed. The renegotiation logic retires keys before a fourth is installed.
+const MAX_KEYS: usize = 3;
+
+/// The data keys of one session, oldest first.
+///
+/// Every installed key opens inbound packets with its own replay window. Outbound
+/// packets use one key: a newly installed key takes over only when
+/// [`DataKeys::switch_to`] names it or the first authenticated packet arrives on it, as
+/// openvpn's `tls_select_encryption_key` keeps the older key until then.
+pub(crate) struct DataKeys {
+    peer_id: u32,
+    client: bool,
+    keys: Vec<DataChannel>,
+    /// Key id used for sealing; always one of `keys`.
+    send: u8,
+}
+
+impl DataKeys {
+    /// Starts with key id 0 from the first handshake's key material.
+    pub(crate) fn new(keys: &KeyMaterial, peer_id: u32, client: bool) -> Self {
+        Self {
+            peer_id,
+            client,
+            keys: vec![DataChannel::for_key(0, keys, peer_id, client)],
+            send: 0,
+        }
+    }
+
+    fn position(&self, key_id: u8) -> Option<usize> {
+        self.keys.iter().position(|k| k.key_id == key_id)
+    }
+
+    /// Adds the keys of a completed renegotiation as the newest key. Inbound packets
+    /// open on it at once; sending stays on the current key.
+    pub(crate) fn install(&mut self, key_id: u8, keys: &KeyMaterial) {
+        if let Some(i) = self.position(key_id) {
+            // A key id comes back only after it was retired; replace a stale entry.
+            self.keys.remove(i);
+        }
+        if self.keys.len() >= MAX_KEYS {
+            debug_assert!(false, "more than {MAX_KEYS} data keys");
+            let oldest = self.keys[0].key_id;
+            self.retire(oldest);
+        }
+        self.keys.push(DataChannel::for_key(
+            key_id,
+            keys,
+            self.peer_id,
+            self.client,
+        ));
+        if self.position(self.send).is_none() {
+            self.send = key_id;
+        }
+    }
+
+    /// Sends on `key_id` from now on, if it is installed and newer than the send key.
+    /// Never moves back to an older key.
+    pub(crate) fn switch_to(&mut self, key_id: u8) {
+        if let (Some(new), Some(cur)) = (self.position(key_id), self.position(self.send))
+            && new > cur
+        {
+            self.send = key_id;
+        }
+    }
+
+    /// Drops `key_id`; its implicit IVs are zeroized. When it was the send key, sending
+    /// moves to the oldest remaining key.
+    pub(crate) fn retire(&mut self, key_id: u8) {
+        let Some(i) = self.position(key_id) else {
+            return;
+        };
+        self.keys.remove(i);
+        if self.send == key_id
+            && let Some(first) = self.keys.first()
+        {
+            self.send = first.key_id;
+        }
+    }
+
+    /// Key id used for sealing.
+    #[cfg(test)]
+    pub(crate) fn send_key_id(&self) -> u8 {
+        self.send
+    }
+
+    /// Moves the newest key's next outbound packet id, to reach the trigger in tests.
+    #[cfg(test)]
+    pub(crate) fn set_next_packet_id(&mut self, id: u32) {
+        if let Some(k) = self.keys.last_mut() {
+            k.next_tx_id = id;
+        }
+    }
+
+    /// True when the newest key, the one sending ends up on, reached the packet-id
+    /// renegotiation trigger.
+    pub(crate) fn wants_renegotiation(&self) -> bool {
+        self.keys
+            .last()
+            .is_some_and(DataChannel::wants_renegotiation)
+    }
+
+    /// Seals with the send key. A send key whose packet ids are exhausted hands over to
+    /// the newest key, when there is a newer one, instead of failing.
+    pub(crate) fn seal(&mut self, plaintext: &[u8], out: &mut Vec<u8>) -> Result<(), VpnError> {
+        let Some(mut i) = self.position(self.send) else {
+            return Err(VpnError::Engine("no data channel key to send on".into()));
+        };
+        if self.keys[i].exhausted() && i + 1 < self.keys.len() {
+            i = self.keys.len() - 1;
+            self.send = self.keys[i].key_id;
+        }
+        self.keys[i].seal(plaintext, out)
+    }
+
+    /// Opens a datagram with the key its header names. The first authenticated packet
+    /// on a key newer than the send key moves sending to that key.
+    pub(crate) fn open(&mut self, datagram: &[u8], now: Instant) -> Result<Inbound, DropReason> {
+        let key_id = datagram
+            .first()
+            .map(|b| split_header(*b).1)
+            .ok_or(DropReason::Header)?;
+        let i = self.position(key_id).ok_or(DropReason::Header)?;
+        let inbound = self.keys[i].open(datagram, now)?;
+        self.switch_to(key_id);
+        Ok(inbound)
     }
 }
 
@@ -338,5 +501,110 @@ mod tests {
             c.seal(b"x", &mut out),
             Err(VpnError::TunnelLost(_))
         ));
+    }
+
+    fn sealed(c: &mut DataChannel, plaintext: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        c.seal(plaintext, &mut out).unwrap();
+        out
+    }
+
+    /// Distinct key material per key id.
+    fn keys_for(key_id: u8) -> KeyMaterial {
+        let mut k = keys();
+        k.iter_mut().for_each(|b| *b ^= key_id.wrapping_mul(0x3b));
+        k
+    }
+
+    #[test]
+    fn key_id_is_in_the_header_and_checked() {
+        let k = keys_for(5);
+        let mut c = DataChannel::for_key(5, &k, 7, true);
+        let mut s = DataChannel::for_key(5, &k, 7, false);
+        let out = sealed(&mut c, b"abc");
+        assert_eq!(out[0], (DATA_V2 << 3) | 5);
+        assert_eq!(
+            s.open(&out, Instant::now()),
+            Ok(Inbound::Packet(b"abc".to_vec()))
+        );
+        let mut other = DataChannel::for_key(4, &k, 7, false);
+        assert_eq!(other.open(&out, Instant::now()), Err(DropReason::Header));
+    }
+
+    #[test]
+    fn old_key_opens_until_retired_and_each_key_has_its_own_replay_window() {
+        let now = Instant::now();
+        let mut client = DataKeys::new(&keys_for(0), 7, true);
+        let mut server0 = DataChannel::for_key(0, &keys_for(0), 7, false);
+        let mut server1 = DataChannel::for_key(1, &keys_for(1), 7, false);
+        let old = sealed(&mut server0, b"old");
+        client.install(1, &keys_for(1));
+        assert_eq!(client.send_key_id(), 0, "sending stays on the old key");
+        assert_eq!(client.open(&old, now), Ok(Inbound::Packet(b"old".to_vec())));
+        assert_eq!(client.open(&old, now), Err(DropReason::Replay));
+        // Packet id 1 on the new key is not a replay of packet id 1 on the old one.
+        let new = sealed(&mut server1, b"new");
+        assert_eq!(new[4..8], old[4..8]);
+        assert_eq!(client.open(&new, now), Ok(Inbound::Packet(b"new".to_vec())));
+        let late = sealed(&mut server0, b"late");
+        assert!(client.open(&late, now).is_ok(), "lame duck still accepted");
+        client.retire(0);
+        let after = sealed(&mut server0, b"after");
+        assert_eq!(client.open(&after, now), Err(DropReason::Header));
+    }
+
+    #[test]
+    fn sending_moves_on_switch_or_first_packet_on_the_new_key_never_back() {
+        let now = Instant::now();
+        let mut client = DataKeys::new(&keys_for(0), 7, true);
+        client.install(1, &keys_for(1));
+        let mut out = Vec::new();
+        client.seal(b"x", &mut out).unwrap();
+        assert_eq!(split_header(out[0]).1, 0);
+        // An inbound packet on the new key moves sending to it.
+        let mut server1 = DataChannel::for_key(1, &keys_for(1), 7, false);
+        client.open(&sealed(&mut server1, b"hi"), now).unwrap();
+        assert_eq!(client.send_key_id(), 1);
+        client.seal(b"x", &mut out).unwrap();
+        assert_eq!(split_header(out[0]).1, 1);
+        // A late switch to an older key is ignored, and so is a forged packet on a new key.
+        client.switch_to(0);
+        assert_eq!(client.send_key_id(), 1);
+        client.install(2, &keys_for(2));
+        let mut forged = sealed(&mut server1, b"f");
+        forged[0] = (DATA_V2 << 3) | 2;
+        assert_eq!(client.open(&forged, now), Err(DropReason::Auth));
+        assert_eq!(client.send_key_id(), 1);
+        client.switch_to(2);
+        assert_eq!(client.send_key_id(), 2);
+    }
+
+    #[test]
+    fn retiring_the_send_key_moves_sending_to_the_oldest_remaining_key() {
+        let mut k = DataKeys::new(&keys_for(0), 7, true);
+        k.install(1, &keys_for(1));
+        k.retire(0);
+        assert_eq!(k.send_key_id(), 1);
+        k.install(2, &keys_for(2));
+        k.install(3, &keys_for(3));
+        k.retire(1);
+        assert_eq!(k.send_key_id(), 2, "the older of the remaining keys");
+    }
+
+    #[test]
+    fn packet_id_trigger_and_handover_on_exhaustion() {
+        let mut k = DataKeys::new(&keys_for(0), 7, true);
+        assert!(!k.wants_renegotiation());
+        k.keys[0].next_tx_id = RENEGOTIATE_AT_PACKET_ID - 1;
+        let mut out = Vec::new();
+        k.seal(b"x", &mut out).unwrap();
+        assert!(k.wants_renegotiation());
+        // The renegotiated key wants no other one, though sending is still on the old key.
+        k.install(1, &keys_for(1));
+        assert!(!k.wants_renegotiation());
+        k.keys[0].next_tx_id = u32::MAX;
+        k.seal(b"x", &mut out).unwrap();
+        assert_eq!(split_header(out[0]).1, 1, "exhausted send key hands over");
+        assert_eq!(k.send_key_id(), 1);
     }
 }

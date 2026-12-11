@@ -1,7 +1,7 @@
 ---
 title: "M7 — Production OpenVPN and IPsec"
 description: "Take the OpenVPN and IKEv2/IPsec prototypes to sessions that outlive the server's rekey, with tls-crypt, tls-auth, username/password and failover for OpenVPN, rekeying for IPsec, session rebinding, TOML profiles with an .ovpn importer, daemon support with a credential prompt relay, and live UDP and DNS checks."
-status: pending
+status: in-progress
 priority: P1
 effort: 178h
 branch: feat/m7-production-openvpn-ipsec
@@ -53,12 +53,12 @@ flowchart LR
 
 | # | Phase | Status |
 |---|-------|--------|
-| 1 | [ADRs and roadmap](./phase-01-adr-and-roadmap.md) | Pending |
-| 2 | [Session rebinding for OpenVPN and IPsec](./phase-02-session-rebinding-for-openvpn-and-ipsec.md) | Pending |
-| 3 | [OpenVPN renegotiation](./phase-03-openvpn-renegotiation.md) | Pending |
+| 1 | [ADRs and roadmap](./phase-01-adr-and-roadmap.md) | Completed (#29) |
+| 2 | [Session rebinding for OpenVPN and IPsec](./phase-02-session-rebinding-for-openvpn-and-ipsec.md) | Completed (#30) |
+| 3 | [OpenVPN renegotiation](./phase-03-openvpn-renegotiation.md) | Completed (#32) |
 | 4 | [OpenVPN tls-crypt and tls-auth](./phase-04-openvpn-tls-crypt-and-tls-auth.md) | Pending |
 | 5 | [OpenVPN username/password and remote failover](./phase-05-openvpn-user-auth-and-remote-failover.md) | Pending |
-| 6 | [IPsec rekey as responder](./phase-06-ipsec-responder-rekey.md) | Pending |
+| 6 | [IPsec rekey as responder](./phase-06-ipsec-responder-rekey.md) | Completed (#31) |
 | 7 | [IPsec rekey as initiator and reauthentication](./phase-07-ipsec-initiator-rekey-and-reauth.md) | Pending |
 | 8 | [Profiles for OpenVPN and IPsec](./phase-08-profiles-for-openvpn-and-ipsec.md) | Pending |
 | 9 | [.ovpn import](./phase-09-ovpn-import.md) | Pending |

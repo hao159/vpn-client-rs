@@ -3,7 +3,12 @@
 //! Takes UDP datagrams from `HARD_RESET_CLIENT_V2` through TLS, key method 2 and
 //! `PUSH_REQUEST`/`PUSH_REPLY` to a validated [`PushOptions`] plus 256 bytes of TLS-EKM
 //! key material, then keeps running for the lifetime of the tunnel (ACKs, repeated
-//! pushes, `RESTART`/`HALT`, renegotiation requests).
+//! pushes, `RESTART`/`HALT`, renegotiations).
+//!
+//! Every key id has its own [`KeySlot`]: a reliability layer whose message ids start at
+//! 0, a TLS session and a key method 2 exchange. The first slot is key id 0; each
+//! renegotiation opens a slot with the next key id on the same session ids (see
+//! `rekey`).
 //!
 //! Control packets are not authenticated (no tls-auth or tls-crypt): the first valid
 //! `HARD_RESET_SERVER_V2` pins the server session id and every later packet from a
@@ -25,6 +30,10 @@ use crate::wire::{
     CONTROL_V1, ControlPacket, HARD_RESET_CLIENT_V2, HARD_RESET_SERVER_V2, Reader, SOFT_RESET_V1,
     SessionId,
 };
+
+mod rekey;
+
+pub(crate) use rekey::{KeyEvent, RekeyTimers};
 
 /// Size of the TLS-EKM output: 2 x (cipher 64 + hmac 64).
 pub(crate) const KEY_MATERIAL_LEN: usize = 256;
@@ -63,15 +72,16 @@ pub(crate) struct Established {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
-    /// Waiting for `HARD_RESET_SERVER_V2`.
+    /// Waiting for the server's reset: `HARD_RESET_SERVER_V2` for key id 0,
+    /// `SOFT_RESET_V1` for a renegotiation.
     Reset,
     /// TLS handshake in progress.
     Tls,
     /// Our key method 2 message is sent; waiting for the server's.
     KeyMethod,
-    /// Waiting for `PUSH_REPLY`.
+    /// Waiting for `PUSH_REPLY` (key id 0 only).
     Push,
-    /// Push accepted and keys exported.
+    /// Keys exported: after the push for key id 0, after key method 2 for a renegotiation.
     Established,
 }
 
@@ -84,22 +94,49 @@ pub(crate) struct ControlDrops {
     pub(crate) foreign_session: u64,
     /// Message ids outside the receive window.
     pub(crate) out_of_window: u64,
+    /// Packets for a key id with no slot, including soft resets with an unexpected key id.
+    pub(crate) unknown_key: u64,
+    /// Lame ducks whose control exchange failed: their control state was dropped while
+    /// their data keys stay until their end of life.
+    pub(crate) lame_duck_failed: u64,
 }
 
-/// Client control channel for one OpenVPN session.
-pub(crate) struct ControlChannel {
+/// Why processing a key slot failed.
+enum SlotError {
+    /// The server ended the session (`AUTH_FAILED`, `HALT`, `RESTART`): fatal on any key.
+    Server(VpnError),
+    /// This key's TLS or key method exchange failed: fatal on key id 0, the end of that
+    /// attempt on a renegotiation.
+    Exchange(VpnError),
+}
+
+impl From<VpnError> for SlotError {
+    fn from(e: VpnError) -> Self {
+        Self::Exchange(e)
+    }
+}
+
+/// Control state of one key id.
+struct KeySlot {
+    key_id: u8,
     phase: Phase,
-    local_sid: SessionId,
-    remote_sid: Option<SessionId>,
     reliable: Reliable,
     tls: ClientConnection,
     /// Plaintext received from TLS and not yet parsed.
     plaintext: Vec<u8>,
-    /// In-order messages consumed so far (message 0 is the server reset).
+    /// In-order messages consumed so far (message 0 is the server's reset).
     delivered: u64,
+    /// When the slot was opened; a renegotiation's `hand-window` counts from here.
+    opened: Instant,
+    /// When the key was established; the client's renegotiation timer counts from here.
+    established_at: Option<Instant>,
+    /// End of life, set once a renegotiation starts to replace this key.
+    must_die: Option<Instant>,
     push_request_at: Option<Instant>,
+    /// Handshake result of key id 0, until handed out.
     established: Option<Established>,
-    drops: ControlDrops,
+    /// Data keys of a renegotiated key, until handed out.
+    keys: Option<KeyMaterial>,
 }
 
 /// Maps a rustls failure.
@@ -185,140 +222,81 @@ pub(crate) fn server_key_method_2_len(buf: &[u8]) -> Result<Option<usize>, VpnEr
     Ok(Some(buf.len() - r.0.len()))
 }
 
-impl ControlChannel {
-    /// Starts a session: queues `HARD_RESET_CLIENT_V2` for the first
-    /// [`ControlChannel::poll_transmit`].
-    pub(crate) fn new(config: Arc<ClientConfig>, server: IpAddr) -> Result<Self, VpnError> {
-        let mut local_sid = [0u8; 8];
-        getrandom::fill(&mut local_sid).map_err(|e| VpnError::Engine(format!("rng: {e}")))?;
-        Self::with_session_id(config, server, local_sid)
-    }
+fn oversized() -> VpnError {
+    VpnError::Handshake(format!(
+        "control message exceeds {MAX_CONTROL_MESSAGE} bytes"
+    ))
+}
 
-    /// [`ControlChannel::new`] with a chosen local session id instead of a random one,
-    /// so a fuzzer can echo it and a crash input reproduces.
-    #[cfg(any(test, feature = "testing"))]
-    pub(crate) fn with_pinned_session_id(
+impl KeySlot {
+    /// Opens the slot of `key_id` and queues our reset: `HARD_RESET_CLIENT_V2` for the
+    /// first key (`remote_sid` unknown), `SOFT_RESET_V1` for a renegotiation.
+    fn new(
         config: Arc<ClientConfig>,
         server: IpAddr,
         local_sid: SessionId,
-    ) -> Result<Self, VpnError> {
-        Self::with_session_id(config, server, local_sid)
-    }
-
-    fn with_session_id(
-        config: Arc<ClientConfig>,
-        server: IpAddr,
-        local_sid: SessionId,
+        remote_sid: Option<SessionId>,
+        key_id: u8,
+        now: Instant,
     ) -> Result<Self, VpnError> {
         let tls = ClientConnection::new(config, ServerName::IpAddress(server.into()))
             .map_err(|e| tls_error(e, false))?;
-        let mut reliable = Reliable::new(local_sid);
-        reliable.queue(HARD_RESET_CLIENT_V2, Vec::new());
+        let mut reliable = Reliable::for_key(local_sid, key_id);
+        let reset = match remote_sid {
+            Some(sid) => {
+                reliable.set_remote_session(sid);
+                SOFT_RESET_V1
+            }
+            None => HARD_RESET_CLIENT_V2,
+        };
+        reliable.queue(reset, Vec::new());
         Ok(Self {
+            key_id,
             phase: Phase::Reset,
-            local_sid,
-            remote_sid: None,
             reliable,
             tls,
             plaintext: Vec::new(),
             delivered: 0,
+            opened: now,
+            established_at: None,
+            must_die: None,
             push_request_at: None,
             established: None,
-            drops: ControlDrops::default(),
+            keys: None,
         })
     }
 
-    /// True once the push is accepted and keys are exported.
-    pub(crate) fn is_established(&self) -> bool {
-        self.phase == Phase::Established
+    /// Opcode of the server's first message on this key.
+    fn server_reset(&self) -> u8 {
+        if self.key_id == 0 {
+            HARD_RESET_SERVER_V2
+        } else {
+            SOFT_RESET_V1
+        }
     }
 
-    /// Hands out the handshake result once.
-    pub(crate) fn take_established(&mut self) -> Option<Established> {
-        self.established.take()
-    }
-
-    /// Drop counters.
-    pub(crate) fn drops(&self) -> ControlDrops {
-        self.drops
-    }
-
-    /// Retransmissions so far.
-    pub(crate) fn retransmits(&self) -> u64 {
-        self.reliable.stats().retransmits
-    }
-
-    /// Processes one control datagram. Unauthenticated garbage is dropped and counted;
-    /// only protocol failures of the pinned session return an error. Returns true when
-    /// TLS-authenticated plaintext arrived.
-    pub(crate) fn handle_datagram(
+    /// Feeds one packet of this key id through the reliability layer, TLS and the
+    /// plaintext messages. Returns true when TLS-authenticated plaintext arrived.
+    fn receive(
         &mut self,
-        datagram: &[u8],
+        p: ControlPacket,
         now: Instant,
-    ) -> Result<bool, VpnError> {
-        let Ok(p) = ControlPacket::decode(datagram) else {
-            self.drops.malformed += 1;
-            return Ok(false);
-        };
-        if p.ack_session_id.is_some_and(|sid| sid != self.local_sid) {
-            self.drops.foreign_session += 1;
-            return Ok(false);
-        }
-        match self.remote_sid {
-            None => {
-                // Pin only a reset that is message 0 and acknowledges our own reset
-                // (also checked above: the acknowledged session must be ours). A blind
-                // spoofer cannot know our random session id.
-                if p.opcode != HARD_RESET_SERVER_V2
-                    || p.key_id != 0
-                    || p.message_id != Some(0)
-                    || p.ack_session_id.is_none()
-                    || !p.acks.contains(&0)
-                {
-                    self.drops.foreign_session += 1;
-                    return Ok(false);
-                }
-                self.remote_sid = Some(p.session_id);
-                self.reliable.set_remote_session(p.session_id);
-                self.phase = Phase::Tls;
-            }
-            Some(sid) if sid != p.session_id => {
-                self.drops.foreign_session += 1;
-                return Ok(false);
-            }
-            Some(_) => {
-                if p.opcode == SOFT_RESET_V1 {
-                    return Err(VpnError::TunnelLost(
-                        "server started a renegotiation (reneg-sec), which this client does not support"
-                            .into(),
-                    ));
-                }
-                // Only message 0 of the pinned session is a reset; a retransmitted one
-                // is re-acknowledged below, any other is dropped.
-                if p.opcode == HARD_RESET_SERVER_V2 && p.message_id != Some(0) {
-                    self.drops.foreign_session += 1;
-                    return Ok(false);
-                }
-                if p.key_id != 0
-                    || (p.opcode != CONTROL_V1
-                        && p.opcode != HARD_RESET_SERVER_V2
-                        && p.message_id.is_some())
-                {
-                    self.drops.malformed += 1;
-                    return Ok(false);
-                }
-            }
-        }
+        drops: &mut ControlDrops,
+    ) -> Result<bool, SlotError> {
         self.reliable.on_acks(&p.acks);
         if let Some(id) = p.message_id
             && self.reliable.on_message(id, p.payload) == Received::OutOfWindow
         {
-            self.drops.out_of_window += 1;
+            drops.out_of_window += 1;
         }
         let mut authenticated = false;
         while let Some(payload) = self.reliable.pop_in_order() {
             self.delivered += 1;
-            if self.delivered == 1 || payload.is_empty() {
+            if self.delivered == 1 {
+                // The server's reset: the TLS handshake starts now.
+                if self.phase == Phase::Reset {
+                    self.phase = Phase::Tls;
+                }
                 continue;
             }
             let mut rd = &payload[..];
@@ -349,15 +327,16 @@ impl ControlChannel {
             self.phase = Phase::KeyMethod;
         }
         self.process_messages(now)?;
-        self.flush_tls()?;
+        if self.phase != Phase::Reset {
+            // Our ClientHello follows the server's reset, never precedes it.
+            self.flush_tls()?;
+        }
         Ok(authenticated)
     }
 
     fn read_plaintext(&mut self, n: usize) -> Result<(), VpnError> {
         if self.plaintext.len() + n > MAX_CONTROL_MESSAGE * 2 {
-            return Err(VpnError::Handshake(format!(
-                "control message exceeds {MAX_CONTROL_MESSAGE} bytes"
-            )));
+            return Err(oversized());
         }
         let start = self.plaintext.len();
         self.plaintext.resize(start + n, 0);
@@ -368,36 +347,37 @@ impl ControlChannel {
     }
 
     /// Parses complete plaintext messages for the current phase.
-    fn process_messages(&mut self, now: Instant) -> Result<(), VpnError> {
+    fn process_messages(&mut self, now: Instant) -> Result<(), SlotError> {
         loop {
             match self.phase {
                 Phase::Reset | Phase::Tls => return Ok(()),
                 Phase::KeyMethod => {
                     let Some(len) = server_key_method_2_len(&self.plaintext)? else {
                         if self.plaintext.len() > MAX_CONTROL_MESSAGE {
-                            return Err(VpnError::Handshake(format!(
-                                "control message exceeds {MAX_CONTROL_MESSAGE} bytes"
-                            )));
+                            return Err(oversized().into());
                         }
                         return Ok(());
                     };
                     self.plaintext.drain(..len);
-                    self.phase = Phase::Push;
-                    self.send_push_request(now)?;
+                    if self.key_id == 0 {
+                        self.phase = Phase::Push;
+                        self.send_push_request(now)?;
+                    } else {
+                        // A renegotiation sends no PUSH_REQUEST: the options stay, and
+                        // the keys come from the new TLS session.
+                        self.keys = Some(self.export_keys()?);
+                        self.phase = Phase::Established;
+                    }
                 }
                 Phase::Push | Phase::Established => {
                     let Some(end) = self.plaintext.iter().position(|b| *b == 0) else {
                         if self.plaintext.len() > MAX_CONTROL_MESSAGE {
-                            return Err(VpnError::Handshake(format!(
-                                "control message exceeds {MAX_CONTROL_MESSAGE} bytes"
-                            )));
+                            return Err(oversized().into());
                         }
                         return Ok(());
                     };
                     if end > MAX_CONTROL_MESSAGE {
-                        return Err(VpnError::Handshake(format!(
-                            "control message exceeds {MAX_CONTROL_MESSAGE} bytes"
-                        )));
+                        return Err(oversized().into());
                     }
                     let msg: Vec<u8> = self.plaintext.drain(..=end).take(end).collect();
                     let text = String::from_utf8_lossy(&msg);
@@ -407,19 +387,18 @@ impl ControlChannel {
         }
     }
 
-    fn handle_text(&mut self, text: &str) -> Result<(), VpnError> {
+    fn export_keys(&self) -> Result<KeyMaterial, VpnError> {
+        self.tls
+            .export_keying_material(Zeroizing::new([0u8; KEY_MATERIAL_LEN]), EKM_LABEL, None)
+            .map_err(|e| tls_error(e, false))
+    }
+
+    fn handle_text(&mut self, text: &str) -> Result<(), SlotError> {
         let name = text.split([',', ' ', ':']).next().unwrap_or_default();
         match name {
             "PUSH_REPLY" if self.phase == Phase::Push => {
-                let push = push::parse(text)?;
-                let keys = self
-                    .tls
-                    .export_keying_material(
-                        Zeroizing::new([0u8; KEY_MATERIAL_LEN]),
-                        EKM_LABEL,
-                        None,
-                    )
-                    .map_err(|e| tls_error(e, false))?;
+                let push = push::parse(text).map_err(VpnError::from)?;
+                let keys = self.export_keys()?;
                 self.established = Some(Established {
                     push,
                     keys,
@@ -431,16 +410,30 @@ impl ControlChannel {
             "PUSH_REPLY" => tracing::debug!("ignoring repeated PUSH_REPLY"),
             "AUTH_FAILED" => {
                 let reason = text.strip_prefix("AUTH_FAILED").unwrap_or_default();
-                return Err(VpnError::Rejected(format!(
+                return Err(SlotError::Server(VpnError::Rejected(format!(
                     "server: AUTH_FAILED{}",
                     sanitize(reason)
-                )));
+                ))));
             }
-            "HALT" => return Err(VpnError::Rejected(format!("server: {}", sanitize(text)))),
-            "RESTART" if self.phase == Phase::Established => {
-                return Err(VpnError::TunnelLost(format!("server: {}", sanitize(text))));
+            "HALT" => {
+                return Err(SlotError::Server(VpnError::Rejected(format!(
+                    "server: {}",
+                    sanitize(text)
+                ))));
             }
-            "RESTART" => return Err(VpnError::Rejected(format!("server: {}", sanitize(text)))),
+            // Any key after the first belongs to an established session.
+            "RESTART" if self.phase == Phase::Established || self.key_id != 0 => {
+                return Err(SlotError::Server(VpnError::TunnelLost(format!(
+                    "server: {}",
+                    sanitize(text)
+                ))));
+            }
+            "RESTART" => {
+                return Err(SlotError::Server(VpnError::Rejected(format!(
+                    "server: {}",
+                    sanitize(text)
+                ))));
+            }
             other => tracing::debug!(message = %sanitize(other), "ignoring control message"),
         }
         Ok(())
@@ -469,8 +462,8 @@ impl ControlChannel {
         Ok(())
     }
 
-    /// Next datagram to send at `now`; call until `None`. Also retries `PUSH_REQUEST`.
-    pub(crate) fn poll_transmit(&mut self, now: Instant) -> Result<Option<Vec<u8>>, VpnError> {
+    /// Next packet of this key to send at `now`; also retries `PUSH_REQUEST`.
+    fn poll_transmit(&mut self, now: Instant) -> Result<Option<ControlPacket>, VpnError> {
         if self.push_request_at.is_some_and(|t| t <= now) {
             if self.reliable.has_unacked() {
                 // Earlier messages are still in flight: retry later instead of piling up
@@ -481,18 +474,252 @@ impl ControlChannel {
                 self.flush_tls()?;
             }
         }
-        Ok(self.reliable.poll_transmit(now).map(|p| {
-            let mut out = Vec::with_capacity(64 + p.payload.len());
-            p.encode(&mut out);
-            out
-        }))
+        Ok(self.reliable.poll_transmit(now))
     }
 
-    /// Earliest time [`ControlChannel::poll_transmit`] has something to do.
-    pub(crate) fn next_timeout(&self) -> Option<Instant> {
+    fn next_timeout(&self) -> Option<Instant> {
         [self.reliable.next_timeout(), self.push_request_at]
             .into_iter()
             .flatten()
+            .min()
+    }
+}
+
+/// The slot of `key_id`, from disjoint fields so the caller keeps its other fields.
+fn find_slot<'a>(
+    current: &'a mut KeySlot,
+    lame_duck: &'a mut Option<KeySlot>,
+    pending: &'a mut Option<KeySlot>,
+    key_id: u8,
+) -> Option<&'a mut KeySlot> {
+    if current.key_id == key_id {
+        return Some(current);
+    }
+    [lame_duck.as_mut(), pending.as_mut()]
+        .into_iter()
+        .flatten()
+        .find(|s| s.key_id == key_id)
+}
+
+/// Client control channel for one OpenVPN session.
+pub(crate) struct ControlChannel {
+    tls_config: Arc<ClientConfig>,
+    server: IpAddr,
+    local_sid: SessionId,
+    remote_sid: Option<SessionId>,
+    /// The key in use: key id 0 until the first renegotiation completes.
+    current: KeySlot,
+    /// The key the current one replaced; still opens inbound until its end of life.
+    lame_duck: Option<KeySlot>,
+    /// A renegotiation in progress.
+    pending: Option<KeySlot>,
+    rekey: rekey::Rekey,
+    drops: ControlDrops,
+}
+
+impl ControlChannel {
+    /// Starts a session: queues `HARD_RESET_CLIENT_V2` for the first
+    /// [`ControlChannel::poll_transmit`].
+    pub(crate) fn new(config: Arc<ClientConfig>, server: IpAddr) -> Result<Self, VpnError> {
+        let mut local_sid = [0u8; 8];
+        getrandom::fill(&mut local_sid).map_err(|e| VpnError::Engine(format!("rng: {e}")))?;
+        Self::with_session_id(config, server, local_sid)
+    }
+
+    /// [`ControlChannel::new`] with a chosen local session id instead of a random one,
+    /// so a fuzzer can echo it and a crash input reproduces.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn with_pinned_session_id(
+        config: Arc<ClientConfig>,
+        server: IpAddr,
+        local_sid: SessionId,
+    ) -> Result<Self, VpnError> {
+        Self::with_session_id(config, server, local_sid)
+    }
+
+    /// A channel whose key id 0 counts as established without a handshake, with the
+    /// server session pinned to `remote_sid`, so a fuzzer reaches renegotiation: TLS
+    /// cannot complete on arbitrary input. Its key 0 TLS session never ran, so traffic on
+    /// key 0 fails as it would on a real channel fed garbage.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn established_for_fuzzing(
+        config: Arc<ClientConfig>,
+        server: IpAddr,
+        local_sid: SessionId,
+        remote_sid: SessionId,
+        timers: RekeyTimers,
+        now: Instant,
+    ) -> Result<Self, VpnError> {
+        let mut c = Self::with_session_id(config, server, local_sid)?;
+        c.remote_sid = Some(remote_sid);
+        c.current.reliable.set_remote_session(remote_sid);
+        c.current.phase = Phase::Established;
+        c.set_rekey_timers(timers);
+        c.on_first_key(now);
+        Ok(c)
+    }
+
+    fn with_session_id(
+        config: Arc<ClientConfig>,
+        server: IpAddr,
+        local_sid: SessionId,
+    ) -> Result<Self, VpnError> {
+        let current = KeySlot::new(config.clone(), server, local_sid, None, 0, Instant::now())?;
+        Ok(Self {
+            tls_config: config,
+            server,
+            local_sid,
+            remote_sid: None,
+            current,
+            lame_duck: None,
+            pending: None,
+            rekey: rekey::Rekey::new(),
+            drops: ControlDrops::default(),
+        })
+    }
+
+    /// True once the push is accepted and keys are exported.
+    pub(crate) fn is_established(&self) -> bool {
+        self.current.phase == Phase::Established
+    }
+
+    /// Hands out the handshake result once.
+    pub(crate) fn take_established(&mut self) -> Option<Established> {
+        self.current.established.take()
+    }
+
+    /// Drop counters.
+    pub(crate) fn drops(&self) -> ControlDrops {
+        self.drops
+    }
+
+    fn slots(&self) -> impl Iterator<Item = &KeySlot> {
+        std::iter::once(&self.current)
+            .chain(self.lame_duck.as_ref())
+            .chain(self.pending.as_ref())
+    }
+
+    /// Retransmissions so far, over the live key slots.
+    pub(crate) fn retransmits(&self) -> u64 {
+        self.slots().map(|s| s.reliable.stats().retransmits).sum()
+    }
+
+    /// Processes one control datagram. Unauthenticated garbage is dropped and counted;
+    /// only protocol failures of the pinned session return an error, and a failed
+    /// renegotiation leaves the current key in use. Returns true when TLS-authenticated
+    /// plaintext arrived.
+    pub(crate) fn handle_datagram(
+        &mut self,
+        datagram: &[u8],
+        now: Instant,
+    ) -> Result<bool, VpnError> {
+        let Ok(p) = ControlPacket::decode(datagram) else {
+            self.drops.malformed += 1;
+            return Ok(false);
+        };
+        if p.ack_session_id.is_some_and(|sid| sid != self.local_sid) {
+            self.drops.foreign_session += 1;
+            return Ok(false);
+        }
+        match self.remote_sid {
+            None => {
+                // Pin only a reset that is message 0 and acknowledges our own reset
+                // (also checked above: the acknowledged session must be ours). A blind
+                // spoofer cannot know our random session id.
+                if p.opcode != HARD_RESET_SERVER_V2
+                    || p.key_id != 0
+                    || p.message_id != Some(0)
+                    || p.ack_session_id.is_none()
+                    || !p.acks.contains(&0)
+                {
+                    self.drops.foreign_session += 1;
+                    return Ok(false);
+                }
+                self.remote_sid = Some(p.session_id);
+                self.current.reliable.set_remote_session(p.session_id);
+            }
+            Some(sid) if sid != p.session_id => {
+                self.drops.foreign_session += 1;
+                return Ok(false);
+            }
+            Some(_) => {}
+        }
+        let known = self.slots().any(|s| s.key_id == p.key_id);
+        if !known {
+            if !self.accepts_soft_reset(&p) {
+                self.drops.unknown_key += 1;
+                return Ok(false);
+            }
+            // The server starts a renegotiation: answer on the same key id.
+            self.open_slot(now)?;
+        }
+        let pending = self.pending.as_ref().is_some_and(|s| s.key_id == p.key_id);
+        let lame_duck = self
+            .lame_duck
+            .as_ref()
+            .is_some_and(|s| s.key_id == p.key_id);
+        let was_established = self.is_established();
+        let Some(slot) = find_slot(
+            &mut self.current,
+            &mut self.lame_duck,
+            &mut self.pending,
+            p.key_id,
+        ) else {
+            self.drops.unknown_key += 1;
+            return Ok(false);
+        };
+        // Only message 0 of a key is the server's reset; a retransmitted one is
+        // re-acknowledged by the reliability layer, any other is dropped.
+        let reset = slot.server_reset();
+        if p.opcode == reset && p.message_id != Some(0) {
+            self.drops.foreign_session += 1;
+            return Ok(false);
+        }
+        if p.message_id.is_some() && p.opcode != CONTROL_V1 && p.opcode != reset {
+            self.drops.malformed += 1;
+            return Ok(false);
+        }
+        match slot.receive(p, now, &mut self.drops) {
+            Ok(authenticated) => {
+                if !was_established && self.is_established() {
+                    self.on_first_key(now);
+                }
+                self.promote(now);
+                Ok(authenticated)
+            }
+            Err(SlotError::Exchange(e)) if pending => {
+                self.fail_renegotiation(now, &e);
+                Ok(false)
+            }
+            Err(SlotError::Exchange(e)) if lame_duck => {
+                self.drop_lame_duck_control(now, &e);
+                Ok(false)
+            }
+            Err(SlotError::Server(e) | SlotError::Exchange(e)) => Err(e),
+        }
+    }
+
+    /// Next datagram to send at `now`; call until `None`. Also retries `PUSH_REQUEST`.
+    pub(crate) fn poll_transmit(&mut self, now: Instant) -> Result<Option<Vec<u8>>, VpnError> {
+        let slots = std::iter::once(&mut self.current)
+            .chain(self.lame_duck.as_mut())
+            .chain(self.pending.as_mut());
+        for slot in slots {
+            if let Some(p) = slot.poll_transmit(now)? {
+                let mut out = Vec::with_capacity(64 + p.payload.len());
+                p.encode(&mut out);
+                return Ok(Some(out));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Earliest time [`ControlChannel::poll_transmit`] or
+    /// [`ControlChannel::handle_timeout`] has something to do.
+    pub(crate) fn next_timeout(&self) -> Option<Instant> {
+        self.slots()
+            .filter_map(KeySlot::next_timeout)
+            .chain(self.rekey_timeout())
             .min()
     }
 }

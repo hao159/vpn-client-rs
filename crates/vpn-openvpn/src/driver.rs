@@ -1,9 +1,14 @@
 //! Steady-state loop of an established OpenVPN tunnel.
 //!
 //! One task owns the UDP socket, the control channel and the data channel. A single
-//! deadline covers control retransmissions, pings, ping-restart and drop reports; it is
-//! checked before every `select!` so a busy packet arm cannot starve the timers.
-//! Channel sends never wait: a full channel drops the packet and the drop is counted.
+//! deadline covers control retransmissions, renegotiation timers, pings, ping-restart
+//! and drop reports; it is checked before every `select!` so a busy packet arm cannot
+//! starve the timers. Channel sends never wait: a full channel drops the packet and the
+//! drop is counted.
+//!
+//! Renegotiation runs in the control channel; the driver applies the key changes it
+//! reports to the data channel after every control step, and asks for a renegotiation
+//! when the outbound packet ids reach their trigger.
 
 use std::io;
 use std::net::IpAddr;
@@ -17,8 +22,8 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use vpn_core::{Direction, EnginePackets, SessionEvent, VpnError};
 
-use crate::control::ControlChannel;
-use crate::data::{DataChannel, Inbound, OCC_EXIT, OCC_MAGIC, PING_MAGIC};
+use crate::control::{ControlChannel, KeyEvent};
+use crate::data::{DataKeys, Inbound, OCC_EXIT, OCC_MAGIC, PING_MAGIC};
 use crate::wire;
 
 /// Interval of drop reports.
@@ -65,7 +70,7 @@ pub(crate) async fn flush_control(
 /// Everything [`run`] needs.
 pub(crate) struct DriverParams {
     pub(crate) control: ControlChannel,
-    pub(crate) data: DataChannel,
+    pub(crate) data: DataKeys,
     /// UDP socket connected to the server.
     pub(crate) socket: UdpSocket,
     pub(crate) packets: EnginePackets,
@@ -84,7 +89,7 @@ pub(crate) struct DriverParams {
 
 struct State {
     control: ControlChannel,
-    data: DataChannel,
+    data: DataKeys,
     to_netstack: mpsc::Sender<Bytes>,
     routes: Vec<IpNet>,
     local: IpAddr,
@@ -119,7 +124,27 @@ impl State {
         self.data.seal(plaintext, &mut self.out)?;
         check_io(socket.send(&self.out).await, &mut self.transient)?;
         self.last_tx = Instant::now();
+        if self.data.wants_renegotiation() {
+            // A no-op while a renegotiation runs.
+            self.control
+                .request_renegotiation(self.last_tx.into_std())?;
+            flush_control(&mut self.control, socket, self.last_tx, &mut self.transient).await?;
+        }
         Ok(())
+    }
+
+    /// Applies the control channel's key changes to the data channel, in order.
+    fn apply_key_events(&mut self) {
+        while let Some(event) = self.control.poll_key_event() {
+            match event {
+                KeyEvent::Install { key_id, keys } => {
+                    self.data.install(key_id, &keys);
+                    tracing::debug!(key_id, "openvpn data channel key installed");
+                }
+                KeyEvent::Switch { key_id } => self.data.switch_to(key_id),
+                KeyEvent::Retire { key_id } => self.data.retire(key_id),
+            }
+        }
     }
 
     async fn timers(
@@ -136,6 +161,8 @@ impl State {
                 r.as_secs()
             )));
         }
+        self.control.handle_timeout(now.into_std())?;
+        self.apply_key_events();
         flush_control(&mut self.control, socket, now, &mut self.transient).await?;
         if let Some(p) = self.ping
             && now >= self.last_tx + p
@@ -171,6 +198,7 @@ impl State {
             {
                 self.last_rx = Instant::now();
             }
+            self.apply_key_events();
             return flush_control(
                 &mut self.control,
                 socket,
@@ -313,6 +341,8 @@ pub(crate) async fn run(params: DriverParams) -> vpn_core::Result<()> {
         control_malformed = drops.malformed,
         control_foreign = drops.foreign_session,
         control_out_of_window = drops.out_of_window,
+        control_unknown_key = drops.unknown_key,
+        control_lame_duck_failed = drops.lame_duck_failed,
         ok = result.is_ok(),
         "openvpn driver stopped"
     );
