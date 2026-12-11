@@ -1,11 +1,11 @@
-//! Live interop test against a stock OpenVPN 2.6 server; run via
-//! `scripts/interop/run-m2.sh echo`.
+//! Live interop tests against a stock OpenVPN 2.6 server; run via
+//! `scripts/interop/run-m2.sh echo` and `run-m2.sh dns`.
 //!
 //! Ignored by default. Reads `VPNRS_OVPN_REMOTE` (ip:port), `VPNRS_OVPN_CA`,
 //! `VPNRS_OVPN_CERT`, `VPNRS_OVPN_KEY` (paths; the key file must be mode 0600 on Unix),
 //! `VPNRS_OVPN_EXPECTED_ADDR` and optionally `VPNRS_OVPN_MARKER`.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -20,8 +20,11 @@ mod support;
 
 use support::audit;
 
-/// Echo service on the server's tunnel address.
+/// Echo service (TCP, and UDP in the dns variant) on the server's tunnel address.
 const ECHO: &str = "10.208.0.1:7";
+/// Name the dns variant's responder answers, with its A and AAAA records.
+const DNS_NAME: &str = "service.m2.test";
+const DNS_ANSWERS: [&str; 2] = ["10.208.0.11", "fd08::11"];
 
 fn env(name: &str) -> String {
     std::env::var(name)
@@ -50,14 +53,9 @@ fn read_key(path: &str) -> ClientKey {
     ClientKey::from_pem(read(path))
 }
 
-#[tokio::test]
-#[ignore = "needs a stock OpenVPN server; see scripts/interop/run-m2.sh echo"]
-async fn live_openvpn_echo() {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter("vpn_openvpn=debug")
-        .with_test_writer()
-        .try_init();
-    let remote: std::net::SocketAddr = env("VPNRS_OVPN_REMOTE")
+/// The lab server's remote and client settings.
+fn lab_config() -> (SocketAddr, OpenVpnConfig) {
+    let remote: SocketAddr = env("VPNRS_OVPN_REMOTE")
         .parse()
         .expect("VPNRS_OVPN_REMOTE is ip:port");
     let config = OpenVpnConfig {
@@ -76,12 +74,28 @@ async fn live_openvpn_echo() {
         reneg_sec: Duration::from_secs(3600),
         control_auth: Default::default(),
     };
+    (remote, config)
+}
+
+fn lab_options() -> ConnectOptions {
     let mut options = ConnectOptions::default();
     options.session.reconnect = ReconnectPolicy {
         max_attempts: 1,
         ..ReconnectPolicy::default()
     };
     options.session.connect_timeout = Duration::from_secs(15);
+    options
+}
+
+#[tokio::test]
+#[ignore = "needs a stock OpenVPN server; see scripts/interop/run-m2.sh echo"]
+async fn live_openvpn_echo() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("vpn_openvpn=debug")
+        .with_test_writer()
+        .try_init();
+    let (remote, config) = lab_config();
+    let options = lab_options();
 
     audit(&format!("endpoint/{remote}"));
     audit("session-begin");
@@ -134,4 +148,58 @@ async fn live_openvpn_echo() {
     session.disconnect().await.expect("clean disconnect");
     audit("session-end");
     assert_eq!(*state.borrow(), SessionState::Disconnected);
+}
+
+/// UDP echo and A/AAAA resolution through the tunnel, against the dns variant's
+/// responder on the pushed DNS server. run-m2.sh runs it under the leak audit, which
+/// fails on any host DNS traffic or resolver file between the session markers.
+#[tokio::test]
+#[ignore = "needs a stock OpenVPN server, dns variant; see scripts/interop/run-m2.sh dns"]
+async fn live_openvpn_udp_dns() {
+    let (remote, config) = lab_config();
+    audit(&format!("endpoint/{remote}"));
+    audit("session-begin");
+    let session = VpnClient::new()
+        .connect(ConnectConfig::OpenVpn(config), lab_options())
+        .await
+        .expect("connect to the stock OpenVPN server");
+    let echo: SocketAddr = ECHO.parse().unwrap();
+    assert_eq!(
+        session.tunnel_config().dns,
+        vec![echo.ip()],
+        "pushed DNS server"
+    );
+
+    let socket = session
+        .udp_bind("0.0.0.0:0".parse().unwrap())
+        .expect("udp bind in the tunnel");
+    let payload = format!("vpnrs-m2-udp-{}", std::process::id());
+    let mut buf = [0u8; 256];
+    let mut echoed = false;
+    for attempt in 1..=5 {
+        socket
+            .send_to(payload.as_bytes(), echo)
+            .await
+            .expect("udp send_to");
+        if let Ok(r) = timeout(Duration::from_secs(1), socket.recv_from(&mut buf)).await {
+            let (n, src) = r.expect("udp recv_from");
+            assert_eq!(src, echo, "udp echo source");
+            assert_eq!(&buf[..n], payload.as_bytes(), "udp echo payload");
+            println!("udp echo ok on attempt {attempt}: {n} bytes from {src}");
+            echoed = true;
+            break;
+        }
+    }
+    assert!(echoed, "no udp echo within 5 attempts");
+
+    let answers = timeout(Duration::from_secs(10), session.resolve(DNS_NAME))
+        .await
+        .expect("resolve in time")
+        .unwrap_or_else(|e| panic!("resolve {DNS_NAME}: {e}"));
+    let expected: Vec<IpAddr> = DNS_ANSWERS.iter().map(|a| a.parse().unwrap()).collect();
+    assert_eq!(answers, expected, "A and AAAA answers for {DNS_NAME}");
+    println!("resolved {DNS_NAME} through the tunnel: {answers:?}");
+
+    session.disconnect().await.expect("clean disconnect");
+    audit("session-end");
 }

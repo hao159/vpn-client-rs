@@ -15,6 +15,14 @@
 #   tls12             smoke and data against a server limited to TLS 1.2 (EKM over TLS 1.2 with EMS)
 #   capture-compress  one-time PUSH_REPLY capture from a server pushing "compress stub-v2"
 #   capture-kat       oracle run at verb 7 with tls-version-max 1.2 (artifacts stay in the run dir)
+#   reneg|reneg-client|auth|auth-token|tls-crypt|tls-auth|failover|failover-blackhole|dns
+#                     the fixture variant of that name: a stock-client oracle with the
+#                     variant's own check, the probe (not for tls-crypt/tls-auth, whose
+#                     server drops an unauthenticated reset), the Cargo case and its
+#                     server-log or fixture evidence; dns always runs under the leak audit
+#   reneg-ignore      the reneg variant while the server's SOFT_RESET_V1 packets are dropped
+#                     until its first renegotiation fails at hand-window: records whether
+#                     the server keeps the old key (the echo stream goes on) or resets
 # For manual Cargo runs, use m2-fixture.sh up / down instead.
 set -euo pipefail
 
@@ -30,6 +38,21 @@ declare -A CARGO_CASES=(
     [smoke]="vpn-openvpn|--test live_openvpn_steps|live_smoke"
     [data]="vpn-openvpn|--test live_openvpn_steps|live_data"
     [echo]="vpn-client-rs|--features openvpn --test live_openvpn|live_openvpn_echo"
+    [reneg]="vpn-openvpn|--test live_openvpn_steps|live_reneg_soak"
+    [reneg-ignore]="vpn-openvpn|--test live_openvpn_steps|live_reneg_soak"
+    [reneg-client]="vpn-openvpn|--test live_openvpn_steps|live_reneg_client"
+    [auth]="vpn-openvpn|--test live_openvpn_steps|live_auth"
+    [auth-token]="vpn-openvpn|--test live_openvpn_steps|live_auth_token"
+    [tls-crypt]="vpn-openvpn|--test live_openvpn_steps|live_tls_crypt"
+    [tls-auth]="vpn-openvpn|--test live_openvpn_steps|live_tls_auth"
+    [failover]="vpn-openvpn|--test live_openvpn_steps|live_failover"
+    [failover-blackhole]="vpn-openvpn|--test live_openvpn_steps|live_failover_blackhole"
+    [dns]="vpn-client-rs|--features openvpn --test live_openvpn|live_openvpn_udp_dns"
+)
+# Run-id prefixes of the variant cases (run ids are at most 48 characters).
+declare -A VARIANT_PREFIX=(
+    [reneg]=m2rn [reneg-ignore]=m2ri [reneg-client]=m2rc [auth]=m2au [auth-token]=m2at
+    [tls-crypt]=m2tc [tls-auth]=m2ta [failover]=m2fo [failover-blackhole]=m2fb [dns]=m2dns
 )
 
 die() {
@@ -106,7 +129,7 @@ fi
 
 case_cmd="${1:-}"
 if [ -z "$case_cmd" ]; then
-    echo "usage: run-m2.sh [--leak-audit] <oracle|probe|smoke|data|echo|all|capture-compress|capture-kat|check-exact-filter <test-name>>" >&2
+    echo "usage: run-m2.sh [--leak-audit] <oracle|probe|smoke|data|echo|all|tls12|capture-compress|capture-kat|reneg|reneg-ignore|reneg-client|auth|auth-token|tls-crypt|tls-auth|failover|failover-blackhole|dns|check-exact-filter <test-name>>" >&2
     exit 2
 fi
 
@@ -131,6 +154,10 @@ case "$case_cmd" in
     tls12) variant="tls12"; run_prefix="m2t12"; cargo_cases=(smoke data) ;;
     capture-compress) variant="compress-stub-v2"; run_prefix="m2cmp" ;;
     capture-kat) variant="kat"; run_prefix="m2kat" ;;
+    reneg|reneg-client|auth|auth-token|tls-crypt|tls-auth|failover|failover-blackhole|dns)
+        variant="$case_cmd"; run_prefix="${VARIANT_PREFIX[$case_cmd]}"; cargo_cases=("$case_cmd")
+        ;;
+    reneg-ignore) variant="reneg"; run_prefix="${VARIANT_PREFIX[$case_cmd]}"; cargo_cases=(reneg-ignore) ;;
     *)
         echo "run-m2: unsupported case '$case_cmd'" >&2
         exit 2
@@ -139,6 +166,10 @@ esac
 
 if [ -n "$LEAK_AUDIT_TEST" ] && [[ " ${cargo_cases[*]} " != *" echo "* ]]; then
     die "--leak-audit needs a case that runs echo"
+fi
+# The tunnel-DNS case proves that no lookup leaves through the host: always audited.
+if [ "$case_cmd" = dns ]; then
+    LEAK_AUDIT_TEST="live_openvpn_udp_dns"
 fi
 
 for c in "${cargo_cases[@]}"; do
@@ -254,21 +285,106 @@ server_log_count() {
 #   smoke: the prototype's session got a push with TLS-EKM key derivation
 #   data:  no data-channel authentication, decryption or replay errors
 #   echo:  the server received the client's exit notification on disconnect
+#   reneg:        >= 8 server-started renegotiations of vpnrs-proto, all completed
+#   reneg-client: no server-started one, >= 3 completed (client-started) ones
+# Fixture counters are compared with their value before the test (case_evidence_before),
+# since the oracle moves them too.
+#   auth:         the verify script ran 3 times (right, wrong, longest wrong password)
+#   auth-token:   the verify script ran once in 150 s, >= 2 renegotiations completed
+#   tls-*:        >= 2 renegotiations completed under the static key
+#   failover*:    vpnrs-proto connected; blackhole: the dead remote's packets were dropped
+#   dns:          the responder answered A and AAAA for service.m2.test over UDP
+#   reneg-ignore: the first renegotiation failed at hand-window (recorded, not judged)
+# Renegotiation lines carry the "vpnrs-proto/<addr>" prefix of an established client.
+PROTO_RENEG_DONE='vpnrs-proto/[^ ]+ Control Channel: TLSv'
+PROTO_SOFT_RESET='vpnrs-proto/[^ ]+ TLS: soft reset'
+PROTO_TLS_ERROR='vpnrs-proto/[^ ]+ TLS Error'
+
+expect_count() {
+    local label="$1" pattern="$2" op="$3" want="$4" n
+    n="$(server_log_count "$pattern")"
+    echo "$label-evidence: $n server-log lines /$pattern/ (want $op $want)" | tee -a "$SUMMARY"
+    [ "$n" "$op" "$want" ] || die "$label: server log has $n lines matching /$pattern/, want $op $want"
+}
+
 check_server_log() {
-    local c="$1" exits_before="$2"
+    local c="$1" exits_before="$2" before="${3:-}"
     case "$c" in
+        reneg)
+            expect_count "$c" "$PROTO_SOFT_RESET" -ge 8
+            expect_count "$c" "$PROTO_RENEG_DONE" -ge 8
+            expect_count "$c" "$PROTO_TLS_ERROR" -eq 0
+            ;;
+        reneg-client)
+            expect_count "$c" "$PROTO_SOFT_RESET" -eq 0
+            expect_count "$c" "$PROTO_RENEG_DONE" -ge 3
+            expect_count "$c" "$PROTO_TLS_ERROR" -eq 0
+            ;;
+        auth|auth-token)
+            local want=3 n
+            [ "$c" = auth-token ] && want=1
+            n="$(( $("$here/m2-fixture.sh" evidence auth-count) - before ))"
+            echo "$c-evidence: verify script ran $n time(s) during the test (want $want)" | tee -a "$SUMMARY"
+            [ "$n" -eq "$want" ] || die "$c: the verify script ran $n time(s), want $want"
+            if [ "$c" = auth ]; then
+                expect_count "$c" 'vpnrs-proto.*(Auth Username/Password verification failed|AUTH_FAILED)' -ge 2
+            else
+                expect_count "$c" "$PROTO_RENEG_DONE" -ge 2
+                expect_count "$c" "$PROTO_TLS_ERROR" -eq 0
+                # The token refresh after each renegotiation: an unsolicited PUSH_REPLY.
+                expect_count "$c" "SENT CONTROL \[vpnrs-proto\]: 'PUSH_REPLY,auth-token" -ge 2
+            fi
+            ;;
+        tls-crypt|tls-auth)
+            expect_count "$c" "$PROTO_RENEG_DONE" -ge 2
+            expect_count "$c" "$PROTO_TLS_ERROR" -eq 0
+            ;;
+        failover|failover-blackhole)
+            expect_count "$c" '\[vpnrs-proto\] Peer Connection Initiated' -ge 1
+            if [ "$c" = failover-blackhole ]; then
+                local drops
+                drops="$(( $("$here/m2-fixture.sh" evidence blackhole-drops) - before ))"
+                echo "$c-evidence: ${drops} packets to the dead remote dropped in the fixture during the test" | tee -a "$SUMMARY"
+                [ "$drops" -gt 0 ] || die "$c: no packet of the test reached the blackhole rule"
+            fi
+            ;;
+        dns)
+            local stats
+            stats="$("$here/m2-fixture.sh" evidence dns-stats)"
+            echo "$c-evidence: responder stats before $before, after $stats" | tee -a "$SUMMARY"
+            python3 -I -c '
+import json, sys
+before = json.loads(sys.argv[1]).get("names", {})
+after = json.loads(sys.argv[2]).get("names", {})
+for qtype in (1, 28):
+    key = f"udp:service.m2.test.:{qtype}"
+    if after.get(key, 0) - before.get(key, 0) < 1:
+        sys.exit(f"no UDP query of type {qtype} for service.m2.test reached the responder during the test")
+' "$before" "$stats" || die "dns: the tunnel queries did not reach the responder"
+            ;;
+        reneg-ignore)
+            expect_count "$c" 'vpnrs-proto/[^ ]+ TLS Error: TLS key negotiation failed' -ge 1
+            grep -E 'vpnrs-proto/[^ ]+ (TLS|SIGUSR1|SIGTERM|Inactivity|Connection reset|move_session|MULTI)' "$RUN_DIR/server.log" \
+                | sed -E 's/^[0-9]{4}-[0-9]{2}-[0-9]{2} //' | sed "s/^/$c-server-log: /" | tee -a "$SUMMARY" || true
+            ;;
         smoke)
             [ "$(server_log_count 'SENT CONTROL \[vpnrs-proto\]: .PUSH_REPLY.*(key-derivation tls-ekm|protocol-flags[^,]*tls-ekm)')" -ge 1 ] \
                 || die "server log shows no TLS-EKM push to vpnrs-proto"
             [ "$(server_log_count 'peer-id [0-9]+')" -ge 1 ] || die "server log shows no peer-id"
             ;;
         data)
-            [ "$(server_log_count 'Authenticate/Decrypt packet error|AEAD Decrypt error|bad packet ID|replay')" -eq 0 ] \
-                || die "server log shows data-channel errors"
             ;;
         echo)
             [ "$(server_log_count 'OCC exit message received')" -gt "$exits_before" ] \
                 || die "server log shows no exit notification from the echo client"
+            ;;
+    esac
+    # data and the variant cases: no data-channel authentication, decryption or replay errors.
+    case "$c" in
+        smoke|echo) ;;
+        *)
+            [ "$(server_log_count 'Authenticate/Decrypt packet error|AEAD Decrypt error|bad packet ID|replay')" -eq 0 ] \
+                || die "server log shows data-channel errors"
             ;;
     esac
     if [ "$variant" = "tls12" ]; then
@@ -277,17 +393,78 @@ check_server_log() {
     echo "$c-server-log: PASS" | tee -a "$SUMMARY"
 }
 
-run_cargo_case() {
-    cargo_case_parts "$1"
-    local exits_before
-    exits_before="$(server_log_count 'OCC exit message received')"
-    run_exact_live_test "$RUN_DIR/$1.log" "$case_pkg" "$case_args" "$case_name"
-    echo "$1-test: PASS ($case_name)" | tee -a "$SUMMARY"
-    grep -E '^(established in|handshake [0-9]+ ms|icmp echo|tcp echo)' "$RUN_DIR/$1.log" \
+# Fixture counter a case's check compares with after the test; empty for other cases.
+case_evidence_before() {
+    case "$1" in
+        auth|auth-token) "$here/m2-fixture.sh" evidence auth-count ;;
+        failover-blackhole) "$here/m2-fixture.sh" evidence blackhole-drops ;;
+        dns) "$here/m2-fixture.sh" evidence dns-stats ;;
+    esac
+}
+
+# Client-side evidence lines of a test log.
+print_test_evidence() {
+    grep -E '^(established in|handshake [0-9]+ ms|icmp echo|tcp echo|udp echo|resolved|echo stream|failed over|(longest )?wrong password)' "$RUN_DIR/$1.log" \
         | sed "s/^/$1-evidence: /" | tee -a "$SUMMARY" || true
     grep -oE 'openvpn handshake completed.*' "$RUN_DIR/$1.log" \
         | sed "s/^/$1-handshake: /" | tee -a "$SUMMARY" || true
-    check_server_log "$1" "$exits_before"
+    echo "$1-evidence: client log shows $(grep -c 'openvpn renegotiation completed' "$RUN_DIR/$1.log" || true) completed renegotiations, $(grep -c 'openvpn renegotiation failed' "$RUN_DIR/$1.log" || true) failed" \
+        | tee -a "$SUMMARY"
+}
+
+run_cargo_case() {
+    cargo_case_parts "$1"
+    local exits_before before
+    exits_before="$(server_log_count 'OCC exit message received')"
+    before="$(case_evidence_before "$1")"
+    run_exact_live_test "$RUN_DIR/$1.log" "$case_pkg" "$case_args" "$case_name"
+    echo "$1-test: PASS ($case_name)" | tee -a "$SUMMARY"
+    print_test_evidence "$1"
+    check_server_log "$1" "$exits_before" "$before"
+}
+
+# Prints the number of vpnrs-proto server-log lines matching an extended regex, read
+# straight from the container (no run-directory copy) while a test runs.
+live_proto_count() {
+    vm "docker exec 'vpnrs-m2-${RUN_ID}-server' grep -cE '$1' /var/log/openvpn.log" 2>/dev/null || echo 0
+}
+
+# The client never answers the server's first renegotiation: drop the server's
+# SOFT_RESET_V1 packets from 2 s after vpnrs-proto connects until the server reports
+# the renegotiation failed (hand-window 5 s), then let later ones through. The echo
+# stream runs for 150 s, past the server's ping-restart (120 s); whether it survives is
+# the finding.
+run_reneg_ignore() {
+    cargo_case_parts reneg-ignore
+    local exits_before toggler rc=0 i
+    exits_before="$(server_log_count 'OCC exit message received')"
+    (
+        set +e
+        for i in $(seq 1 150); do
+            [ "$(live_proto_count '\[vpnrs-proto\] Peer Connection Initiated')" -ge 1 ] && break
+            sleep 0.2
+        done
+        sleep 2
+        "$here/m2-fixture.sh" drop-soft-reset on
+        for i in $(seq 1 150); do
+            [ "$(live_proto_count 'vpnrs-proto/[^ ]+ TLS Error: TLS key negotiation failed')" -ge 1 ] && break
+            sleep 0.2
+        done
+        "$here/m2-fixture.sh" drop-soft-reset off
+        echo "reneg-ignore: drop window closed after the server reported the failed renegotiation"
+    ) 2>&1 | tee -a "$SUMMARY" &
+    toggler=$!
+    VPNRS_OVPN_SOAK_SECS=150 run_exact_live_test "$RUN_DIR/reneg-ignore.log" "$case_pkg" "$case_args" "$case_name" \
+        || rc=$?
+    wait "$toggler" || true
+    print_test_evidence reneg-ignore
+    check_server_log reneg-ignore "$exits_before"
+    if [ "$rc" -eq 0 ]; then
+        echo "reneg-ignore-finding: the old key and session stayed usable after the ignored renegotiation (no echo gap over 1 s)" | tee -a "$SUMMARY"
+    else
+        echo "reneg-ignore-finding: the echo stream broke after the ignored renegotiation (test exit $rc)" | tee -a "$SUMMARY"
+        return "$rc"
+    fi
 }
 
 write_fixture() {
@@ -353,6 +530,18 @@ case "$case_cmd" in
         for c in "${cargo_cases[@]}"; do
             run_cargo_case "$c"
         done
+        ;;
+    reneg|reneg-client|auth|auth-token|tls-crypt|tls-auth|failover|failover-blackhole|dns)
+        run_oracle
+        case "$case_cmd" in
+            tls-crypt|tls-auth) ;;
+            *) run_probe ;;
+        esac
+        run_cargo_case "$case_cmd"
+        ;;
+    reneg-ignore)
+        run_probe
+        run_reneg_ignore
         ;;
     capture-compress)
         rc=0
