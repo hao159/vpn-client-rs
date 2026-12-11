@@ -1,7 +1,7 @@
 ---
 phase: 8
 title: "Profiles for OpenVPN and IPsec"
-status: pending
+status: completed
 priority: P1
 effort: "18h"
 dependencies: [5, 7]

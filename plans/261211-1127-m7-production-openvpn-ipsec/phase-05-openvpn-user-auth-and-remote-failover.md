@@ -1,7 +1,7 @@
 ---
 phase: 5
 title: "OpenVPN username/password and remote failover"
-status: pending
+status: completed
 priority: P1
 effort: "16h"
 dependencies: [4]

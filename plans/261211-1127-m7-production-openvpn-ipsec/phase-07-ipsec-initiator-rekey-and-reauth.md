@@ -1,7 +1,7 @@
 ---
 phase: 7
 title: "IPsec rekey as initiator and reauthentication"
-status: pending
+status: completed
 priority: P1
 effort: "16h"
 dependencies: [6]

@@ -1,7 +1,7 @@
 ---
 phase: 4
 title: "OpenVPN tls-crypt and tls-auth"
-status: pending
+status: completed
 priority: P1
 effort: "12h"
 dependencies: [3]
