@@ -9,12 +9,25 @@ use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 use vpn_client::{ConnectConfig, Error, Profile};
 
-const CA_PEM: &str = include_str!("data/ca.pem");
-const CLIENT_PEM: &str = include_str!("data/client.pem");
-const CLIENT_KEY: &str = include_str!("data/client.key");
-const STATIC_KEY: &str = include_str!("data/tls.key");
 /// The password every fixture holds; no error may contain it.
 const PASSWORD: &str = "hunter2-SECRET";
+
+// Certificates and keys are generated per run, so no private key is checked in.
+fn ca_pem() -> &'static str {
+    &vpn_client::testing::pki::profile_pki().ca_pem
+}
+
+fn client_pem() -> &'static str {
+    &vpn_client::testing::pki::profile_pki().client_cert_pem
+}
+
+fn client_key() -> &'static str {
+    &vpn_client::testing::pki::profile_pki().client_key_pem
+}
+
+fn static_key() -> &'static str {
+    &vpn_client::testing::pki::profile_pki().static_key
+}
 
 fn chmod(path: &Path, mode: u32) {
     #[cfg(unix)]
@@ -65,7 +78,7 @@ impl Fixture {
         for shown in [&text, &debug] {
             assert!(!shown.contains("SECRET"), "{shown}");
             assert!(!shown.contains("BEGIN"), "{shown}");
-            assert!(!shown.contains(&STATIC_KEY[120..150]), "{shown}");
+            assert!(!shown.contains(&static_key()[120..150]), "{shown}");
         }
         text
     }
@@ -103,11 +116,11 @@ password_file = "alice.pass"
         Fixture::new(
             profile,
             &[
-                ("company-ca.pem", CA_PEM.as_bytes(), 0o644),
-                ("client.pem", CLIENT_PEM.as_bytes(), 0o644),
-                ("client.key", CLIENT_KEY.as_bytes(), 0o600),
-                ("tc.key", STATIC_KEY.as_bytes(), 0o600),
-                ("ta.key", STATIC_KEY.as_bytes(), 0o600),
+                ("company-ca.pem", ca_pem().as_bytes(), 0o644),
+                ("client.pem", client_pem().as_bytes(), 0o644),
+                ("client.key", client_key().as_bytes(), 0o600),
+                ("tc.key", static_key().as_bytes(), 0o600),
+                ("ta.key", static_key().as_bytes(), 0o600),
                 ("alice.pass", &password, 0o600),
             ],
         )
@@ -131,10 +144,10 @@ password_file = "alice.pass"
             config.remotes,
             ["vpn1.example.com:1194", "203.0.113.7:1194"]
         );
-        assert_eq!(config.ca_pem, CA_PEM);
+        assert_eq!(config.ca_pem, ca_pem());
         assert_eq!(
             config.client_cert.as_ref().unwrap().cert_chain_pem,
-            CLIENT_PEM
+            client_pem()
         );
         assert_eq!(config.verify_x509_name.as_deref(), Some("vpn.example.com"));
         assert_eq!(config.mtu, 1380);
@@ -270,9 +283,23 @@ username = "alice"
     }
 
     #[test]
+    fn unreadable_certificates_and_keys_are_named_by_their_profile_field() {
+        for (file, mode, field) in [
+            ("company-ca.pem", 0o644, "ca_file:"),
+            ("client.pem", 0o644, "cert_file:"),
+            ("client.key", 0o600, "key_file:"),
+        ] {
+            let f = fixture(PROFILE);
+            f.write(file, b"not PEM at all", mode);
+            let text = f.error();
+            assert!(text.contains(field), "{field}: {text}");
+        }
+    }
+
+    #[test]
     fn a_garbled_static_key_is_refused_without_echo() {
         let f = fixture(PROFILE);
-        f.write("tc.key", &STATIC_KEY.as_bytes()[..300], 0o600);
+        f.write("tc.key", &static_key().as_bytes()[..300], 0o600);
         let text = f.error();
         assert!(text.contains("tc.key"), "{text}");
     }
@@ -399,7 +426,7 @@ mtu = 1380
         Fixture::new(
             profile,
             &[
-                ("gw-ca.pem", CA_PEM.as_bytes(), 0o644),
+                ("gw-ca.pem", ca_pem().as_bytes(), 0o644),
                 ("alice.pass", &password, 0o600),
             ],
         )
@@ -555,19 +582,19 @@ mod writer {
         vec![
             NewFile {
                 name: "imported-ca.pem",
-                contents: CA_PEM.as_bytes(),
+                contents: ca_pem().as_bytes(),
             },
             NewFile {
                 name: "imported.pem",
-                contents: CLIENT_PEM.as_bytes(),
+                contents: client_pem().as_bytes(),
             },
             NewFile {
                 name: "imported.key",
-                contents: CLIENT_KEY.as_bytes(),
+                contents: client_key().as_bytes(),
             },
             NewFile {
                 name: "imported-tc.key",
-                contents: STATIC_KEY.as_bytes(),
+                contents: static_key().as_bytes(),
             },
         ]
     }
@@ -608,7 +635,7 @@ mod writer {
         let ConnectConfig::OpenVpn(config) = profile.into_connect_config().expect("convert") else {
             panic!("not OpenVPN");
         };
-        assert_eq!(config.ca_pem, CA_PEM);
+        assert_eq!(config.ca_pem, ca_pem());
         assert_eq!(config.reneg_sec, std::time::Duration::ZERO);
         assert!(config.needs_prompter());
         #[cfg(unix)]
@@ -653,7 +680,7 @@ mod writer {
         let files = [
             NewFile {
                 name: "gw-ca.pem",
-                contents: CA_PEM.as_bytes(),
+                contents: ca_pem().as_bytes(),
             },
             NewFile {
                 name: "alice.pass",
@@ -683,7 +710,7 @@ mod writer {
         write_profile(dir.path(), "imported", &section(), &files(), true).expect("force");
         assert_eq!(
             fs::read(dir.path().join("imported.key")).unwrap(),
-            CLIENT_KEY.as_bytes()
+            client_key().as_bytes()
         );
         let err = write_profile(dir.path(), "imported", &section(), &files(), false)
             .expect_err("overwrote the profile without force");
@@ -732,7 +759,7 @@ mod writer {
                 contents: b"x",
             },
             NewFile {
-                name: "a.key",
+                name: "A.KEY",
                 contents: b"y",
             },
         ];
@@ -794,8 +821,8 @@ username = "alice"
 password_file = "alice.pass"
 "#,
             &[
-                ("ca.pem", CA_PEM.as_bytes(), 0),
-                ("tc.key", STATIC_KEY.as_bytes(), 0),
+                ("ca.pem", ca_pem().as_bytes(), 0),
+                ("tc.key", static_key().as_bytes(), 0),
                 ("alice.pass", &password, 0),
             ],
         )
@@ -863,19 +890,19 @@ password_file = "alice.pass"
         let files = [
             NewFile {
                 name: "ca.pem",
-                contents: CA_PEM.as_bytes(),
+                contents: ca_pem().as_bytes(),
             },
             NewFile {
                 name: "client.pem",
-                contents: CLIENT_PEM.as_bytes(),
+                contents: client_pem().as_bytes(),
             },
             NewFile {
                 name: "client.key",
-                contents: CLIENT_KEY.as_bytes(),
+                contents: client_key().as_bytes(),
             },
             NewFile {
                 name: "tc.key",
-                contents: STATIC_KEY.as_bytes(),
+                contents: static_key().as_bytes(),
             },
         ];
         write_profile(dir.path(), "imported", &section, &files, false).expect("write");

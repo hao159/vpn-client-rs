@@ -27,14 +27,6 @@ pub const DEFAULT_PRIVATE_KEY: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBA
 pub const DEFAULT_PRESHARED_KEY: &str = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=";
 /// Peer public key of the seed profiles: 32 bytes of `0x03`.
 const SEED_PEER_KEY: &str = "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=";
-/// A self-signed P-256 CA, used when the input supplies no certificate file.
-const CA_PEM: &str = include_str!("../../tests/data/ca.pem");
-/// A client certificate issued by [`CA_PEM`]'s key.
-const CLIENT_CERT_PEM: &str = include_str!("../../tests/data/client.pem");
-/// The PKCS#8 key of [`CLIENT_CERT_PEM`] (and of [`CA_PEM`]).
-const CLIENT_KEY_PEM: &str = include_str!("../../tests/data/client.key");
-/// An OpenVPN static key file.
-const STATIC_KEY: &str = include_str!("../../tests/data/tls.key");
 
 /// Transaction id of the fixed DNS question.
 pub const DNS_ID: u16 = 0x5a17;
@@ -81,13 +73,14 @@ fn convert_profile(data: &[u8]) -> Option<Result<crate::ConnectConfig, crate::Er
     allow(dead_code)
 )]
 fn default_file(field: &str, kind: FileKind) -> &'static [u8] {
+    let pki = super::pki::profile_pki();
     match kind {
         FileKind::WireGuardKey if field == "private_key_file" => DEFAULT_PRIVATE_KEY.as_bytes(),
         FileKind::WireGuardKey => DEFAULT_PRESHARED_KEY.as_bytes(),
-        FileKind::Certificate if field == "cert_file" => CLIENT_CERT_PEM.as_bytes(),
-        FileKind::Certificate => CA_PEM.as_bytes(),
-        FileKind::PrivateKey => CLIENT_KEY_PEM.as_bytes(),
-        FileKind::StaticKey => STATIC_KEY.as_bytes(),
+        FileKind::Certificate if field == "cert_file" => pki.client_cert_pem.as_bytes(),
+        FileKind::Certificate => pki.ca_pem.as_bytes(),
+        FileKind::PrivateKey => pki.client_key_pem.as_bytes(),
+        FileKind::StaticKey => pki.static_key.as_bytes(),
         FileKind::Password { .. } => b"fuzz-password\n",
     }
 }
@@ -414,7 +407,7 @@ mod tests {
         assert!(matches!(convert_profile(&input), Some(Err(_))));
         let input = [
             OPENVPN_USER_AUTH_SEED.as_bytes(),
-            CA_PEM.as_bytes(),
+            crate::testing::pki::profile_pki().ca_pem.as_bytes(),
             &[b'p'; 200],
         ]
         .join(&0u8);

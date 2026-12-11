@@ -2,3 +2,4 @@
 //! profile and DNS parsers.
 
 pub mod fuzz;
+pub mod pki;

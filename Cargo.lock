@@ -2246,6 +2246,7 @@ dependencies = [
  "hickory-proto",
  "ipnet",
  "libc",
+ "rcgen",
  "rustix",
  "serde",
  "tempfile",
