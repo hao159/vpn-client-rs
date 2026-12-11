@@ -103,5 +103,66 @@ written profile loads.
 - Windows: the symlink walk relies on `FileType::is_symlink`, which std reports for
   symlinks and junctions; verified by CI only.
 
+### Review fixes
+
+- **Windows CI.** The test PKI writes CRLF PEM, and inline blocks are read line by line,
+  so they come out with LF. `the_m2_client_config_imports_and_loads` now compares the
+  PEM text after normalising line endings. The importer is unchanged.
+- **Credential exfiltration.** A hostile `.ovpn` could make `auth-user-pass .git-credentials`
+  copy that file's first line into the profile as the username.
+  - Every file directive now refuses a path with a component starting with `.`.
+  - An `auth-user-pass` file must sit directly beside the `.ovpn`; a subdirectory is
+    refused.
+  - Both refusals happen before any read. Each file actually read is still listed.
+  - Tests: `hidden_and_windows_unsafe_components_are_refused_before_any_read`,
+    `an_auth_user_pass_file_must_sit_beside_the_ovpn` (unit), and
+    `hidden_files_and_auth_files_below_the_directory_are_never_read` (CLI). The CLI test
+    asserts that the would-be username never appears.
+  - A bare `.` component (`./ca.crt`) is still accepted: it names nothing hidden.
+- **No-follow, non-blocking open.** The path check is unchanged and still gives the
+  messages; the open itself now enforces the rules.
+  - On unix the open walks `rel` with `openat`: each directory with
+    `O_DIRECTORY|O_NOFOLLOW`, then the file with `O_NOFOLLOW|O_NONBLOCK`. `fstat` of the
+    opened file must show a regular file. This uses rustix, whose `fs` feature is now on
+    in the workspace `Cargo.toml`; no new crate and no lock change.
+  - On Windows the file is opened with `FILE_FLAG_OPEN_REPARSE_POINT`, and the handle
+    must be a regular file that is not a reparse point. The components before it are
+    still checked.
+  - Test: `a_fifo_is_refused_without_blocking`, plus the existing symlink tests.
+- **Routing and DNS.** `redirect-gateway`, `route`, `route-ipv6`, `dhcp-option`,
+  `pull-filter`, `route-nopull` and `block-outside-dns` are refused by name even under
+  `setenv opt` or `ignore-unknown-option`. The message says that routes and DNS come
+  from the server's push and the profile.
+  - Tests: `routing_and_dns_directives_are_refused_whatever_covers_them` (unit) and
+    `routing_and_dns_directives_are_refused_even_when_marked_optional` (CLI).
+  - The provider fixture and a fuzz seed used `setenv opt block-outside-dns` as their
+    harmless example; both now use `connect-retry-max`. The corpus seed was regenerated.
+- **Warnings.** `ignore-unknown-option` names are kept in a `HashSet`. The CLI prints at
+  most 20 warnings and counts the rest in one line.
+  - Tests: `ignore_unknown_option_is_a_set`, `many_warnings_are_summarised`.
+- **Windows-unsafe components.** A component ending in `.` or a space is refused. A
+  component of only dots is refused too, as hidden or `..`.
+- **Flags without effect.** Two cases are refused with a clear message:
+  - `--username` when the `.ovpn` has no `auth-user-pass`;
+  - `--insecure-any-server-name` when the `.ovpn` sends no password or already has
+    `verify-x509-name`.
+  - Tests: `flags_that_change_nothing_are_refused` (unit), `flags_without_effect_are_refused`
+    (CLI).
+- **Errors from the final load check.** An error about a written file or its profile
+  field is rewritten as `line N: <directive>: <rule>`. The rule text never quotes
+  contents.
+  - Two checks that used to fail only in the final load are now done where the value is
+    read, so their message names the line and quotes no value: the remote host
+    (printable, at most 253 bytes, IPv6 only in brackets) and `tun-mtu` (576 to 9000).
+  - The username is checked the same way (1 to 127 bytes, no control characters).
+  - Tests: `file_errors_name_the_directive_and_line`,
+    `usernames_and_hosts_are_checked_where_they_are_read`.
+- **Checks:**
+  - `cargo test -p vpn-client-rs --all-features` and `cargo test -p vpn-cli` pass.
+  - Workspace clippy with `-D warnings` and `fmt --check` are clean.
+  - `cargo build -p vpn-cli --no-default-features` passes.
+  - `cargo fuzz run ovpn_import` ran for 60 s (749,703 runs) with no crash; the committed
+    corpus is the three regenerated seeds.
+
 Status: DONE
 Summary: `.ovpn` import implemented in the library parser and the CLI, with fixtures, a round-trip test and the `ovpn_import` fuzz target.
