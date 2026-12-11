@@ -172,7 +172,16 @@ fn find_notify(payloads: &[Payload]) -> Option<&Notify> {
 impl Peer {
     async fn recv(&mut self, wait: Duration) -> Option<Sent> {
         let mut buf = vec![0u8; BUF_SIZE];
-        let n = within(wait, self.socket.recv(&mut buf)).await?.unwrap();
+        let until = Instant::now() + wait;
+        let n = loop {
+            let left = until.saturating_duration_since(Instant::now());
+            match within(left, self.socket.recv(&mut buf)).await? {
+                Ok(n) => break n,
+                // The client's socket has closed (the driver ended the tunnel): no datagram.
+                Err(e) if crate::testing::client_closed(&e) => continue,
+                Err(e) => panic!("peer receive: {e}"),
+            }
+        };
         let d = &buf[..n];
         Some(if d == KEEPALIVE {
             Sent::Keepalive

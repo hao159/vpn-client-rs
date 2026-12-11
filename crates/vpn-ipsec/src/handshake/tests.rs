@@ -796,9 +796,12 @@ pub(crate) async fn serve(
             tokio::select! {
                 biased;
                 r = socket.recv_from(&mut buf) => {
-                    // Windows reports an ICMP port unreachable for an earlier datagram (to a
-                    // client socket that has since closed) as a receive error.
-                    let Ok((n, from)) = r else { continue };
+                    let (n, from) = match r {
+                        Ok(got) => got,
+                        // A client socket that has since closed: no datagram.
+                        Err(e) if crate::testing::client_closed(&e) => continue,
+                        Err(e) => panic!("scripted gateway receive: {e}"),
+                    };
                     link.gateway_read();
                     if n < 4 || buf[..4] != [0; 4] {
                         if let Some(echo) = gw.esp_echo(&buf[..n]) {
