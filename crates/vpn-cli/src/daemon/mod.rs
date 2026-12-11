@@ -454,9 +454,7 @@ impl Daemon {
                     key.1
                 ))
             })?;
-        let config = Profile::load(&key.0, &key.1)
-            .and_then(Profile::into_connect_config)
-            .map_err(|e| Failure::from_client(&e))?;
+        let config = load_connect_config(&key.0, &key.1).map_err(|e| Failure::from_client(&e))?;
         if let ConnectConfig::WireGuard(wg) = &config {
             audit_marker(&format!("endpoint/{}", wg.peer.endpoint));
         }
@@ -658,6 +656,20 @@ impl Daemon {
     }
 }
 
+/// Loads profile `name` from `dir` into a connect configuration. The CLI has no way to
+/// prompt yet, so a profile that would need a password or one-time code is refused
+/// before any connect attempt with what to change.
+pub fn load_connect_config(dir: &Path, name: &str) -> Result<ConnectConfig, Error> {
+    let config = Profile::load(dir, name).and_then(Profile::into_connect_config)?;
+    if config.needs_prompter() {
+        return Err(Error::Profile(format!(
+            "profile {name} needs a password_file (or a one-time code), and vpn-client \
+             cannot prompt yet"
+        )));
+    }
+    Ok(config)
+}
+
 /// Connects `config` through `client`: with session rebinding when the protocol supports
 /// it ([`ConnectConfig::supports_rebinding`]), so a lost tunnel reconnects on the same
 /// session, else with a plain connect.
@@ -815,6 +827,39 @@ fn state_name(state: SessionState) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The CLI cannot prompt yet: a profile that would need a password or one-time code
+    /// is refused before connecting, saying what to change.
+    #[cfg(feature = "ipsec")]
+    #[test]
+    fn a_profile_that_needs_a_prompt_is_refused_with_what_to_change() {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let ca = &vpn_client::testing::pki::profile_pki().ca_pem;
+        let profile = "protocol = \"ipsec\"\n[ipsec]\ngateway = \"192.0.2.1:4500\"\n\
+                       gateway_id = \"192.0.2.1\"\nca_file = \"gw-ca.pem\"\n\
+                       eap_identity = \"alice@example.com\"\n";
+        for (name, contents) in [("gw-ca.pem", ca.as_str()), ("gw.toml", profile)] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, contents).unwrap();
+            // Profile files must not be writable by others, whatever the umask.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            }
+        }
+        let err = load_connect_config(dir.path(), "gw").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "profile error: profile gw needs a password_file (or a one-time code), and \
+             vpn-client cannot prompt yet"
+        );
+    }
 
     /// A session that ends on its own (here: its parent token is cancelled, as a failed
     /// rebind or an expired tunnel would end it) leaves the table, releases its profile

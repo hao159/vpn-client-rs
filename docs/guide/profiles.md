@@ -125,7 +125,15 @@ Field rules come from [`profile/ipsec.rs`](../../crates/vpn-client/src/profile/i
 
 ## Paths and password files
 
-A password file holds one line: a trailing newline (`\n` or `\r\n`) is dropped. An empty file, a NUL byte, a second line, text that is not UTF-8, and a password over 127 bytes (OpenVPN) or 255 bytes (IPsec) are refused. Prompting needs a prompter: the library's `ConnectOptions` prompter (see [library.md](library.md)); without one, the connect fails with `interactive auth required`.
+A password file holds one line: a trailing newline (`\n` or `\r\n`) is dropped. An empty file, a NUL byte, a second line, text that is not UTF-8, and a password over 127 bytes (OpenVPN) or 255 bytes (IPsec) are refused.
+
+A profile without a password file, or with `otp = "append"`, needs a prompt on every connect attempt. Only the library can prompt today, through the `ConnectOptions` prompter ([library.md](library.md)); without one, `connect` refuses the configuration before any attempt (`this profile needs interactive authentication: set SessionOptions::prompter`). The `vpn-client` CLI cannot prompt yet: `connect` and `proxy` refuse such a profile before connecting with
+
+```text
+error: profile error: profile <name> needs a password_file (or a one-time code), and vpn-client cannot prompt yet
+```
+
+so give a CLI profile a `password_file` and no one-time code.
 
 Relative paths resolve against the profiles directory, not the working directory. Absolute paths are used as written. On Windows, a path must be a drive path (`C:\...`) or relative: network (`\\server\share`), device, `\\?\` and `\??\` paths are refused before any file is opened, because a profile written by someone else must not make the client send your credentials to a share or a pipe.
 
