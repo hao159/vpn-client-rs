@@ -12,7 +12,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::timeout;
 use vpn_client::{
     ClientCert, ClientKey, ConnectConfig, ConnectOptions, OpenVpnConfig, ReconnectPolicy,
-    SessionState, VpnClient,
+    SessionEvent, SessionState, VpnClient,
 };
 
 #[path = "support/audit.rs"]
@@ -148,6 +148,130 @@ async fn live_openvpn_echo() {
     session.disconnect().await.expect("clean disconnect");
     audit("session-end");
     assert_eq!(*state.borrow(), SessionState::Disconnected);
+}
+
+/// One TCP echo of `marker` through the session's current tunnel, within 1 s.
+async fn tcp_echo_once(session: &vpn_client::Session, marker: &str) -> bool {
+    let echo: SocketAddr = ECHO.parse().unwrap();
+    let line = format!("{marker}\n");
+    timeout(Duration::from_secs(1), async {
+        let mut stream = session.tcp_connect(echo).await.ok()?;
+        stream.write_all(line.as_bytes()).await.ok()?;
+        let mut got = Vec::new();
+        let mut buf = [0u8; 256];
+        while !got.ends_with(b"\n") {
+            let n = stream.read(&mut buf).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            got.extend_from_slice(&buf[..n]);
+        }
+        (got == line.as_bytes()).then_some(())
+    })
+    .await
+    .ok()
+    .flatten()
+    .is_some()
+}
+
+/// The server's lame-duck key expires under a rebinding session.
+///
+/// In the tran-window variant, run-m2.sh drops the server's first renegotiation until
+/// it fails, so the server keeps the old key as a lame duck for `tran-window` (30 s)
+/// and then retires it. From then on the server ignores our data, so the client's
+/// `ping-restart` ends the tunnel and the session reconnects on a fresh tunnel. The
+/// test probes a TCP echo every 500 ms and asserts:
+/// - the old key carried traffic past `hand-window` until it expired;
+/// - the session went `Reconnecting`, then `Connected`;
+/// - the echo works again afterwards.
+/// It prints the length of the outage.
+#[tokio::test]
+#[ignore = "needs a stock OpenVPN server, tran-window variant; see scripts/interop/run-m2.sh tran-window"]
+async fn live_openvpn_key_expiry_rebind() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("vpn_openvpn=debug,vpn_core=debug")
+        .with_ansi(false)
+        .with_test_writer()
+        .try_init();
+    let (_, config) = lab_config();
+    let mut options = lab_options();
+    options.session.reconnect = ReconnectPolicy {
+        max_attempts: 3,
+        ..ReconnectPolicy::default()
+    };
+    let mut session = VpnClient::new()
+        .connect_rebinding(ConnectConfig::OpenVpn(config), options)
+        .await
+        .expect("connect to the stock OpenVPN server");
+    let started = Instant::now();
+    let mut events = session.take_events().expect("session events");
+    let marker = format!("vpnrs-m2-rebind-{}", std::process::id());
+
+    // Offsets from the connect: last echo before the outage, Reconnecting, Connected
+    // after it, first echo after that.
+    let mut last_ok_before: Option<Duration> = None;
+    let mut reconnecting_at: Option<Duration> = None;
+    let mut connected_at: Option<Duration> = None;
+    let mut first_ok_after: Option<Duration> = None;
+    let mut failures_before = 0u32;
+    let limit = Duration::from_secs(240);
+    while first_ok_after.is_none() && started.elapsed() < limit {
+        while let Ok(event) = events.try_recv() {
+            if let SessionEvent::StateChanged(state) = event {
+                let at = started.elapsed();
+                println!("state {state:?} at {:.1} s", at.as_secs_f64());
+                match state {
+                    SessionState::Reconnecting { .. } if reconnecting_at.is_none() => {
+                        reconnecting_at = Some(at);
+                    }
+                    SessionState::Connected if reconnecting_at.is_some() => {
+                        connected_at.get_or_insert(at);
+                    }
+                    SessionState::Failed | SessionState::Disconnected => {
+                        panic!("session ended {state:?} at {:.1} s", at.as_secs_f64());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let ok = tcp_echo_once(&session, &marker).await;
+        let at = started.elapsed();
+        match (ok, connected_at) {
+            (true, None) if reconnecting_at.is_none() => last_ok_before = Some(at),
+            (true, Some(_)) => first_ok_after = Some(at),
+            (false, None) => failures_before += 1,
+            _ => {}
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+
+    let secs = |d: Option<Duration>| d.map(|d| format!("{:.1} s", d.as_secs_f64()));
+    println!(
+        "key expiry rebind: last echo on the old tunnel {:?}, Reconnecting {:?}, Connected {:?}, \
+         first echo on the new tunnel {:?}, failed probes before reconnect {failures_before}",
+        secs(last_ok_before),
+        secs(reconnecting_at),
+        secs(connected_at),
+        secs(first_ok_after),
+    );
+    let last_ok_before = last_ok_before.expect("echo worked on the old tunnel");
+    assert!(
+        last_ok_before >= Duration::from_secs(30),
+        "the old key must carry traffic past hand-window until it expires (last echo at {:.1} s)",
+        last_ok_before.as_secs_f64()
+    );
+    assert!(
+        reconnecting_at.is_some(),
+        "the session never went Reconnecting"
+    );
+    assert!(connected_at.is_some(), "the session never reconnected");
+    let first_ok_after = first_ok_after.expect("echo on the new tunnel");
+    println!(
+        "echo outage {:.1} s (last echo on the old key to first echo on the new tunnel)",
+        (first_ok_after - last_ok_before).as_secs_f64()
+    );
+
+    session.disconnect().await.expect("clean disconnect");
 }
 
 /// UDP echo and A/AAAA resolution through the tunnel, against the dns variant's

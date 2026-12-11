@@ -23,6 +23,9 @@
 #   reneg-ignore      the reneg variant while the server's SOFT_RESET_V1 packets are dropped
 #                     until its first renegotiation fails at hand-window: records whether
 #                     the server keeps the old key (the echo stream goes on) or resets
+#   tran-window       the oracle, then the same dropped renegotiation against a server with
+#                     tran-window 30, under a rebinding session: when the server retires the
+#                     old key, the session must reconnect on a fresh tunnel and echo again
 # For manual Cargo runs, use m2-fixture.sh up / down instead.
 set -euo pipefail
 
@@ -40,6 +43,7 @@ declare -A CARGO_CASES=(
     [echo]="vpn-client-rs|--features openvpn --test live_openvpn|live_openvpn_echo"
     [reneg]="vpn-openvpn|--test live_openvpn_steps|live_reneg_soak"
     [reneg-ignore]="vpn-openvpn|--test live_openvpn_steps|live_reneg_soak"
+    [tran-window]="vpn-client-rs|--features openvpn --test live_openvpn|live_openvpn_key_expiry_rebind"
     [reneg-client]="vpn-openvpn|--test live_openvpn_steps|live_reneg_client"
     [auth]="vpn-openvpn|--test live_openvpn_steps|live_auth"
     [auth-token]="vpn-openvpn|--test live_openvpn_steps|live_auth_token"
@@ -51,7 +55,7 @@ declare -A CARGO_CASES=(
 )
 # Run-id prefixes of the variant cases (run ids are at most 48 characters).
 declare -A VARIANT_PREFIX=(
-    [reneg]=m2rn [reneg-ignore]=m2ri [reneg-client]=m2rc [auth]=m2au [auth-token]=m2at
+    [reneg]=m2rn [reneg-ignore]=m2ri [tran-window]=m2tw [reneg-client]=m2rc [auth]=m2au [auth-token]=m2at
     [tls-crypt]=m2tc [tls-auth]=m2ta [failover]=m2fo [failover-blackhole]=m2fb [dns]=m2dns
 )
 
@@ -129,7 +133,7 @@ fi
 
 case_cmd="${1:-}"
 if [ -z "$case_cmd" ]; then
-    echo "usage: run-m2.sh [--leak-audit] <oracle|probe|smoke|data|echo|all|tls12|capture-compress|capture-kat|reneg|reneg-ignore|reneg-client|auth|auth-token|tls-crypt|tls-auth|failover|failover-blackhole|dns|check-exact-filter <test-name>>" >&2
+    echo "usage: run-m2.sh [--leak-audit] <oracle|probe|smoke|data|echo|all|tls12|capture-compress|capture-kat|reneg|reneg-ignore|tran-window|reneg-client|auth|auth-token|tls-crypt|tls-auth|failover|failover-blackhole|dns|check-exact-filter <test-name>>" >&2
     exit 2
 fi
 
@@ -158,6 +162,7 @@ case "$case_cmd" in
         variant="$case_cmd"; run_prefix="${VARIANT_PREFIX[$case_cmd]}"; cargo_cases=("$case_cmd")
         ;;
     reneg-ignore) variant="reneg"; run_prefix="${VARIANT_PREFIX[$case_cmd]}"; cargo_cases=(reneg-ignore) ;;
+    tran-window) variant="tran-window"; run_prefix="${VARIANT_PREFIX[$case_cmd]}"; cargo_cases=(tran-window) ;;
     *)
         echo "run-m2: unsupported case '$case_cmd'" >&2
         exit 2
@@ -295,6 +300,7 @@ server_log_count() {
 #   failover*:    vpnrs-proto connected; blackhole: the dead remote's packets were dropped
 #   dns:          the responder answered A and AAAA for service.m2.test over UDP
 #   reneg-ignore: the first renegotiation failed at hand-window (recorded, not judged)
+#   tran-window:  the renegotiation failed, then vpnrs-proto connected a second time
 # Renegotiation lines carry the "vpnrs-proto/<addr>" prefix of an established client.
 PROTO_RENEG_DONE='vpnrs-proto/[^ ]+ Control Channel: TLSv'
 PROTO_SOFT_RESET='vpnrs-proto/[^ ]+ TLS: soft reset'
@@ -362,6 +368,14 @@ for qtype in (1, 28):
         sys.exit(f"no UDP query of type {qtype} for service.m2.test reached the responder during the test")
 ' "$before" "$stats" || die "dns: the tunnel queries did not reach the responder"
             ;;
+        tran-window)
+            expect_count "$c" 'vpnrs-proto/[^ ]+ TLS Error: TLS key negotiation failed' -ge 1
+            # The reconnect is a fresh tunnel: a second full connection of vpnrs-proto.
+            expect_count "$c" '\[vpnrs-proto\] Peer Connection Initiated' -ge 2
+            grep -E 'vpnrs-proto/[^ ]+ (TLS|SIGUSR1|SIGTERM|Inactivity|Connection reset|move_session|MULTI|Authenticate|AEAD|key)|\[vpnrs-proto\] Peer Connection' "$RUN_DIR/server.log" \
+                | grep -v 'TLS Error: TLS key negotiation failed\|TLS Error: TLS handshake failed' \
+                | sed -E 's/^[0-9]{4}-[0-9]{2}-[0-9]{2} //' | sed "s/^/$c-server-log: /" | tee -a "$SUMMARY" || true
+            ;;
         reneg-ignore)
             expect_count "$c" 'vpnrs-proto/[^ ]+ TLS Error: TLS key negotiation failed' -ge 1
             grep -E 'vpnrs-proto/[^ ]+ (TLS|SIGUSR1|SIGTERM|Inactivity|Connection reset|move_session|MULTI)' "$RUN_DIR/server.log" \
@@ -381,7 +395,8 @@ for qtype in (1, 28):
     esac
     # data and the variant cases: no data-channel authentication, decryption or replay errors.
     case "$c" in
-        smoke|echo) ;;
+        # tran-window: packets on the retired key are expected to fail at the server.
+        smoke|echo|tran-window) ;;
         *)
             [ "$(server_log_count 'Authenticate/Decrypt packet error|AEAD Decrypt error|bad packet ID|replay')" -eq 0 ] \
                 || die "server log shows data-channel errors"
@@ -434,25 +449,28 @@ live_proto_count() {
 # the renegotiation failed (hand-window 5 s), then let later ones through. The echo
 # stream runs for 150 s, past the server's ping-restart (120 s); whether it survives is
 # the finding.
+drop_first_renegotiation() {
+    set +e
+    local i
+    for i in $(seq 1 150); do
+        [ "$(live_proto_count '\[vpnrs-proto\] Peer Connection Initiated')" -ge 1 ] && break
+        sleep 0.2
+    done
+    sleep 2
+    "$here/m2-fixture.sh" drop-soft-reset on
+    for i in $(seq 1 150); do
+        [ "$(live_proto_count 'vpnrs-proto/[^ ]+ TLS Error: TLS key negotiation failed')" -ge 1 ] && break
+        sleep 0.2
+    done
+    "$here/m2-fixture.sh" drop-soft-reset off
+    echo "$case_cmd: drop window closed after the server reported the failed renegotiation"
+}
+
 run_reneg_ignore() {
     cargo_case_parts reneg-ignore
-    local exits_before toggler rc=0 i
+    local exits_before toggler rc=0
     exits_before="$(server_log_count 'OCC exit message received')"
-    (
-        set +e
-        for i in $(seq 1 150); do
-            [ "$(live_proto_count '\[vpnrs-proto\] Peer Connection Initiated')" -ge 1 ] && break
-            sleep 0.2
-        done
-        sleep 2
-        "$here/m2-fixture.sh" drop-soft-reset on
-        for i in $(seq 1 150); do
-            [ "$(live_proto_count 'vpnrs-proto/[^ ]+ TLS Error: TLS key negotiation failed')" -ge 1 ] && break
-            sleep 0.2
-        done
-        "$here/m2-fixture.sh" drop-soft-reset off
-        echo "reneg-ignore: drop window closed after the server reported the failed renegotiation"
-    ) 2>&1 | tee -a "$SUMMARY" &
+    drop_first_renegotiation 2>&1 | tee -a "$SUMMARY" &
     toggler=$!
     VPNRS_OVPN_SOAK_SECS=150 run_exact_live_test "$RUN_DIR/reneg-ignore.log" "$case_pkg" "$case_args" "$case_name" \
         || rc=$?
@@ -465,6 +483,26 @@ run_reneg_ignore() {
         echo "reneg-ignore-finding: the echo stream broke after the ignored renegotiation (test exit $rc)" | tee -a "$SUMMARY"
         return "$rc"
     fi
+}
+
+# The same ignored renegotiation with tran-window 30 under a rebinding session: the
+# server retires the old key 30 s after the renegotiation started, and the session must
+# reconnect on a fresh tunnel (live_openvpn_key_expiry_rebind).
+run_tran_window() {
+    cargo_case_parts tran-window
+    local exits_before toggler rc=0
+    exits_before="$(server_log_count 'OCC exit message received')"
+    drop_first_renegotiation 2>&1 | tee -a "$SUMMARY" &
+    toggler=$!
+    run_exact_live_test "$RUN_DIR/tran-window.log" "$case_pkg" "$case_args" "$case_name" || rc=$?
+    wait "$toggler" || true
+    grep -E '^(state |key expiry rebind|echo outage)' "$RUN_DIR/tran-window.log" \
+        | sed 's/^/tran-window-evidence: /' | tee -a "$SUMMARY" || true
+    grep -oE '(openvpn lame-duck|no authenticated traffic|ping-restart|openvpn handshake completed)[^"]*' "$RUN_DIR/tran-window.log" \
+        | sed 's/^/tran-window-client-log: /' | tee -a "$SUMMARY" || true
+    [ "$rc" -eq 0 ] || { echo "tran-window: test failed (exit $rc)" | tee -a "$SUMMARY"; check_server_log tran-window "$exits_before" || true; return "$rc"; }
+    echo "tran-window-test: PASS ($case_name)" | tee -a "$SUMMARY"
+    check_server_log tran-window "$exits_before"
 }
 
 write_fixture() {
@@ -542,6 +580,11 @@ case "$case_cmd" in
     reneg-ignore)
         run_probe
         run_reneg_ignore
+        ;;
+    tran-window)
+        run_oracle
+        run_probe
+        run_tran_window
         ;;
     capture-compress)
         rc=0

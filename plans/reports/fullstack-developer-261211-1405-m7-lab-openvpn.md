@@ -8,16 +8,21 @@ and the shared interop report are out of scope.
 
 ## Result
 
-Every OpenVPN case passed: 10 of 10 cases, with 0 N/A. Each variant was first checked with the
-stock `openvpn` client (the oracle), and then with our client. The soak cases ran three times
-each, and every run passed (3 of 3, so the 2-of-3 gate was not needed).
+Every OpenVPN case passed: 11 of 11 cases, with 0 N/A. Each variant was first checked with the
+stock `openvpn` client (the oracle), and then with our client. The soak cases and the key-expiry
+case ran three times each, and every run passed (3 of 3, so the 2-of-3 gate was not needed).
 
 Step 6 finding: when the client never answers a server-started renegotiation, OpenVPN 2.6.23
 keeps the old key and the client instance. The tunnel stayed usable for 150 s with no echo
 gap, which is past the server's 120 s `ping-restart`. The user's decision (the client keeps the
 old key until it expires) is consistent with the server, so the client was not changed.
 
-No client bug was found. One fixture bug was fixed (see "Fixture problems found").
+Key expiry (the `tran-window` case): with a 30 s `tran-window`, the server retires the old key
+30 s after the ignored renegotiation started, and silently restarts the client instance. A
+rebinding session then went `Reconnecting` → `Connected` on a fresh tunnel when the client's 60 s
+`ping-restart` fired, and the echo worked again. The echo outage was 60.5 to 62.5 s.
+
+No client bug was found. Three fixture problems were fixed (see "Fixture problems found and fixed").
 
 ## Versions
 
@@ -47,6 +52,7 @@ the host snapshot. Every run ended with `teardown: PASS` and `host-snapshot: PAS
 | `failover-blackhole` | a second published port dropped by `iptables -I INPUT ... -j DROP` in the server | `live_failover_blackhole` |
 | `dns` | `m1-dns-peer.py` on 10.208.0.1:53 and a UDP echo on 10.208.0.1:7 | `vpn-client-rs` `live_openvpn_udp_dns`, run under `scripts/leak/audit.sh --live` |
 | `reneg-ignore` (step 6) | `reneg`, with the server's `SOFT_RESET_V1` dropped until its first renegotiation fails | `live_reneg_soak` with `VPNRS_OVPN_SOAK_SECS=150` |
+| `tran-window` | `reneg-sec 10`, `hand-window 5`, `tran-window 30`, with the same drop window as `reneg-ignore` | `vpn-client-rs` `live_openvpn_key_expiry_rebind` (a `connect_rebinding` session) |
 
 The tls-crypt and tls-auth variants also renegotiate. This goes slightly beyond the plan's text,
 but it is the combination that research §5 recommends. It is the only way to check the static key
@@ -76,6 +82,9 @@ Server counts are lines of the stock server's log for `vpnrs-proto` after its fi
 | dns | `m2dns-20261211222140-2162396-52145abb` | UDP echo; `nslookup` A and AAAA through the tunnel | UDP echo on the first attempt from 10.208.0.1:7; `resolve("service.m2.test")` = `[10.208.0.11, fd08::11]` | responder counted 1 more A and 1 more AAAA UDP query; leak audit `trace clean; endpoints reached: 10.222.1.115:32928` |
 | reneg-ignore #1 (45 s) | `m2ri-20261211222456-2164832-6870f9b1` | (reneg oracle above) | 451 sent, 450 received, max gap 106 ms | see step 6 |
 | reneg-ignore #2 (150 s) | `m2ri-20261211222918-2173913-f5f6b4b7` | | 1500/1500, max gap 103 ms | 27 `TLS key negotiation failed` lines (one every 5 s), no instance restart until our exit |
+| tran-window #1 | `m2tw-20261211225143-2193729-17bc0a0e` | 2 handshakes in 13 s, echo after renegotiation | last echo on the old key at 39.5 s; `Reconnecting` 100.0 s; `Connected` 100.0 s; echo again at 100.0 s; **outage 60.5 s** | `killed expiring key` and `SIGUSR1[soft,tls-error]` at soft reset + 30 s; a second `[vpnrs-proto] Peer Connection Initiated` |
+| tran-window #2 | `m2tw-20261211225421-2194729-09304ede` | as #1 | old key until 39.5 s; `Reconnecting` 100.0 s; `Connected` 102.0 s; **outage 62.5 s** | as #1 |
+| tran-window #3 | `m2tw-20261211225645-2196080-79d79d0b` | as #1 | old key until 39.0 s; `Reconnecting` 99.5 s; `Connected` 99.5 s; **outage 60.5 s** | as #1 |
 
 Earlier runs, kept for the record: `m2-20261211220201-2131950-25d65889` was the baseline `smoke` on
 main, and it passed. `m2dns-20261211221822-2159750-20d73c70` was the first dns run; it failed in
@@ -160,10 +169,44 @@ All three ran through `ak host gate`, and all passed:
   Both were torn down with `m2-fixture.sh down` ("no owned containers, networks or local keys
   remain").
 
-## Unresolved questions
+## Key expiry under a rebinding session (`tran-window`)
 
-- When the server lets its lame-duck key expire after `tran-window`, our client has no working
-  key on the server. The client's own `tran-window` timer, or its keepalive timeout, then ends
-  the tunnel, and a rebinding session reconnects. Checking this live needs a run of about an
-  hour, or a server with a short `tran-window`. It was not part of this phase. Should it be added
-  to a later soak?
+Method: this is step 6's dropped renegotiation, against a server with `tran-window 30`. The client
+is a `VpnClient::connect_rebinding` session with `max_attempts` 3. The test probes a TCP echo
+through 10.208.0.1:7 every 500 ms, records the `StateChanged` events, and stops at the first
+echo on the new tunnel (the cap is 240 s). It asserts:
+
+- the old key carried traffic for at least 30 s, which is past `hand-window`;
+- the session went `Reconnecting`, then `Connected`;
+- the echo worked afterwards.
+
+`run-m2.sh` also asserts the failed renegotiation and a second full connection of `vpnrs-proto`
+in the server log.
+
+Server log of run `m2tw-20261211225143-2193729-17bc0a0e`:
+
+```
+22:52:39 vpnrs-proto/192.168.111.202:50667 TLS: soft reset sec=10/10 bytes=12704/-1 pkts=182/0
+22:52:44 vpnrs-proto/192.168.111.202:50667 TLS: move_session: dest=TM_LAME_DUCK src=TM_ACTIVE reinit_src=1
+22:53:09 vpnrs-proto/192.168.111.202:50667 TLS: tls_multi_process: killed expiring key
+22:53:09 vpnrs-proto/192.168.111.202:50667 SIGUSR1[soft,tls-error] received, client-instance restarting
+22:54:08 192.168.111.202:43927 [vpnrs-proto] Peer Connection Initiated with [AF_INET]192.168.111.202:43927
+```
+
+Client log of the same run: `no authenticated traffic from the server for 60s (ping-restart)`,
+followed by a second `openvpn handshake completed`.
+
+Findings:
+
+- The lame-duck key expires exactly `tran-window` after the renegotiation started (22:52:39 +
+  30 s). The server then drops the whole client instance (`SIGUSR1[soft,tls-error]`). It sends
+  nothing to the client, so the client cannot tell at once that the server has gone.
+- The client never saw the soft reset, so it has no end of life for its key. It detects the loss
+  through `ping-restart`: the 60 s that the server pushes, measured from the last authenticated
+  packet. The session then reconnects through `Reconnecting` (the backoff was 0 to 2 s) and gets
+  the same address. The echo works again at once.
+- The outage was 60.5 to 62.5 s. That is the server's `ping-restart` push plus the reconnect.
+  A stock OpenVPN client in the same position relies on the same `ping-restart`, so this is not
+  a client bug. A shorter outage would need the client to stop trusting its key on its own
+  timer when it misses a renegotiation. That would change the keep-the-old-key decision, so it is
+  left as is.

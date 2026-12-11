@@ -14,7 +14,7 @@
 #   evidence <kind>    prints fixture-side counters: auth-count (verify-script runs),
 #                      dns-stats (DNS responder JSON), blackhole-drops (dropped packets)
 #   drop-soft-reset <on|off>
-#                      (reneg) drops the server's SOFT_RESET_V1 packets inside the server
+#                      (reneg, tran-window) drops the server's SOFT_RESET_V1 packets inside the server
 #                      container, so the client never answers a server renegotiation
 #   env                prints the VPNRS_OVPN_* exports for a running fixture
 #   down [run-id]      removes everything labelled with the run and deletes local keys
@@ -24,6 +24,8 @@
 #   compress-stub-v2, kat, tls12
 #                      PUSH_REPLY capture, verb-7 known-answer capture, TLS 1.2 cap
 #   reneg              server reneg-sec 10, hand-window 5
+#   tran-window        reneg with tran-window 30: a replaced key expires 30 s after the
+#                      renegotiation that replaces it starts
 #   reneg-client       server reneg-sec 0: only the client renegotiates
 #   auth               auth-user-pass-verify via-file script (password from a run file)
 #   auth-token         auth plus auth-gen-token, reneg-sec 60, hand-window 25
@@ -403,6 +405,10 @@ write_server_conf() {
             # reneg-sec must be at least twice hand-window (options.c).
             printf '# variant: reneg (server-started renegotiation every ~10 s)\nreneg-sec 10\nhand-window 5\n' >> "$out"
             ;;
+        tran-window)
+            # A replaced key lives 30 s after the renegotiation that replaces it starts.
+            printf '# variant: tran-window (reneg with a 30 s lame-duck lifetime)\nreneg-sec 10\nhand-window 5\ntran-window 30\n' >> "$out"
+            ;;
         reneg-client)
             printf '# variant: reneg-client (the server never starts a renegotiation)\nreneg-sec 0\n' >> "$out"
             ;;
@@ -430,7 +436,7 @@ write_server_conf() {
         dns)
             printf '# variant: dns (DNS responder and UDP echo on the pushed DNS address)\n' >> "$out"
             ;;
-        *) die "unknown VPNRS_M2_VARIANT '$variant' (lab, compress-stub-v2, kat, tls12, reneg, reneg-client, auth, auth-token, tls-crypt, tls-auth, failover, failover-blackhole, dns)" ;;
+        *) die "unknown VPNRS_M2_VARIANT '$variant' (lab, compress-stub-v2, kat, tls12, reneg, tran-window, reneg-client, auth, auth-token, tls-crypt, tls-auth, failover, failover-blackhole, dns)" ;;
     esac
 }
 
@@ -602,7 +608,7 @@ for s in sys.argv[2].split():
     local pkgs="openvpn socat"
     case "$variant" in
         kat) pkgs="$pkgs tcpdump" ;;
-        reneg|failover-blackhole) pkgs="$pkgs iptables" ;;
+        reneg|tran-window|failover-blackhole) pkgs="$pkgs iptables" ;;
         dns) pkgs="$pkgs python3" ;;
     esac
     install_packages "$SERVER" $pkgs
@@ -798,13 +804,13 @@ oracle_echo() {
 oracle_variant_check() {
     local n
     case "$variant" in
-        reneg)
+        reneg|tran-window)
             sleep 13
             oracle_echo after-reneg
             fetch_oracle_log
             n="$(oracle_log_count 'Control Channel: TLSv')"
             [ "$n" -ge 2 ] || die "oracle saw no server-started renegotiation within 13 s (${n} TLS handshakes)"
-            echo "oracle-variant: reneg PASS (${n} TLS handshakes in 13 s, echo after renegotiation)"
+            echo "oracle-variant: ${variant} PASS (${n} TLS handshakes in 13 s, echo after renegotiation)"
             ;;
         reneg-client)
             sleep 18
@@ -883,7 +889,10 @@ cmd_evidence() {
 # so the client never sees, and never answers, a server-started renegotiation.
 cmd_drop_soft_reset() {
     load_state
-    [ "$variant" = reneg ] || die "drop-soft-reset needs the reneg variant"
+    case "$variant" in
+        reneg|tran-window) ;;
+        *) die "drop-soft-reset needs the reneg or tran-window variant" ;;
+    esac
     local action
     case "${1:-}" in
         on) action="-I" ;;
