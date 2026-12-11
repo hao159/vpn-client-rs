@@ -90,7 +90,6 @@ async fn one_packet_echoes_through_connect_and_the_packet_channel() {
     cancel.cancel();
     assert!(tunnel.driver.await.unwrap().is_ok());
     audit("session-end");
-    tokio::time::sleep(Duration::from_millis(50)).await;
     stop.send(()).unwrap();
     let gw = gateway.await.unwrap();
     assert_eq!(gw.deletes, 1, "the DELETE on exit reached the gateway");
@@ -172,7 +171,6 @@ async fn a_failure_after_the_handshake_deletes_the_ike_sa() {
         "{:?}",
         r.err()
     );
-    tokio::time::sleep(Duration::from_millis(50)).await;
     stop.send(()).unwrap();
     let gw = gateway.await.unwrap();
     assert!(gw.established);
@@ -230,7 +228,6 @@ async fn a_one_time_code_without_a_prompter_fails_before_any_ike_traffic() {
     let (ctx, _events) = context(&cancel);
     let r = IpsecEngine::new(cfg).unwrap().connect(ctx).await;
     assert!(matches!(r, Err(VpnError::Rejected(_))), "{:?}", r.err());
-    tokio::time::sleep(Duration::from_millis(50)).await;
     stop.send(()).unwrap();
     assert_eq!(gateway.await.unwrap().distinct_requests, 0);
 }
@@ -524,7 +521,6 @@ async fn a_lost_tunnel_rebinds_with_a_new_generation() {
     icmp_echo(&mut second, ASSIGNED).await;
 
     session.disconnect().await.unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
     stop.send(()).unwrap();
     let gw = gateway.await.unwrap();
     assert_eq!(gw.init_count, 2, "one IKE SA per generation");
@@ -561,7 +557,6 @@ async fn a_rebind_with_another_address_fails_the_session() {
         "the mismatched tunnel was installed"
     );
     session.disconnect().await.unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
     stop.send(()).unwrap();
     let gw = gateway.await.unwrap();
     assert_eq!(gw.init_count, 2);
@@ -607,7 +602,6 @@ async fn the_gateway_authentication_lifetime_rebinds_before_it_ends() {
     assert!(generations.try_recv().is_err());
 
     session.disconnect().await.unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
     stop.send(()).unwrap();
     let gw = gateway.await.unwrap();
     assert_eq!(gw.init_count, 2, "one IKE SA per generation");
@@ -635,7 +629,6 @@ async fn test_lifetimes_shorten_the_rekey_time() {
     tokio::time::sleep(Duration::from_secs(6)).await;
     cancel.cancel();
     assert!(tunnel.driver.await.unwrap().is_ok());
-    tokio::time::sleep(Duration::from_millis(50)).await;
     stop.send(()).unwrap();
     let gw = gateway.await.unwrap();
     assert!(gw.create_child_requests >= 1, "no CHILD SA rekey request");

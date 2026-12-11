@@ -776,10 +776,20 @@ pub(crate) async fn serve(
     let (stop_tx, mut stop) = tokio::sync::oneshot::channel::<()>();
     let task = tokio::spawn(async move {
         let mut buf = vec![0u8; 65_536];
+        let mut stopping = false;
         loop {
+            // After the stop the gateway keeps answering until the socket has been quiet
+            // for `QUIET` of real time, so a client's last DELETE, sent just before, is
+            // counted however slowly loopback delivers it. The paused clock cannot run
+            // ahead meanwhile: a blocking task holds it.
+            let quiet = async {
+                if stopping {
+                    let _ = tokio::task::spawn_blocking(|| std::thread::sleep(QUIET)).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
             tokio::select! {
-                // Datagrams already queued (a client's last DELETE, sent before its
-                // bounded wait for the answer ran out) are handled before the stop.
                 biased;
                 r = socket.recv_from(&mut buf) => {
                     // Windows reports an ICMP port unreachable for an earlier datagram (to a
@@ -813,12 +823,16 @@ pub(crate) async fn serve(
                         }
                     }
                 }
-                _ = &mut stop => return gw,
+                _ = &mut stop, if !stopping => stopping = true,
+                _ = quiet => return gw,
             }
         }
     });
     (addr, task, stop_tx)
 }
+
+/// Real time the scripted gateway waits for late datagrams once it is told to stop.
+const QUIET: std::time::Duration = std::time::Duration::from_millis(250);
 
 struct Outcome {
     result: Result<IkeSa, VpnError>,

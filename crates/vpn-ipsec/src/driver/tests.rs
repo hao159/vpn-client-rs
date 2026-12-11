@@ -89,6 +89,27 @@ enum Sent {
     Esp(Vec<u8>),
 }
 
+/// Real time a datagram already sent gets to cross loopback before the paused clock may
+/// move on.
+const LOOPBACK_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// `fut`'s output if it completes within `wait` of virtual time.
+///
+/// The clock is paused and advances by itself as soon as every task waits, socket reads
+/// included, so a plain timeout can fire before a slow loopback delivers a datagram that
+/// is already sent. `fut` first gets [`LOOPBACK_GRACE`] of real time, during which a
+/// blocking task holds the clock; only then does the virtual `wait` run, in full, so
+/// "nothing within N s" still means N virtual seconds.
+async fn within<T>(wait: Duration, fut: impl std::future::Future<Output = T>) -> Option<T> {
+    let mut fut = std::pin::pin!(fut);
+    let grace = tokio::task::spawn_blocking(|| std::thread::sleep(LOOPBACK_GRACE));
+    tokio::select! {
+        v = &mut fut => return Some(v),
+        _ = grace => {}
+    }
+    tokio::time::timeout(wait, fut).await.ok()
+}
+
 /// The gateway's view of an IKE SA other than the one it sends new requests on: one a
 /// rekey replaced, or one it holds aside in a collision.
 struct OldIke {
@@ -151,10 +172,7 @@ fn find_notify(payloads: &[Payload]) -> Option<&Notify> {
 impl Peer {
     async fn recv(&mut self, wait: Duration) -> Option<Sent> {
         let mut buf = vec![0u8; BUF_SIZE];
-        let n = tokio::time::timeout(wait, self.socket.recv(&mut buf))
-            .await
-            .ok()?
-            .unwrap();
+        let n = within(wait, self.socket.recv(&mut buf)).await?.unwrap();
         let d = &buf[..n];
         Some(if d == KEEPALIVE {
             Sent::Keepalive
@@ -1160,8 +1178,8 @@ async fn outbound_spi(r: &mut Rig) -> [u8; 4] {
 /// Whether an inner packet from the gateway reaches the netstack within a second.
 async fn delivered(r: &mut Rig, len: usize) -> bool {
     matches!(
-        tokio::time::timeout(Duration::from_secs(1), r.rx.recv()).await,
-        Ok(Some(p)) if p.len() == len
+        within(Duration::from_secs(1), r.rx.recv()).await,
+        Some(Some(p)) if p.len() == len
     )
 }
 
