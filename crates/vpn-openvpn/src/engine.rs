@@ -1,10 +1,12 @@
 //! [`vpn_core::VpnEngine`] implementation for OpenVPN over UDP.
 //!
 //! An established tunnel's driver ends with [`VpnError::TunnelLost`] when the server
-//! sends no authenticated traffic for its pushed `ping-restart` time or sends an exit
-//! notification. A session from `TunnelSession::connect_managed` (the client's
-//! `connect_rebinding`) reconnects through the same engine after either; every other
-//! driver error ends the session. The engine keeps no state between attempts, so one
+//! sends no authenticated traffic for its pushed `ping-restart` time, sends an exit
+//! notification, or no renegotiation replaces the data channel key before it expires
+//! (`tran-window` after the first attempt to replace it). A session from
+//! `TunnelSession::connect_managed` (the client's `connect_rebinding`) reconnects
+//! through the same engine after any of these; every other driver error ends the
+//! session. The engine keeps no state between attempts, so one
 //! constructor serves both kinds of session.
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -20,8 +22,8 @@ use vpn_core::{
 };
 
 use crate::config::{OpenVpnConfig, parse_certs};
-use crate::control::ControlChannel;
-use crate::data::{DataChannel, OVERHEAD};
+use crate::control::{ControlChannel, RekeyTimers};
+use crate::data::{DataKeys, OVERHEAD};
 use crate::driver::{self, BUF_SIZE, DriverParams, check_io, flush_control};
 use crate::push::PushOptions;
 use crate::tls;
@@ -36,6 +38,7 @@ const UDP_RECV_BUFFER: usize = 4 * 1024 * 1024;
 pub struct OpenVpnEngine {
     config: OpenVpnConfig,
     tls: Arc<rustls::ClientConfig>,
+    rekey: RekeyTimers,
 }
 
 impl OpenVpnEngine {
@@ -54,7 +57,8 @@ impl OpenVpnEngine {
             config.client_key.to_der()?,
             config.verify_x509_name.clone(),
         )?;
-        Ok(Self { config, tls })
+        let rekey = RekeyTimers::new(config.reneg_sec);
+        Ok(Self { config, tls, rekey })
     }
 
     /// Capabilities of every OpenVPN engine; needs no instance.
@@ -66,6 +70,14 @@ impl OpenVpnEngine {
             ipv6: false,
             interactive_auth: false,
         }
+    }
+
+    /// Replaces the renegotiation timers, so tests run `hand-window` and `tran-window`
+    /// in seconds.
+    #[cfg(test)]
+    pub(crate) fn with_rekey_timers(mut self, rekey: RekeyTimers) -> Self {
+        self.rekey = rekey;
+        self
     }
 }
 
@@ -126,6 +138,7 @@ impl VpnEngine for OpenVpnEngine {
             r = connect_socket(self.config.remote) => r?,
         };
         let mut control = ControlChannel::new(self.tls.clone(), self.config.remote.ip())?;
+        control.set_rekey_timers(self.rekey);
         let mut inb = vec![0u8; BUF_SIZE];
         let mut transient = 0u64;
         while !control.is_established() {
@@ -154,7 +167,7 @@ impl VpnEngine for OpenVpnEngine {
         flush_control(&mut control, &socket, Instant::now(), &mut transient).await?;
         let est = control.take_established().expect("established once");
         let config = tunnel_config(&est.push, self.config.mtu)?;
-        let data = DataChannel::new(&est.keys, est.push.peer_id, true);
+        let data = DataKeys::new(&est.keys, est.push.peer_id, true);
         drop(est.keys);
         tracing::debug!(
             elapsed_ms = started.elapsed().as_millis() as u64,

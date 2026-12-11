@@ -67,6 +67,8 @@ async fn live_openvpn_echo() {
         verify_x509_name: None,
         // Used only when the server pushes no tun-mtu.
         mtu: 1400,
+        // openvpn's reneg-sec default.
+        reneg_sec: Duration::from_secs(3600),
     };
     let mut options = ConnectOptions::default();
     options.session.reconnect = ReconnectPolicy {

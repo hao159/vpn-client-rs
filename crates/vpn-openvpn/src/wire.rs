@@ -5,7 +5,8 @@
 //! (`len`, `len` big-endian message ids, then the acknowledged peer's session id when
 //! `len > 0`), a 4-byte message id (absent in `ACK_V1`), then the payload.
 
-/// `P_CONTROL_SOFT_RESET_V1`: renegotiation; recognised, never sent.
+/// `P_CONTROL_SOFT_RESET_V1`: first message of every key id after 0 (renegotiation), in
+/// both directions.
 pub(crate) const SOFT_RESET_V1: u8 = 3;
 /// `P_CONTROL_V1`: reliable control payload (TLS records).
 pub(crate) const CONTROL_V1: u8 = 4;
