@@ -61,8 +61,37 @@ fn cli_profiles_list_sorted() {
 }
 
 #[test]
-fn cli_help_lists_proxy() {
+fn cli_help_lists_every_subcommand() {
     let out = vpn_client().arg("--help").output().expect("run vpn-client");
     assert!(out.status.success());
-    assert!(String::from_utf8_lossy(&out.stdout).contains("proxy"));
+    let help = String::from_utf8_lossy(&out.stdout);
+    for command in ["profiles", "connect", "status", "disconnect", "proxy"] {
+        assert!(
+            help.lines().any(|l| l.trim_start().starts_with(command)),
+            "{command} missing from:\n{help}"
+        );
+    }
+    // The daemon is started by the other commands, not by users.
+    assert!(
+        !help.lines().any(|l| l.trim_start().starts_with("daemon")),
+        "{help}"
+    );
+}
+
+#[test]
+fn cli_foreground_proxy_rejects_non_loopback_listen() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let out = vpn_client()
+        .arg("proxy")
+        .arg("--foreground")
+        .arg("--profiles-dir")
+        .arg(dir.path())
+        .args(["--profile", "x"])
+        .args(["--listen", "0.0.0.0:15432"])
+        .args(["--remote", "10.0.0.1:1"])
+        .output()
+        .expect("run vpn-client");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("loopback"), "{stderr}");
 }

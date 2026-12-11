@@ -36,7 +36,9 @@ Only the same OS user may use the control channel.
 - **Windows transport.** An `interprocess` named pipe `vpn-client-<user SID>-<16 hex digits of SHA-256 of the canonical runtime directory>` with the protected DACL `D:P(A;;GA;;;<user SID>)(A;;GA;;;SY)`, remote clients rejected and the first-instance flag set. Hashing the directory into the name keeps test daemons apart from a real one. The client opens the pipe with identification-only impersonation, so a process that squats the name can learn who connected but cannot act as that user.
 - **Same user, any elevation.** One daemon serves the user whatever the integrity level of the shell that started it.
 
-The design adds no `unsafe` code. If an OS cannot meet this boundary without new `unsafe`, the work stops and this ADR is amended with the user.
+The design adds no `unsafe` code for the boundary itself. If an OS cannot meet this boundary without new `unsafe`, the work stops and this ADR is amended with the user.
+
+Amendment (user decision, 2026-12-10): on Windows, `std::process::Command` starts children with handle inheritance on. So the daemon that `connect` starts kept the caller's stdout and stderr pipes open, and anything reading `connect`'s output to EOF waited for as long as the daemon ran. Stable Rust has no safe way to stop this. The CLI therefore clears the inherit flag on its own standard handles before it starts the daemon. It does this with one `SetHandleInformation` call in a new `unsafe` block in the existing `cfg(windows)` module, which stays the only module allowed `unsafe`.
 
 ### Daemon authentication
 
@@ -79,7 +81,7 @@ A daemon started from an elevated shell holds an administrator token, and a medi
 - `status` and `disconnect` work across commands, and many sessions share one process.
 - `proxy` depends on the daemon unless `--foreground` is given; the CHANGELOG records the change.
 - The library gains `#[doc(hidden)]` platform helpers (runtime-directory rule, secret-file reader, SID string) for `vpn-cli` only, with no stability promise (ADR 0009).
-- The `cfg(windows)` `unsafe` module stays the only one, and its stated scope grows to cover those helpers' Windows checks.
+- The `cfg(windows)` `unsafe` module stays the only one, and its stated scope grows to cover those helpers' Windows checks, plus clearing the inherit flag on the CLI's standard handles before it starts the daemon (amendment above).
 - New dependencies: `interprocess` (Windows only) and `serde_json`.
 
 ## Alternatives considered
