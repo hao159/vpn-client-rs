@@ -39,6 +39,18 @@ impl Setup {
         setup
     }
 
+    /// A setup whose `.ovpn` is the m2 client config followed by `extra`.
+    /// Also returns the line number of the first line of `extra`.
+    fn m2_with(extra: &str) -> (Self, usize) {
+        let setup = Setup::new("m2-client.ovpn");
+        let path = setup.src.path().join("m2-client.ovpn");
+        let mut text = fs::read_to_string(&path).expect("read");
+        let first = text.lines().count() + 1;
+        text.push_str(extra);
+        fs::write(path, text).expect("write");
+        (setup, first)
+    }
+
     fn write(&self, file: &str, contents: &[u8]) {
         let path = self.src.path().join(file);
         fs::create_dir_all(path.parent().unwrap()).expect("mkdir");
@@ -112,6 +124,10 @@ fn load(dir: &Path, name: &str) -> OpenVpnConfig {
     }
 }
 
+fn lf(text: &str) -> String {
+    text.replace("\r\n", "\n")
+}
+
 fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
@@ -161,10 +177,12 @@ fn the_m2_client_config_imports_and_loads() {
     let config = setup.load();
     let pki = profile_pki();
     assert_eq!(config.remotes, ["127.0.0.1:1194"]);
-    assert_eq!(config.ca_pem, pki.ca_pem);
+    // Inline blocks are read line by line, so they come out with `\n` endings
+    // whatever the generator used (`\r\n` on Windows).
+    assert_eq!(lf(&config.ca_pem), lf(&pki.ca_pem));
     assert_eq!(
-        config.client_cert.as_ref().unwrap().cert_chain_pem,
-        pki.client_cert_pem
+        lf(&config.client_cert.as_ref().unwrap().cert_chain_pem),
+        lf(&pki.client_cert_pem)
     );
     assert!(config.user_auth.is_none());
     #[cfg(unix)]
@@ -414,4 +432,101 @@ fn a_bad_name_or_missing_file_fails_before_writing() {
     let out = setup.import("missing.ovpn", &[]);
     assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
     assert!(setup.written().is_empty());
+}
+
+#[test]
+fn hidden_files_and_auth_files_below_the_directory_are_never_read() {
+    // A hostile .ovpn naming a credentials file must not turn its first line into the
+    // username of the new profile.
+    for (directive, line_text) in [
+        ("auth-user-pass", "auth-user-pass .git-credentials"),
+        ("auth-user-pass", "auth-user-pass keys/creds.txt"),
+        ("tls-crypt", "tls-crypt .config/tc.key"),
+    ] {
+        let (setup, first) = Setup::m2_with(&format!("{line_text}\nverify-x509-name vpn name\n"));
+        setup.write(
+            ".git-credentials",
+            b"https://SECRETUSER:token@example.com\n",
+        );
+        setup.write("keys/creds.txt", b"SECRETUSER\npw\n");
+        setup.write(".config/tc.key", profile_pki().static_key.as_bytes());
+        let out = setup.import("m2-client.ovpn", &[]);
+        let err = stderr(&out);
+        assert_refused(&setup, &out, first, &format!("`{directive}`: "));
+        assert!(
+            !err.contains("reading") && !err.contains("SECRETUSER"),
+            "{err}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_fifo_is_refused_without_blocking() {
+    let (setup, first) = Setup::m2_with("auth-user-pass creds\nverify-x509-name vpn name\n");
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        setup.src.path().join("creds"),
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        0,
+    )
+    .expect("mkfifo");
+    let out = setup.import("m2-client.ovpn", &[]);
+    assert_refused(&setup, &out, first, "is not a regular file");
+}
+
+#[test]
+fn routing_and_dns_directives_are_refused_even_when_marked_optional() {
+    for extra in [
+        "setenv opt block-outside-dns\n",
+        "ignore-unknown-option redirect-gateway\nredirect-gateway def1\n",
+        "dhcp-option DNS 10.8.0.1\n",
+    ] {
+        let (setup, first) = Setup::m2_with(extra);
+        let out = setup.import("m2-client.ovpn", &[]);
+        let line = first + extra.lines().count() - 1;
+        assert_refused(
+            &setup,
+            &out,
+            line,
+            "routes and DNS servers come only from the server's push",
+        );
+        assert!(!stderr(&out).contains("10.8.0.1"), "{}", stderr(&out));
+    }
+}
+
+#[test]
+fn flags_without_effect_are_refused() {
+    let setup = Setup::new("m2-client.ovpn");
+    let out = setup.import("m2-client.ovpn", &["--username", "bob"]);
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(
+        err.contains("--username is set, but the .ovpn has no `auth-user-pass`"),
+        "{err}"
+    );
+    let out = setup.import("m2-client.ovpn", &["--insecure-any-server-name"]);
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(
+        err.contains("--insecure-any-server-name is not needed"),
+        "{err}"
+    );
+    assert!(setup.written().is_empty());
+}
+
+#[test]
+fn many_warnings_are_summarised() {
+    let (setup, _) = Setup::m2_with(&"verb 3\n".repeat(30));
+    let out = setup.import("m2-client.ovpn", &[]);
+    assert_imported(&setup, &out);
+    let err = stderr(&out);
+    let shown = err.lines().filter(|l| l.starts_with("warning: ")).count();
+    // 20 one by one, then the count of the other 13 (3 from the fixture itself).
+    assert_eq!(shown, 21, "{err}");
+    assert!(
+        err.contains("13 more ignored directives not shown"),
+        "{err}"
+    );
 }

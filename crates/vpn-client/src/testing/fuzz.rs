@@ -268,11 +268,11 @@ remote \"vpn.example.com\" ; comment\r
 ca 'ca.crt'\r
 tls-auth ta.key 1\r
 auth SHA256\r
-auth-user-pass creds\\\\login.txt\r
+auth-user-pass \"login.txt\"\r
 auth-nocache\r
 verify-x509-name \"vpn.example.com\" name\r
 tun-mtu 1400\r
-setenv opt block-outside-dns\r
+setenv opt connect-retry-max 3\r
 ignore-unknown-option register-dns\r
 register-dns\r
 comp-lzo no\r

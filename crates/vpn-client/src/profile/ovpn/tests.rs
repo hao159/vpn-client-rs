@@ -108,7 +108,10 @@ fn the_tokenizer_follows_openvpn_quoting_and_comments() {
     );
     // Host names with spaces are refused by the configuration check, after parsing.
     let e = err(&text);
-    assert!(e.contains("expected host:port"), "{e}");
+    assert!(
+        e.contains("line 4: `remote` has an invalid host name"),
+        "{e}"
+    );
 
     let items = tokenize("a \"b\\\"c\" 'd\\e' f#g #h\n").unwrap();
     assert_eq!(items[0].name, "a");
@@ -504,7 +507,10 @@ fn reneg_sec_and_tun_mtu_are_mapped() {
     assert!(err(&with_pki("reneg-sec -1\n")).contains("number of seconds"));
     assert!(err(&with_pki("tun-mtu 70000\n")).contains("number of bytes"));
     let e = err(&with_pki("tun-mtu 100\n"));
-    assert!(e.contains("mtu 100 outside"), "{e}");
+    assert!(
+        e.contains(&line(0)) && e.contains("from 576 to 9000"),
+        "{e}"
+    );
 }
 
 #[test]
@@ -573,7 +579,7 @@ fn unsupported_directives_are_refused_by_name() {
         ("compress lz4-v2", "turns on compression"),
         (
             "redirect-gateway def1",
-            "`redirect-gateway` is not supported; remove it",
+            "`redirect-gateway` is not supported: routes and DNS servers",
         ),
         (
             "<connection>\nremote h 1\n</connection>",
@@ -597,7 +603,7 @@ fn unsupported_directives_are_refused_by_name() {
 #[test]
 fn ignore_unknown_option_and_setenv_opt_cover_only_unknown_harmless_directives() {
     let imported = ok(&with_pki(
-        "ignore-unknown-option block-outside-dns register-dns\nblock-outside-dns\nregister-dns\nsetenv opt route-delay 5\nsetenv opt verify-x509-name vpn name\n",
+        "ignore-unknown-option register-dns ip-win32 register-dns\nregister-dns\nip-win32 dynamic\nsetenv opt connect-retry-max 3\nsetenv opt verify-x509-name vpn name\n",
     ));
     assert_eq!(imported.warnings.len(), 3, "{:?}", imported.warnings);
     assert_eq!(imported.section.verify_x509_name.as_deref(), Some("vpn"));
@@ -640,15 +646,160 @@ fn ignore_unknown_option_and_setenv_opt_cover_only_unknown_harmless_directives()
 }
 
 #[test]
-fn the_import_is_checked_like_a_loaded_profile() {
+fn routing_and_dns_directives_are_refused_whatever_covers_them() {
+    for directive in [
+        "redirect-gateway def1 bypass-dhcp",
+        "route 10.0.0.0 255.0.0.0",
+        "route-ipv6 2001:db8::/32",
+        "dhcp-option DNS 10.8.0.1",
+        "pull-filter ignore redirect-gateway",
+        "route-nopull",
+        "block-outside-dns",
+    ] {
+        let name = directive.split(' ').next().unwrap();
+        for lines in [
+            directive.to_owned(),
+            format!("setenv opt {directive}"),
+            format!("ignore-unknown-option {name}\n{directive}"),
+        ] {
+            let e = err(&with_pki(&format!("{lines}\n")));
+            assert!(
+                e.contains(&format!(
+                    "`{name}` is not supported: routes and DNS servers"
+                )) && !e.contains("10.")
+                    && !e.contains("2001:"),
+                "{lines}: {e}"
+            );
+        }
+    }
+}
+
+#[test]
+fn ignore_unknown_option_is_a_set() {
+    let names = ["a-x"; 15].join(" ");
+    let imported = ok(&with_pki(&format!(
+        "ignore-unknown-option {names}\nignore-unknown-option {names}\na-x\n"
+    )));
+    assert_eq!(imported.warnings.len(), 1, "{:?}", imported.warnings);
+}
+
+#[test]
+fn hidden_and_windows_unsafe_components_are_refused_before_any_read() {
+    for (path, why) in [
+        (".git-credentials", "hidden component"),
+        ("keys/.ssh/id", "hidden component"),
+        (".../ca.crt", "hidden component"),
+        ("keys./ca.crt", "ending in `.` or a space"),
+        ("keys /ca.crt", "ending in `.` or a space"),
+        ("ca.crt.", "ending in `.` or a space"),
+    ] {
+        let text = format!("client\nremote h 1\nca \"{path}\"\n");
+        let (result, asked) = import_files(&text, &options(), &[]);
+        let e = result.unwrap_err().to_string();
+        assert!(
+            e.contains("line 3: `ca`: ") && e.contains(why),
+            "{path}: {e}"
+        );
+        assert!(asked.is_empty(), "{path}: read {asked:?}");
+    }
+}
+
+#[test]
+fn an_auth_user_pass_file_must_sit_beside_the_ovpn() {
+    let with_pki_text = |path: &str| {
+        with_pki(&format!(
+            "auth-user-pass {path}\nverify-x509-name vpn name\n"
+        ))
+    };
+    for (path, why) in [
+        ("keys/creds.txt", "subdirectory"),
+        (".git-credentials", "hidden component"),
+    ] {
+        let (result, asked) = import_files(&with_pki_text(path), &options(), &[]);
+        let e = result.unwrap_err().to_string();
+        assert!(
+            e.contains(&format!("{} `auth-user-pass`: ", line(0))) && e.contains(why),
+            "{path}: {e}"
+        );
+        assert!(asked.is_empty(), "{path}: read {asked:?}");
+    }
+    // The same subdirectory is fine for a certificate.
+    let pki = profile_pki();
+    let text = "client\nremote h 1\nca keys/ca.crt\n<auth-user-pass>\nu\n</auth-user-pass>\nverify-x509-name v name\n";
+    let files: [(&str, &[u8]); 1] = [("keys/ca.crt", pki.ca_pem.as_bytes())];
+    import_files(text, &options(), &files).0.expect("import");
+}
+
+#[test]
+fn flags_that_change_nothing_are_refused() {
+    let with_name = ImportOptions {
+        username: Some("carol"),
+        ..options()
+    };
+    let e = err_with(&with_pki(""), &with_name);
+    assert!(
+        e.contains("--username is set") && e.contains("no `auth-user-pass`"),
+        "{e}"
+    );
+    let insecure = ImportOptions {
+        insecure_any_server_name: true,
+        ..options()
+    };
+    let e = err_with(&with_pki(""), &insecure);
+    assert!(
+        e.contains("--insecure-any-server-name is not needed") && e.contains("no password"),
+        "{e}"
+    );
+    let e = err_with(
+        &with_pki("<auth-user-pass>\nu\n</auth-user-pass>\nverify-x509-name v name\n"),
+        &insecure,
+    );
+    assert!(e.contains("pins the server"), "{e}");
+}
+
+#[test]
+fn usernames_and_hosts_are_checked_where_they_are_read() {
+    let long = "u".repeat(128);
+    let e = err(&with_pki(&format!(
+        "<auth-user-pass>\n{long}\n</auth-user-pass>\nverify-x509-name v name\n"
+    )));
+    assert!(
+        e.contains(&format!(
+            "{} `auth-user-pass`: the username must be 1 to 127",
+            line(0)
+        )) && !e.contains(&long),
+        "{e}"
+    );
+    let imported = ok(&with_pki("remote [2001:db8::2] 1195\n"));
+    assert_eq!(imported.section.remotes[1], "[2001:db8::2]:1195");
+    for host in ["[vpn.example]", "2001:db8:zz::1", "[h", "h]", "a\\ b"] {
+        let e = err(&with_pki(&format!("remote {host} 1\n")));
+        assert!(
+            e.contains(&format!("{} `remote` has an invalid host", line(0))),
+            "{host}: {e}"
+        );
+    }
+}
+
+#[test]
+fn file_errors_name_the_directive_and_line() {
     let e = err(&with_pki("").replace("BEGIN PRIVATE KEY", "BEGIN NOTHING"));
-    assert!(e.contains("key_file"), "{e}");
+    let key_line = with_pki("").lines().position(|l| l == "<key>").unwrap() + 1;
+    assert!(e.contains(&format!("line {key_line}: `key`: ")), "{e}");
+    assert!(!e.contains("key_file") && !e.contains("office.key"), "{e}");
+    let ca_line = with_pki("").lines().position(|l| l == "<ca>").unwrap() + 1;
+    let e = err(&with_pki("").replacen("BEGIN CERTIFICATE", "BEGIN NOTHING", 1));
+    assert!(e.contains(&format!("line {ca_line}: `ca`: ")), "{e}");
+}
+
+#[test]
+fn the_import_is_checked_like_a_loaded_profile() {
     let pki = profile_pki();
     let e = err(&with_pki(&format!(
         "key-direction 1\n<tls-auth>\n{}\n</tls-auth>\n",
         &pki.static_key[..pki.static_key.len() / 2]
     )));
-    assert!(e.contains("static key"), "{e}");
+    assert!(e.contains("`tls-auth`: static key"), "{e}");
     assert!(
         import(
             b"\xff\xfe",

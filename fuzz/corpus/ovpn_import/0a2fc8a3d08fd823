@@ -6,11 +6,11 @@ remote "vpn.example.com" ; comment
 ca 'ca.crt'
 tls-auth ta.key 1
 auth SHA256
-auth-user-pass creds\\login.txt
+auth-user-pass "login.txt"
 auth-nocache
 verify-x509-name "vpn.example.com" name
 tun-mtu 1400
-setenv opt block-outside-dns
+setenv opt connect-retry-max 3
 ignore-unknown-option register-dns
 register-dns
 comp-lzo no
