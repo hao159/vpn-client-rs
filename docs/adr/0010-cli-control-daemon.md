@@ -57,7 +57,7 @@ No secret crosses the control channel. The daemon reads WireGuard key files itse
 ### Sessions and keys
 
 - A session is keyed by (canonical profiles directory, profile name). Connecting a key that is already up returns its status. The same name from another directory is refused.
-- A per-profile lock file in the runtime directory is held while a session lives. `proxy --foreground` takes the same lock, so one WireGuard key never runs two sessions at once.
+- A lock file per profile name in the runtime directory is held while a session lives. `proxy --foreground` takes the same lock, so a profile never runs two sessions at once, whichever profiles directory it is loaded from. The lock is per profile, not per key (user decision, 2026-12-10): two profiles that share a key file are the user's configuration choice.
 - A watcher removes a session from the table when it ends (`Disconnected` or `Failed`), so a later `connect` makes a new one.
 
 ### Lifetime

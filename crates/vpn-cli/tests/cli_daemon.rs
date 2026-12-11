@@ -301,13 +301,15 @@ async fn proxy_foreground_relays_without_the_daemon() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn one_key_never_runs_in_the_daemon_and_a_foreground_proxy_at_once() {
+async fn one_profile_never_runs_in_the_daemon_and_a_foreground_proxy_at_once() {
     let run = private_dir();
     let profiles = private_dir();
+    let elsewhere = private_dir();
     let _peer = peer_profile(profiles.path(), "corp").await;
+    let _other = peer_profile(elsewhere.path(), "corp").await;
     let _guard = DaemonGuard::new(run.path());
-    let foreground = |run: &Path| {
-        let mut command = cli(run, profiles.path());
+    let foreground_from = |run: &Path, profiles: &Path| {
+        let mut command = cli(run, profiles);
         command.args([
             "proxy",
             "--foreground",
@@ -320,19 +322,25 @@ async fn one_key_never_runs_in_the_daemon_and_a_foreground_proxy_at_once() {
         ]);
         command
     };
+    let foreground = |run: &Path| foreground_from(run, profiles.path());
 
-    // The daemon holds the profile: the foreground proxy is refused.
+    // The daemon holds the profile: a foreground proxy of the same name is refused,
+    // from the same profiles directory or another one.
     assert_exit(
         &output(connect(run.path(), profiles.path(), "corp")).await,
         0,
     );
-    let out = output(foreground(run.path())).await;
-    assert_exit(&out, 1);
-    assert!(
-        text(&out.stderr).contains("use proxy without --foreground"),
-        "{}",
-        text(&out.stderr)
-    );
+    for out in [
+        output(foreground(run.path())).await,
+        output(foreground_from(run.path(), elsewhere.path())).await,
+    ] {
+        assert_exit(&out, 1);
+        assert!(
+            text(&out.stderr).contains("is already in use"),
+            "{}",
+            text(&out.stderr)
+        );
+    }
 
     // A foreground proxy holds the profile: the daemon refuses to connect it.
     let mut disconnect = cli(run.path(), profiles.path());

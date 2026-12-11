@@ -106,8 +106,8 @@ async fn attached(dir: Option<PathBuf>, verbose: u8, args: ProxyArgs) -> ExitCod
     }
 }
 
-/// Holds the session in this process, as before the daemon existed. The per-profile
-/// lock keeps the daemon from running the same key at the same time.
+/// Holds the session in this process, as before the daemon existed. The profile-name
+/// lock keeps the daemon or another foreground proxy from running the same profile.
 async fn foreground(dir: Option<PathBuf>, args: ProxyArgs) -> ExitCode {
     let dir = match profiles_dir(dir) {
         Ok(dir) => dir,
@@ -117,7 +117,7 @@ async fn foreground(dir: Option<PathBuf>, args: ProxyArgs) -> ExitCode {
         Ok(run) => run,
         Err(code) => return code,
     };
-    let _profile_lock = match profile_lock(&run, &dir, &args.profile) {
+    let _profile_lock = match profile_lock(&run, &args.profile) {
         Ok(lock) => lock,
         Err(code) => return code,
     };
@@ -187,12 +187,9 @@ async fn foreground(dir: Option<PathBuf>, args: ProxyArgs) -> ExitCode {
     }
 }
 
-/// Takes the per-profile lock shared with the daemon; refuses when the daemon holds it.
-fn profile_lock(
-    run: &std::path::Path,
-    dir: &std::path::Path,
-    name: &str,
-) -> Result<std::fs::File, ExitCode> {
+/// Takes the profile-name lock shared with the daemon; refuses when the daemon or
+/// another `proxy --foreground` holds the name, from any profiles directory.
+fn profile_lock(run: &std::path::Path, name: &str) -> Result<std::fs::File, ExitCode> {
     let fail = |message: String| {
         eprintln!("error: {message}");
         ExitCode::from(EXIT_RUNTIME)
@@ -200,15 +197,11 @@ fn profile_lock(
     if let Err(e) = transport::prepare_runtime_dir(run) {
         return Err(fail(e));
     }
-    let canonical = transport::canonical_dir(dir).map_err(|e| {
-        eprintln!("error: {}: {e}", dir.display());
-        ExitCode::from(EXIT_USAGE)
-    })?;
-    let path = transport::profile_lock_path(run, &canonical, name);
+    let path = transport::profile_lock_path(run, name);
     match transport::try_lock(&path) {
         Ok(Some(lock)) => Ok(lock),
         Ok(None) => Err(fail(format!(
-            "profile {name} is connected in the daemon: use proxy without --foreground"
+            "profile {name} is already in use by the daemon or another `proxy --foreground`"
         ))),
         Err(e) => Err(fail(format!("{}: {e}", path.display()))),
     }

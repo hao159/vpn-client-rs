@@ -139,13 +139,11 @@ fn strip_verbatim_drive(path: PathBuf) -> PathBuf {
     }
 }
 
-/// Lock file that marks one profile as in use, shared by the daemon and
-/// `proxy --foreground`, so one WireGuard key never runs two sessions.
-pub fn profile_lock_path(runtime_dir: &Path, profiles_dir: &Path, name: &str) -> PathBuf {
-    let mut key = profiles_dir.as_os_str().as_encoded_bytes().to_vec();
-    key.push(0);
-    key.extend_from_slice(name.as_bytes());
-    runtime_dir.join(format!("profile-{}.lock", short_hash(&key)))
+/// Lock file that marks a profile name as in use, shared by the daemon and
+/// `proxy --foreground`. It is keyed by the name alone, so a profile runs one session
+/// at a time whichever profiles directory it is loaded from.
+pub fn profile_lock_path(runtime_dir: &Path, name: &str) -> PathBuf {
+    runtime_dir.join(format!("profile-{}.lock", short_hash(name.as_bytes())))
 }
 
 /// The first 16 hex digits of SHA-256 of `bytes`.
@@ -386,17 +384,12 @@ mod tests {
     }
 
     #[test]
-    fn profile_locks_differ_by_directory_and_name() {
+    fn profile_locks_differ_by_name_only() {
         let run = Path::new("/run");
-        let a = profile_lock_path(run, Path::new("/p1"), "x");
-        assert_eq!(a, profile_lock_path(run, Path::new("/p1"), "x"));
-        assert_ne!(a, profile_lock_path(run, Path::new("/p2"), "x"));
-        assert_ne!(a, profile_lock_path(run, Path::new("/p1"), "y"));
-        // The separator keeps ("/p1/x", "y") apart from ("/p1", "x/y")-like splits.
-        assert_ne!(
-            profile_lock_path(run, Path::new("/p1x"), "y"),
-            profile_lock_path(run, Path::new("/p1"), "xy")
-        );
+        let a = profile_lock_path(run, "x");
+        assert_eq!(a, profile_lock_path(run, "x"));
+        assert_ne!(a, profile_lock_path(run, "y"));
+        assert_eq!(a.parent(), Some(run));
     }
 
     #[test]

@@ -111,12 +111,29 @@ fn parse_idle(value: Option<&str>) -> Duration {
 /// Serves the control channel until a shutdown request, a signal, the idle timeout, or
 /// the loss of the runtime directory; then disconnects every session.
 async fn serve(dir: PathBuf, idle: Duration) -> Result<(), String> {
-    let secret = Arc::new(auth::write_secret(&dir)?);
+    // The pid file goes first: it marks this daemon as the directory's owner, so an
+    // older daemon whose directory was replaced sees the change before it can remove
+    // anything of this one's.
     let pid_path = dir.join(transport::PID_FILE);
     std::fs::write(&pid_path, std::process::id().to_string())
         .map_err(|e| format!("{}: {e}", pid_path.display()))?;
-    let listener = transport::bind(&dir)
-        .map_err(|e| format!("cannot listen on {}: {e}", transport::endpoint_name(&dir)))?;
+    let secret = match auth::write_secret(&dir) {
+        Ok(secret) => Arc::new(secret),
+        Err(e) => {
+            remove_own_files(&dir, false);
+            return Err(e);
+        }
+    };
+    let listener = match transport::bind(&dir) {
+        Ok(listener) => listener,
+        Err(e) => {
+            remove_own_files(&dir, false);
+            return Err(format!(
+                "cannot listen on {}: {e}",
+                transport::endpoint_name(&dir)
+            ));
+        }
+    };
     let daemon = Daemon::new(dir.clone());
     tracing::info!(pid = std::process::id(), dir = %dir.display(), "daemon started");
 
@@ -162,6 +179,12 @@ async fn serve(dir: PathBuf, idle: Duration) -> Result<(), String> {
                     if !transport::endpoint_present(&dir) {
                         break "runtime directory or control endpoint removed";
                     }
+                    if !owns_dir(&dir) {
+                        // The directory was replaced and another daemon owns it now.
+                        // This one exits and drops its sessions, so no profile runs
+                        // in two daemons and no session is left unreachable.
+                        break "another daemon owns the runtime directory";
+                    }
                 }
             }
         }
@@ -170,11 +193,32 @@ async fn serve(dir: PathBuf, idle: Duration) -> Result<(), String> {
     daemon.shutdown.cancel();
     drop(listener);
     daemon.disconnect_all().await;
-    transport::remove_endpoint(&dir);
-    let _ = std::fs::remove_file(auth::secret_path(&dir));
-    let _ = std::fs::remove_file(&pid_path);
+    remove_own_files(&dir, true);
     tracing::info!("daemon stopped");
     Ok(())
+}
+
+/// Whether the runtime directory's pid file names this process. Every daemon writes
+/// its pid there before anything else, and two live processes never share a pid, so
+/// a different or missing pid means the directory is no longer this daemon's.
+fn owns_dir(dir: &Path) -> bool {
+    std::fs::read_to_string(dir.join(transport::PID_FILE))
+        .is_ok_and(|pid| pid.trim() == std::process::id().to_string())
+}
+
+/// Removes the secret, the pid file and (when `endpoint`) the control endpoint, but
+/// only while the directory is still this daemon's: a newer daemon's files are left
+/// alone.
+fn remove_own_files(dir: &Path, endpoint: bool) {
+    if !owns_dir(dir) {
+        tracing::info!("runtime directory has a newer owner; its files are left alone");
+        return;
+    }
+    if endpoint {
+        transport::remove_endpoint(dir);
+    }
+    let _ = std::fs::remove_file(auth::secret_path(dir));
+    let _ = std::fs::remove_file(dir.join(transport::PID_FILE));
 }
 
 /// A session key: the canonical profiles directory and the profile name.
@@ -341,7 +385,7 @@ impl Daemon {
                 )));
             }
         }
-        let lock_path = transport::profile_lock_path(&self.runtime_dir, &key.0, &key.1);
+        let lock_path = transport::profile_lock_path(&self.runtime_dir, &key.1);
         let profile_lock = transport::try_lock(&lock_path)
             .map_err(|e| Failure::runtime(format!("{}: {e}", lock_path.display())))?
             .ok_or_else(|| {
@@ -700,7 +744,7 @@ mod tests {
         let run = tempfile::tempdir().expect("tempdir");
         let daemon = Daemon::new(run.path().to_owned());
         let key: Key = (run.path().to_owned(), "mock".into());
-        let lock_path = transport::profile_lock_path(run.path(), &key.0, &key.1);
+        let lock_path = transport::profile_lock_path(run.path(), &key.1);
 
         let (engine, _peers) = MockEngine::new(MockBehavior {
             fail_first: 0,

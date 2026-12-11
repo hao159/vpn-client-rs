@@ -178,6 +178,59 @@ async fn the_daemon_exits_when_its_runtime_directory_is_deleted() {
     );
 }
 
+/// A daemon whose runtime directory is deleted and recreated, with a new daemon in it,
+/// exits within its endpoint check and drops its session, and leaves the new daemon's
+/// socket, secret and pid file in place. The profile it held then connects once through
+/// the new daemon. Unix only: on Windows the new daemon cannot take the pipe name while
+/// the old one holds it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_daemon_whose_runtime_directory_is_recreated_exits_and_leaves_the_new_endpoint_alone() {
+    let run = private_dir();
+    let profiles = private_dir();
+    let _peer = peer_profile(profiles.path(), "corp").await;
+    let dir = run.path().join("run");
+    let mut guard = DaemonGuard::new(&dir);
+    let spawn = spawn_with(&[("VPNRS_DAEMON_IDLE_SECS", "120")]);
+    let connect = Request::Connect {
+        target: target(profiles.path(), "corp"),
+    };
+    connected(ask(&dir, &spawn, &connect).await);
+    let old = guard.record_pid().expect("old pid");
+
+    std::fs::remove_dir_all(&dir).expect("delete runtime dir");
+    sessions(ask(&dir, &spawn, &Request::Status).await);
+    let new = guard.record_pid().expect("new pid");
+    assert_ne!(old, new, "the old daemon answered in the new directory");
+
+    assert!(
+        wait_for(Duration::from_secs(15), || !process_alive(old)).await,
+        "the old daemon outlived the replacement of its directory"
+    );
+    assert!(process_alive(new), "the new daemon stopped");
+    assert_eq!(
+        daemon_pid(&dir),
+        Some(new),
+        "the new daemon's pid file was removed"
+    );
+    assert!(
+        dir.join(transport::SOCKET_FILE).exists(),
+        "the new socket was removed"
+    );
+    assert!(
+        auth::secret_path(&dir).exists(),
+        "the new secret was removed"
+    );
+
+    let (_, already) = connected(ask(&dir, &spawn, &connect).await);
+    assert!(
+        !already,
+        "the old daemon's session was reported by the new one"
+    );
+    let listed = sessions(ask(&dir, &spawn, &Request::Status).await);
+    assert_eq!(listed.len(), 1, "{listed:?}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_attached_proxy_relays_and_its_listener_closes_with_the_client() {
     let run = private_dir();
