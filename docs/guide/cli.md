@@ -7,6 +7,7 @@ Its subcommands, flags, exit codes and the `status --json` schema carry the 0.x 
 ## Quick tour
 
 ```sh
+vpn-client profiles import office.ovpn --name office   # OpenVPN: convert once
 vpn-client profiles list
 vpn-client connect --profile corp
 vpn-client status
@@ -46,7 +47,7 @@ In-process VPN client: sessions never touch host interfaces, routes or DNS
 Usage: vpn-client [OPTIONS] <COMMAND>
 
 Commands:
-  profiles    Inspect connection profiles
+  profiles    List and import connection profiles
   connect     Connect a profile in the per-user daemon (started on demand)
   status      List the daemon's sessions
   disconnect  Disconnect a profile, or every session
@@ -77,6 +78,40 @@ Options:
 ```
 
 It lists file names only and does not check or parse the profiles.
+
+## `profiles import`
+
+```text
+$ vpn-client profiles import --help
+Convert an OpenVPN .ovpn file into a profile and its key files
+
+Usage: vpn-client profiles import [OPTIONS] --name <NAME> <FILE>
+
+Arguments:
+  <FILE>  OpenVPN client configuration (`.ovpn`) to convert
+
+Options:
+      --name <NAME>               Name of the new profile (1-64 of A-Z a-z 0-9 _ -)
+      --profiles-dir <PATH>       Directory of `<name>.toml` profiles [default: <config dir>/vpn-client/profiles]
+      --force                     Replace an existing profile of that name and its files
+  -v, --verbose...                Log more on stderr (-v info, -vv debug)
+      --username <USER>           Username for auth-user-pass, instead of the first line of its file
+      --insecure-any-server-name  Allow a password profile without verify-x509-name: any server certificate from the CA is accepted
+  -h, --help                      Print help
+```
+
+It converts an OpenVPN client configuration into the TOML profile `<name>.toml` and its certificate and key files, and prints the profile's path on stdout. The runtime never reads `.ovpn` files; import once, then use the profile. The command is built with the `openvpn` feature (on by default). Which directives are accepted, ignored or refused is listed in [profiles.md](profiles.md#importing-an-ovpn-file).
+
+- Inline blocks (`<ca>`, `<cert>`, `<key>`, `<tls-crypt>`, `<tls-auth>`) and files named by path are written beside the profile as `<name>.ca.crt`, `<name>.crt`, `<name>.key`, `<name>.tc.key` and `<name>.ta.key`, readable by you only. The profiles directory is created when missing.
+- A file directive is read only from the `.ovpn`'s own directory, and an `auth-user-pass` file only directly in it. Absolute paths, `..`, drive, UNC and device paths, hidden components (`.git`, `.ssh`, ...), components ending in `.` or a space, symlinks anywhere on the path, and anything but a regular file are refused. Each file read is listed on stderr with its line, directive and path.
+- A password is never copied. `auth-user-pass <file>` gives the username (the file's first line) and nothing else; `--username` replaces it, and is required when `auth-user-pass` names no file. `--username` without `auth-user-pass`, and `--insecure-any-server-name` when the `.ovpn` sends no password or pins the server, are refused as having no effect. The profile then prompts for the password, so stderr explains how to add a `password_file`; the CLI cannot prompt yet ([profiles.md](profiles.md#paths-and-password-files)).
+- A configuration with `auth-user-pass` must pin the server with `verify-x509-name <name> name`, or the import is refused unless `--insecure-any-server-name` is passed, which sets `insecure_any_server_name = true` in the profile.
+- An existing profile or file of the same name is not replaced without `--force`.
+- Each ignored directive is printed as a `warning:` on stderr; after 20, the rest are counted in one line. A refusal names the line and the directive, never a value or key, writes nothing and exits with code 2:
+
+```text
+error: /home/me/x509-subject.ovpn: line 4: `verify-x509-name` with the type `subject` (the default) is not supported; use `verify-x509-name <common name> name`
+```
 
 ## `connect`
 
@@ -201,7 +236,7 @@ Safety:
 | --- | --- |
 | 0 | Success. |
 | 1 | Runtime error: the tunnel failed or timed out, the daemon could not be started or failed its identity check, a file could not be read (including a profile name with no file), `not connected`. |
-| 2 | Usage or profile error: bad arguments, a refused profile or key file ([profiles.md](profiles.md#what-a-refusal-means)), a non-loopback `--listen`, a profile name already connected from another directory. |
+| 2 | Usage or profile error: bad arguments, a refused profile or key file ([profiles.md](profiles.md#what-a-refusal-means)), a refused `.ovpn` directive or path in `profiles import`, an existing profile without `--force`, a non-loopback `--listen`, a profile name already connected from another directory. |
 
 Errors are printed on stderr as `error: ...`.
 

@@ -146,6 +146,7 @@ fn cli_help_matches_guide() {
     for args in [
         "--help",
         "profiles list --help",
+        "profiles import --help",
         "connect --help",
         "status --help",
         "disconnect --help",

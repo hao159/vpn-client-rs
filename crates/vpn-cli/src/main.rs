@@ -36,7 +36,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Inspect connection profiles
+    /// List and import connection profiles
     Profiles {
         #[command(subcommand)]
         command: ProfilesCommand,
@@ -58,6 +58,9 @@ enum Command {
 enum ProfilesCommand {
     /// Print one profile name per line
     List,
+    /// Convert an OpenVPN .ovpn file into a profile and its key files
+    #[cfg(feature = "openvpn")]
+    Import(profiles::ImportArgs),
 }
 
 fn main() -> ExitCode {
@@ -85,6 +88,13 @@ async fn run(cli: Cli) -> ExitCode {
             command: ProfilesCommand::List,
         } => match profiles_dir(cli.profiles_dir) {
             Ok(dir) => profiles::list(&dir),
+            Err(code) => code,
+        },
+        #[cfg(feature = "openvpn")]
+        Command::Profiles {
+            command: ProfilesCommand::Import(args),
+        } => match profiles_dir(cli.profiles_dir) {
+            Ok(dir) => profiles::import(&dir, &args),
             Err(code) => code,
         },
         Command::Connect(args) => session_cmds::connect(cli.profiles_dir, cli.verbose, args).await,

@@ -1,0 +1,15 @@
+client
+remote vpn.example.com 1194
+key-direction 1
+tls-auth [inline]
+<ca>
+not a certificate
+</ca>
+<tls-auth>
+-----BEGIN OpenVPN Static key V1-----
+00
+-----END OpenVPN Static key V1-----
+</tls-auth>
+<connection>
+remote other.example 1194
+</connection>

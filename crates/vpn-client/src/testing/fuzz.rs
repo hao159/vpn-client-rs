@@ -85,6 +85,52 @@ fn default_file(field: &str, kind: FileKind) -> &'static [u8] {
     }
 }
 
+/// An `.ovpn` file and the files it names, from bytes alone, through the importer: the
+/// input is `ovpn NUL file NUL file ...`, and each file directive the importer reads
+/// takes the next part, or a valid file of its kind once the parts run out. A part over
+/// the directive's limit is refused, as when it is read from disk.
+#[cfg(feature = "openvpn")]
+pub fn ovpn_import(data: &[u8]) {
+    let _ = import_ovpn(data);
+}
+
+/// The import [`ovpn_import`] runs on `data`.
+#[cfg(feature = "openvpn")]
+fn import_ovpn(data: &[u8]) -> Result<crate::ovpn::Imported, crate::Error> {
+    let mut parts = data.split(|&b| b == 0);
+    let text = parts.next().unwrap_or_default();
+    let options = crate::ovpn::ImportOptions {
+        name: PROFILE_NAME,
+        insecure_any_server_name: false,
+        username: None,
+    };
+    crate::ovpn::import(text, &options, &mut |req: &crate::ovpn::FileRequest<'_>| {
+        let raw = parts
+            .next()
+            .unwrap_or_else(|| default_ovpn_file(req.directive));
+        if raw.len() > req.limit {
+            return Err(crate::Error::Profile(format!(
+                "{} file is too large",
+                req.directive
+            )));
+        }
+        Ok(zeroize::Zeroizing::new(raw.to_vec()))
+    })
+}
+
+/// A valid file for the `.ovpn` file directive `directive`.
+#[cfg(feature = "openvpn")]
+fn default_ovpn_file(directive: &str) -> &'static [u8] {
+    let pki = super::pki::profile_pki();
+    match directive {
+        "ca" => pki.ca_pem.as_bytes(),
+        "cert" => pki.client_cert_pem.as_bytes(),
+        "key" => pki.client_key_pem.as_bytes(),
+        "auth-user-pass" => b"fuzz-user\nfuzz-password\n",
+        _ => pki.static_key.as_bytes(),
+    }
+}
+
 /// A DNS server's answer to the fixed `A` question for [`DNS_NAME`] with id [`DNS_ID`]:
 /// decoding and the echo checks, then, for an accepted message, the RCODE
 /// classification and CNAME walk.
@@ -187,6 +233,70 @@ fortigate_compat = true
 push_wait_secs = 30
 "#;
 
+/// A provider-style `.ovpn` with every file by path, tls-crypt and ignored directives.
+#[cfg(feature = "openvpn")]
+const OVPN_FILES_SEED: &str = "client
+dev tun
+proto udp
+remote vpn1.example.com 1194
+remote 203.0.113.7 1195 udp
+remote 2001:db8::1 1194 udp6
+resolv-retry infinite
+nobind
+persist-key
+persist-tun
+ca ca.crt
+cert client.crt
+key keys/client.key
+tls-crypt tc.key
+remote-cert-tls server
+verify-x509-name vpn.example.com name
+data-ciphers AES-256-GCM:CHACHA20-POLY1305
+tls-version-min 1.2
+reneg-sec 0
+verb 3
+";
+
+/// A username-and-password `.ovpn` with tls-auth, a BOM, CRLF, quoting and optional
+/// directives.
+#[cfg(feature = "openvpn")]
+const OVPN_AUTH_SEED: &str = "\u{feff}# provider profile\r
+--client\r
+dev tun\r
+port 443\r
+remote \"vpn.example.com\" ; comment\r
+ca 'ca.crt'\r
+tls-auth ta.key 1\r
+auth SHA256\r
+auth-user-pass \"login.txt\"\r
+auth-nocache\r
+verify-x509-name \"vpn.example.com\" name\r
+tun-mtu 1400\r
+setenv opt connect-retry-max 3\r
+ignore-unknown-option register-dns\r
+register-dns\r
+comp-lzo no\r
+";
+
+/// Inline blocks, an `[inline]` marker and a refused directive.
+#[cfg(feature = "openvpn")]
+const OVPN_INLINE_SEED: &str = "client
+remote vpn.example.com 1194
+key-direction 1
+tls-auth [inline]
+<ca>
+not a certificate
+</ca>
+<tls-auth>
+-----BEGIN OpenVPN Static key V1-----
+00
+-----END OpenVPN Static key V1-----
+</tls-auth>
+<connection>
+remote other.example 1194
+</connection>
+";
+
 fn fqdn(s: &str) -> Name {
     let mut n = Name::from_ascii(s).expect("valid name");
     n.set_fqdn(true);
@@ -280,6 +390,11 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
             .to_vec(),
     ));
 
+    #[cfg(feature = "openvpn")]
+    for text in [OVPN_FILES_SEED, OVPN_AUTH_SEED, OVPN_INLINE_SEED] {
+        out.push(("ovpn_import", text.as_bytes().to_vec()));
+    }
+
     let answers = [
         reply(
             ResponseCode::NoError,
@@ -371,6 +486,23 @@ mod tests {
     #[test]
     fn profile_entry_survives_seeds_and_junk() {
         run("profile_toml", profile_toml);
+    }
+
+    #[cfg(feature = "openvpn")]
+    #[test]
+    fn ovpn_entry_survives_seeds_and_junk() {
+        run("ovpn_import", ovpn_import);
+    }
+
+    /// The path and auth seeds import, so the fuzzer starts past the directive table.
+    #[cfg(feature = "openvpn")]
+    #[test]
+    fn ovpn_seeds_reach_an_import() {
+        for seed in [OVPN_FILES_SEED, OVPN_AUTH_SEED] {
+            let imported = import_ovpn(seed.as_bytes()).expect("seed imports");
+            assert!(!imported.warnings.is_empty());
+        }
+        assert!(import_ovpn(OVPN_INLINE_SEED.as_bytes()).is_err());
     }
 
     #[test]

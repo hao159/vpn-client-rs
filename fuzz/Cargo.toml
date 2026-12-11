@@ -192,6 +192,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "ovpn_import"
+path = "fuzz_targets/ovpn_import.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "dns_answer"
 path = "fuzz_targets/dns_answer.rs"
 test = false

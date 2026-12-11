@@ -213,7 +213,7 @@ fn profile_text(section: &ProfileSection) -> Result<String, Error> {
 
 /// Windows device names, which name a device instead of a file in any directory and
 /// with any extension.
-const DEVICE_NAMES: [&str; 22] = [
+pub(super) const DEVICE_NAMES: [&str; 22] = [
     "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
     "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
 ];
