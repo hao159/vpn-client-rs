@@ -18,6 +18,26 @@ The peer never answered the WireGuard handshake. The client makes three attempts
 
 ICMP errors (port or host unreachable) do not end an attempt early: they are counted as transient ([ARCHITECTURE](../ARCHITECTURE.md#concurrency-and-backpressure)).
 
+## Password prompts
+
+```text
+$ vpn-client connect --profile office < /dev/null
+error: profile needs a password; run in a terminal or add password_file
+```
+
+The profile has no `password_file` (or uses a one-time code), and the command had no terminal to ask on. Run it in a terminal, or add a `password_file` ([profiles.md](profiles.md#paths-and-password-files)); a one-time code always needs a terminal. A prompt left unanswered for 300 seconds fails that attempt, and the next attempt asks again ([cli.md](cli.md#prompts)).
+
+A session listed as `failed` with `reauthentication needed: run vpn-client connect --profile <name>` lost its tunnel and needed a fresh one-time code to reconnect, which no command was there to give. Run the command it names.
+
+## Another control protocol version
+
+```text
+$ vpn-client status
+error: the running daemon speaks control protocol 1 and this vpn-client speaks 2: stop it with `vpn-client disconnect --all --stop`, then retry
+```
+
+A daemon from before an upgrade is still running. `vpn-client disconnect --all --stop` stops it, ending its sessions; the next `connect` starts the new one. A daemon newer than the command (`use the vpn-client binary that started the daemon`) must be stopped with its own binary.
+
 ## Permission refusals
 
 `error: profile error: ... (chmod go-w)` or `(chmod 600)` is a file-permission check, exit 2. The message names the file and the fix; [profiles.md](profiles.md#what-a-refusal-means) lists every rule and message. On Windows the message ends with the `icacls` command to run in `cmd.exe`.
