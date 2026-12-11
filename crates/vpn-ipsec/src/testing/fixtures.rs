@@ -6,6 +6,8 @@ use super::hex;
 
 /// The committed capture from the lab (`scripts/interop/run-m3.sh kat`).
 const KAT_FIXTURE: &str = include_str!("../../tests/fixtures/kat-strongswan-6.0.1.txt");
+/// The committed rekey capture from the lab (`scripts/interop/run-m3.sh kat-rekey`).
+const KAT_REKEY_FIXTURE: &str = include_str!("../../tests/fixtures/kat-rekey-strongswan-6.0.1.txt");
 
 /// The only keys the fixture may hold; the same schema `m3-kat-check.py` enforces.
 const KAT_SCHEMA: [&str; 14] = [
@@ -25,13 +27,47 @@ const KAT_SCHEMA: [&str; 14] = [
     "msk",
 ];
 
+/// The keys of the rekey fixture; the same schema `m3-kat-check.py` enforces. `sk_d`
+/// seeds the CHILD SA rekey without a key exchange (`child_*`) and, as the old `SK_d`, the
+/// IKE SA rekey (`ike_*`); `pfs_*` is a CHILD SA rekey with an ECP-256 key exchange on a
+/// second IKE SA.
+const KAT_REKEY_SCHEMA: [&str; 22] = [
+    "sk_d",
+    "child_ni",
+    "child_nr",
+    "child_enc_i",
+    "child_enc_r",
+    "pfs_sk_d",
+    "pfs_ke_secret",
+    "pfs_ni",
+    "pfs_nr",
+    "pfs_enc_i",
+    "pfs_enc_r",
+    "ike_ke_secret",
+    "ike_ni",
+    "ike_nr",
+    "ike_spi_i",
+    "ike_spi_r",
+    "ike_skeyseed",
+    "ike_sk_d",
+    "ike_sk_ei",
+    "ike_sk_er",
+    "ike_sk_pi",
+    "ike_sk_pr",
+];
+
 /// A parsed known-answer fixture.
 pub(crate) struct Kat(BTreeMap<String, Vec<u8>>);
 
 impl Kat {
-    /// Parses `key=lowercase-hex` lines; `#` lines are comments. Fails on any key outside
-    /// the schema, a repeated key, a missing key or malformed hex.
+    /// Parses `key=lowercase-hex` lines of the first-handshake schema.
     pub(crate) fn parse(text: &str) -> Result<Self, String> {
+        Self::parse_with(text, &KAT_SCHEMA)
+    }
+
+    /// Parses `key=lowercase-hex` lines; `#` lines are comments. Fails on any key outside
+    /// `schema`, a repeated key, a missing key or malformed hex.
+    fn parse_with(text: &str, schema: &[&str]) -> Result<Self, String> {
         let mut map = BTreeMap::new();
         for (n, line) in text.lines().enumerate() {
             if line.is_empty() || line.starts_with('#') {
@@ -40,7 +76,7 @@ impl Kat {
             let (key, value) = line
                 .split_once('=')
                 .ok_or(format!("line {}: no '='", n + 1))?;
-            if !KAT_SCHEMA.contains(&key) {
+            if !schema.contains(&key) {
                 return Err(format!("line {}: key '{key}' is not in the schema", n + 1));
             }
             let valid = !value.is_empty()
@@ -55,7 +91,7 @@ impl Kat {
                 return Err(format!("line {}: duplicate key '{key}'", n + 1));
             }
         }
-        if let Some(missing) = KAT_SCHEMA.iter().find(|k| !map.contains_key(**k)) {
+        if let Some(missing) = schema.iter().find(|k| !map.contains_key(**k)) {
             return Err(format!("missing key '{missing}'"));
         }
         Ok(Self(map))
@@ -64,6 +100,12 @@ impl Kat {
     /// The committed fixture.
     pub(crate) fn load() -> Self {
         Self::parse(KAT_FIXTURE).expect("committed KAT fixture matches the schema")
+    }
+
+    /// The committed rekey fixture.
+    pub(crate) fn load_rekey() -> Self {
+        Self::parse_with(KAT_REKEY_FIXTURE, &KAT_REKEY_SCHEMA)
+            .expect("committed rekey KAT fixture matches the schema")
     }
 
     /// A value by key.
@@ -194,6 +236,15 @@ mod tests {
         assert!(KAT_FIXTURE.contains(
             "# suite: IKE:AES_GCM_16_256/PRF_HMAC_SHA2_256/ECP_256 ESP:AES_GCM_16_256/NO_EXT_SEQ"
         ));
+    }
+
+    #[test]
+    fn rekey_fixture_holds_only_schema_keys() {
+        let kat = Kat::load_rekey();
+        assert_eq!(kat.0.len(), KAT_REKEY_SCHEMA.len());
+        assert_eq!(kat.get("ike_spi_i").len(), 8);
+        assert!(KAT_REKEY_FIXTURE.contains("torn down"));
+        assert!(Kat::parse(KAT_REKEY_FIXTURE).is_err(), "schemas do not mix");
     }
 
     #[test]

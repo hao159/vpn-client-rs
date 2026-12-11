@@ -669,6 +669,92 @@ mod tests {
         assert_eq!(keys.sk_er.as_slice(), &stream[68..88]);
     }
 
+    /// The pinned strongSwan 6.0.1 rekey capture (AES-256-GCM, PRF-HMAC-SHA2-256, ECP-256;
+    /// `scripts/interop/run-m3.sh kat-rekey`). The values come from one lab run between a
+    /// stock strongSwan client and gateway that was torn down after capture; none is a
+    /// production secret. Each rekey's logged inputs reproduce strongSwan's keys byte for
+    /// byte: a CHILD SA rekey without a key exchange (`KEYMAT = prf+(SK_d, Ni | Nr)`), one
+    /// with an ECP-256 exchange (`prf+(SK_d, g^ir | Ni | Nr)`), and an IKE SA rekey
+    /// (`SKEYSEED = prf(SK_d(old), g^ir | Ni | Nr)`, then the seven keys from the new
+    /// nonces and SPIs).
+    #[test]
+    fn strongswan_rekey_capture_reproduces_every_key() {
+        let kat = Kat::load_rekey();
+        let prf = Prf::HmacSha256;
+        let gcm = Cipher::Gcm { key_len: 32 };
+
+        let child = derive_child_keys(
+            prf,
+            gcm,
+            kat.get("sk_d"),
+            None,
+            kat.get("child_ni"),
+            kat.get("child_nr"),
+        )
+        .unwrap();
+        assert_eq!(
+            child.encr_i.as_slice(),
+            kat.get("child_enc_i"),
+            "CHILD SA rekey, initiator key"
+        );
+        assert_eq!(
+            child.encr_r.as_slice(),
+            kat.get("child_enc_r"),
+            "CHILD SA rekey, responder key"
+        );
+        assert!(child.integ_i.is_empty() && child.integ_r.is_empty());
+
+        let pfs = derive_child_keys(
+            prf,
+            gcm,
+            kat.get("pfs_sk_d"),
+            Some(kat.get("pfs_ke_secret")),
+            kat.get("pfs_ni"),
+            kat.get("pfs_nr"),
+        )
+        .unwrap();
+        assert_eq!(
+            pfs.encr_i.as_slice(),
+            kat.get("pfs_enc_i"),
+            "PFS rekey, initiator key"
+        );
+        assert_eq!(
+            pfs.encr_r.as_slice(),
+            kat.get("pfs_enc_r"),
+            "PFS rekey, responder key"
+        );
+
+        let seed = rekey_skeyseed(
+            prf,
+            kat.get("sk_d"),
+            kat.get("ike_ke_secret"),
+            kat.get("ike_ni"),
+            kat.get("ike_nr"),
+        );
+        assert_eq!(*seed, kat.get("ike_skeyseed"), "rekeyed SKEYSEED");
+        let spi = |k| <[u8; 8]>::try_from(kat.get(k)).unwrap();
+        let keys = derive_ike_keys(
+            prf,
+            gcm,
+            &seed,
+            kat.get("ike_ni"),
+            kat.get("ike_nr"),
+            &spi("ike_spi_i"),
+            &spi("ike_spi_r"),
+        )
+        .unwrap();
+        for (name, value) in [
+            ("ike_sk_d", &keys.sk_d),
+            ("ike_sk_ei", &keys.sk_ei),
+            ("ike_sk_er", &keys.sk_er),
+            ("ike_sk_pi", &keys.sk_pi),
+            ("ike_sk_pr", &keys.sk_pr),
+        ] {
+            assert_eq!(value.as_slice(), kat.get(name), "{name}");
+        }
+        assert!(keys.sk_ai.is_empty() && keys.sk_ar.is_empty());
+    }
+
     #[test]
     fn child_key_direction_follows_the_role() {
         let keys = derive_child_keys(

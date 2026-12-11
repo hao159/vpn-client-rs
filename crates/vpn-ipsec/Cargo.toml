@@ -41,6 +41,7 @@ criterion.workspace = true
 rcgen.workspace = true
 time.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+tracing-subscriber.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
 libc.workspace = true

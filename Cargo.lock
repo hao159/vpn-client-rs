@@ -2352,6 +2352,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "tracing-subscriber",
  "vpn-core",
  "zeroize",
 ]
