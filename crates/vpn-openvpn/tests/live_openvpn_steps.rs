@@ -35,6 +35,15 @@ fn live_remote() -> SocketAddr {
         .expect("VPNRS_OVPN_REMOTE is ip:port")
 }
 
+/// Records a leak-audit marker for `scripts/leak/audit.sh --live`, which traces the test
+/// with strace and judges only what happens between `session-begin` and `session-end`;
+/// `endpoint/<ip:port>` names the only outside destination allowed. The open fails
+/// harmlessly; strace records its path.
+fn audit(marker: &str) {
+    eprintln!("AUDIT {marker}");
+    let _ = std::fs::File::open(format!("/vpnrs-audit/{marker}"));
+}
+
 /// Debug logs of the engine, so the run log shows each renegotiation.
 fn trace_engine() {
     let _ = tracing_subscriber::fmt()
@@ -343,14 +352,23 @@ async fn live_data() {
 /// Server-started renegotiations every ~10 s under a steady echo stream: the stream
 /// never stalls for more than a second. The default 105 s covers at least eight of
 /// them, so the key id wraps from 7 to 1; run-m2.sh counts them in the server log.
+/// `run-m2.sh --leak-audit reneg` runs it under the leak audit, with every
+/// renegotiation inside the audited window of one tunnel.
 #[tokio::test]
 #[ignore = "needs the lab OpenVPN server, reneg variant (scripts/interop/run-m2.sh reneg)"]
 async fn live_reneg_soak() {
     trace_engine();
+    audit("session-begin");
     let mut c = connect_config(lab_config(&[live_remote()])).await;
+    // The allowed endpoint is the server the engine reports it sends to.
+    let Some(SessionEvent::RemoteSelected { remote }) = c.events.first() else {
+        panic!("no RemoteSelected event: {:?}", c.events);
+    };
+    audit(&format!("endpoint/{remote}"));
     let stats = echo_stream(&mut c.tunnel, soak_secs(105)).await;
-    assert_no_long_gap(&stats);
     c.disconnect().await;
+    audit("session-end");
+    assert_no_long_gap(&stats);
 }
 
 /// Client-started renegotiations every 15 s against a server that never starts one.
