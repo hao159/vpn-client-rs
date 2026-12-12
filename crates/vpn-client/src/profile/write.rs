@@ -73,6 +73,7 @@ pub fn write_profile(
         seen.push(folded);
     }
     let text = profile_text(section)?;
+    check_profiles_dir(dir)?;
     sweep_stale_staging(dir, STALE_STAGING);
 
     // Secrets first, the profile last: a profile never names a file not yet in place.
@@ -130,6 +131,35 @@ fn place(staged: &Path, target: &Path, replace: bool) -> Result<bool, Error> {
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(already_exists(target)),
         Err(e) => Err(io_context(e, &target.display())),
     }
+}
+
+/// Applies the rule [`Profile::load`](super::Profile::load) applies to the profiles
+/// directory, with its message, before anything is staged: a write never succeeds into
+/// a directory the loader refuses, where another user could also swap the staged files.
+/// On unix the directory must be owned by the current user or root and not writable by
+/// group or others; on Windows its owner and DACL are checked through a handle that
+/// does not follow reparse points.
+fn check_profiles_dir(dir: &Path) -> Result<(), Error> {
+    #[cfg(unix)]
+    {
+        let meta = std::fs::metadata(dir).map_err(|e| io_context(e, &dir.display()))?;
+        if !meta.is_dir() {
+            return Err(Error::Profile(format!(
+                "{} is not a directory",
+                dir.display()
+            )));
+        }
+        super::check_unix_owner_and_mode(&meta, dir)?;
+    }
+    #[cfg(windows)]
+    {
+        use super::acl::Object;
+        super::windows_acl::open_checked(dir, Object::ProfileDir)
+            .map_err(|e| super::windows_refusal(e, dir, Object::ProfileDir, &dir.display()))?;
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = dir;
+    Ok(())
 }
 
 fn already_exists(target: &Path) -> Error {

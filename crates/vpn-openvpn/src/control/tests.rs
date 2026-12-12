@@ -325,7 +325,7 @@ fn oversized_control_message_fails_closed() {
     let (mut c, mut s, now) = established();
     s.send_text(&"A".repeat(MAX_CONTROL_MESSAGE + 1));
     assert!(
-        matches!(deliver(&mut c, &mut s, now), Err(VpnError::Handshake(m)) if m.contains("exceeds"))
+        matches!(deliver(&mut c, &mut s, now), Err(VpnError::TunnelLost(m)) if m.contains("exceeds"))
     );
 }
 
@@ -885,9 +885,12 @@ fn garbage_on_the_lame_duck_does_not_end_the_tunnel() {
     assert_eq!(key_events(&mut c, &s), [("retire", 0)]);
 }
 
-/// The same garbage on the current key stays fatal.
+/// Garbage on the current key, which anyone on path can inject without a static key,
+/// takes the server's next message id, so that key's channel cannot recover. Once the
+/// session is up this loses the tunnel, so a rebinding session reconnects instead of
+/// failing for good.
 #[test]
-fn garbage_on_the_current_key_stays_fatal() {
+fn garbage_on_the_current_key_loses_the_tunnel() {
     let (mut c, s, t0) = established_with(no_client_timer());
     let next = u32::try_from(c.current.delivered).unwrap();
     let mut d = Vec::new();
@@ -901,7 +904,85 @@ fn garbage_on_the_current_key_stays_fatal() {
         payload: vec![0x17, 0x03, 0x03, 0x00, 0x05, 1, 2, 3, 4, 5],
     }
     .encode(&mut d);
-    assert!(c.handle_datagram(&d, t0).is_err());
+    let err = c.handle_datagram(&d, t0).unwrap_err();
+    assert!(
+        matches!(&err, VpnError::TunnelLost(m) if m.contains("current key")),
+        "{err:?}"
+    );
+}
+
+/// The same garbage during the first handshake fails that attempt as a retryable
+/// handshake error: no tunnel is up yet.
+#[test]
+fn garbage_during_the_first_handshake_stays_a_handshake_error() {
+    let pki = Pki::new();
+    let mut c = client(&pki);
+    let now = Instant::now();
+    let hello = c.poll_transmit(now).unwrap().unwrap();
+    let local = ControlPacket::decode(&hello).unwrap().session_id;
+    let sid = [0x42; 8];
+    c.handle_datagram(
+        &raw(HARD_RESET_SERVER_V2, sid, &[0], Some(local), Some(0)),
+        now,
+    )
+    .unwrap();
+    let garbage = [0x17, 0x03, 0x03, 0x00, 0x05, 1, 2, 3, 4, 5];
+    let err = c
+        .handle_datagram(
+            &raw_with(CONTROL_V1, sid, &[], None, Some(1), &garbage),
+            now,
+        )
+        .unwrap_err();
+    assert!(matches!(err, VpnError::Handshake(_)), "{err:?}");
+    assert!(!c.is_established());
+}
+
+/// Garbage after a server soft reset on `key_id`: a renegotiation the server answered,
+/// then failed.
+fn answered_then_failed_renegotiation(
+    c: &mut ControlChannel,
+    sid: SessionId,
+    key_id: u8,
+    now: Instant,
+) {
+    c.handle_datagram(&soft_reset(sid, key_id, 0), now).unwrap();
+    assert_eq!(c.pending_key_id(), Some(key_id));
+    let mut d = Vec::new();
+    ControlPacket {
+        opcode: CONTROL_V1,
+        key_id,
+        session_id: sid,
+        acks: Vec::new(),
+        ack_session_id: None,
+        message_id: Some(1),
+        payload: vec![0x17, 0x03, 0x03, 0x00, 0x05, 1, 2, 3, 4, 5],
+    }
+    .encode(&mut d);
+    assert!(!c.handle_datagram(&d, now).unwrap());
+    assert_eq!(c.pending_key_id(), None);
+}
+
+/// Six failed renegotiations the server answered advance the key id all the way round;
+/// the next one still skips the current key's id, and can then succeed.
+#[test]
+fn failed_renegotiations_never_reuse_a_live_key_id() {
+    let (mut c, mut s, t0) = established_with(no_client_timer());
+    s.start_renegotiation();
+    exchange(&mut c, &mut s, t0).unwrap();
+    assert!(key_events(&mut c, &s).contains(&("install", 1)));
+    assert_eq!((c.current_key_id(), c.lame_duck_key_id()), (1, Some(0)));
+    for key_id in 2..=7 {
+        answered_then_failed_renegotiation(&mut c, s.sid, key_id, t0);
+    }
+    // A soft reset on the current key's id reaches the current key, not a new slot.
+    c.handle_datagram(&soft_reset(s.sid, 1, 0), t0).unwrap();
+    assert_eq!(c.pending_key_id(), None);
+    let retry = t0 + HAND_WINDOW;
+    c.request_renegotiation(retry).unwrap();
+    assert_eq!(c.pending_key_id(), Some(2), "the next free key id");
+    exchange(&mut c, &mut s, retry).unwrap();
+    assert_eq!(c.current_key_id(), 2);
+    assert!(key_events(&mut c, &s).contains(&("install", 2)));
 }
 
 /// Timers too large for the clock never fire instead of panicking.

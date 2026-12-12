@@ -8,8 +8,10 @@
 //! message quotes an inline block. Unknown directives covered by `ignore-unknown-option`
 //! or `setenv opt` are ignored too, unless they are security settings.
 //!
-//! The parser does no I/O: a file directive (`ca ca.crt`) is checked to be a plain
-//! relative path below the `.ovpn`'s directory and read through the caller's callback.
+//! The parser does no I/O: a file directive (`ca ca.crt`) is checked to name a plain
+//! file directly in the `.ovpn`'s directory and read through the caller's callback.
+//! Subdirectories are refused, so a hostile `.ovpn` cannot pick up a certificate and
+//! key, or any other file, from deeper in a directory such as `$HOME`.
 //! A password is never copied: `auth-user-pass` contributes the username only, so the
 //! profile prompts for the password.
 
@@ -57,8 +59,8 @@ pub struct FileRequest<'a> {
     pub line: usize,
     /// The directive (`ca`, `cert`, `key`, `tls-crypt`, `tls-auth`, `auth-user-pass`).
     pub directive: &'static str,
-    /// The path, relative to the `.ovpn`'s directory: one or more plain components, no
-    /// `..`, no root, drive, device or stream. The caller must still refuse symlinks.
+    /// The path, relative to the `.ovpn`'s directory: one plain component, no `..`, no
+    /// root, drive, device or stream. The caller must still refuse symlinks.
     pub path: &'a Path,
     /// Largest accepted file in bytes; the caller reads at most one byte more.
     pub limit: usize,
@@ -146,13 +148,16 @@ fn at(line: usize, why: impl std::fmt::Display) -> Error {
 }
 
 /// A directive name as it may appear in a message: a plain lowercase name. Anything
-/// else could be a fragment of a pasted key, so it is not quoted.
+/// else could be a fragment of a pasted key, so it is not quoted; neither is a name of
+/// hex digits only (longer than `cd`), which could be a line of a static key pasted
+/// without its header.
 fn shown(name: &str) -> String {
     let plain = (1..=40).contains(&name.len())
         && name.as_bytes()[0].is_ascii_lowercase()
         && name
             .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && (name.len() <= 2 || !name.bytes().all(|b| b.is_ascii_hexdigit()));
     if plain {
         format!("`{name}`")
     } else {
@@ -1018,11 +1023,11 @@ fn resolve(
             ));
         }
         Source::File(raw) => {
-            let path = relative_path(&raw, directive == "auth-user-pass").map_err(|why| {
+            let path = relative_path(&raw).map_err(|why| {
                 at(
                     line,
                     format!(
-                        "`{directive}`: {why} is refused; a file must be inside the .ovpn's directory"
+                        "`{directive}`: {why} is refused; a file must sit directly beside the .ovpn"
                     ),
                 )
             })?;
@@ -1075,13 +1080,13 @@ fn check_username(line: usize, username: &str) -> Result<(), Error> {
     Ok(())
 }
 
-/// A path from a file directive as plain components below the `.ovpn`'s directory,
-/// checked the same on every OS: `/` and `\` both separate, and a root, `..`, a drive,
-/// a stream (`:`), a UNC or device path, a Windows device name, a hidden component
-/// (starting with `.`, such as `.git` or `.ssh`) and a component ending in `.` or a
-/// space (which Windows strips) are refused. With `top_level`, only a file directly in
-/// the directory is accepted. The error says which rule, never the path.
-fn relative_path(raw: &str, top_level: bool) -> Result<PathBuf, &'static str> {
+/// A path from a file directive as one plain component, a file directly in the
+/// `.ovpn`'s directory, checked the same on every OS: `/` and `\` both separate, and a
+/// root, `..`, a drive, a stream (`:`), a UNC or device path, a Windows device name, a
+/// hidden component (starting with `.`, such as `.git` or `.ssh`), a component ending
+/// in `.` or a space (which Windows strips) and a subdirectory are refused. The error
+/// says which rule, never the path.
+fn relative_path(raw: &str) -> Result<PathBuf, &'static str> {
     if raw.starts_with(['/', '\\']) {
         return Err("an absolute or network (UNC) path");
     }
@@ -1114,8 +1119,8 @@ fn relative_path(raw: &str, top_level: bool) -> Result<PathBuf, &'static str> {
     if path.as_os_str().is_empty() {
         return Err("an empty path");
     }
-    if top_level && path.components().count() > 1 {
-        return Err("a path into a subdirectory (this file must sit beside the .ovpn)");
+    if path.components().count() > 1 {
+        return Err("a path into a subdirectory");
     }
     Ok(path)
 }
