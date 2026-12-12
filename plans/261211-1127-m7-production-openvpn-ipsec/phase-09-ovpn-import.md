@@ -1,7 +1,7 @@
 ---
 phase: 9
 title: ".ovpn import"
-status: pending
+status: completed
 priority: P2
 effort: "10h"
 dependencies: [8]

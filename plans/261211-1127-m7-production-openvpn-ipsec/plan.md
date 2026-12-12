@@ -61,9 +61,9 @@ flowchart LR
 | 6 | [IPsec rekey as responder](./phase-06-ipsec-responder-rekey.md) | Completed (#31) |
 | 7 | [IPsec rekey as initiator and reauthentication](./phase-07-ipsec-initiator-rekey-and-reauth.md) | Completed (#35) |
 | 8 | [Profiles for OpenVPN and IPsec](./phase-08-profiles-for-openvpn-and-ipsec.md) | Completed (#38) |
-| 9 | [.ovpn import](./phase-09-ovpn-import.md) | Pending |
-| 10 | [Daemon prompt relay and protocols](./phase-10-daemon-prompt-relay-and-protocols.md) | Pending |
-| 11 | [Lab interop and leak runs](./phase-11-lab-interop-and-leak-runs.md) | Pending |
+| 9 | [.ovpn import](./phase-09-ovpn-import.md) | Completed (#40) |
+| 10 | [Daemon prompt relay and protocols](./phase-10-daemon-prompt-relay-and-protocols.md) | Completed (#41) |
+| 11 | [Lab interop and leak runs](./phase-11-lab-interop-and-leak-runs.md) | Completed (#42, #43, #44, #45) |
 | 12 | [Security review and M7 close](./phase-12-security-review-and-m7-close.md) | Pending |
 
 **Branches:** one branch and PR per phase from current `origin/main` (`feat/m7-<phase-slug>`), merged after green CI, as in M6. After phase 2, the OpenVPN track (3→4→5) and the IPsec track (6→7) run in parallel in separate worktrees (user decision, Validation Session 1). Their source files are disjoint, but both tracks edit `fuzz/Cargo.toml`, `docs/PROTOCOL_MATRIX.md` and `CHANGELOG.md`, so the later PR rebases. Phases 8 to 12 run in sequence.

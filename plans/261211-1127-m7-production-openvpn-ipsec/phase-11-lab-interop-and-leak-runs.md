@@ -1,7 +1,7 @@
 ---
 phase: 11
 title: "Lab interop and leak runs"
-status: pending
+status: completed
 priority: P1
 effort: "22h"
 dependencies: [10]

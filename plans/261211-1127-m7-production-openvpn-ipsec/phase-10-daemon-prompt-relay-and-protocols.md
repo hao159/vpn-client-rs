@@ -1,7 +1,7 @@
 ---
 phase: 10
 title: "Daemon prompt relay and protocols"
-status: pending
+status: completed
 priority: P1
 effort: "22h"
 dependencies: [9]
