@@ -38,6 +38,12 @@ impl fmt::Display for SessionId {
 
 /// Retry and backoff policy for connect attempts (initial connect, and per recoverable
 /// tunnel loss on managed rebinding sessions).
+///
+/// On a managed session, a tunnel lost less than `max_backoff` after it came up counts as
+/// a failed attempt: the reconnect waits [`backoff`](Self::backoff) of the number of such
+/// short-lived tunnels in a row, so a peer that ends every tunnel right after it connects
+/// cannot drive handshakes faster than about one per `max_backoff`. A tunnel that stayed
+/// up at least `max_backoff` reconnects at once and resets the count.
 #[derive(Debug, Clone)]
 pub struct ReconnectPolicy {
     /// Total number of connect attempts.
@@ -482,7 +488,8 @@ impl TunnelSession {
     }
 
     /// Connects through `engine` with managed stack installation/retirement and automatic
-    /// rebinding on typed [`VpnError::TunnelLost`] exits.
+    /// rebinding on typed [`VpnError::TunnelLost`] exits. A tunnel lost soon after it came
+    /// up delays the next rebind, as described on [`ReconnectPolicy`].
     pub async fn connect_managed(
         engine: Arc<dyn VpnEngine>,
         opts: SessionOptions,
@@ -678,6 +685,9 @@ async fn supervise_managed(
     mut current_driver: JoinHandle<Result<()>>,
     mut current_cancel: CancellationToken,
 ) {
+    let mut connected_at = tokio::time::Instant::now();
+    // Tunnels in a row lost before `max_backoff` had passed since they came up.
+    let mut short_lived: u32 = 0;
     loop {
         let outcome = tokio::select! {
             biased;
@@ -740,6 +750,22 @@ async fn supervise_managed(
             &events_tx,
             SessionState::Reconnecting { attempt: 0 },
         );
+        if connected_at.elapsed() < opts.reconnect.max_backoff {
+            short_lived = short_lived.saturating_add(1);
+            let delay = opts.reconnect.backoff(short_lived);
+            tracing::debug!(
+                short_lived,
+                delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+                "tunnel lost soon after it connected; backing off"
+            );
+            tokio::select! {
+                biased;
+                _ = shutdown_intent.cancelled() => {}
+                _ = tokio::time::sleep(delay) => {}
+            }
+        } else {
+            short_lived = 0;
+        }
         if shutdown_intent.is_cancelled() {
             set_state(&state_tx, &events_tx, SessionState::Disconnecting);
             set_state(&state_tx, &events_tx, SessionState::Disconnected);
@@ -761,6 +787,7 @@ async fn supervise_managed(
             Ok((_config, new_driver, new_cancel)) => {
                 current_driver = new_driver;
                 current_cancel = new_cancel;
+                connected_at = tokio::time::Instant::now();
             }
             Err(e) => {
                 if shutdown_intent.is_cancelled() {

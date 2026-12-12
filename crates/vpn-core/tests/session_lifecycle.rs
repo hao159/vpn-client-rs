@@ -702,3 +702,111 @@ async fn shutdown_during_a_rebind_prompt_still_disconnects() {
         "{seen:?}"
     );
 }
+
+/// Connects a managed session through `engine` and returns it with the virtual time each
+/// tunnel generation came up, read from the engine's peers until `generations` arrived.
+async fn generation_times(
+    engine: MockEngine,
+    mut peers: vpn_core::MockPeers,
+    generations: usize,
+) -> (TunnelSession, Vec<tokio::time::Instant>) {
+    let session = TunnelSession::connect_managed(
+        Arc::new(engine),
+        SessionOptions::default(),
+        Arc::new(KeepPackets::default()),
+    )
+    .await
+    .expect("connect_managed ok");
+    let mut times = Vec::new();
+    let mut kept = Vec::new();
+    while times.len() < generations {
+        let peer = timeout(Duration::from_secs(60), peers.rx.recv())
+            .await
+            .expect("no next generation")
+            .expect("engine dropped");
+        times.push(tokio::time::Instant::now());
+        kept.push(peer);
+    }
+    (session, times)
+}
+
+fn gaps(times: &[tokio::time::Instant]) -> Vec<Duration> {
+    times.windows(2).map(|w| w[1] - w[0]).collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_tunnel_lost_right_after_each_reconnect_backs_off() {
+    let (engine, peers) = mock(0, Duration::ZERO);
+    let lived = Duration::from_secs(1);
+    let engine = Arc::into_inner(engine).unwrap().rebinding(5, lived);
+    let (session, times) = generation_times(engine, peers, 6).await;
+    // Each tunnel lives a second, then the reconnect waits the default backoff of the
+    // short-lived tunnels so far: 0.5 s doubling, capped at 8 s.
+    let policy = ReconnectPolicy::default();
+    let want: Vec<Duration> = (1..=5).map(|n| lived + policy.backoff(n)).collect();
+    assert_eq!(gaps(&times), want);
+    assert_eq!(session.state(), SessionState::Connected);
+    session.disconnect().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_tunnel_that_stayed_up_reconnects_at_once() {
+    let (engine, peers) = mock(0, Duration::ZERO);
+    let lived = ReconnectPolicy::default().max_backoff;
+    let engine = Arc::into_inner(engine).unwrap().rebinding(3, lived);
+    let (session, times) = generation_times(engine, peers, 4).await;
+    assert_eq!(gaps(&times), vec![lived; 3]);
+    session.disconnect().await.unwrap();
+}
+
+/// Loses the current tunnel of `engine` once it has been up `lived`, and returns how long
+/// the next one took to come up.
+async fn lose_after(
+    engine: &LosingMock,
+    events: &mut mpsc::Receiver<SessionEvent>,
+    lived: Duration,
+) -> Duration {
+    tokio::time::sleep(lived).await;
+    let lost = tokio::time::Instant::now();
+    engine.lose.notify_one();
+    loop {
+        let event = timeout(Duration::from_secs(60), events.recv())
+            .await
+            .expect("no reconnect")
+            .expect("events closed");
+        if event == SessionEvent::StateChanged(SessionState::Connected) {
+            return lost.elapsed();
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_tunnel_that_stayed_up_resets_the_backoff() {
+    let engine = LosingMock::new(Vec::new());
+    let mut session = TunnelSession::connect_managed(
+        Arc::clone(&engine) as Arc<dyn VpnEngine>,
+        SessionOptions::default(),
+        Arc::new(KeepPackets::default()),
+    )
+    .await
+    .expect("connect_managed ok");
+    let mut events = session.take_events().unwrap();
+    drain(&mut events);
+    let policy = ReconnectPolicy::default();
+    let quick = Duration::ZERO;
+    assert_eq!(
+        lose_after(&engine, &mut events, quick).await,
+        policy.backoff(1)
+    );
+    assert_eq!(
+        lose_after(&engine, &mut events, quick).await,
+        policy.backoff(2)
+    );
+    let long = policy.max_backoff;
+    assert_eq!(lose_after(&engine, &mut events, long).await, Duration::ZERO);
+    assert_eq!(
+        lose_after(&engine, &mut events, quick).await,
+        policy.backoff(1)
+    );
+    session.disconnect().await.unwrap();
+}
