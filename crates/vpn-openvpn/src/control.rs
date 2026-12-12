@@ -124,8 +124,9 @@ pub(crate) struct ControlDrops {
 enum SlotError {
     /// The server ended the session (`AUTH_FAILED`, `HALT`, `RESTART`): fatal on any key.
     Server(VpnError),
-    /// This key's TLS or key method exchange failed: fatal on key id 0, the end of that
-    /// attempt on a renegotiation.
+    /// This key's TLS or key method exchange failed: fatal during the first handshake,
+    /// a lost tunnel on the current key once established, the end of that attempt on a
+    /// renegotiation.
     Exchange(VpnError),
     /// The server sent `AUTH_FAILED` with this sanitized reason: a refusal during the
     /// first exchange, a lost tunnel once the session was established.
@@ -836,6 +837,13 @@ impl ControlChannel {
                 self.drop_lame_duck_control(now, &e);
                 Ok(false)
             }
+            // Without tls-auth or tls-crypt one injected record can end the current
+            // key's exchange; it has taken the server's message id, so the channel
+            // cannot recover. Once a key is up that loses the tunnel, so a rebinding
+            // session reconnects; during the first handshake it stays a failed attempt.
+            Err(SlotError::Exchange(e)) if was_established => Err(VpnError::TunnelLost(format!(
+                "control channel failed on the current key: {e}"
+            ))),
             Err(SlotError::Server(e) | SlotError::Exchange(e)) => Err(e),
         }
     }

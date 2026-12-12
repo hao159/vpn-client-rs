@@ -3,8 +3,9 @@
 //! `tls_select_encryption_key`, `lame_duck_must_die`).
 //!
 //! Either side starts a renegotiation with `SOFT_RESET_V1` on the next key id (1..=7,
-//! wrapping from 7 to 1; 0 is the first key only), a fresh reliability layer, a fresh
-//! TLS session and key method 2 without `PUSH_REQUEST`, on the same session ids. The
+//! wrapping from 7 to 1 and skipping ids a live key holds; 0 is the first key only), a
+//! fresh reliability layer, a fresh TLS session and key method 2 without `PUSH_REQUEST`,
+//! on the same session ids. The
 //! client starts one when `reneg-sec` has passed since the current key was established,
 //! or when the data channel's packet ids reach their trigger. A server `SOFT_RESET_V1`
 //! for the next key id opens the same slot; one that crosses ours on the wire is simply
@@ -213,12 +214,12 @@ impl ControlChannel {
     }
 
     /// True for a server `SOFT_RESET_V1` that starts a renegotiation: message 0 of the
-    /// next key id, on an established session with no renegotiation running.
+    /// next free key id, on an established session with no renegotiation running.
     pub(super) fn accepts_soft_reset(&self, p: &ControlPacket) -> bool {
         p.opcode == SOFT_RESET_V1
             && p.message_id == Some(0)
-            && p.key_id == self.rekey.next_key_id
             && self.pending.is_none()
+            && p.key_id == self.fresh_key_id()
             && self.is_established()
     }
 
@@ -231,7 +232,7 @@ impl ControlChannel {
         if self.pending.is_some() || !self.is_established() {
             return Ok(());
         }
-        let key_id = self.rekey.next_key_id;
+        let key_id = self.fresh_key_id();
         let slot = KeySlot::new(
             self.tls_config.clone(),
             self.server,
@@ -249,6 +250,27 @@ impl ControlChannel {
         self.pending = Some(slot);
         tracing::debug!(key_id, "openvpn renegotiation started");
         Ok(())
+    }
+
+    /// Key id of the next renegotiation: the planned one, stepped past every id a live
+    /// key still holds (the current key, the lame duck, or a lame duck's data keys).
+    /// Failed renegotiations the server answered keep advancing the planned id, so
+    /// without this it would come round to the current key's id, every packet on it
+    /// would reach the current key, and no renegotiation could succeed again.
+    fn fresh_key_id(&self) -> u8 {
+        let in_use = |id: u8| {
+            self.slots().any(|s| s.key_id == id)
+                || self.rekey.lame_duck_data.is_some_and(|(d, _)| d == id)
+        };
+        // At most three of the seven ids are in use, so one of them is free.
+        let mut id = self.rekey.next_key_id;
+        for _ in 0..7 {
+            if !in_use(id) {
+                break;
+            }
+            id = next_key_id(id);
+        }
+        id
     }
 
     /// Key id 0 is established: arm the client timer.
