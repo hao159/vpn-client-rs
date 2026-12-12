@@ -78,4 +78,4 @@ Milestones are ordered; each starts only after the previous one meets its exit c
   - the CLI works with both protocols and relayed prompts;
   - leak audits are clean;
   - CI is green on all three OSes.
-- **Status:** in progress. Decision: [ADR 0011](adr/0011-production-openvpn-and-ipsec.md) (Proposed).
+- **Status:** completed 2026-12-11. Plan: [M7 — Production OpenVPN and IPsec](../plans/261211-1127-m7-production-openvpn-ipsec/plan.md). Evidence: [ADR 0011](adr/0011-production-openvpn-and-ipsec.md) (Accepted, with its Result), [M7 interop](reports/interop-openvpn-ipsec-m7-2026-12.md), [M7 leak-audit runs](reports/leak-audit-0.1.0.md#m7-runs), and the [M7 security review](../plans/reports/security-review-261211-m7.md) with its dispositions in the [security model](SECURITY_MODEL.md).
