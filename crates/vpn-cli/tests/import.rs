@@ -355,8 +355,9 @@ fn a_certificate_or_key_in_a_subdirectory_is_never_read() {
         setup.write(&format!("certs/{file}"), contents.as_bytes());
         let ovpn = setup.src.path().join("provider-files.ovpn");
         let text = fs::read_to_string(&ovpn).expect("read");
-        let moved = format!("{directive} certs/{file}\n");
-        let text = text.replace(&format!("{directive} {file}\n"), &moved);
+        // Anchored at the line start; a Windows checkout may end lines in CRLF.
+        let moved = format!("\n{directive} certs/{file}");
+        let text = text.replace(&format!("\n{directive} {file}"), &moved);
         assert!(text.contains(&moved));
         fs::write(&ovpn, text).expect("write");
         let out = setup.import("provider-files.ovpn", &[]);
