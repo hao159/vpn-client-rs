@@ -45,9 +45,18 @@ This is the starting packet for a human security reviewer of version 0.1.0. Each
 - The Windows `SetHandleInformation` helper in the ACL module, which keeps the CLI's standard handles out of the daemon ([ADR 0010](adr/0010-cli-control-daemon.md)).
 - The agent review and its dispositions: [security-review-261209-m6-daemon](../plans/reports/security-review-261209-m6-daemon.md).
 
+### F. M7: production OpenVPN and IPsec (added 2026-12-11)
+
+- Session rebinding for every protocol and its backoff: `crates/vpn-core/src/session.rs` (`connect_managed`, `ReconnectPolicy`).
+- OpenVPN renegotiation and key slots: `crates/vpn-openvpn/src/control/rekey.rs`; tls-auth/tls-crypt: `control_auth.rs`, `static_key.rs`; `auth-user-pass` and `auth-token`: `control/user_auth.rs`; remote failover: `engine.rs`.
+- IPsec rekeying as responder and initiator, collisions, rollback and `AUTH_LIFETIME`: `crates/vpn-ipsec/src/driver.rs`, `rekey.rs`, `proposal.rs`, `keys.rs`.
+- OpenVPN and IPsec profiles and their secret files: `crates/vpn-client/src/profile/{openvpn,ipsec,files,write}.rs`; the `.ovpn` importer: `profile/ovpn.rs`.
+- The daemon prompt relay and the kept password: `crates/vpn-cli/src/daemon/prompt_relay.rs`, `protocol.rs`, `control.rs`, `proxy.rs`.
+- The agent review and its dispositions: [security-review-261211-m7](../plans/reports/security-review-261211-m7.md).
+
 ## Testing behind this review
 
-- **Fuzzing:** 22 cargo-fuzz targets, one per parser plus the netstack ingress path, each run for 30 minutes on 2026-12-09 with no crash, timeout or out-of-memory input. Results per target are in `plans/reports/261209-fuzz-campaign.md`. CI replays the committed corpora on every pull request and fuzzes each target for 10 minutes weekly (`.github/workflows/fuzz.yml`).
+- **Fuzzing:** 22 cargo-fuzz targets, one per parser plus the netstack ingress path, each run for 30 minutes on 2026-12-09 with no crash, timeout or out-of-memory input. Results per target are in `plans/reports/261209-fuzz-campaign.md`. The five targets added or extended for production OpenVPN and IPsec (`openvpn_control_auth`, `openvpn_static_key`, `ike_create_child_sa`, `ovpn_import`, `profile_toml`) ran 30 minutes each on 2026-12-11, also with no finding; see `plans/reports/security-review-261211-m7.md`. CI replays the committed corpora on every pull request and fuzzes each target for 10 minutes weekly (`.github/workflows/fuzz.yml`).
 - **Traffic leaks:** a syscall-level audit checks that tunnel traffic never reaches the host network directly. The offline results and the remaining live runs are in [reports/leak-audit-0.1.0.md](reports/leak-audit-0.1.0.md).
 - **Interop:** live runs against WireGuard, OpenVPN 2.6 and strongSwan are linked from the [README](../README.md).
 
@@ -65,6 +74,12 @@ This is the starting packet for a human security reviewer of version 0.1.0. Each
 | C | Documentation overstated the IKEv2 identity rule and the "no custom crypto" claim; two tests could not tell failures apart | Documentation corrected; tests strengthened (`the_1024_bit_signature_is_valid_and_only_its_key_size_is_refused`, `a_same_ca_certificate_for_another_server_gets_no_eap_response`) |
 | D | A forged failure before the server authenticated ended OpenVPN and IKEv2 sessions as terminal `Rejected`, stopping all retries | `fix(openvpn,ipsec)`: these failures stay retryable until the retry budget is spent |
 | D | A replayed copy of the gateway's last IKE request kept the IPsec liveness check from running | `fix(ipsec)`: retransmitted requests are answered but do not count as liveness; test `a_replayed_gateway_request_does_not_postpone_the_liveness_check` |
+| F | Without a static key, one injected bad TLS record on the current OpenVPN key ended a reconnecting session as `Failed` | PR #47: it loses the tunnel instead, so the session reconnects; test `garbage_on_the_current_key_loses_the_tunnel` |
+| F | Six failed OpenVPN renegotiations could give the next key the current key's id, blocking renegotiation until expiry | PR #47: new key ids skip ids in use; test `failed_renegotiations_never_reuse_a_live_key_id` |
+| F | A `.ovpn` could pull a certificate and key from any subdirectory beside it | PR #47: every file directive must sit directly beside the `.ovpn`; test `every_file_directive_must_sit_beside_the_ovpn` |
+| F | A gateway DELETE of the CHILD SA our own rekey created rolled back to the SA we had asked it to delete (tunnel half-dead until expiry) | PR #46: only a gateway-created SA rolls back; test `a_gateway_that_deletes_the_sa_our_rekey_created_ends_the_tunnel` |
+| F | A hostile authenticated server could end every new tunnel and drive reconnects with no backoff | PR #46: a tunnel lost soon after it came up counts as a failed attempt; test `a_tunnel_lost_right_after_each_reconnect_backs_off` |
+| F | Outbound traffic could stay on an old CHILD SA past its lifetime and packet limit | PR #46: outbound moves to the new SA at either limit; tests `outbound_leaves_the_old_child_sa_when_it_expires`, `outbound_leaves_the_old_child_sa_at_the_packet_limit` |
 
 Lower-severity findings that were not fixed are recorded as known limits in SECURITY_MODEL: gateway sessions left open after some cancelled attempts, the quadratic HTTP re-parse, unwiped response buffers, FIN-WAIT socket pinning, proxy and SAML listener denial of service by local users, and revocation not being checked.
 
@@ -77,3 +92,6 @@ Lower-severity findings that were not fixed are recorded as known limits in SECU
 5. Does FortiGate's SAML `auth_id` endpoint answer with a cookie-setting redirect or a direct response? This decides how often a cancelled SAML attempt leaves a gateway session open.
 6. The Windows ACL module is the only `unsafe` code. It was reviewed by reading against the Win32 contracts and is exercised on the Windows CI runner; a reviewer with Windows security experience should confirm the handle, buffer and descriptor handling.
 7. The CLI daemon's Windows checks (pipe DACL, squatting, impersonation level) were reviewed by reading the code and the tokio and interprocess sources, and run only on the Windows CI runner. Is a same-user, any-elevation boundary right for the deployments in mind, and is denial of service by another user squatting the predictable pipe or `/tmp` name acceptable?
+8. The `.ovpn` importer takes the username from an `auth-user-pass` file beside the `.ovpn` and prints it (accepted by the user on 2026-12-11). Is printing it enough, given that the user may import a file from an untrusted provider?
+9. When strongSwan rejects our CHILD rekey response, its source (`child_rekey.c`) deletes both the new and the old CHILD SA, and the client then ends the tunnel and reconnects. The client cannot corrupt its own response, so this was not reproduced live. Does another gateway delete only the new SA, and would the rollback then be right?
+10. On Windows, a prompt abandoned when the CLI exits leaves the console mode as `rpassword` set it; restoring it needs console API calls the crate does not make. Is that acceptable?

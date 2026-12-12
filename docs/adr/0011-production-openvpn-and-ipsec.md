@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed, 2026-12-11. It becomes Accepted when M7 closes, with a Result section.
+Accepted, 2026-12-11, when M7 closed. See [Result](#result).
 
 ## Context
 
@@ -82,3 +82,15 @@ M7 takes both engines to long-lived sessions reachable from profiles and the CLI
 - **Configurable IPsec lifetimes.** Rejected by the user: fixed lifetimes above strongSwan's defaults suit default gateways, and the gateway's own rekey comes first.
 - **End the tunnel at once when a rekey fails.** Rejected by the user: keeping the old keys avoids an outage when the failure is transient.
 - **Re-prompt on reconnect through a later command**, or a waiting "needs authentication" state. Rejected by the user in favour of keeping the password, because a later command could be any command and the waiting state adds protocol and state work.
+
+## Result
+
+M7 closed on 2026-12-11. Evidence: the [M7 interop report](../reports/interop-openvpn-ipsec-m7-2026-12.md), the [M7 leak-audit runs](../reports/leak-audit-0.1.0.md#m7-runs), and the [M7 security review](../../plans/reports/security-review-261211-m7.md).
+
+- **Sessions.** OpenVPN and IPsec sessions rebind on the same `Session`, offline and live, through the library, the daemon and `proxy`. An IPsec `AUTH_LIFETIME` reconnect went Reconnecting then Connected at 63 s in every lab run. The security review added a backoff for tunnels lost soon after they connect, so a hostile server cannot drive reconnects at round-trip speed.
+- **OpenVPN.** Against OpenVPN 2.6.23 the session survived 10 server renegotiations in 105 s (key id wrapping 7 to 1) with no echo gap over 104 ms, and client-initiated renegotiations; tls-crypt, tls-auth, `auth-user-pass` (good, wrong and over-long passwords), `auth-gen-token` with one verify-script run, and failover to a second remote after a closed (1.0 s) or silent (14.8 s) first remote all passed. The keep-the-old-key decision held live: the server keeps the old key after an unanswered renegotiation, and when it retires the key the client recovers through its 60 s ping timeout, as the stock client does.
+- **IPsec.** Against strongSwan 6.0.1, gateway and client CHILD and IKE rekeys passed with and without PFS, including a group mismatch. The lab found one client bug, fixed in PR #43: the CHILD rekey offer named only the IKE SA's group, so a gateway with another PFS group refused it. A known-answer test reproduces every key of a captured strongSwan rekey. When strongSwan rejects our rekey response it deletes both CHILD SAs (from its source, not reproduced live), so the client ends the tunnel and reconnects.
+- **Profiles and CLI.** TOML profiles load both protocols with secrets in checked files or prompted; `vpn-client profiles import` converts `.ovpn` files, and after the security review reads referenced files only from directly beside the `.ovpn`. `connect`, `status`, `disconnect` and `proxy` ran live for both protocols with a prompted password through a pty, and the password reached no log, status output or error.
+- **Security review.** Two independent reviewers found no Critical, High or open Medium issue. One Medium and five Low findings were fixed with tests (PRs #46 and #47); the rest are recorded as known limits or accepted risks in [SECURITY_MODEL](../SECURITY_MODEL.md) and [security-review-scope](../security-review-scope.md).
+- **Deviations from the decision.** The reauthentication message reads `run vpn-client connect --profile <name>`, because the CLI requires `--profile`. A kept password answers only a prompt with the same label. On Windows, a prompt abandoned when the CLI exits leaves the console mode as `rpassword` set it.
+
