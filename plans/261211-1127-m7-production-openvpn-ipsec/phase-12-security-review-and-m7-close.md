@@ -1,7 +1,7 @@
 ---
 phase: 12
 title: "Security review and M7 close"
-status: pending
+status: completed
 priority: P1
 effort: "10h"
 dependencies: [11]

@@ -1,7 +1,7 @@
 ---
 title: "M7 — Production OpenVPN and IPsec"
 description: "Take the OpenVPN and IKEv2/IPsec prototypes to sessions that outlive the server's rekey, with tls-crypt, tls-auth, username/password and failover for OpenVPN, rekeying for IPsec, session rebinding, TOML profiles with an .ovpn importer, daemon support with a credential prompt relay, and live UDP and DNS checks."
-status: in-progress
+status: completed
 priority: P1
 effort: 178h
 branch: feat/m7-production-openvpn-ipsec
@@ -64,7 +64,7 @@ flowchart LR
 | 9 | [.ovpn import](./phase-09-ovpn-import.md) | Completed (#40) |
 | 10 | [Daemon prompt relay and protocols](./phase-10-daemon-prompt-relay-and-protocols.md) | Completed (#41) |
 | 11 | [Lab interop and leak runs](./phase-11-lab-interop-and-leak-runs.md) | Completed (#42, #43, #44, #45) |
-| 12 | [Security review and M7 close](./phase-12-security-review-and-m7-close.md) | Pending |
+| 12 | [Security review and M7 close](./phase-12-security-review-and-m7-close.md) | Completed (#46, #47, close PR) |
 
 **Branches:** one branch and PR per phase from current `origin/main` (`feat/m7-<phase-slug>`), merged after green CI, as in M6. After phase 2, the OpenVPN track (3→4→5) and the IPsec track (6→7) run in parallel in separate worktrees (user decision, Validation Session 1). Their source files are disjoint, but both tracks edit `fuzz/Cargo.toml`, `docs/PROTOCOL_MATRIX.md` and `CHANGELOG.md`, so the later PR rebases. Phases 8 to 12 run in sequence.
 
@@ -80,15 +80,15 @@ flowchart LR
 
 ## Success Criteria
 
-- [ ] ADR 0011 (M7 envelope, rebinding, prompt relay, profile secrets) is Accepted with its Result; ADRs 0005, 0006, 0007 and 0010 carry dated amendments; ROADMAP lists M7 with its evidence.
-- [ ] An OpenVPN or IPsec session whose tunnel is lost rebinds on the same `Session`, offline and live, through the library and the daemon.
-- [ ] An OpenVPN session survives at least 8 server-initiated renegotiations (key id wraps 7→1) and client-initiated ones, with no echo gap over 1 s, against OpenVPN 2.6.23.
-- [ ] OpenVPN connects with tls-crypt, with tls-auth, and with username/password: good, bad and over-long passwords, and an `auth-gen-token` run where the verify script runs once. It connects without a client certificate, and fails over to a second remote when the first is closed or blackholed.
-- [ ] An IPsec session survives gateway-initiated CHILD and IKE rekeys and client-initiated ones against strongSwan 6.0.1, including a PFS gateway, a group mismatch, and a gateway `AUTH_LIFETIME` that leads to a rebind before expiry.
-- [ ] TOML profiles load OpenVPN and IPsec configurations with every secret in a checked file or prompted. `vpn-client profiles import` converts `.ovpn`, refuses every unsupported directive and every path outside the file's directory by name, and never copies a password.
-- [ ] `connect`, `status`, `disconnect` and `proxy` work for OpenVPN and IPsec profiles through the daemon. A password or OTP prompt is relayed to the calling terminal, a relayed password survives a reconnect, and an OTP reconnect ends with `reauthentication needed`. No secret reaches the log, the status output or an error response.
-- [ ] Live UDP echo and tunnel DNS pass through both engines. M2, M3 and daemon leak audits pass with run ids recorded, and host snapshots are unchanged.
-- [ ] New parsers (tls-crypt/tls-auth unwrap, static key file, CREATE_CHILD_SA, `.ovpn`, the profile TOML for both protocols) have fuzz targets that reach them. The security review has every finding fixed with a test or rejected with a source, and CI is green on all three OSes.
+- [x] ADR 0011 (M7 envelope, rebinding, prompt relay, profile secrets) is Accepted with its Result; ADRs 0005, 0006, 0007 and 0010 carry dated amendments; ROADMAP lists M7 with its evidence. Evidence: [ADR 0011 Result](../../docs/adr/0011-production-openvpn-and-ipsec.md#result), [ROADMAP](../../docs/ROADMAP.md).
+- [x] An OpenVPN or IPsec session whose tunnel is lost rebinds on the same `Session`, offline and live, through the library and the daemon. Evidence: PR #30, #41 (`a_lost_tunnel_reconnects_with_the_relayed_password_and_asks_the_client_nothing`), [interop](../../docs/reports/interop-openvpn-ipsec-m7-2026-12.md) (`live_reauth_rebind`, `live_openvpn_key_expiry_rebind`).
+- [x] An OpenVPN session survives at least 8 server-initiated renegotiations (key id wraps 7→1) and client-initiated ones, with no echo gap over 1 s, against OpenVPN 2.6.23. Evidence: [interop](../../docs/reports/interop-openvpn-ipsec-m7-2026-12.md), `reneg` and `reneg-client` 3 of 3 each (PR #42).
+- [x] OpenVPN connects with tls-crypt, with tls-auth, and with username/password: good, bad and over-long passwords, and an `auth-gen-token` run where the verify script runs once. It connects without a client certificate, and fails over to a second remote when the first is closed or blackholed. Evidence: [interop](../../docs/reports/interop-openvpn-ipsec-m7-2026-12.md), PR #42.
+- [x] An IPsec session survives gateway-initiated CHILD and IKE rekeys and client-initiated ones against strongSwan 6.0.1, including a PFS gateway, a group mismatch, and a gateway `AUTH_LIFETIME` that leads to a rebind before expiry. Evidence: [interop](../../docs/reports/interop-openvpn-ipsec-m7-2026-12.md), PR #43 (7 cases, 3 of 3 runs).
+- [x] TOML profiles load OpenVPN and IPsec configurations with every secret in a checked file or prompted. `vpn-client profiles import` converts `.ovpn`, refuses every unsupported directive and every path outside the file's directory by name, and never copies a password. Evidence: PRs #38, #40, #47.
+- [x] `connect`, `status`, `disconnect` and `proxy` work for OpenVPN and IPsec profiles through the daemon. A password or OTP prompt is relayed to the calling terminal, a relayed password survives a reconnect, and an OTP reconnect ends with `reauthentication needed`. No secret reaches the log, the status output or an error response. Evidence: PR #41 (redaction test), CLI live runs in PR #45.
+- [x] Live UDP echo and tunnel DNS pass through both engines. M2, M3 and daemon leak audits pass with run ids recorded, and host snapshots are unchanged. Evidence: [leak audit M7 runs](../../docs/reports/leak-audit-0.1.0.md#m7-runs), PRs #42, #43, #45.
+- [x] New parsers (tls-crypt/tls-auth unwrap, static key file, CREATE_CHILD_SA, `.ovpn`, the profile TOML for both protocols) have fuzz targets that reach them. The security review has every finding fixed with a test or rejected with a source, and CI is green on all three OSes. Evidence: [security review](../reports/security-review-261211-m7.md) (fuzzing and dispositions), PRs #46, #47.
 
 ## Execution gates
 
