@@ -247,7 +247,7 @@ persist-key
 persist-tun
 ca ca.crt
 cert client.crt
-key keys/client.key
+key client.key
 tls-crypt tc.key
 remote-cert-tls server
 verify-x509-name vpn.example.com name

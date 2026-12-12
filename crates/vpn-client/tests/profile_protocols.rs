@@ -696,6 +696,21 @@ mod writer {
         assert!(config.eap_password.is_some() && config.fortigate_compat);
     }
 
+    /// A directory the loader would refuse is refused before anything is staged, with
+    /// the loader's message.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_the_loader_refuses_is_refused_before_writing() {
+        let dir = profiles_dir();
+        chmod(dir.path(), 0o770);
+        let err = write_profile(dir.path(), "imported", &section(), &files(), false)
+            .expect_err("wrote into a group-writable directory");
+        assert!(err.to_string().contains("chmod go-w"), "{err}");
+        assert!(entries(dir.path()).is_empty());
+        chmod(dir.path(), 0o700);
+        write_profile(dir.path(), "imported", &section(), &files(), false).expect("write");
+    }
+
     #[test]
     fn an_existing_profile_or_file_is_replaced_only_with_force() {
         let dir = profiles_dir();

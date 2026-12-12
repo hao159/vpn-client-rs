@@ -146,6 +146,16 @@ fn errors_never_quote_values_or_key_fragments() {
     let e = err(&with_pki("ZmFrZWtleQ\n"));
     assert!(e.contains("an unrecognized directive"), "{e}");
     assert!(!e.contains("ZmFrZWtleQ"), "{e}");
+    // A lowercase hex line of a static key pasted without its header.
+    let hex = "e3b0c44298fc1c149afbf4c8996fb924";
+    let e = err(&with_pki(&format!("{hex}\n")));
+    assert!(e.contains("an unrecognized directive"), "{e}");
+    assert!(!e.contains(hex), "{e}");
+    assert_eq!(shown(hex), "an unrecognized directive");
+    assert_eq!(shown("deadbeef"), "an unrecognized directive");
+    assert_eq!(shown("cd"), "`cd`");
+    assert_eq!(shown("fragment"), "`fragment`");
+    assert_eq!(shown("tls-version-min"), "`tls-version-min`");
     let e = err(&with_pki("verify-x509-name SECRETNAME subject\n"));
     assert!(!e.contains("SECRETNAME"), "{e}");
     let e = err(&with_pki("remote SECRETHOST 99999\n"));
@@ -232,11 +242,11 @@ fn ca_is_required_and_cert_needs_key() {
 #[test]
 fn file_directives_are_read_through_the_callback() {
     let pki = profile_pki();
-    let text = "client\nremote h 1194\nca keys/ca.crt\ncert \"./keys/client.crt\"\nkey keys\\\\client.key\ntls-crypt tc.key\n";
+    let text = "client\nremote h 1194\nca ca.crt\ncert \"./client.crt\"\nkey .\\\\client.key\ntls-crypt tc.key\n";
     let files: [(&str, &[u8]); 4] = [
-        ("keys/ca.crt", pki.ca_pem.as_bytes()),
-        ("keys/client.crt", pki.client_cert_pem.as_bytes()),
-        ("keys/client.key", pki.client_key_pem.as_bytes()),
+        ("ca.crt", pki.ca_pem.as_bytes()),
+        ("client.crt", pki.client_cert_pem.as_bytes()),
+        ("client.key", pki.client_key_pem.as_bytes()),
         ("tc.key", pki.static_key.as_bytes()),
     ];
     let (result, asked) = import_files(text, &options(), &files);
@@ -244,9 +254,9 @@ fn file_directives_are_read_through_the_callback() {
     assert_eq!(
         asked,
         [
-            ("ca".to_owned(), PathBuf::from("keys/ca.crt")),
-            ("cert".to_owned(), PathBuf::from("keys/client.crt")),
-            ("key".to_owned(), PathBuf::from("keys/client.key")),
+            ("ca".to_owned(), PathBuf::from("ca.crt")),
+            ("cert".to_owned(), PathBuf::from("client.crt")),
+            ("key".to_owned(), PathBuf::from("client.key")),
             ("tls-crypt".to_owned(), PathBuf::from("tc.key")),
         ]
     );
@@ -284,7 +294,7 @@ fn paths_outside_the_ovpn_directory_are_refused_before_any_read() {
         assert!(
             e.contains("line 3: `ca`: ")
                 && e.contains(why)
-                && e.contains("inside the .ovpn's directory"),
+                && e.contains("directly beside the .ovpn"),
             "{path}: {e}"
         );
         assert!(asked.is_empty(), "{path}: read {asked:?}");
@@ -726,11 +736,54 @@ fn an_auth_user_pass_file_must_sit_beside_the_ovpn() {
         );
         assert!(asked.is_empty(), "{path}: read {asked:?}");
     }
-    // The same subdirectory is fine for a certificate.
+}
+
+/// A hostile `.ovpn` must not reach into a subdirectory, such as `certs/` under the
+/// home directory, for another identity's certificate and key, or any other file.
+#[test]
+fn every_file_directive_must_sit_beside_the_ovpn() {
     let pki = profile_pki();
-    let text = "client\nremote h 1\nca keys/ca.crt\n<auth-user-pass>\nu\n</auth-user-pass>\nverify-x509-name v name\n";
-    let files: [(&str, &[u8]); 1] = [("keys/ca.crt", pki.ca_pem.as_bytes())];
-    import_files(text, &options(), &files).0.expect("import");
+    let files: [(&str, &[u8]); 5] = [
+        ("ca.crt", pki.ca_pem.as_bytes()),
+        ("client.crt", pki.client_cert_pem.as_bytes()),
+        ("client.key", pki.client_key_pem.as_bytes()),
+        ("tc.key", pki.static_key.as_bytes()),
+        ("certs/me.pem", pki.client_cert_pem.as_bytes()),
+    ];
+    let base = [
+        ("ca", "ca.crt"),
+        ("cert", "client.crt"),
+        ("key", "client.key"),
+        ("tls-crypt", "tc.key"),
+    ];
+    let valid: String = base.iter().map(|(d, f)| format!("{d} {f}\n")).collect();
+    import_files(&format!("client\nremote h 1\n{valid}"), &options(), &files)
+        .0
+        .expect("every file beside the .ovpn imports");
+    for directive in ["ca", "cert", "key", "tls-crypt", "tls-auth"] {
+        let mut text = String::from("client\nremote h 1\n");
+        for (d, f) in base {
+            // tls-auth replaces tls-crypt: only one of them may be set.
+            let replaced = d == directive || (d == "tls-crypt" && directive == "tls-auth");
+            if !replaced {
+                text.push_str(&format!("{d} {f}\n"));
+            }
+        }
+        let direction = if directive == "tls-auth" { " 1" } else { "" };
+        text.push_str(&format!("{directive} certs/me.pem{direction}\n"));
+        let (result, asked) = import_files(&text, &options(), &files);
+        let e = result.unwrap_err().to_string();
+        assert!(
+            e.contains(&format!(
+                "`{directive}`: a path into a subdirectory is refused"
+            )) && e.contains("directly beside the .ovpn"),
+            "{directive}: {e}"
+        );
+        assert!(
+            asked.iter().all(|(_, p)| p.components().count() == 1),
+            "{directive}: read {asked:?}"
+        );
+    }
 }
 
 #[test]

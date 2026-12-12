@@ -60,10 +60,10 @@ impl Setup {
     /// Writes the files `provider-files.ovpn` names.
     fn provider_files(&self) {
         let pki = profile_pki();
-        self.write("keys/ca.crt", pki.ca_pem.as_bytes());
-        self.write("keys/client.crt", pki.client_cert_pem.as_bytes());
-        self.write("keys/client.key", pki.client_key_pem.as_bytes());
-        self.write("keys/ta.key", pki.static_key.as_bytes());
+        self.write("ca.crt", pki.ca_pem.as_bytes());
+        self.write("client.crt", pki.client_cert_pem.as_bytes());
+        self.write("client.key", pki.client_key_pem.as_bytes());
+        self.write("ta.key", pki.static_key.as_bytes());
         self.write("creds.txt", format!("alice\n{PASSWORD}\n").as_bytes());
     }
 
@@ -331,20 +331,47 @@ fn a_symlink_on_the_path_is_refused() {
     let setup = Setup::new("symlink-path.ovpn");
     let elsewhere = tempfile::tempdir().expect("tempdir");
     fs::write(elsewhere.path().join("ca.crt"), &profile_pki().ca_pem).unwrap();
-    std::os::unix::fs::symlink(elsewhere.path(), setup.src.path().join("linked")).unwrap();
-    let out = setup.import("symlink-path.ovpn", &[]);
-    assert_refused(&setup, &out, 4, "is a symlink, which is refused");
-
-    // A symlinked file is refused as well.
-    let setup = Setup::new("symlink-path.ovpn");
-    fs::create_dir(setup.src.path().join("linked")).unwrap();
     std::os::unix::fs::symlink(
         elsewhere.path().join("ca.crt"),
-        setup.src.path().join("linked/ca.crt"),
+        setup.src.path().join("ca.crt"),
     )
     .unwrap();
     let out = setup.import("symlink-path.ovpn", &[]);
     assert_refused(&setup, &out, 4, "is a symlink, which is refused");
+}
+
+/// A hostile `.ovpn` cannot pick up another identity's certificate and key from a
+/// subdirectory, such as `certs/` under the home directory: every file it names must
+/// sit directly beside it.
+#[test]
+fn a_certificate_or_key_in_a_subdirectory_is_never_read() {
+    let pki = profile_pki();
+    for (line, directive, file, contents) in [
+        (14, "cert", "client.crt", &pki.client_cert_pem),
+        (15, "key", "client.key", &pki.client_key_pem),
+    ] {
+        let setup = Setup::new("provider-files.ovpn");
+        setup.provider_files();
+        setup.write(&format!("certs/{file}"), contents.as_bytes());
+        let ovpn = setup.src.path().join("provider-files.ovpn");
+        let text = fs::read_to_string(&ovpn).expect("read");
+        let moved = format!("{directive} certs/{file}\n");
+        let text = text.replace(&format!("{directive} {file}\n"), &moved);
+        assert!(text.contains(&moved));
+        fs::write(&ovpn, text).expect("write");
+        let out = setup.import("provider-files.ovpn", &[]);
+        assert_refused(
+            &setup,
+            &out,
+            line,
+            &format!("`{directive}`: a path into a subdirectory is refused"),
+        );
+        let err = stderr(&out);
+        assert!(
+            !err.contains("certs"),
+            "the subdirectory file was read: {err}"
+        );
+    }
 }
 
 #[test]
@@ -399,6 +426,25 @@ fn an_existing_profile_is_replaced_only_with_force() {
     );
 
     assert_imported(&setup, &setup.import("m2-client.ovpn", &["--force"]));
+}
+
+/// An import into a profiles directory that `connect` would refuse fails with the
+/// loader's message instead of reporting success.
+#[cfg(unix)]
+#[test]
+fn an_existing_profiles_directory_is_checked_like_the_loader_checks_it() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let setup = Setup::new("m2-client.ovpn");
+    fs::set_permissions(setup.profiles.path(), fs::Permissions::from_mode(0o777)).unwrap();
+    let out = setup.import("m2-client.ovpn", &[]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("must not be writable by group/others (chmod go-w)"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(setup.written().is_empty(), "{:?}", setup.written());
 }
 
 #[test]
