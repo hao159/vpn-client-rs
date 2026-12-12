@@ -13,14 +13,16 @@
 //!
 //! The client answers the rekeys the gateway starts (RFC 7296 §1.3, §2.8):
 //! - CHILD SA: the new inbound SA is installed before the response leaves. Outbound
-//!   traffic stays on the old SA until the gateway deletes it or the first authenticated
-//!   packet arrives on the new one. The old inbound SA is kept for
-//!   [`RETIRED_SA_LINGER`] after its DELETE, for packets in flight.
+//!   traffic stays on the old SA until the gateway deletes it, the first authenticated
+//!   packet arrives on the new one, or the old SA reaches its expiry or
+//!   [`CHILD_PACKET_LIMIT`]; the gateway holds the new SA since it got our response, so
+//!   no SA seals past its limits. The old inbound SA is kept for [`RETIRED_SA_LINGER`]
+//!   after its DELETE, for packets in flight.
 //! - IKE SA: the response goes out on the old SA, the new SA starts at message id 0 in
 //!   both directions with the gateway as its original initiator, and the CHILD SA moves to
 //!   it. The old SA answers until the gateway deletes it.
-//! - A rekey the gateway abandons after our response is rolled back: a DELETE of the new
-//!   CHILD SA while the old one stands, or a request other than its DELETE on the old IKE
+//! - A rekey the gateway abandons after our response is rolled back: a DELETE of the
+//!   CHILD SA its rekey created while the old one stands, or a request other than its DELETE on the old IKE
 //!   SA before the gateway has used the new one, makes the old SA current again.
 //!
 //! It also rekeys on its own, on fixed lifetimes ([`Lifetimes`]): the CHILD SA after
@@ -28,7 +30,8 @@
 //! 4.5 h ± 10 min. A strongSwan gateway with default settings rekeys before either.
 //! - CHILD SA: two proposals, the IKE SA's group with a key exchange and none, so PFS and
 //!   non-PFS gateways both accept. On the response we send on the new SA at once and
-//!   delete the old one, which still receives for [`RETIRED_SA_LINGER`].
+//!   delete the old one, which still receives for [`RETIRED_SA_LINGER`]. A gateway DELETE
+//!   of the new SA ends the tunnel: the old one is already being deleted.
 //! - IKE SA: a new SPI and a key exchange; we stay the original initiator of the new SA,
 //!   the CHILD SA moves to it, and the old SA is deleted with its last request.
 //! - One request is outstanding at a time (window size 1): the liveness check waits while
@@ -316,6 +319,11 @@ impl ChildEntry {
             lowest_nonce,
         }
     }
+
+    /// The gateway created this SA by rekeying; only such an SA has a collision nonce.
+    fn gateway_created(&self) -> bool {
+        self.lowest_nonce.is_some()
+    }
 }
 
 /// Which IKE SA of the table a message belongs to.
@@ -500,6 +508,9 @@ impl State {
         if let Some(t) = self.reauthenticate_at {
             d = d.min(t);
         }
+        if let Some(previous) = self.outbound_previous() {
+            d = d.min(previous.schedule.expire_at);
+        }
         match &self.pending {
             Some(p) => d = d.min(p.resend_at),
             None => {
@@ -677,6 +688,13 @@ impl State {
             return Err(VpnError::TunnelLost(
                 "child SA expired without a successful rekey".into(),
             ));
+        }
+        if self
+            .outbound_previous()
+            .is_some_and(|c| now >= c.schedule.expire_at)
+        {
+            self.outbound_on_previous = false;
+            tracing::debug!("previous child SA expired; outbound switched");
         }
         if let Some(p) = &mut self.pending {
             if now >= p.resend_at {
@@ -1005,7 +1023,11 @@ impl State {
                 ours.push(self.child.esp.inbound_spi().to_vec());
                 // The SA the gateway just created goes while the one it rekeyed stays:
                 // the gateway rejected our rekey response, and the previous SA goes on.
-                effects.push(if undeleted_previous.is_some() && !previous_named {
+                // An SA our own rekey created is different: we already asked the gateway
+                // to delete the one it replaced, so that one cannot carry traffic again.
+                let rejected =
+                    self.child.gateway_created() && undeleted_previous.is_some() && !previous_named;
+                effects.push(if rejected {
                     Effect::CurrentChildRejected
                 } else {
                     Effect::End("gateway deleted the child SA".into())
@@ -1386,6 +1408,13 @@ impl State {
         }
     }
 
+    /// The previous CHILD SA while outbound traffic still uses it.
+    fn outbound_previous(&self) -> Option<&ChildEntry> {
+        self.previous_child
+            .as_ref()
+            .filter(|_| self.outbound_on_previous)
+    }
+
     /// Seals `p` into `self.out` on the CHILD SA outbound traffic uses.
     fn seal_outbound(&mut self, p: &[u8]) -> Result<(), SealError> {
         let sa = match (&mut self.previous_child, self.outbound_on_previous) {
@@ -1402,6 +1431,14 @@ impl State {
         }
         self.seal_outbound(p)
             .map_err(|e| VpnError::TunnelLost(e.to_string()))?;
+        if self
+            .outbound_previous()
+            .is_some_and(|c| c.esp.sealed() >= CHILD_PACKET_LIMIT)
+        {
+            // The gateway's rekey already replaced this SA; move on rather than rekey it.
+            self.outbound_on_previous = false;
+            tracing::debug!("previous child SA packet limit reached; outbound switched");
+        }
         let child = &mut self.child;
         if !child.packet_limit_reached && child.esp.sealed() >= CHILD_PACKET_LIMIT {
             // Half the sequence space is used: rekey now rather than at the time limit.
