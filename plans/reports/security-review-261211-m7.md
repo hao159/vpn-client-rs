@@ -32,7 +32,17 @@ The test-only lifetime hook `IpsecEngine::with_test_lifetimes` is reachable only
 
 ## Fuzzing
 
-FUZZ_RESULTS
+Each new or extended target ran for 30 minutes (1801 s) on 2026-12-11 with `cargo +nightly-2026-12-01 fuzz run <target> <scratch corpus> fuzz/corpus/<target> -- -max_total_time=1800`, so each run started from the committed seeds. None found a crash, timeout or out-of-memory input, and `fuzz/artifacts/` stayed empty.
+
+| Target | What it covers | Runs | Result |
+|---|---|---|---|
+| `openvpn_control_auth` | Server control datagrams unwrapped under each control-channel wrapping, twice so the second pass meets the replay window | 15,199,359 | No finding |
+| `openvpn_static_key` | Parsing an "OpenVPN Static key V1" file | 93,446,533 | No finding |
+| `ike_create_child_sa` | A gateway's CREATE_CHILD_SA request as the driver answers it, including building the new ESP or IKE SA keys and encoding the response | 49,546,147 | No finding |
+| `ovpn_import` | `.ovpn` import, including referenced files and the beside-the-`.ovpn` path rule | 15,608,002 | No finding |
+| `profile_toml` | A profile file and the files it names, through conversion | 10,799,528 | No finding |
+
+One committed `ovpn_import` seed still named its key file `keys/client.key`, which the import now refuses at the `key` directive. The seed now names `client.key`, so it reaches a full import again.
 
 ## Unresolved questions
 
