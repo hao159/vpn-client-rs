@@ -16,7 +16,12 @@
 #                           and VPNRS_AUDIT_MARKERS=1; a second process drives connect, a
 #                           proxy TCP echo, status and disconnect, and the daemon's trace is
 #                           checked. --expect-leak is the negative control: the check must
-#                           fail on port 53, a resolver socket or a resolver file
+#                           fail on port 53, a resolver socket or a resolver file.
+#                           The endpoint marker is the server the engine reports. Scope:
+#                           one session, one remote and one tunnel generation per trace
+#                           (no failover, reconnect or reauthentication inside it); a
+#                           second endpoint marker fails as out of scope. `status --json`
+#                           must show the session connected with the profile's protocol
 #
 # Traces record no buffer contents (-s 0), so no key bytes. They stay under the ignored
 # target/leak/<run>/ and are never uploaded. Rules: scripts/leak/check-trace.py.
@@ -139,7 +144,7 @@ print(exes[0])
 daemon() {
     [ $# -ge 3 ] || die "usage: audit.sh --daemon <profiles-dir> <profile> <echo ip:port> [--expect-leak]"
     local profiles="$1" profile="$2" remote="$3" expect="${4:-}"
-    local exe dir rt dpid ppid port=15017 reply verdict
+    local exe dir rt dpid ppid port=15017 reply verdict protocol
     exe="$(cli_binary)" || die "build failed for vpn-cli"
     dir="$run_dir/daemon-$profile"
     mkdir -p "$dir"
@@ -184,8 +189,19 @@ daemon() {
         cli status --json >"$dir/status.json" 2>&1 || true
         [ "$reply" = daemon-audit ] \
             || { cli disconnect --all --stop >/dev/null 2>&1; die "proxy echo failed (got '$reply')"; }
-        grep -q "\"profile\":\"$profile\"" "$dir/status.json" \
-            || { cli disconnect --all --stop >/dev/null 2>&1; die "status does not list $profile"; }
+        protocol="$(sed -n 's/^protocol *= *"\([a-z]*\)".*/\1/p' "$profiles/$profile.toml")"
+        python3 -I -c '
+import json, sys
+doc = json.load(open(sys.argv[1]))
+mine = [s for s in doc["sessions"] if s["profile"] == sys.argv[2]]
+if len(mine) != 1:
+    sys.exit(f"status does not list {sys.argv[2]} once: {doc}")
+state, protocol = mine[0]["state"], mine[0]["protocol"]
+if (state, protocol) != ("connected", sys.argv[3]):
+    sys.exit(f"status shows {state} {protocol}, want connected {sys.argv[3]}")
+print(f"status: {sys.argv[2]} {state} {protocol}")
+' "$dir/status.json" "$profile" "$protocol" \
+            || { cli disconnect --all --stop >/dev/null 2>&1; die "status check failed"; }
     fi
     cli disconnect --all --stop >"$dir/disconnect.log" 2>&1 || true
     for _ in $(seq 150); do
@@ -200,7 +216,7 @@ daemon() {
 
     echo "trace: $dir/trace"
     if [ "$expect" = --expect-leak ]; then
-        if verdict="$(python3 -I "$here/check-trace.py" "$dir/trace" 2>&1)"; then
+        if verdict="$(python3 -I "$here/check-trace.py" --one-endpoint "$dir/trace" 2>&1)"; then
             die "negative control passed the checker ($dir/trace)"
         fi
         case "$verdict" in
@@ -208,7 +224,7 @@ daemon() {
             *) die "negative control failed for another reason: $verdict" ;;
         esac
     else
-        python3 -I "$here/check-trace.py" "$dir/trace" && echo "PASS daemon $profile"
+        python3 -I "$here/check-trace.py" --one-endpoint "$dir/trace" && echo "PASS daemon $profile"
     fi
 }
 
@@ -243,7 +259,7 @@ case "${1:-}" in
         shift
         daemon "$@"
         ;;
-    "" | -h | --help) sed -n '2,22p' "$0" ;;
+    "" | -h | --help) sed -n '2,27p' "$0" ;;
     *)
         [ $# -ge 3 ] || die "usage: audit.sh <package> <lib|test-target> <exact-test-name> [cargo args...]"
         audit_one "$@"

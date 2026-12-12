@@ -5,9 +5,11 @@
 # teardown and snapshot errors separately. The fixture compares the VM's IPsec kernel
 # modules before up, after charon starts, and after down.
 #
-# usage: run-m3.sh [--leak-audit] <oracle|probe|kat|kat-rekey|rollback <step>|<cargo case>|all|all-lab|all-long|check-exact-filter <name>>
-#   --leak-audit     run the echo case under strace with scripts/leak/audit.sh rules;
-#                    traces stay in the run directory
+# usage: run-m3.sh [--leak-audit] <oracle|probe|kat|kat-rekey|rollback <step>|<cargo case>|all|all-lab|all-long|cli|check-exact-filter <name>>
+#   --leak-audit     run the case's audited test under strace with scripts/leak/audit.sh
+#                    rules: echo (live_ipsec_echo), or ike-rekey (live_ike_rekey, so its IKE
+#                    and CHILD SA rekeys are inside one audited tunnel); traces stay in the
+#                    run directory
 #   oracle           stock strongSwan client through the published VM port, TCP echo,
 #                    userspace-ESP proof, then the probe
 #   probe            runner-side IKE_SA_INIT reachability probe only
@@ -28,6 +30,10 @@
 #   all-lab          oracle, probe, smoke, data, echo on one lab fixture
 #   all-long         probe, then the rekey, reauthentication and UDP/DNS cases (60-105 s
 #                    each) on one lab fixture
+#   cli              the vpn-client CLI as the proto user (cli-live.sh ipsec): a TOML
+#                    profile, connect with the password typed into the relayed prompt on a
+#                    pseudo-terminal, status --json, proxy, disconnect, then audit.sh
+#                    --daemon and its negative control
 # For manual Cargo runs, use m3-fixture.sh up / down instead.
 set -euo pipefail
 
@@ -68,16 +74,18 @@ cargo_case_parts() {
         || fx_die "malformed CARGO_CASES entry for '$1': '$spec'"
 }
 
-# --leak-audit (first argument): run the echo case under the leak-audit rules.
+# --leak-audit (first argument): run the case's audited test under the leak-audit rules.
+declare -A LEAK_AUDIT_CASES=([echo]=live_ipsec_echo [ike-rekey]=live_ike_rekey)
+LEAK_AUDIT=0
 LEAK_AUDIT_TEST=""
 if [ "${1:-}" = "--leak-audit" ]; then
-    LEAK_AUDIT_TEST="live_ipsec_echo"
+    LEAK_AUDIT=1
     shift
 fi
 
 case_cmd="${1:-}"
 if [ -z "$case_cmd" ]; then
-    echo "usage: run-m3.sh [--leak-audit] <oracle|probe|kat|kat-rekey|rollback <step>|<cargo case>|all|all-lab|all-long|check-exact-filter <test-name>>" >&2
+    echo "usage: run-m3.sh [--leak-audit] <oracle|probe|kat|kat-rekey|rollback <step>|<cargo case>|all|all-lab|all-long|cli|check-exact-filter <test-name>>" >&2
     exit 2
 fi
 
@@ -115,19 +123,23 @@ case "$case_cmd" in
     all) ;;
     all-lab) cargo_cases=(smoke data echo) ;;
     all-long) cargo_cases=("${LONG_CASES[@]}") ;;
+    cli) run_prefix="m3cli" ;;
     *)
         echo "run-m3: unsupported case '$case_cmd'" >&2
         exit 2
         ;;
 esac
 
-if [ -n "$LEAK_AUDIT_TEST" ] && [ "$case_cmd" != all ] && [[ " ${cargo_cases[*]} " != *" echo "* ]]; then
-    fx_die "--leak-audit needs a case that runs echo"
+if [ "$LEAK_AUDIT" = 1 ] && [ "$case_cmd" != all ]; then
+    for c in "${cargo_cases[@]}"; do
+        LEAK_AUDIT_TEST="${LEAK_AUDIT_CASES[$c]:-$LEAK_AUDIT_TEST}"
+    done
+    [ -n "$LEAK_AUDIT_TEST" ] || fx_die "--leak-audit needs a case that runs echo or ike-rekey"
 fi
 
 # `all` needs two fixtures: the retry case needs the retry variant's gateway.
 if [ "$case_cmd" = "all" ]; then
-    "$0" ${LEAK_AUDIT_TEST:+--leak-audit} all-lab || exit $?
+    if [ "$LEAK_AUDIT" = 1 ]; then "$0" --leak-audit all-lab || exit $?; else "$0" all-lab || exit $?; fi
     "$0" all-long || exit $?
     "$0" retry || exit $?
     echo "run-m3: case 'all' passed (lab fixtures: oracle, probe, smoke, data, echo; ${LONG_CASES[*]}; retry fixture: retry)"
@@ -223,6 +235,9 @@ for c in "${cargo_cases[@]}"; do
     [ -n "$case_args" ] && read -r -a extra <<< "$case_args"
     "$CARGO_BIN" test -p "$case_pkg" "${extra[@]}" --no-run
 done
+if [ "$case_cmd" = cli ]; then
+    "$CARGO_BIN" build -p vpn-cli
+fi
 
 "$here/host-snapshot.sh" "$RUN_DIR/before.txt"
 before_taken=1
@@ -422,6 +437,34 @@ case "$case_cmd" in
         for c in "${cargo_cases[@]}"; do
             run_cargo_case "$c"
         done
+        ;;
+    cli)
+        run_oracle
+        run_probe
+        case_user=proto
+        cli_id="vpnrs-${case_user}@vpnrs-m3.test"
+        [ "$("$here/m3-fixture.sh" sas "$cli_id")" = "0" ] \
+            || fx_die "LAB DEFECT: the gateway holds IKE SAs for ${cli_id} before the CLI run"
+        "$here/m3-fixture.sh" server-log >/dev/null
+        cli_from=$(( $(wc -l < "$RUN_DIR/server.log") + 1 ))
+        (
+            eval "$("$here/m3-fixture.sh" user-env "$case_user")"
+            CLI_SUMMARY="$SUMMARY" CARGO="$CARGO_BIN" "$here/cli-live.sh" ipsec "$RUN_DIR/cli"
+        )
+        "$here/m3-fixture.sh" server-log >/dev/null
+        tail -n "+${cli_from}" "$RUN_DIR/server.log" > "$RUN_DIR/cli-server.log"
+        # The prompted connect and the daemon audit each bring up one IKE SA (the negative
+        # control never reaches the gateway), and each is deleted on disconnect.
+        for spec in "2|IKE_SA rw-${case_user}\\[[0-9]+\\] established" "2|received DELETE for IKE_SA rw-${case_user}\\["; do
+            n="$(grep -cE "${spec#*|}" "$RUN_DIR/cli-server.log" || true)"
+            echo "cli-gateway-count: ${n} x /${spec#*|}/ (want ${spec%%|*})" | tee -a "$SUMMARY"
+            [ "$n" -eq "${spec%%|*}" ] || fx_die "cli: gateway log has ${n} x /${spec#*|}/, want ${spec%%|*}"
+        done
+        if grep -E 'rekeying failed|no acceptable proposal found|closing expired CHILD_SA|EAP method .* failed|authentication of .* failed' "$RUN_DIR/cli-server.log" >&2; then
+            fx_die "cli: the gateway log shows a failure"
+        fi
+        [ "$("$here/m3-fixture.sh" sas "$cli_id")" = "0" ] || fx_die "cli: IKE SAs for ${cli_id} remain"
+        echo "cli-gateway-log: PASS (no IKE SA left for ${cli_id})" | tee -a "$SUMMARY"
         ;;
 esac
 

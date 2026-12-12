@@ -61,8 +61,29 @@ The daemon's negative control, a profile whose endpoint is a hostname (`audit.sh
 
 Earlier attempts in the same session are not counted. One M1 run failed its key-shape scan on test constants, fixed by excluding the fuzz seeds, test PEM fixtures and `go.sum`. Another failed `live_session_rebind` on a lost DNS reply, fixed by the resolver's UDP resend. Neither failure involved a checker verdict, which passed in both. Fortinet is out of scope until a FortiGate licence is available.
 
+## M7 runs
+
+Run on 2026-12-11 against the lab VM (Ubuntu 22.04, kernel 5.15, OpenVPN 2.6.23 and strongSwan 6.0.1) from an unprivileged client on Debian 13 (strace 6.13). Details: [M7 interop](interop-openvpn-ipsec-m7-2026-12.md).
+
+What changed for M7:
+- **Library audits span renegotiation and rekey.** `run-m2.sh --leak-audit reneg` audits `live_reneg_soak`, and `run-m3.sh --leak-audit ike-rekey` audits `live_ike_rekey`. Each opens `session-begin` before its connect and `session-end` after the tunnel's driver stops. So every renegotiation or rekey of the 105 s soak happens inside one window and one tunnel, which matches the checker's one begin/end pair. The endpoint marker is the server that the engine reports in `SessionEvent::RemoteSelected`, not a value from the configuration.
+- **The daemon audit names its scope.** The daemon marks the server each engine reports, once per server tried on each connect attempt. `audit.sh --daemon` runs the checker with `--one-endpoint`, so a second endpoint marker fails the trace as out of scope. A second marker means a second remote, or a second tunnel generation from a failover, reconnect or reauthentication. The daemon audit therefore covers one remote and one tunnel generation per trace, with no failover, reconnect or reauthentication inside the window. It also requires `status --json` to show the session `connected` with the profile's `protocol`.
+- **The daemon audit runs for OpenVPN and IPsec.** It runs inside `run-m2.sh cli` and `run-m3.sh cli` ([`cli-live.sh`](../../scripts/interop/cli-live.sh)), on a copy of the CLI's profile with a `password_file`.
+
+| Engine / entry point | Run | Checker verdict |
+| --- | --- | --- |
+| OpenVPN, `run-m2.sh --leak-audit reneg` | `m2rn-20261211234626-2246480-352075f1` | clean; only the server endpoint was reached (`10.222.1.115:32952`). Inside the window: 10 server-started renegotiations, all completed, and 1050 of 1050 echoes. |
+| IKEv2/IPsec, `run-m3.sh --leak-audit ike-rekey` | `m3-20261211234911-2248179-798d02d0` | clean; only the gateway endpoint was reached (`10.222.1.115:32953`). Inside the window: 1 IKE SA rekey and 3 CHILD SA rekeys, and 210 of 210 echoes. ESP ran in userspace, and the VM's kernel modules were unchanged. |
+| OpenVPN, `audit.sh --daemon` (imported profile with a `password_file`) | `m2cli-20261211234215-2243952-3946b2ce` | clean; `status` showed `connected openvpn`; only `10.222.1.115:32950` was reached |
+| IKEv2/IPsec, `audit.sh --daemon` (TOML profile with a `password_file`) | `m3cli-20261211234257-2244842-b300b08d` | clean; `status` showed `connected ipsec`; only `10.222.1.115:32951` was reached |
+| Negative control, `audit.sh --daemon --expect-leak` with the same profiles naming their server by host name | both `cli` runs | failed the checker as it must, twice: the host resolver socket `/var/run/nscd/socket` was contacted |
+| Negative controls, `audit.sh --self-check` | local, same day | the synthetic self-test passed, including the new one-endpoint case, and all four `leak_control_*` tests failed the checker |
+
+The OpenVPN tunnel-DNS case (`run-m2.sh dns`, run `m2dns-20261211222140-2162396-52145abb`) always runs under the audit. Its trace was clean, with only `10.222.1.115:32928` reached. Every run above compared the runner's host network snapshot before and after, and none changed.
+
 ## Limits
 
 - The evidence is Linux only.
 - Offline, OpenVPN and IPsec are audited at the engine level. The session layer (netstack TCP and UDP, tunnel DNS) is covered by the WireGuard and Fortinet SSL VPN scenarios.
 - A profile that names its endpoint by hostname is resolved by the OS before the session starts. The audit scenarios use numeric endpoints.
+- The daemon audit judges one remote and one tunnel generation per trace. OpenVPN failover, a reconnect and an IPsec reauthentication are outside its window; the library's live runs cover their behaviour, but not under strace.

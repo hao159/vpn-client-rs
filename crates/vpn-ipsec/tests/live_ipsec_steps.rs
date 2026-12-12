@@ -6,7 +6,7 @@
 //! `IpsecEngine::with_test_lifetimes`.
 
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -74,15 +74,27 @@ async fn handshake() -> HandshakeReport {
 }
 
 /// Checks the connect events: the gateway the engine resolved, then the handshake.
-async fn expect_handshake(events: &mut tokio::sync::mpsc::Receiver<SessionEvent>) {
+/// Returns the gateway the engine reported.
+async fn expect_handshake(events: &mut tokio::sync::mpsc::Receiver<SessionEvent>) -> SocketAddr {
     let gateway = env("VPNRS_IPSEC_GATEWAY");
-    match events.recv().await {
+    let remote = match events.recv().await {
         Some(SessionEvent::RemoteSelected { remote }) => {
             assert_eq!(remote.to_string(), gateway, "the configured gateway");
+            remote
         }
         other => panic!("expected RemoteSelected first, got {other:?}"),
-    }
+    };
     assert_eq!(events.recv().await, Some(SessionEvent::HandshakeCompleted));
+    remote
+}
+
+/// Records a leak-audit marker for `scripts/leak/audit.sh --live`, which traces the test
+/// with strace and judges only what happens between `session-begin` and `session-end`;
+/// `endpoint/<ip:port>` names the only outside destination allowed. The open fails
+/// harmlessly; strace records its path.
+fn audit(marker: &str) {
+    eprintln!("AUDIT {marker}");
+    let _ = std::fs::File::open(format!("/vpnrs-audit/{marker}"));
 }
 
 /// Establishes an IKE SA with EAP-MSCHAPv2, checks the assigned address, then deletes it.
@@ -294,10 +306,13 @@ impl Soak {
 
 /// Connects through `engine` and sends an ICMP echo request to the gateway's inner
 /// address every 500 ms for `length`, counting replies. Fails if the tunnel ends early;
-/// at the end, cancels it and checks that its driver stops cleanly.
+/// at the end, cancels it and checks that its driver stops cleanly. The whole soak, with
+/// every rekey in it, is one leak-audit window whose endpoint is the gateway the engine
+/// reports (`run-m3.sh --leak-audit ike-rekey`).
 async fn soak(engine: IpsecEngine, length: Duration) -> Soak {
     let cancel = CancellationToken::new();
     let (events, mut events_rx) = tokio::sync::mpsc::channel(64);
+    audit("session-begin");
     let mut tunnel = engine
         .connect(EngineContext {
             cancel: cancel.clone(),
@@ -308,7 +323,8 @@ async fn soak(engine: IpsecEngine, length: Duration) -> Soak {
         })
         .await
         .expect("connect to the lab gateway");
-    expect_handshake(&mut events_rx).await;
+    let remote = expect_handshake(&mut events_rx).await;
+    audit(&format!("endpoint/{remote}"));
     let local = expected_address();
     let marker = env("VPNRS_IPSEC_MARKER");
     let id = 0x7b7b;
@@ -374,6 +390,7 @@ async fn soak(engine: IpsecEngine, length: Duration) -> Soak {
     // The DELETE on exit is fire-and-forget; give the gateway a moment before the runner
     // checks that no SA is left.
     tokio::time::sleep(Duration::from_millis(500)).await;
+    audit("session-end");
     result
 }
 

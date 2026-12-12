@@ -17,6 +17,12 @@ markers:
 - no AF_NETLINK or AF_PACKET socket is opened;
 - /dev/net/tun and the resolver configuration files are not opened, and no TUNSETIFF.
 
+With `--one-endpoint` (the daemon audit), the trace may hold at most one endpoint
+marker. The daemon marks the server each engine reports, once per server it tries on
+each connect attempt, so a second marker means a second remote or a second tunnel
+generation (a failover, a reconnect or a reauthentication), which this one-window check
+does not judge.
+
 Exit status 0 means the trace passed. On failure only the offending line is printed.
 `--self-test` checks these rules against synthetic traces.
 """
@@ -120,16 +126,19 @@ def is_own(dest, own):
     return False
 
 
-def check(lines):
-    """Raises Leak for the first offending line; returns the endpoints reached."""
+def check(lines, one_endpoint=False):
+    """Raises Leak for the first offending line; returns the endpoints reached.
+    With `one_endpoint`, more than one endpoint marker is out of scope and fails."""
     begin = [i for i, l in enumerate(lines) if f'"{MARKER}session-begin"' in l]
     end = [i for i, l in enumerate(lines) if f'"{MARKER}session-end"' in l]
     if len(begin) != 1 or len(end) != 1 or end[0] < begin[0]:
         raise Leak("expected one session-begin and one later session-end marker", "")
     endpoints = set()
+    marks = 0
     for line in lines:
         m = OPENAT_PATH.search(line)
         if m and m.group(1).startswith(MARKER + "endpoint/"):
+            marks += 1
             try:
                 endpoints.add(split_host_port(m.group(1)[len(MARKER + "endpoint/"):]))
             except ValueError:
@@ -173,6 +182,12 @@ def check(lines):
                     raise Leak(f"destination {ip}:{port} is neither an endpoint nor own", line)
     if not endpoints:
         raise Leak("no endpoint marker", "")
+    if one_endpoint and marks > 1:
+        raise Leak(
+            f"out of scope: {marks} endpoint markers; this audit judges one remote and "
+            "one tunnel generation per trace",
+            "",
+        )
     if not reached:
         raise Leak("no traffic to a printed endpoint inside the session", "")
     return reached
@@ -245,6 +260,16 @@ def self_test():
             sys.exit(f"self-test: hostname endpoint reported {e}")
     else:
         sys.exit("self-test: hostname endpoint lookup was not caught")
+    # The daemon audit's scope: one endpoint marker, so one remote and one generation.
+    check([endpoint, endpoint, own, begin] + good + [end])
+    check([endpoint, own, begin] + good + [end], one_endpoint=True)
+    try:
+        check([endpoint, endpoint, own, begin] + good + [end], one_endpoint=True)
+    except Leak as e:
+        if "out of scope" not in str(e):
+            sys.exit(f"self-test: a second endpoint marker reported {e}")
+    else:
+        sys.exit("self-test: a second endpoint marker was not caught with --one-endpoint")
     print(f"check-trace self-test: PASS ({len(bad)} violations caught)")
 
 
@@ -252,12 +277,16 @@ def main():
     if sys.argv[1:] == ["--self-test"]:
         self_test()
         return
-    if len(sys.argv) != 2:
-        sys.exit("usage: check-trace.py <trace> | --self-test")
-    with open(sys.argv[1], encoding="utf-8", errors="replace") as f:
+    args = sys.argv[1:]
+    one_endpoint = args[:1] == ["--one-endpoint"]
+    if one_endpoint:
+        args = args[1:]
+    if len(args) != 1:
+        sys.exit("usage: check-trace.py [--one-endpoint] <trace> | --self-test")
+    with open(args[0], encoding="utf-8", errors="replace") as f:
         lines = f.readlines()
     try:
-        reached = check(lines)
+        reached = check(lines, one_endpoint)
     except Leak as e:
         sys.exit(f"LEAK {e}")
     print("trace clean; endpoints reached: " + ", ".join(f"{ip}:{port}" for ip, port in sorted(reached, key=str)))
