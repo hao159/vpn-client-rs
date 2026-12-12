@@ -1591,6 +1591,83 @@ async fn a_gateway_that_deletes_the_new_and_the_old_child_sa_ends_the_tunnel() {
     lost_with(finished(r.driver).await, "gateway deleted the child SA");
 }
 
+/// After our own CHILD SA rekey the old SA is already being deleted, so a gateway that
+/// deletes the new one leaves nothing to fall back to.
+#[tokio::test(start_paused = true)]
+async fn a_gateway_that_deletes_the_sa_our_rekey_created_ends_the_tunnel() {
+    let short = Duration::from_secs(10);
+    let mut r = rig_with(IDLE, child_lifetime(short)).await;
+    let (h, payloads) = r
+        .peer
+        .client_request(short + Duration::from_secs(1), None)
+        .await
+        .expect("a CHILD SA rekey");
+    let (esp, new_client_spi) = r
+        .peer
+        .answer_child_rekey(&h, &payloads, true, [0x42; 32])
+        .await;
+    let new_gateway_spi = esp.inbound_spi();
+    r.peer.install_child(esp);
+    // The client's DELETE of the old SA stays unanswered while the gateway deletes the
+    // new one.
+    let (h, payloads) = r
+        .peer
+        .client_request(Duration::from_secs(1), None)
+        .await
+        .expect("a CHILD SA DELETE");
+    assert_eq!(h.exchange, exchange::INFORMATIONAL);
+    assert!(deletes_esp(&payloads, CLIENT_SPI), "{payloads:?}");
+    let answer = r
+        .peer
+        .ask(exchange::INFORMATIONAL, &delete_child(new_gateway_spi))
+        .await;
+    assert!(deletes_esp(&answer.payloads, new_client_spi));
+    lost_with(finished(r.driver).await, "gateway deleted the child SA");
+}
+
+/// A gateway that rekeys the CHILD SA but never sends on the new one nor deletes the old
+/// one must not keep the client sealing on the old SA past its expiry.
+#[tokio::test(start_paused = true)]
+async fn outbound_leaves_the_old_child_sa_when_it_expires() {
+    let mut r = rig_with(IDLE, child_lifetime(LIFETIME)).await;
+    let start = Instant::now();
+    tokio::time::sleep(LIFETIME / 2).await;
+    r.peer.rekey_child(None).await;
+    assert_eq!(outbound_spi(&mut r).await, GATEWAY_SPI);
+    // The old SA expires 110 s after it was created; the new one carries traffic then,
+    // and the tunnel stays up.
+    tokio::time::sleep_until(start + LIFETIME + LIFETIME / 10 + Duration::from_secs(1)).await;
+    assert_eq!(outbound_spi(&mut r).await, r.peer.esp.inbound_spi());
+    assert!(!r.driver.is_finished());
+}
+
+/// The same for the packet limit: the old SA stops sealing there instead of running into
+/// the end of its sequence space.
+#[tokio::test(start_paused = true)]
+async fn outbound_leaves_the_old_child_sa_at_the_packet_limit() {
+    let mut r = rig_with(
+        IDLE,
+        Setup {
+            next_seq: Some(CHILD_PACKET_LIMIT - 1),
+            ..Setup::default()
+        },
+    )
+    .await;
+    r.peer.rekey_child(None).await;
+    // The packet that reaches the limit still goes out on the old SA, the next one on the
+    // new SA, and no rekey of the new SA follows.
+    assert_eq!(outbound_spi(&mut r).await, GATEWAY_SPI);
+    assert_eq!(outbound_spi(&mut r).await, GATEWAY_SPI);
+    assert_eq!(outbound_spi(&mut r).await, r.peer.esp.inbound_spi());
+    assert!(
+        r.peer
+            .client_request(Duration::from_secs(2), None)
+            .await
+            .is_none()
+    );
+    assert!(!r.driver.is_finished());
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_rejected_ike_rekey_rolls_back_to_the_old_ike_sa() {
     // The gateway goes on with the old IKE SA with a CHILD SA rekey, or with a liveness
