@@ -50,6 +50,32 @@ bash scripts/interop/verify-local.sh --workspace
 - Nếu test dừng, giữ mã lỗi, tên test và SHA. Không dùng `--ignored` cho
   cả workspace: nhiều ca live cần peer chuyên dụng.
 
+### Kiểm tra riêng tính năng mới
+
+```bash
+cargo test --offline --locked -p vpn-client-rs --no-default-features --features sstp --test sstp
+cargo test --offline --locked -p vpn-client-rs --no-default-features --features anyconnect --test anyconnect_offline
+cargo test --offline --locked -p vpn-ipsec --lib --features l2tp-rekey transport_review::control::ppp::ipv4
+```
+
+- [SSTP](profiles.md#sstp): thư viện đọc/ghi TOML với CA của HTTPS và EAP
+  tách biệt, chứng chỉ client và tệp khóa có kiểm tra quyền. Không có CLI
+  hoặc tự kết nối lại.
+- [CSTP](../../crates/vpn-anyconnect/README.md) tại `296618f`: 7 ca giả lập,
+  gồm `Profile::load_anyconnect` đọc chính sách TOML không chứa bí mật.
+  Ứng dụng đối chiếu IP, cổng và tên TLS với đích đã được phép, truyền CA DER
+  và cookie mới trong bộ nhớ cho mỗi lần thử. Không ghi cookie vào TOML;
+  `Profile::load` thông thường không cấp quyền mở phiên.
+- [L2TP/IPsec](../reports/l2tp-transport-offline.md) tại `de6e3ab`: bộ lọc
+  trên phải chạy 7 ca (4 IPv4 + 3 đổi khóa). Đây là **một phần** của 281 bài
+  IPsec; 19 bài L2TP thuộc crate khác. Chỉ mô phỏng một lần thay CHILD_SA
+  do client yêu cầu. Luồng dữ liệu tạm dừng đến khi peer xác nhận xóa SA cũ.
+  Thời hạn và hạn mức gói không được đặt lại.
+
+CI tại `377de56` đã dừng theo yêu cầu sau khi các bước định dạng, Clippy
+và test workspace đạt trên ba hệ điều hành. Không coi cả lượt đó là đạt
+hay dùng nó để kết luận cho các thay đổi sau này.
+
 ## 3. WireGuard trên localhost, không Docker
 
 Cần Go theo [go.mod](../../scripts/interop/netstack-peer/go.mod), Bash, Python 3
@@ -128,7 +154,7 @@ OpenSSL 3 và GNU coreutils. Không dùng lệnh `--lab` ở trên cho ocserv.
 | --- | --- | --- |
 | [SSTP](../research/sstp-transport.md) | HTTPS, EAP-TLS hai chiều, IPv4 TCP/UDP, DNS A/AAAA qua IPv4 và chuyển sang TCP | Chưa thử Windows RRAS. Cần máy chủ lab đúng chính sách, kiểm tra chứng chỉ, định tuyến, DNS và đóng phiên; AAAA không phải tải IPv6 |
 | [AnyConnect/CSTP](../../crates/vpn-anyconnect/README.md) | IPv4 và dual stack với peer giả lập. [ocserv `cd9a33e`](https://github.com/hao159/vpn-client-rs/actions/runs/49126751351): đăng nhập bằng OpenConnect để lấy cookie, Rust kết nối và hỏi DNS IPv4 | Chưa xác nhận TCP echo, UDP echo hay ngắt phiên sạch trên ocserv. Không suy ra hỗ trợ Cisco, DTLS, SSO hoặc đăng nhập trực tiếp bằng Rust |
-| [L2TP/IPsec](../reports/l2tp-transport-offline.md) | `vpn-ipsec/l2tp-ipv4` nội bộ: IKEv2 → ESP → L2TP → EAP-TLS → IPCP → UDP 996 byte và TCP 4.096 byte giữa hai stack giả lập | Tối đa 30 giây và tổng 1.024 gói được chấp nhận giữa hai địa chỉ. Không có engine công khai, socket ngoài, DNS, NAT, rekey hoặc xác nhận gateway |
+| [L2TP/IPsec](../reports/l2tp-transport-offline.md) | `vpn-ipsec/l2tp-ipv4` nội bộ: IKEv2 → ESP → L2TP → EAP-TLS → IPCP → UDP 996 byte và TCP 4.096 byte giữa hai stack giả lập | Tối đa 30 giây và tổng 1.024 gói được chấp nhận giữa hai địa chỉ. Không có engine công khai, socket ngoài, DNS, NAT, đổi khóa định kỳ, đổi khóa IKE hoặc xác nhận gateway |
 | [Fortinet](../adr/0008-fortinet.md) | IPsec và SSL có bài thử cục bộ riêng | Đợi licence full-encryption và FortiGate lab được phép; phải thử riêng IPsec và firmware có hỗ trợ SSL VPN tunnel mode |
 
 Mã workspace dùng [MIT](../../LICENSE-MIT) hoặc [Apache-2.0](../../LICENSE-APACHE).
