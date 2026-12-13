@@ -1,9 +1,11 @@
 # SSTP v1: experimental userspace IPv4 via HTTPS and EAP-TLS
 
-**Local fixtures only.** The optional `sstp` library feature adds a Mode A
-engine and [TOML profile](../guide/profiles.md#sstp) to `vpn-client-rs`,
-not a CLI or system VPN. No Windows RRAS
-server, stock SSTP gateway or real routed network was used.
+The optional `sstp` library feature adds a Mode A engine and
+[TOML profile](../guide/profiles.md#sstp) to `vpn-client-rs`, not a CLI
+or system VPN. The [Linux stock lab](../../scripts/interop/softether/README.md)
+verified two certificate-only sessions and a UDP round trip through
+SoftEther Developer Edition 5.2.5192 in an isolated container.
+No Windows RRAS server or externally routed network was used.
 The standalone library still accepts a caller-supplied byte transport. The
 [landscape](protocol-landscape.md#sstp) describes the earlier research snapshot.
 
@@ -115,8 +117,10 @@ PPP reconfiguration, IPv6 or non-EAP-TLS method.
 Keep the HTTPS and EAP-TLS names and trust roots explicit. An application
 must enforce its route policy and callers must impose data-path deadlines.
 There is a 60-second overall negotiation timeout and a five-second disconnect
-timeout for the serial API. Independent gateway interoperability, TCP or DNS
-through a real gateway, reconnect, stock gateway idle soak, host leak checks
+timeout for the serial API. Independent evidence is limited to the
+[SoftEther virtual hub run](https://github.com/hao159/vpn-client-rs/actions/runs/49139704011/job/151161537357):
+two distinct IPv4 leases, UDP exchange and teardown. TCP or DNS through
+a stock gateway, reconnect, stock gateway idle soak, RRAS, host leak checks
 and live desktop runs: **NOT RUN**.
 
 ## Protocol references

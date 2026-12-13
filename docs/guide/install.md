@@ -60,7 +60,7 @@ Features of the `vpn-client-rs` package, from [`crates/vpn-client/Cargo.toml`](.
 | `ipsec` | no | IKEv2/IPsec, EAP-MSCHAPv2, UDP-encapsulated ESP; experimental prototype | Experimental: may change in any release |
 | `fortissl` | no | Fortinet SSL VPN tunnel mode; experimental, not verified against a gateway | Experimental: may change in any release |
 | `anyconnect` | no | CSTP over TLS, IPv4 or opt-in dual stack, explicit split routes, one caller-authorized cookie; library only | Experimental: scripted peer only |
-| `sstp` | no | IPv4 SSTP over TLS, EAP-TLS client certificate and explicit routes; library only | Experimental: scripted peer only |
+| `sstp` | no | IPv4 SSTP over TLS, EAP-TLS client certificate and explicit routes; library only | Experimental: [SoftEther DE 5.2.5192](../../scripts/interop/softether/README.md) IPCP and UDP on Linux; no RRAS |
 | `mock` | no | An in-process mock engine for tests and offline examples | Test surface: no promise, not for production |
 | `testing` | no | Fuzz entry points, `#[doc(hidden)]` | Test surface: no promise, not for production |
 
