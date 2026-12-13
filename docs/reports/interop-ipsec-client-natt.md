@@ -1,8 +1,10 @@
 # Client-requested IKEv2 UDP encapsulation
 
-**Live status: NOT RUN.** The cloud sandbox lacked a local Docker socket and
-`/dev/net/tun`, and did not permit tracing a test process. No remote VM,
-FortiGate licence or private credentials were used. The [original M3
+**Linux live status: PASS.** See the [hosted peer lab report](linux-peer-lab-2026-12.md)
+and [strongSwan job](https://github.com/hao159/vpn-client-rs/actions/runs/49125628473/job/151116609278).
+The first local sandbox lacked Docker, a TUN device and child tracing;
+the successful run used a fresh GitHub-hosted Linux runner, not a developer VM.
+No FortiGate licence or private credentials were used. The [original M3
 echo](interop-ipsec-m3-2026-12.md) remains valid evidence for a gateway that
 forces UDP, not evidence for this case.
 
@@ -54,8 +56,11 @@ Require a zero exit and both checks in the run's `summary.txt`:
 1. A stock strongSwan client reaches the direct bridge address and echoes a
    marker over native ESP, with no NAT flags and no UDP encapsulation.
 2. The unprivileged Rust `live_ipsec_echo` reaches the same gateway directly.
-   Its connected UDP IP and port in the leak trace must match the gateway's
-   observed peer exactly. The gateway must see remote NAT only, no local
+   The Linux integration test identifies its own connected UDP socket in
+   `/proc/self/net/udp` by matching its inode in `/proc/self/fd`. It records
+   only this tuple and inode in two trace markers before and after echo.
+   Both must agree with each other, any visible socket annotations and
+   the gateway's observed peer exactly. The gateway must see remote NAT only, no local
    NAT or gateway-forced NAT, and one installed ESP child with `encap=yes`.
    The byte-for-byte TCP echo, packet counter growth, DELETE, SA teardown,
    leak audit, module comparisons and host snapshot checks must also pass.

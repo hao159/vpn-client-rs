@@ -21,22 +21,24 @@ cargo test --locked --offline --all-features -p vpn-client-rs --test live_openvp
 for f in scripts/interop/{run-m2,m2-fixture,cli-live}.sh; do bash -n "$f" || exit 1; done
 ```
 
-## NOT RUN: independent OpenVPN 2.6 interop
+## Independent OpenVPN 2.6.14 interop: PASS on Linux
 
-No Docker host or TUN device was available in this cloud lab. No external gateway or user VM was contacted.
-macOS and Windows live results remain unverified.
+The initial local sandbox lacked Docker and TUN. Separate, disposable
+GitHub-hosted Linux runners subsequently passed the
+[library test](https://github.com/hao159/vpn-client-rs/actions/runs/49125628473/job/151116609679)
+and [CLI test](https://github.com/hao159/vpn-client-rs/actions/runs/49125628473/job/151116609596)
+against a stock server. Neither short test exercises renegotiation. See the
+[Linux peer lab report](linux-peer-lab-2026-12.md) for run IDs, the separate
+token-renewal case, exact prerequisites and reproduction. No external gateway
+or developer VM was contacted. macOS and Windows live results remain unverified.
 
-For a future isolated run, use a non-root Linux runner with Bash, OpenSSL, Python 3, iproute2,
-strace, the Rust build tools and SSH access to a dedicated Docker lab host with `/dev/net/tun`.
-Set `VPNRS_VM` and `VPNRS_VM_KEY` for that lab only (see [env.sh](../../scripts/interop/env.sh)).
-The [M2 fixture](../../scripts/interop/m2-fixture.sh) requires a stock OpenVPN 2.6.x server
-(default image `alpine:3.23`); record the actual package version and run IDs from each summary.
+Use only the disposable, direct-bridge mode on a suitable native Linux runner.
 Use only run-generated test credentials. **Password-only applies only to the isolated fixture**;
 the server certificate is always validated against the run CA and exact server name.
 
 ```sh
-scripts/interop/run-m2.sh --leak-audit auth-only
-scripts/interop/run-m2.sh cli-auth-only
+VPNRS_DISPOSABLE_DOCKER=1 scripts/interop/run-m2.sh --leak-audit auth-only
+VPNRS_DISPOSABLE_DOCKER=1 scripts/interop/run-m2.sh cli-auth-only
 ```
 
 Both runs first check the stock client without a certificate. The first then requires one new
