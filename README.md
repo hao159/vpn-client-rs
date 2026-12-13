@@ -16,6 +16,8 @@ Experimental. Nothing is released (version 0.1.0, `publish = false`).
 
 ## Quick start
 
+[Tiếng Việt: kéo mã, kiểm thử offline và chạy lab Linux riêng](docs/guide/kiem-thu-cuc-bo.md).
+
 Requires Rust 1.100+ and a C compiler ([install.md](docs/guide/install.md)). Put a WireGuard profile `corp.toml` and its key file in `~/.config/vpn-client/profiles/` ([profiles.md](docs/guide/profiles.md)), then:
 
 ```sh
