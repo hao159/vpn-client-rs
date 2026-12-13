@@ -1,8 +1,9 @@
-# SSTP v1: standalone TLS / EAP-TLS IPv4 transport
+# SSTP v1: experimental userspace IPv4 via HTTPS and EAP-TLS
 
-**Offline only.** This work does not enable a profile, command, or unified VPN client
-feature. No Windows RRAS server, independent SSTP implementation or routed
-traffic was used. The library accepts a caller-supplied byte transport. The
+**Local fixtures only.** The optional `sstp` library feature adds a Mode A
+engine to `vpn-client-rs`, not a profile, CLI or system VPN. No Windows RRAS
+server, independent SSTP implementation or real routed network was used.
+The standalone library still accepts a caller-supplied byte transport. The
 [landscape](protocol-landscape.md#sstp) describes the earlier research snapshot.
 
 ## What runs
@@ -40,10 +41,30 @@ traffic was used. The library accepts a caller-supplied byte transport. The
   fragmented and coalesced frames, synthetic key binding and disconnect.
   No TUN, network, machine credentials or VM are needed.
 
+## Experimental client
+
+Enable `sstp` in `vpn-client-rs`. Build `SstpConfig::new(endpoint, gateway,
+auth, routes)` with a numeric TCP address, `SstpGateway` (HTTPS server name
+and DER CA), `SstpEapTls` (identity, separate authentication server name and
+CA, client chain and key) and explicit IPv4 split networks. Pass it through
+`VpnClient::connect(ConnectConfig::Sstp(config), options)`. Supply a fresh
+configuration for each attempt. No automatic retry, profile or rebinding.
+IPCP DNS servers are exposed only if covered by the client's routes.
+
+The [facade test](../../crates/vpn-client/tests/sstp.rs) uses a single
+loopback TCP listener, the certificate fixture and a second userspace IP
+stack. It checks split control framing amid outbound traffic, route filtering,
+IPCP configuration, bidirectional UDP and TCP data and disconnect. The
+[driver](../../crates/vpn-sstp/src/link/engine.rs) keeps partial reads intact
+across outbound writes; idle links send an echo after 60 seconds without an
+inbound frame and expire after another 60 seconds without a frame. Writes
+are bounded; local close is best effort.
+
 Run after fetching dependencies:
 
 ```sh
 cargo test --offline --locked -p vpn-sstp
+cargo test --offline --locked -p vpn-client-rs --no-default-features --features sstp --test sstp
 cargo clippy --offline --locked -p vpn-sstp --all-targets -- -D warnings
 ```
 
@@ -56,9 +77,9 @@ retransmission cache, PPP reconfiguration, IPv6 or non-EAP-TLS method.
 Keep the HTTPS and EAP-TLS names and trust roots explicit. An application
 must enforce its route policy and callers must impose data-path deadlines.
 There is a 60-second overall negotiation timeout and a five-second disconnect
-timeout. A unified engine needs a cancellation-safe full-duplex packet driver,
-routing and tunnel-DNS integration. Independent gateway interoperability,
-TCP, DNS queries, reconnect, host leak checks and desktop runs: **NOT RUN**.
+timeout for the serial API. Independent gateway interoperability, live TCP
+traffic, DNS queries, reconnect, idle-expiry timing, host leak checks and
+desktop runs: **NOT RUN**.
 
 ## Protocol references
 

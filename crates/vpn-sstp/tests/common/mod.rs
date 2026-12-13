@@ -92,7 +92,7 @@ pub(super) fn fixture(mutual: bool) -> Fixture {
     }
 }
 
-pub(super) async fn frame(io: &mut impl Socket) -> Vec<u8> {
+pub(super) async fn frame(io: &mut (impl AsyncRead + Unpin)) -> Vec<u8> {
     let mut wire = vec![0; 4];
     io.read_exact(&mut wire).await.unwrap();
     assert_eq!(wire[0], 16);
@@ -103,7 +103,7 @@ pub(super) async fn frame(io: &mut impl Socket) -> Vec<u8> {
     wire
 }
 
-pub(super) async fn send(io: &mut impl Socket, proto: u16, payload: &[u8]) {
+pub(super) async fn send(io: &mut (impl AsyncWrite + Unpin), proto: u16, payload: &[u8]) {
     let mut msg = vec![16, 0];
     msg.extend_from_slice(&((payload.len() + 8) as u16).to_be_bytes());
     msg.extend_from_slice(&[255, 3]);
