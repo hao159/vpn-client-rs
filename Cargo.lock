@@ -2407,6 +2407,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "vpn-sstp"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.4.4",
+ "httparse",
+ "rcgen",
+ "ring",
+ "rustls",
+ "rustls-webpki",
+ "subtle",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "zeroize",
+]
+
+[[package]]
 name = "vpn-wireguard"
 version = "0.1.0"
 dependencies = [
