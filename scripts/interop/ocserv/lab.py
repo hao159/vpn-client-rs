@@ -102,6 +102,23 @@ def single_cookie(raw):
     return cookie
 
 
+def login_failure(stderr):
+    # Some diagnostics include secrets. Only return fixed classifications.
+    text = stderr.lower()
+    for category, fragments in (
+        ("client option", (b"unrecognized option", b"unknown option")),
+        ("certificate verification", (b"failed verification", b"certificate verify failed",
+                                      b"failed to load ca", b"certificate validation failed")),
+        ("TLS handshake", (b"ssl negotiation failed", b"tls handshake", b"ssl connection failure")),
+        ("loopback transport", (b"connection refused", b"failed to connect", b"getaddrinfo")),
+        ("login form", (b"failed to obtain", b"login failed", b"authentication failed",
+                        b"failed to complete authentication", b"stdin")),
+    ):
+        if any(fragment in text for fragment in fragments):
+            return category
+    return "unclassified client error"
+
+
 def verify_result(result, emit=True):
     # Retain only markers from our fixed allowlist. Never print arbitrary
     # subprocess output, Rust panic data or login diagnostics.
@@ -119,14 +136,25 @@ def exercise():
     password = sys.stdin.buffer.read(128)
     require(len(password) == 49 and password.endswith(b"\n"))
     stage("stock OpenConnect login")
+    # This fixture has exactly one auth method: a local password. Do not
+    # advertise an external browser we do not have. OpenConnect 9.12 with
+    # HPKE can otherwise output a private-key bundle instead of one cookie.
     login = sp.run([
         "openconnect", "--protocol=anyconnect", "--cookieonly", "--non-inter",
+        "--no-external-auth",
         "--no-proxy", "--no-dtls", "--disable-ipv6", "--passwd-on-stdin",
         "--user=" + USER, "--no-system-trust", "--cafile=/run/lab/ca.pem",
         "--resolve=ocserv.test:127.0.0.1", "https://ocserv.test:8443",
-    ], input=password, stdout=sp.PIPE, stderr=sp.DEVNULL, timeout=15, check=True)
+    ], input=password, stdout=sp.PIPE, stderr=sp.PIPE, timeout=15)
     del password
-    cookie = single_cookie(login.stdout)
+    if login.returncode:
+        stage("OpenConnect failed: " + login_failure(login.stderr))
+        raise RuntimeError("login failed")
+    try:
+        cookie = single_cookie(login.stdout)
+    except RuntimeError:
+        stage("OpenConnect succeeded but output is not one opaque cookie")
+        raise
     del login
     stage("one-use cookie issued")
     seen = set()
@@ -204,7 +232,10 @@ def preflight():
         pki(Path(root))
         require((Path(root) / "ca.der").stat().st_size > 0)
     require(single_cookie(b"fixture-token==\n") == b"fixture-token==")
-    for invalid in [b"", b"one\ntwo\n", b"login value", b"a" * 4097, b"bad;value"]:
+    require(login_failure(b"untrusted output") == "unclassified client error")
+    require(login_failure(b"failed verification: arbitrary value") == "certificate verification")
+    for invalid in [b"", b"one\ntwo\n", b"login value", b"a" * 4097, b"bad;value",
+                    b"openconnect_strapkey=synthetic; webvpn=synthetic\n"]:
         try:
             single_cookie(invalid)
         except RuntimeError:

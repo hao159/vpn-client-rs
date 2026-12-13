@@ -1,7 +1,9 @@
 # Disposable stock ocserv IPv4 gate
 
-**Prepared; live execution NOT RUN in the development sandbox.** It has
-neither Docker nor /dev/net/tun. Preflight alone is not interoperability.
+**Live gate pending.** The [first hosted run](https://github.com/hao159/vpn-client-rs/actions/runs/49126014593)
+stopped during the stock login step before Rust ran. That version did not
+distinguish a login failure from an unsupported output format. Local
+preflight alone is not interoperability.
 This is a dedicated Linux CI fixture, not a tool to connect to a VPN.
 
 ## Local preflight
@@ -39,7 +41,14 @@ repository secrets or external credentials are required.
    created only in tmpfs. No diagnostics or credentials are uploaded.
 3. The stock [OpenConnect client](https://manpages.debian.org/trixie/openconnect/openconnect.8.en.html)
    performs the single local login using its cookie-only mode, the temporary
-   CA and a fixed local name resolution. The generated password and resulting
+   CA and a fixed local name resolution. This local password-only server
+   has no browser authentication. The client advertises no external browser
+   using its documented --no-external-auth option. OpenConnect 9.12 builds
+   with HPKE can otherwise output a key-and-cookie bundle (see auth.c and
+   cstp.c in the [release source](https://deb.debian.org/debian/pool/main/o/openconnect/openconnect_9.12.orig.tar.gz)).
+   The fixture rejects compound output; it never extracts a cookie from it,
+   retries with another method or changes certificate verification.
+   The generated password and resulting
    cookie travel in anonymous pipes, never in process arguments, files or
    environment variables. No browser, shell evaluation or cookie reuse.
    The Rust client verifies the same CA and DNS identity independently.
