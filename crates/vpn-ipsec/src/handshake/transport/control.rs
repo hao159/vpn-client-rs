@@ -1,5 +1,5 @@
 //! A short-lived, sans-I/O L2TP control exchange. This path does not turn a
-//! completed call into a network interface. It has neither rekey nor PPP auth.
+//! completed call into a network interface. PPP requires a separate opt-in.
 
 use std::time::Duration;
 
@@ -11,6 +11,9 @@ use super::ReviewTransport;
 use crate::esp::{EspSa, transport::Transport};
 use crate::handshake::ChildSa;
 use crate::keys::{Role, derive_child_keys};
+
+#[cfg(feature = "l2tp-eap-tls")]
+pub(in crate::handshake) mod ppp;
 
 const BUDGET: Duration = Duration::from_secs(30);
 const FIRST_RETRY: Duration = Duration::from_secs(1);
@@ -27,9 +30,30 @@ fn expired() -> VpnError {
 pub(in crate::handshake) struct Control<'a> {
     _parent: &'a mut ReviewTransport,
     call: ProtectedCall<Transport>,
+    window: Window,
+}
+
+// One common deadline for both stages: negotiation never renews the child.
+struct Window {
     deadline: Instant,
     retry_at: Instant,
     backoff: Duration,
+}
+
+impl Window {
+    fn reset_retry(&mut self, now: Instant) {
+        self.backoff = FIRST_RETRY;
+        self.retry_at = now + FIRST_RETRY;
+    }
+
+    fn due(&mut self, now: Instant) -> bool {
+        if now < self.retry_at {
+            return false;
+        }
+        self.backoff = (self.backoff * 2).min(BUDGET);
+        self.retry_at = now + self.backoff;
+        true
+    }
 }
 
 impl<'a> Control<'a> {
@@ -77,9 +101,11 @@ impl<'a> Control<'a> {
             Self {
                 _parent: parent,
                 call,
-                deadline,
-                retry_at: now + FIRST_RETRY,
-                backoff: FIRST_RETRY,
+                window: Window {
+                    deadline,
+                    retry_at: now + FIRST_RETRY,
+                    backoff: FIRST_RETRY,
+                },
             },
             packet,
         ))
@@ -94,16 +120,11 @@ impl<'a> Control<'a> {
         if self.phase() == Phase::Closed {
             return Err(VpnError::SessionClosed);
         }
-        if now >= self.deadline {
+        if now >= self.window.deadline {
             self.cancel();
             return Err(expired());
         }
         Ok(now)
-    }
-
-    fn reset_retry(&mut self, now: Instant) {
-        self.backoff = FIRST_RETRY;
-        self.retry_at = now + FIRST_RETRY;
     }
 
     /// Process only protected UDP for this child. There is no route to
@@ -131,7 +152,7 @@ impl<'a> Control<'a> {
             }
         };
         if prior != self.phase() {
-            self.reset_retry(now);
+            self.window.reset_retry(now);
         }
         Ok(result)
     }
@@ -140,11 +161,9 @@ impl<'a> Control<'a> {
     /// loop. Advancing the flight resets the backoff but never the deadline.
     pub(in crate::handshake) fn tick(&mut self) -> Result<Option<Vec<u8>>, VpnError> {
         let now = self.check()?;
-        if now < self.retry_at {
+        if !self.window.due(now) {
             return Ok(None);
         }
-        self.backoff = (self.backoff * 2).min(BUDGET);
-        self.retry_at = now + self.backoff;
         self.call.retransmit().map_err(|_| lost())
     }
 
@@ -155,7 +174,7 @@ impl<'a> Control<'a> {
             ProtectedError::ProtectionLost(_) => lost(),
             ProtectedError::Call(_) => VpnError::Handshake("L2TP call not ready to stop".into()),
         })?;
-        self.reset_retry(now);
+        self.window.reset_retry(now);
         Ok(packet)
     }
 

@@ -7,7 +7,7 @@ use std::net::SocketAddrV4;
 use std::num::NonZeroU16;
 
 #[cfg(any(test, feature = "l2tp-transport"))]
-mod control;
+pub(super) mod control;
 
 pub(super) struct ReviewTransport {
     auth: AuthSession,

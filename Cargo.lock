@@ -2363,6 +2363,7 @@ dependencies = [
  "md4",
  "rcgen",
  "ring",
+ "rustls",
  "rustls-pki-types",
  "rustls-webpki",
  "secrecy",

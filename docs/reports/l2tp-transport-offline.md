@@ -144,13 +144,51 @@ cargo check --offline --locked -p vpn-ipsec --lib --no-default-features --featur
 cargo check --offline --locked -p vpn-ipsec --lib --features testing
 ```
 
-33 default handshake tests and 11 transport review tests passed (overlap).
+At `f61ee52`, 33 default handshake tests and 11 transport review tests passed (overlap).
 The combined all-feature library run above passed 271 IPsec + 11 L2TP tests,
 none ignored. Default/opt-in builds, fmt, clippy and rustdoc passed.
 
+## Encrypted handoff into mutual PPP authentication
+
+After `f61ee52` and `bda5daf`, the private `vpn-ipsec/l2tp-eap-tls` feature
+[consumes that control call](../../crates/vpn-ipsec/src/handshake/transport/control/ppp.rs)
+for [LCP, EAP-TLS 1.3 and IPCP](../../crates/vpn-l2tp/src/ppp.rs). This
+requires **both** the outer IKE gateway authentication and a separate inner
+TLS identity and client certificate. Neither layer substitutes for the other.
+A caller must report submission of every protected PPP response before it
+can proceed and cancel on send failure, parent loss or rekey. The original
+30 s deadline, ESP sequence counters and replay window remain in effect.
+
+The [three combined tests](../../crates/vpn-ipsec/src/handshake/tests/transport_review/control/ppp.rs)
+run one disposable IKE transcript per case/variant. A scripted LNS opens
+and seals each control and PPP exchange on its own responder SA. It uses the
+[same test authenticator](../../crates/vpn-l2tp/tests/common/eap_tls.rs)
+as the PPP-only tests, with fresh certificates and a real rustls server.
+
+- Negotiation reaches protected EAP success, matching EAP-Success and IPCP
+  address exchange, then **only** address diagnostics and protected teardown.
+  Failure to submit the last IPCP ACK blocks even this result.
+- Wrong inner TLS identity or lack of mutual TLS retires the call despite
+  successful IKE authentication.
+- LCP retry uses a fresh ESP sequence; changing stages cannot reset the
+  original deadline or start a second child.
+
+Linux, in memory, 2026-12-13:
+
+```sh
+cargo test --offline --locked -p vpn-ipsec --lib --features l2tp-eap-tls transport_review::control::ppp
+cargo test --offline --locked --all-features --lib -p vpn-ipsec -p vpn-l2tp
+cargo fmt -p vpn-ipsec -p vpn-l2tp --check
+cargo clippy --offline --locked -p vpn-ipsec -p vpn-l2tp --all-features --all-targets -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --offline --locked --all-features -p vpn-ipsec -p vpn-l2tp --no-deps
+```
+
+All three combined cases passed. The all-feature run **includes** them:
+274 IPsec + 19 L2TP tests, none ignored. Default/feature checks, formatting,
+clippy and rustdoc passed. No public VPN mode was enabled.
+
 **Not run:** independent L2TP server, IPsec gateway, live address binding,
-NAT or platform networking. No rekey, PPP authentication handoff, DNS or
-application IP in this path. L2TP stays out of the public engine list until
+NAT or platform networking. No rekey, DNS or application IP in this path. L2TP stays out of the public engine list until
 the [remaining gates](../PROTOCOL_EXPANSION.md) have a working implementation.
 
 **Next gate:** choose and record each peer's actual IKE and PPP policy. For

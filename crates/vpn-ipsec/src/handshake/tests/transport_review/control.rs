@@ -166,3 +166,6 @@ fn authenticated_l2tp_is_not_authenticated_ppp() {
     cleanup(review, &mut gateway);
     assert_eq!(gateway.deletes, 1);
 }
+
+#[cfg(feature = "l2tp-eap-tls")]
+mod ppp;
