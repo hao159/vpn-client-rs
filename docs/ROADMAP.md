@@ -1,6 +1,6 @@
 # Roadmap
 
-Current state: experimental WireGuard, plus experimental OpenVPN and IKEv2/IPsec prototypes (non-default features), Mode A. See [PROTOCOL_MATRIX.md](PROTOCOL_MATRIX.md) for feature verification and platform limits.
+Current state: Mode A WireGuard plus experimental OpenVPN and IKEv2/IPsec (non-default library features, enabled in the default CLI). Fortinet compatibility remains unverified on a licensed appliance. See the [2026-12 behavior follow-up](reports/interop-behavior-2026-12.md) for new evidence and retest instructions. See [PROTOCOL_MATRIX.md](PROTOCOL_MATRIX.md) for feature verification and platform limits.
 
 Milestones are ordered; each starts only after the previous one meets its exit criteria. None has a date. Three exceptions, by user decision: M5 runs in parallel with M4 while M4's live steps wait for a FortiGate licence (2026-12-09), M6 starts while M4 waits for that licence and M5's `0.1.0` tag waits for M4 (2026-12-09), and M7 starts while both still wait (2026-12-11).
 
