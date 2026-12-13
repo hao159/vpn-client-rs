@@ -237,3 +237,6 @@ impl Call {
 
 #[cfg(test)]
 mod tests;
+
+mod protected;
+pub use protected::{EspTransport, Incoming, ProtectedCall, ProtectedError};
