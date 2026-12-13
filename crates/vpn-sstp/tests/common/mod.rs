@@ -170,7 +170,7 @@ pub(super) async fn preface(io: &mut impl Socket, port: u16) {
     send(io, EAP, &[1, 2, 0, 6, 13, 32]).await;
 }
 
-async fn deliver(io: &mut impl Socket, id: &mut u8, flight: &[u8]) {
+async fn deliver(io: &mut impl Socket, id: &mut u8, flight: &[u8], retry: bool) {
     // Deliberately small fragments to exercise both length and ACK logic.
     for (n, chunk) in flight.chunks(113).enumerate() {
         *id += 1;
@@ -184,6 +184,10 @@ async fn deliver(io: &mut impl Socket, id: &mut u8, flight: &[u8]) {
         let bytes = (req.len() as u16).to_be_bytes();
         req[2..4].copy_from_slice(&bytes);
         send(io, EAP, &req).await;
+        if retry && !more {
+            assert_eq!(read(io, EAP).await, [2, *id, 0, 6, 13, 0]);
+            send(io, EAP, &req).await;
+        }
         if more {
             assert_eq!(read(io, EAP).await, [2, *id, 0, 6, 13, 0]);
         }
@@ -191,6 +195,10 @@ async fn deliver(io: &mut impl Socket, id: &mut u8, flight: &[u8]) {
 }
 
 pub(super) async fn run_eap(io: &mut impl Socket, tls: &mut ServerConnection) -> u8 {
+    eap(io, tls, false).await
+}
+
+pub(super) async fn eap(io: &mut impl Socket, tls: &mut ServerConnection, retry: bool) -> u8 {
     let mut id = 2;
     while tls.is_handshaking() {
         let mut client = vec![];
@@ -227,12 +235,12 @@ pub(super) async fn run_eap(io: &mut impl Socket, tls: &mut ServerConnection) ->
         while tls.wants_write() {
             tls.write_tls(&mut flight).unwrap();
         }
-        deliver(io, &mut id, &flight).await;
+        deliver(io, &mut id, &flight, retry && !tls.is_handshaking()).await;
     }
     id
 }
 
-async fn verify_binding(io: &mut impl Socket, tls: &ServerConnection, leaf: [u8; 32]) {
+pub(super) async fn verify_binding(io: &mut impl Socket, tls: &ServerConnection, leaf: [u8; 32]) {
     let mut pkt = frame(io).await;
     assert_eq!(pkt.len(), 112);
     assert_eq!(&pkt[..8], &[16, 1, 0, 112, 0, 4, 0, 1]);
@@ -253,7 +261,7 @@ async fn verify_binding(io: &mut impl Socket, tls: &ServerConnection, leaf: [u8;
     hmac::verify(&expected, &pkt, &received).unwrap();
 }
 
-async fn negotiate_ipcp(io: &mut impl Socket) {
+pub(super) async fn negotiate_ipcp(io: &mut impl Socket) {
     let zero = read(io, IPCP).await;
     assert_eq!(&zero[..6], &[1, 1, 0, 22, 3, 6]);
     send(io, IPCP, &[1, 7, 0, 10, 3, 6, 10, 0, 1, 1]).await;
