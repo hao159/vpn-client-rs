@@ -26,8 +26,15 @@ use crate::sk::{ICV_LEN, IV_LEN, SkError, nonce, split_key};
 
 /// SPI and sequence number.
 const HEADER_LEN: usize = 8;
-/// Next header value for an IPv4 inner packet (tunnel mode, IP-in-IP).
-const NEXT_HEADER_IPV4: u8 = 4;
+/// RFC 4303 §3.1: the protected payload must match the SA mode.
+/// Only the offline transport-mode fixture can currently select UDP.
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum Payload {
+    TunnelIpv4 = 4,
+    #[cfg(test)]
+    TransportUdp = 17,
+}
 /// Next header value of a dummy packet (RFC 4303 §2.6), discarded silently.
 const NEXT_HEADER_NONE: u8 = 59;
 /// Most bytes ESP adds to an inner packet, over every suite: header, a 16-byte CBC IV,
@@ -47,14 +54,14 @@ pub(crate) enum EspDrop {
     Authentication,
     /// Pad length or pad bytes are wrong.
     Padding,
-    /// An inner protocol other than IPv4.
+    /// A protocol other than the one this mode permits.
     NextHeader(u8),
 }
 
 /// What an authenticated inbound ESP packet carried.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum EspInbound {
-    /// An inner IPv4 packet.
+    /// An authenticated payload for the selected mode.
     Packet(Vec<u8>),
     /// A dummy packet (next header 59).
     Dummy,
@@ -168,6 +175,15 @@ impl EspSa {
 
     /// Encapsulates `inner` into `out` (cleared first).
     pub(crate) fn seal(&mut self, inner: &[u8], out: &mut Vec<u8>) -> Result<(), SealError> {
+        self.seal_as(Payload::TunnelIpv4, inner, out)
+    }
+
+    fn seal_as(
+        &mut self,
+        payload: Payload,
+        inner: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), SealError> {
         let seq = u32::try_from(self.next_seq).map_err(|_| SealError::SequenceExhausted)?;
         self.next_seq += 1;
         out.clear();
@@ -179,7 +195,7 @@ impl EspSa {
                 let iv = u64::from(seq).to_be_bytes();
                 out.extend_from_slice(&iv);
                 let body = out.len();
-                push_plaintext(out, inner, 4);
+                append_payload(out, inner, 4, payload);
                 let (head, plaintext) = out.split_at_mut(body);
                 let tag = seal_key
                     .seal_in_place_separate_tag(
@@ -195,7 +211,7 @@ impl EspSa {
                 let iv = CbcHmac::iv(&SystemRandom::new()).map_err(|_| SealError::Random)?;
                 out.extend_from_slice(&iv);
                 let body = out.len();
-                push_plaintext(out, inner, BLOCK_LEN);
+                append_payload(out, inner, BLOCK_LEN, payload);
                 seal.encrypt(&iv, &mut out[body..])
                     .expect("the plaintext is padded to whole blocks");
                 seal.append_tag(out);
@@ -207,6 +223,15 @@ impl EspSa {
     /// Checks the SPI and replay window, authenticates, checks the padding, and only then
     /// records the sequence number.
     pub(crate) fn open(&mut self, packet: &[u8], now: Instant) -> Result<EspInbound, EspDrop> {
+        self.open_as(Payload::TunnelIpv4, packet, now)
+    }
+
+    fn open_as(
+        &mut self,
+        expected: Payload,
+        packet: &[u8],
+        now: Instant,
+    ) -> Result<EspInbound, EspDrop> {
         let (iv_len, icv_len) = match &self.protection {
             Protection::Gcm(_) => (IV_LEN, ICV_LEN),
             Protection::Cbc(keys) => (BLOCK_LEN, keys.open.tag_len()),
@@ -270,7 +295,7 @@ impl EspSa {
         }
         self.replay.commit(seq, now);
         match next_header {
-            NEXT_HEADER_IPV4 => {
+            value if value == expected as u8 => {
                 plaintext.truncate(inner_len);
                 Ok(EspInbound::Packet(plaintext))
             }
@@ -304,13 +329,20 @@ pub(crate) fn seal_raw(sa: &mut EspSa, seq: u32, plaintext: &[u8]) -> Vec<u8> {
 
 /// Appends `inner`, RFC 4303 padding (1, 2, 3, …) to a multiple of `block` with the
 /// trailer, the pad length and the next header.
+#[cfg(any(test, feature = "testing"))]
 pub(crate) fn push_plaintext(out: &mut Vec<u8>, inner: &[u8], block: usize) {
+    append_payload(out, inner, block, Payload::TunnelIpv4);
+}
+
+fn append_payload(out: &mut Vec<u8>, inner: &[u8], block: usize, payload: Payload) {
     out.extend_from_slice(inner);
     let pad = (block - (inner.len() + 2) % block) % block;
     out.extend((1..=pad).map(|i| i as u8));
     out.push(pad as u8);
-    out.push(NEXT_HEADER_IPV4);
+    out.push(payload as u8);
 }
 
+#[cfg(test)]
+mod l2tp;
 #[cfg(test)]
 mod tests;
