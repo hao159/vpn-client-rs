@@ -50,9 +50,12 @@ def certs():
 
 def exercise():
     admin = secrets.token_hex(16)
+    hub_admin = secrets.token_hex(16)
 
     def cmd(verb, *args, hub=False, initialize=False):
-        switches = [] if initialize else [f"/PASSWORD:{admin}"]
+        # /HUB selects hub-level authentication, not the server's password.
+        password = hub_admin if hub else admin
+        switches = [] if initialize else [f"/PASSWORD:{password}"]
         if hub:
             switches.append("/HUB:FIXTURE")
         rc = run("/stock/vpncmd", "127.0.0.1:5555", "/SERVER", *switches, "/CMD", verb, *args)
@@ -62,7 +65,7 @@ def exercise():
     cmd("ServerPasswordSet", admin, initialize=True)
     cmd("ServerCertSet", "/LOADCERT:/tmp/fixture/server.crt", "/LOADKEY:/tmp/fixture/server.key")
     cmd("ProtoOptionsSet", "SSTP", "/NAME:Enabled", "/VALUE:yes")
-    cmd("HubCreate", "FIXTURE", "/PASSWORD:" + secrets.token_hex(16))
+    cmd("HubCreate", "FIXTURE", "/PASSWORD:" + hub_admin)
     cmd("SecureNatEnable", hub=True)
     for name in ("one", "two"):
         cmd("UserCreate", name, "/GROUP:none", "/REALNAME:none", "/NOTE:none", hub=True)
