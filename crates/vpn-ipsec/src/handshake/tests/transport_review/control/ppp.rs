@@ -13,13 +13,26 @@ mod peer;
 const ADDRESS: &[u8] = &[0x80, 0x21, 1, 9, 0, 10, 3, 6, 192, 0, 2, 1];
 
 fn start<'a>(review: &'a mut ReviewTransport, peer: &mut Transport, auth: EapTls) -> Ppp<'a> {
+    start_with_ack(review, peer, auth, true)
+}
+
+fn start_with_ack<'a>(
+    review: &'a mut ReviewTransport,
+    peer: &mut Transport,
+    auth: EapTls,
+    acknowledge: bool,
+) -> Ppp<'a> {
     let (mut call, first) = review.start_call(IDS, 1, 1500).unwrap();
     assert!(peer.open(&first).unwrap().is_some());
-    for reply in [SCCRP, ack(1, 2).as_slice(), ICRP, ack(2, 4).as_slice()] {
+    for reply in [SCCRP, ack(1, 2).as_slice(), ICRP] {
         let inbound = peer.seal(reply).unwrap();
         if let Some(response) = call.receive(&inbound).unwrap() {
             assert!(peer.open(&response).unwrap().is_some());
         }
+    }
+    if acknowledge {
+        let packet = peer.seal(&ack(2, 4)).unwrap();
+        assert!(call.receive(&packet).unwrap().is_none());
     }
     let (mut setup, lcp) = call.into_ppp(auth).unwrap();
     // One outbound sequence space: SCCRQ/SCCCN/ICRQ/ICCN followed by LCP.
@@ -70,31 +83,38 @@ fn negotiate_tls(
     })
 }
 
+fn pending_ack<'a>(
+    review: &'a mut ReviewTransport,
+    peer: &mut Transport,
+    acknowledge: bool,
+) -> (Ppp<'a>, Vec<u8>) {
+    let (auth, mut tls) = peer::identities(true);
+    let leaf = auth.chain[0].clone();
+    let mut setup = start_with_ack(review, peer, auth, acknowledge);
+    let id = negotiate_tls(&mut setup, peer, &mut tls).unwrap();
+    assert_eq!(tls.peer_certificates().unwrap()[0], leaf);
+    assert!(exchange(&mut setup, peer, ADDRESS).unwrap().is_none());
+    assert!(!setup.complete());
+    let initial = exchange(&mut setup, peer, &[0xc2, 0x27, 3, id, 0, 4])
+        .unwrap()
+        .unwrap();
+    assert_eq!(initial, vpn_l2tp::Ipcp::start(1).1);
+    let suggestion = [0x80, 0x21, 3, 1, 0, 10, 3, 6, 192, 0, 2, 2];
+    let mut request = exchange(&mut setup, peer, &suggestion).unwrap().unwrap();
+    request[4] = 2;
+    assert!(exchange(&mut setup, peer, &request).unwrap().is_none());
+    assert!(!setup.complete());
+    let frame = [&[0, 2, 0x12, 0x34, 0, 0x56][..], ADDRESS].concat();
+    let last = setup.receive(&peer.seal(&frame).unwrap()).unwrap().unwrap();
+    assert!(!setup.complete());
+    (setup, last)
+}
+
 #[test]
 fn first_child_through_mutual_tls_ipcp_and_protected_teardown() {
     for submit_last_ack in [true, false] {
         let (mut review, mut gateway, mut peer) = confirmed();
-        let (auth, mut tls) = peer::identities(true);
-        let leaf = auth.chain[0].clone();
-        let mut setup = start(&mut review, &mut peer, auth);
-        let id = negotiate_tls(&mut setup, &mut peer, &mut tls).unwrap();
-        assert_eq!(tls.peer_certificates().unwrap()[0], leaf);
-        assert!(exchange(&mut setup, &mut peer, ADDRESS).unwrap().is_none());
-        assert!(!setup.complete());
-        let initial = exchange(&mut setup, &mut peer, &[0xc2, 0x27, 3, id, 0, 4])
-            .unwrap()
-            .unwrap();
-        assert_eq!(initial, vpn_l2tp::Ipcp::start(1).1);
-        let suggestion = [0x80, 0x21, 3, 1, 0, 10, 3, 6, 192, 0, 2, 2];
-        let mut request = exchange(&mut setup, &mut peer, &suggestion)
-            .unwrap()
-            .unwrap();
-        request[4] = 2;
-        assert!(exchange(&mut setup, &mut peer, &request).unwrap().is_none());
-        assert!(!setup.complete());
-        let frame = [&[0, 2, 0x12, 0x34, 0, 0x56][..], ADDRESS].concat();
-        let last = setup.receive(&peer.seal(&frame).unwrap()).unwrap().unwrap();
-        assert!(!setup.complete());
+        let (mut setup, last) = pending_ack(&mut review, &mut peer, true);
         if submit_last_ack {
             assert_eq!(open(&mut peer, &last)[4], 2);
             setup.sent().unwrap();
@@ -156,3 +176,6 @@ async fn ppp_cannot_renew_the_parent_deadline_or_reset_esp() {
     cleanup(review, &mut gateway);
     assert_eq!(gateway.deletes, 1);
 }
+
+#[cfg(feature = "l2tp-ipv4")]
+mod ipv4;

@@ -183,12 +183,48 @@ cargo clippy --offline --locked -p vpn-ipsec -p vpn-l2tp --all-features --all-ta
 RUSTDOCFLAGS="-D warnings" cargo doc --offline --locked --all-features -p vpn-ipsec -p vpn-l2tp --no-deps
 ```
 
-All three combined cases passed. The all-feature run **includes** them:
+At `eec5c60`, all three combined cases passed. The all-feature run **includes** them:
 274 IPsec + 19 L2TP tests, none ignored. Default/feature checks, formatting,
 clippy and rustdoc passed. No public VPN mode was enabled.
 
+## Bounded IPv4 between the IPCP endpoints
+
+The additional private [`vpn-ipsec/l2tp-ipv4` handoff](../../crates/vpn-ipsec/src/handshake/transport/control/ppp/ipv4.rs)
+requires that ICCN has been acknowledged and the outer call and inner
+authentication remain intact. The caller must submit every protected response,
+including the last IPCP ACK. Both negotiated addresses must match the requested
+point-to-point pair. The optional address handoff never adds subnets or default
+routes. The same ESP associations, replay state, parent borrow and original
+30-second deadline are retained.
+
+Only IPv4 TCP/UDP between those two hosts is accepted. The driver checks both
+directions using the shared packet policy with a single /32, the negotiated
+MRU capped at 1,400 bytes, lengths and checksums. IP options, fragments and
+absent UDP checksums are not accepted. Up to 1,024 accepted data packets total
+across both directions are permitted. A different PPP protocol after setup
+(even LCP echo or renegotiation) retires this restricted exchange. Cancel on
+send failure, loss of parent or rekey. This is **not** a sustained connection.
+
+[Four cases](../../crates/vpn-ipsec/src/handshake/tests/transport_review/control/ppp/ipv4.rs)
+passed in memory on Linux, 2026-12-13. Two separate userspace stacks echoed
+a 996-byte UDP payload and a segmented 4,096-byte TCP payload through one
+fresh IKE → ESP → L2TP → mutual EAP-TLS → IPCP session (1,024-byte MRU).
+No host socket, TUN, gateway or machine route was used. Checks cover
+unacknowledged ICCN or IPCP, early handoff, endpoint mismatch, wrong source
+or destination, lengths, checksum, fragment, replay, peer and local stop,
+deadline and packet limits.
+
+```sh
+cargo test --offline --locked -p vpn-ipsec --lib --features l2tp-ipv4 transport_review::control::ppp::ipv4
+cargo test --offline --locked --all-features --lib -p vpn-ipsec -p vpn-l2tp
+```
+
+All-feature library total including those four: 278 IPsec + 19 L2TP, none
+ignored. Feature builds and the fmt, clippy and rustdoc checks above passed.
+
 **Not run:** independent L2TP server, IPsec gateway, live address binding,
-NAT or platform networking. No rekey, DNS or application IP in this path. L2TP stays out of the public engine list until
+NAT or platform networking. No rekey, DNS, generalized routing or public
+session in this path. L2TP stays out of the public engine list until
 the [remaining gates](../PROTOCOL_EXPANSION.md) have a working implementation.
 
 **Next gate:** choose and record each peer's actual IKE and PPP policy. For

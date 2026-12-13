@@ -110,8 +110,12 @@ impl<T: EspTransport> PppSetup<T> {
         self.call.phase()
     }
 
-    /// Returns parameters only after the full exchange.
+    /// Returns parameters only after the full exchange, including the
+    /// acknowledgement of the last L2TP control flight (ICCN).
     pub fn link(&self) -> Option<PppLink> {
+        if !self.call.call_confirmed() {
+            return None;
+        }
         let setup = self.setup.as_ref()?;
         let (local, remote) = setup.ipcp.as_ref()?.addresses()?;
         Some(PppLink {

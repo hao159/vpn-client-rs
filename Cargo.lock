@@ -2378,6 +2378,7 @@ dependencies = [
  "tracing-subscriber",
  "vpn-core",
  "vpn-l2tp",
+ "vpn-netstack",
  "zeroize",
 ]
 

@@ -79,6 +79,11 @@ impl<T: EspTransport> ProtectedCall<T> {
         self.call.phase()
     }
 
+    #[cfg(feature = "eap-tls")]
+    pub(crate) fn call_confirmed(&self) -> bool {
+        self.phase() == Phase::Ppp && self.call.pending.is_none()
+    }
+
     /// Immediately retire this call and its transport without sending anything.
     pub fn close(&mut self) {
         self.call.close();

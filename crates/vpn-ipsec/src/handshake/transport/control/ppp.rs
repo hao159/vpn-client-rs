@@ -1,10 +1,13 @@
-//! Move the very same protected call through PPP setup. No IP forwarding:
-//! on success the sole handoff is to protected teardown and diagnostics.
+//! Move the same protected call through PPP setup. Address diagnostics and
+//! teardown only, unless the narrow point-to-point data path is opted in.
 
 use super::{Control, ReviewTransport, Transport, Window, expired, lost};
 use tokio::time::Instant;
 use vpn_core::VpnError;
 use vpn_l2tp::{EapTls, Phase, PppError, PppLink, PppSetup, ProtectedError};
+
+#[cfg(feature = "l2tp-ipv4")]
+pub(in crate::handshake) mod ipv4;
 
 pub(in crate::handshake) struct Ppp<'a> {
     parent: &'a mut ReviewTransport,
@@ -100,19 +103,24 @@ impl<'a> Ppp<'a> {
         !self.pending && Instant::now() < self.window.deadline && self.setup.link().is_some()
     }
 
-    pub(in crate::handshake) fn finish_and_stop(
-        mut self,
-    ) -> Result<(PppLink, Control<'a>, Vec<u8>), VpnError> {
+    fn finish(mut self) -> Result<(PppLink, Control<'a>), VpnError> {
         self.check(false)?;
         let (call, link) = self
             .setup
             .finish()
             .ok_or_else(|| VpnError::Handshake("incomplete L2TP PPP negotiation".into()))?;
-        let mut control = Control {
+        let control = Control {
             _parent: self.parent,
             call,
             window: self.window,
         };
+        Ok((link, control))
+    }
+
+    pub(in crate::handshake) fn finish_and_stop(
+        self,
+    ) -> Result<(PppLink, Control<'a>, Vec<u8>), VpnError> {
+        let (link, mut control) = self.finish()?;
         let stop = control.stop()?;
         Ok((link, control, stop))
     }
