@@ -22,6 +22,8 @@ use crate::testing::in_flight::Link;
 use crate::verifier::tests::{GATEWAY, Leaf, TestCa};
 use crate::wire::{Proposal, Transform, payload_type, protocol, transform_type};
 
+mod transport_review;
+
 pub(crate) const IDENTITY: &str = "user@example.test";
 pub(crate) const PASSWORD: &str = "not-a-real-password";
 pub(crate) const ASSIGNED: Ipv4Addr = Ipv4Addr::new(10, 209, 0, 2);
@@ -63,6 +65,10 @@ struct Fragmenting {
 /// How the in-test gateway behaves.
 #[derive(Clone, Default)]
 pub(crate) struct Behaviour {
+    /// Explicitly opt the in-memory responder into the review-only L2TP child.
+    transport: Option<transport_review::Reply>,
+    /// Record IKE_SA_INIT datagrams with the actual UDP endpoints for NAT-D checks.
+    observe_natd: bool,
     /// Demand a COOKIE before answering.
     cookie: bool,
     /// Answer INVALID_KE_PAYLOAD unless the KE uses this group.
@@ -187,6 +193,7 @@ pub(crate) struct Gateway {
     rng: SystemRandom,
     sa: Option<Sa>,
     pub(crate) init_count: usize,
+    observed_inits: Vec<(SocketAddr, SocketAddr, Vec<u8>)>,
     pub(crate) distinct_requests: usize,
     last: Option<(Vec<u8>, Vec<Vec<u8>>)>,
     dropped: bool,
@@ -227,6 +234,7 @@ impl Gateway {
             rng: SystemRandom::new(),
             sa: None,
             init_count: 0,
+            observed_inits: Vec::new(),
             create_child_requests: 0,
             distinct_requests: 0,
             last: None,
@@ -697,6 +705,9 @@ impl Gateway {
                         host(Ipv4Addr::new(10, 209, 0, 1))
                     }]),
                 ]);
+                if let Some(profile) = self.b.transport {
+                    profile.select(&mut reply);
+                }
                 self.established = true;
                 let keys =
                     derive_child_keys(sa.prf, sa.cipher, &sa.keys.sk_d, None, &sa.ni, &sa.nr)
@@ -808,6 +819,9 @@ pub(crate) async fn serve(
                             send_to(&socket, &link, &echo, from).await;
                         }
                         continue;
+                    }
+                    if gw.b.observe_natd && buf[4..n].get(18) == Some(&exchange::IKE_SA_INIT) {
+                        gw.observed_inits.push((from, addr, buf[4..n].to_vec()));
                     }
                     let datagrams: Vec<Vec<u8>> = gw
                         .handle(&buf[4..n])
@@ -993,6 +1007,58 @@ async fn cookie_and_invalid_ke_then_auth_covers_the_final_request() {
     // The gateway checked our AUTH over the request it finally answered.
     assert!(o.result.is_ok(), "{:?}", o.result.err());
     assert!(o.gateway.established);
+}
+
+/// On a path with no address translation, only the source NAT-D must mismatch.
+/// Check the initial request and both rebuilt requests at the receiving socket,
+/// not just the encoder's internal state. This does not prove a particular
+/// gateway accepts the request; the separate client-natt case tests that.
+#[tokio::test(start_paused = true)]
+async fn client_requests_udp_encapsulation_across_init_retries() {
+    let o = run(Behaviour {
+        observe_natd: true,
+        cookie: true,
+        group: Some(DhGroup::Ecp384),
+        ..Default::default()
+    })
+    .await;
+    assert!(o.result.is_ok(), "{:?}", o.result.err());
+    assert!(o.gateway.established);
+    assert_eq!(o.gateway.observed_inits.len(), 3);
+    let mut first_source = None;
+    for (from, to, request) in o.gateway.observed_inits {
+        let (header, payloads) = wire::decode_message(&request).unwrap();
+        assert_eq!(header.spi_r, [0; 8]);
+        let expected = |addr: SocketAddr| {
+            let IpAddr::V4(ip) = addr.ip() else {
+                panic!("the scripted peer is on IPv4 loopback");
+            };
+            let mut bytes = request[..16].to_vec(); // SPIi | SPIr, already in wire order
+            bytes.extend(ip.octets());
+            bytes.extend(addr.port().to_be_bytes());
+            digest::digest(&digest::SHA1_FOR_LEGACY_USE_ONLY, &bytes)
+        };
+        let only = |kind| {
+            let mut entries = payloads.iter().filter_map(|p| match p {
+                Payload::Notify(n) if n.kind == kind => Some(n),
+                _ => None,
+            });
+            let n = entries.next().expect("missing NAT detection notify");
+            assert!(entries.next().is_none(), "duplicate NAT detection notify");
+            assert_eq!(n.protocol, 0);
+            assert!(n.spi.is_empty());
+            assert_eq!(n.data.len(), 20);
+            n.data.as_slice()
+        };
+        let src = only(notify::NAT_DETECTION_SOURCE_IP);
+        assert_ne!(src, expected(from).as_ref());
+        assert_eq!(
+            src,
+            first_source.get_or_insert_with(|| src.to_vec()).as_slice()
+        );
+        let dst = only(notify::NAT_DETECTION_DESTINATION_IP);
+        assert_eq!(dst, expected(to).as_ref());
+    }
 }
 
 #[tokio::test(start_paused = true)]

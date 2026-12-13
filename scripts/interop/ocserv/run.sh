@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# Manual lab only. No remote engines, user-supplied endpoints or credentials.
+set -euo pipefail
+umask 077
+here="$(cd "$(dirname "$0")" && pwd)"
+cd "$here/../../.."
+if [[ $# != 1 || ! "$1" =~ ^--(preflight|prepare|run)$ ]]; then
+    echo "Usage: bash scripts/interop/ocserv/run.sh --preflight|--prepare|--run" >&2
+    exit 2
+fi
+if [[ $(id -u) == 0 || $(uname -sm) != 'Linux x86_64' ]]; then
+    echo "Run as an unprivileged user on Linux x86-64" >&2
+    exit 2
+fi
+if [[ "$1" != --preflight ]]; then
+    if [[ -n ${CI:-} || -n ${GITHUB_ACTIONS:-} ]]; then
+        echo "This disposable lab is for manual local use only; refusing CI" >&2
+        exit 2
+    fi
+    if [[ ! -S /var/run/docker.sock || ! -w /var/run/docker.sock ]]; then
+        echo "A local Docker Engine socket is required" >&2
+        exit 2
+    fi
+    if [[ "$1" == --run && ! -c /dev/net/tun ]]; then
+        echo "The isolated container needs a local /dev/net/tun" >&2
+        exit 2
+    fi
+fi
+unset DOCKER_CONTEXT DOCKER_HOST DOCKER_TLS_VERIFY DOCKER_CERT_PATH BUILDX_BUILDER BUILDKIT_HOST
+docker_local() { docker --host unix:///var/run/docker.sock "$@"; }
+work="$(mktemp -d)"
+cid=""
+cleanup() {
+    local rc=$?
+    trap - EXIT
+    set +e
+    if [[ -n "$cid" ]]; then
+        docker_local rm --force "$cid" >/dev/null || rc=1
+        remaining="$(docker_local ps --all --quiet --filter "id=$cid")" || rc=1
+        [[ -z "$remaining" ]] || rc=1
+    fi
+    rm -rf -- "$work" || rc=1
+    exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+python3 -I -B "$here/lab.py" --preflight
+cargo test --offline --locked -p vpn-client-rs --no-default-features --features anyconnect \
+    --test live_ocserv --no-run --message-format=json |
+    python3 -I -c '
+import json, os, shutil, sys
+paths = [item["executable"] for item in map(json.loads, sys.stdin)
+         if item["reason"] == "compiler-artifact" and item["target"]["name"] == "live_ocserv"
+         and item["executable"]]
+if len(paths) != 1:
+    sys.exit("expected exactly one live_ocserv executable")
+shutil.copyfile(paths[0], sys.argv[1])
+os.chmod(sys.argv[1], 0o755)
+' "$work/live_ocserv"
+[[ "$("$work/live_ocserv" --ignored --list --format terse)" == "stock_ocserv_ipv4_echo: test" ]]
+if [[ "$1" == --preflight ]]; then
+    # One local simulated peer. Reject a renamed, skipped or filtered-out case.
+    cargo test --offline --locked -p vpn-client-rs --no-default-features --features anyconnect \
+        --test anyconnect_offline -- --exact userspace_tcp_udp_dns_and_route_filter_over_verified_tls \
+        --color never | tee "$work/result"
+    grep -q '^test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/result"
+
+    echo "Rust stock peer case compiled and listed; live gateway NOT RUN"
+    exit 0
+fi
+
+# Minimal build context. Install stock packages before creating credentials.
+cp "$here/"{Dockerfile,lab.py,ocserv.conf} "$work/"
+# The fixture child must be able to read its code despite the runner's umask.
+chmod 0644 "$work/"{Dockerfile,lab.py,ocserv.conf}
+# Tie the cached image to the precise reviewed context, including this binary.
+# --run never builds, fetches or falls back to another image.
+digest="$(cd "$work" && sha256sum Dockerfile lab.py ocserv.conf live_ocserv | sha256sum)"
+tag="vpnrs-ocserv:${digest%% *}"
+if [[ "$1" == --prepare ]]; then
+    docker_local build --tag "$tag" "$work"
+    docker_local image inspect "$tag" >/dev/null
+    echo "Local image ready: $tag; live gateway NOT RUN"
+    exit 0
+fi
+image="$(docker_local image inspect --format '{{.Id}}' "$tag")" || {
+    echo "No local image for this binary and fixture. Run --prepare first." >&2
+    exit 1
+}
+[[ "$image" =~ ^sha256:[a-f0-9]{64}$ ]]
+# Private namespace: no host mounts, network, port publishing or host routes.
+# Only the local server and setup need privileges. No NEWNET/SYS_ADMIN,
+# disabled seccomp, privileged mode or host Docker access inside the fixture.
+cid="$(docker_local create \
+    --pull=never --network none --read-only --security-opt=no-new-privileges \
+    --cap-drop ALL --cap-add NET_ADMIN --cap-add SETUID --cap-add SETGID \
+    --cap-add CHOWN --cap-add KILL --device /dev/net/tun:/dev/net/tun:rw \
+    --tmpfs /run:rw,nosuid,nodev,noexec,size=16m,mode=755 \
+    --tmpfs /tmp:rw,nosuid,nodev,noexec,size=16m,mode=1777 \
+    --sysctl net.ipv4.ip_unprivileged_port_start=0 \
+    --pids-limit 96 --ulimit core=0 --log-driver none "$image")"
+timeout --kill-after=10s 110s docker --host unix:///var/run/docker.sock start -a "$cid"
+[[ "$(docker_local inspect --format '{{.State.Status}}:{{.State.ExitCode}}' "$cid")" == exited:0 ]]

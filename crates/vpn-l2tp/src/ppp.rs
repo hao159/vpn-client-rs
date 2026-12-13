@@ -1,0 +1,340 @@
+//! Restricted PPP setup (RFCs 1661, 3748 and 9190) on an existing protected call.
+
+use crate::{EapTls, Error, EspTransport, Incoming, Ipcp, Phase, ProtectedCall, ProtectedError};
+use std::net::Ipv4Addr;
+use vpn_ppp_eap::{Action, Peer};
+use zeroize::Zeroizing;
+
+const LCP: [u8; 2] = [0xc0, 0x21];
+const EAP: [u8; 2] = [0xc2, 0x27];
+const IPCP: [u8; 2] = [0x80, 0x21];
+const CONFIGURE: [u8; 8] = [255, 3, 0xc0, 0x21, 1, 1, 0, 4];
+const LIMIT: usize = 1500;
+
+/// Terminal setup failures. None authorize a weaker authentication method.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PppError<E> {
+    /// Invalid call state, cancelled, or setup already complete.
+    State,
+    /// Setup packet budget consumed.
+    Limit,
+    /// The underlying call or SA failed.
+    Protected(ProtectedError<E>),
+    /// Invalid PPP framing or incompatible link configuration.
+    Link,
+    /// Identity, certificate or EAP negotiation failed.
+    Authentication,
+    /// Address negotiation failed.
+    Address(Error),
+}
+
+/// Negotiated IPv4 parameters. This is not a route or a network engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PppLink {
+    /// Client address.
+    pub local: Ipv4Addr,
+    /// Remote end of the PPP link.
+    pub remote: Ipv4Addr,
+    /// Maximum information bytes to send, capped at 1500.
+    pub peer_mru: usize,
+}
+
+struct Exchange {
+    request: Zeroizing<Vec<u8>>,
+    response: Zeroizing<Vec<u8>>,
+}
+
+struct Setup {
+    local_acked: bool,
+    peer_request: Option<Vec<u8>>,
+    peer_mru: usize,
+    peer: Option<Peer>,
+    last: Option<Exchange>,
+    ipcp: Option<Ipcp>,
+    pending: Option<[u8; 14]>,
+    remaining: u16,
+}
+
+/// One opt-in negotiation. Requires EAP-TLS 1.3 with mutual certificates,
+/// protected success, matching EAP-Success and two independent IPCP Acks.
+///
+/// Send each returned packet over the existing ESP path **before** advancing
+/// or calling [Self::finish]. The caller owns timers: call [Self::close] on
+/// deadline expiry, send failure or cancellation. This profile supports no
+/// PAP, CHAP, compression, reauthentication, DNS, IPv6 or data-plane driver.
+/// At most 512 incoming PPP packets and timer retries combined are allowed;
+/// unrelated ESP traffic and L2TP control frames do not consume this budget.
+pub struct PppSetup<T: EspTransport> {
+    call: ProtectedCall<T>,
+    setup: Option<Setup>,
+}
+
+impl<T: EspTransport> PppSetup<T> {
+    /// Consume the call after ICCN and return the protected LCP request.
+    pub fn start(
+        mut call: ProtectedCall<T>,
+        auth: EapTls,
+    ) -> Result<(Self, T::Packet), PppError<T::Failure>> {
+        if call.phase() != Phase::Ppp {
+            return Err(PppError::State);
+        }
+        let peer = Peer::new(auth).map_err(|_| PppError::Authentication)?;
+        let packet = call.send_ppp(&CONFIGURE).map_err(PppError::Protected)?;
+        let setup = Setup {
+            local_acked: false,
+            peer_request: None,
+            peer_mru: LIMIT,
+            peer: Some(peer),
+            last: None,
+            ipcp: None,
+            pending: None,
+            remaining: 512,
+        };
+        Ok((
+            Self {
+                call,
+                setup: Some(setup),
+            },
+            packet,
+        ))
+    }
+
+    /// Cancel immediately and drop all authentication and transport state.
+    pub fn close(&mut self) {
+        self.setup = None;
+        self.call.close();
+    }
+
+    /// Underlying call state, including peer-initiated teardown.
+    pub fn phase(&self) -> Phase {
+        self.call.phase()
+    }
+
+    /// Returns parameters only after the full exchange, including the
+    /// acknowledgement of the last L2TP control flight (ICCN).
+    pub fn link(&self) -> Option<PppLink> {
+        if !self.call.call_confirmed() {
+            return None;
+        }
+        let setup = self.setup.as_ref()?;
+        let (local, remote) = setup.ipcp.as_ref()?.addresses()?;
+        Some(PppLink {
+            local,
+            remote,
+            peer_mru: setup.peer_mru,
+        })
+    }
+
+    /// Take back the same protected transport only after successful setup.
+    /// Calling early discards the incomplete call.
+    pub fn finish(self) -> Option<(ProtectedCall<T>, PppLink)> {
+        let link = self.link()?;
+        Some((self.call, link))
+    }
+
+    /// Process one protected datagram. Invalid ESP packets are discarded by
+    /// the provider, never treated as PPP. Errors retire the call permanently.
+    /// In [Phase::Draining] only protected teardown replies remain possible.
+    pub fn receive(&mut self, packet: &[u8]) -> Result<Option<T::Packet>, PppError<T::Failure>> {
+        let result = self.input(packet);
+        if result.is_err() {
+            self.close();
+        }
+        result
+    }
+
+    fn input(&mut self, packet: &[u8]) -> Result<Option<T::Packet>, PppError<T::Failure>> {
+        if self.link().is_some() {
+            return Err(PppError::State);
+        }
+        let incoming = self.call.receive(packet).map_err(PppError::Protected)?;
+        if self.call.phase() != Phase::Ppp {
+            self.setup = None;
+        }
+        match incoming {
+            Incoming::Dropped | Incoming::Consumed => Ok(None),
+            Incoming::Reply(packet) => Ok(Some(packet)),
+            Incoming::Ppp(frame) => {
+                let setup = self.setup.as_mut().ok_or(PppError::State)?;
+                let frame = Zeroizing::new(frame);
+                let Some(response) = setup.step(&frame)? else {
+                    return Ok(None);
+                };
+                self.call
+                    .send_ppp(&response)
+                    .map(Some)
+                    .map_err(PppError::Protected)
+            }
+        }
+    }
+
+    /// Timer-driven retry. Prefer any outstanding ICCN, then the client's
+    /// current Configure-Request. Only the authenticator may retry EAP requests.
+    /// All retransmissions receive fresh ESP sequence numbers.
+    pub fn retransmit(&mut self) -> Result<Option<T::Packet>, PppError<T::Failure>> {
+        let result = self.retry();
+        if result.is_err() {
+            self.close();
+        }
+        result
+    }
+
+    fn retry(&mut self) -> Result<Option<T::Packet>, PppError<T::Failure>> {
+        let setup = self.setup.as_mut().ok_or(PppError::State)?;
+        setup.charge()?;
+        if let Some(packet) = self.call.retransmit().map_err(PppError::Protected)? {
+            return Ok(Some(packet));
+        }
+        let request: &[u8] = if !setup.local_acked {
+            &CONFIGURE
+        } else if let Some(packet) = &setup.pending {
+            packet
+        } else {
+            return Ok(None);
+        };
+        self.call
+            .send_ppp(request)
+            .map(Some)
+            .map_err(PppError::Protected)
+    }
+}
+
+impl Setup {
+    fn charge<E>(&mut self) -> Result<(), PppError<E>> {
+        self.remaining = self.remaining.checked_sub(1).ok_or(PppError::Limit)?;
+        Ok(())
+    }
+
+    fn step<E>(&mut self, ppp: &[u8]) -> Result<Option<Zeroizing<Vec<u8>>>, PppError<E>> {
+        self.charge()?;
+        let ppp = ppp.strip_prefix(&[255, 3]).unwrap_or(ppp);
+        let (proto, body) = ppp.split_first_chunk::<2>().ok_or(PppError::Link)?;
+        if body.len() > LIMIT {
+            return Err(PppError::Link);
+        }
+        // RFC 1661 §§3.4–3.5: discard unrelated traffic before network phase.
+        match *proto {
+            LCP => self.lcp(body),
+            EAP if self.local_acked && self.peer_request.is_some() && self.peer.is_some() => {
+                self.authenticate(body).map(Some)
+            }
+            IPCP if let Some(ipcp) = &mut self.ipcp => {
+                let reply = ipcp.receive(ppp).map_err(PppError::Address)?;
+                if let Some(request) = reply
+                    && request[4] == 1
+                {
+                    self.pending = Some(request);
+                }
+                if ipcp.local_acked() {
+                    self.pending = None;
+                }
+                Ok(reply.map(|bytes| Zeroizing::new(bytes.to_vec())))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn lcp<E>(&mut self, packet: &[u8]) -> Result<Option<Zeroizing<Vec<u8>>>, PppError<E>> {
+        let &[code, id, a, b, ref options @ ..] = packet else {
+            return Err(PppError::Link);
+        };
+        if usize::from(u16::from_be_bytes([a, b])) != packet.len() {
+            return Err(PppError::Link);
+        }
+        if code == 2 && id == 1 && options.is_empty() {
+            self.local_acked = true;
+            return Ok(None);
+        }
+        if code == 9 && self.local_acked && self.peer_request.is_some() {
+            // RFC 1661 §5.8. No local Magic-Number was negotiated.
+            if options.len() < 4 || packet.len() > self.peer_mru {
+                return Err(PppError::Link);
+            }
+            let mut echo = Zeroizing::new(vec![255, 3, 0xc0, 0x21, 10, id, a, b, 0, 0, 0, 0]);
+            echo.extend_from_slice(&options[4..]);
+            return Ok(Some(echo));
+        }
+        if code != 1
+            || self
+                .peer_request
+                .as_deref()
+                .is_some_and(|old| old != packet)
+        {
+            return Err(PppError::Link);
+        }
+        let mut reject = Zeroizing::new(vec![255, 3, 0xc0, 0x21, 4, id, 0, 0]);
+        let mut mru = None;
+        let mut auth = false;
+        let mut magic = false;
+        let mut rest = options;
+        while !rest.is_empty() {
+            let size = *rest.get(1).ok_or(PppError::Link)? as usize;
+            let (option, tail) = rest.split_at_checked(size).ok_or(PppError::Link)?;
+            match option {
+                [1, 4, a, b] if mru.is_none() => {
+                    let limit = usize::from(u16::from_be_bytes([*a, *b]));
+                    if limit < 576 {
+                        return Err(PppError::Link);
+                    }
+                    mru = Some(limit.min(LIMIT));
+                }
+                [3, 4, 0xc2, 0x27] if !auth => auth = true,
+                [5, 6, _, _, _, _] if !magic => magic = true,
+                // Never negotiate down to another authentication protocol or
+                // accept malformed/duplicate options. Reject compression etc.
+                [1 | 3 | 5, ..] | [] | [_] => return Err(PppError::Link),
+                _ => reject.extend_from_slice(option),
+            }
+            rest = tail;
+        }
+        if !auth {
+            return Err(PppError::Authentication);
+        }
+        if reject.len() > 8 {
+            let len = reject.len() - 4;
+            if len > mru.unwrap_or(LIMIT) {
+                return Err(PppError::Link);
+            }
+            reject[6..8].copy_from_slice(&(len as u16).to_be_bytes());
+            return Ok(Some(reject));
+        }
+        self.peer_request = Some(packet.to_vec());
+        self.peer_mru = mru.unwrap_or(LIMIT);
+        let mut ack = Zeroizing::new(vec![255, 3, 0xc0, 0x21, 2]);
+        ack.extend_from_slice(&packet[1..]);
+        Ok(Some(ack))
+    }
+
+    fn authenticate<E>(&mut self, packet: &[u8]) -> Result<Zeroizing<Vec<u8>>, PppError<E>> {
+        // RFC 3748 §4.1: a lost response must not advance TLS a second time.
+        if let Some(last) = &self.last
+            && *last.request == packet
+        {
+            return Ok(last.response.clone());
+        }
+        let peer = self.peer.as_mut().ok_or(PppError::State)?;
+        match peer.step(packet).map_err(|_| PppError::Authentication)? {
+            Action::Reply(data) => {
+                let mut response = Zeroizing::new(vec![255, 3, 0xc2, 0x27]);
+                response.extend_from_slice(&data);
+                self.last = Some(Exchange {
+                    request: Zeroizing::new(packet.to_vec()),
+                    response: response.clone(),
+                });
+                Ok(response)
+            }
+            Action::Authenticated(_) => {
+                // The exported SSTP key is not used for L2TP. Keep ESP mandatory.
+                self.peer = None;
+                self.last = None;
+                let (ipcp, first) = Ipcp::start(1);
+                self.ipcp = Some(ipcp);
+                self.pending = Some(first);
+                Ok(Zeroizing::new(first.to_vec()))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

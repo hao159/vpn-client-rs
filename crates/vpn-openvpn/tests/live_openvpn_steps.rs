@@ -429,6 +429,46 @@ async fn live_auth_token() {
     c.disconnect().await;
 }
 
+/// Password-only stock-server rekey. The fixture issues a token and requests
+/// fresh keys twice. The runner also requires exactly one verifier invocation
+/// and checks the token refreshes independently in the server's log.
+#[tokio::test]
+#[ignore = "needs disposable OpenVPN peer (scripts/interop/run-m2.sh auth-only-token)"]
+async fn live_password_only_token() {
+    trace_engine();
+    assert_eq!(env("VPNRS_OVPN_VARIANT"), "auth-only-token");
+    assert!(std::env::var_os("VPNRS_OVPN_CERT").is_none());
+    assert!(std::env::var_os("VPNRS_OVPN_KEY").is_none());
+    let remote = live_remote();
+    let (username, password) = lab_credentials();
+    let config = OpenVpnConfig {
+        remotes: vec![remote.to_string()],
+        ca_pem: String::from_utf8(read(&env("VPNRS_OVPN_CA"))).unwrap(),
+        client_cert: None,
+        user_auth: Some(UserAuth {
+            username,
+            password: Some(SecretString::from(password)),
+        }),
+        verify_x509_name: Some(env("VPNRS_OVPN_SERVER_NAME")),
+        insecure_any_server_name: false,
+        mtu: DEFAULT_MTU,
+        reneg_sec: DEFAULT_RENEG_SEC,
+        control_auth: ControlAuthConfig::None,
+    };
+
+    audit(&format!("endpoint/{remote}"));
+    audit("session-begin");
+    let mut c = connect_config(config).await;
+    assert_eq!(
+        c.tunnel.config.addresses,
+        vec![env("VPNRS_OVPN_EXPECTED_ADDR").parse().unwrap()]
+    );
+    let stats = echo_stream(&mut c.tunnel, Duration::from_secs(36)).await;
+    c.disconnect().await;
+    audit("session-end");
+    assert_no_long_gap(&stats);
+}
+
 fn static_key() -> StaticKey {
     StaticKey::from_pem(&read(&env("VPNRS_OVPN_STATIC_KEY"))).expect("static key file")
 }

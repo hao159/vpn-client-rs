@@ -216,7 +216,12 @@ fn owned_by_current_user(_path: &Path, _meta: &std::fs::Metadata) -> bool {
 
 /// The TOML text of a profile holding `section`.
 #[cfg_attr(
-    not(any(feature = "wireguard", feature = "openvpn", feature = "ipsec")),
+    not(any(
+        feature = "wireguard",
+        feature = "openvpn",
+        feature = "ipsec",
+        feature = "sstp"
+    )),
     allow(unreachable_code, unused_variables)
 )]
 fn profile_text(section: &ProfileSection) -> Result<String, Error> {
@@ -236,6 +241,11 @@ fn profile_text(section: &ProfileSection) -> Result<String, Error> {
         ProfileSection::Ipsec(ref s) => toml::to_string(&super::IpsecFile {
             protocol,
             ipsec: Some(s.clone()),
+        }),
+        #[cfg(feature = "sstp")]
+        ProfileSection::Sstp(ref s) => toml::to_string(&super::SstpFile {
+            protocol,
+            sstp: Some(s.clone()),
         }),
     };
     text.map_err(|e| Error::Profile(format!("cannot write the profile: {e}")))

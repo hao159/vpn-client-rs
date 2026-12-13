@@ -467,6 +467,30 @@ async fn a_write_the_gateway_never_takes_loses_the_tunnel() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn cancellation_before_the_first_write_keeps_the_link_framed_for_termination() {
+    // The fixture puts an extra frame in the same read as the final IPCP Ack.
+    // Cancel before yielding to the newly spawned driver. Its buffered reply
+    // must not be mistaken for a partially written frame.
+    let gw = Gateway::start(ppp_script(PppScript {
+        send_unknown_protocol: true,
+        ..PppScript::default()
+    }))
+    .await;
+    let t = piped(
+        &gw,
+        Duration::from_secs(30),
+        Timeouts::default(),
+        injected_guard(&gw),
+    )
+    .await;
+    t.cancel.cancel();
+    t.driver.await.unwrap().unwrap();
+    let counters = gw.counters();
+    assert!(counters.protocol_rejects.is_empty());
+    assert_eq!(counters.lcp_terminates, 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn cancelling_during_a_stalled_write_returns_promptly_and_logs_out() {
     let gw = Gateway::start(ppp_script(PppScript {
         stop_reading_once_open: true,

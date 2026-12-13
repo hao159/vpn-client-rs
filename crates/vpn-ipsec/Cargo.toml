@@ -13,6 +13,11 @@ workspace = true
 [features]
 # Fixed-key builders and fuzz entry points over the real parsers, for the fuzz crate.
 testing = []
+# Private sans-I/O control path, not an engine or a public connect option.
+l2tp-transport = ["dep:vpn-l2tp", "dep:smoltcp"]
+l2tp-eap-tls = ["l2tp-transport", "vpn-l2tp/eap-tls"]
+l2tp-ipv4 = ["l2tp-eap-tls"]
+l2tp-rekey = ["l2tp-ipv4"]
 
 [dependencies]
 aes.workspace = true
@@ -27,6 +32,7 @@ ring.workspace = true
 rustls-pki-types.workspace = true
 rustls-webpki.workspace = true
 secrecy.workspace = true
+smoltcp = { workspace = true, optional = true }
 socket2.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
@@ -34,14 +40,20 @@ tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 vpn-core.workspace = true
+vpn-l2tp = { path = "../vpn-l2tp", version = "0.1.0", optional = true }
 zeroize.workspace = true
 
 [dev-dependencies]
+# Socket-free ESP transport-mode interop with the L2TP state machine.
+vpn-l2tp = { path = "../vpn-l2tp", version = "0.1.0" }
+smoltcp.workspace = true
 criterion.workspace = true
 rcgen.workspace = true
+rustls.workspace = true
 time.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber.workspace = true
+vpn-netstack.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
 libc.workspace = true

@@ -23,8 +23,8 @@
 #   down [run-id]   leak check, then removes everything labelled with the run and deletes
 #                   local keys, passwords and raw logs
 #
-# Environment: VPNRS_VM (required), VPNRS_M3_RUN_ID, VPNRS_M3_RUN_DIR,
-# VPNRS_M3_VARIANT=lab|kat|kat-rekey|retry (default lab),
+# Environment: VPNRS_VM (except local client-natt), VPNRS_M3_RUN_ID, VPNRS_M3_RUN_DIR,
+# VPNRS_M3_VARIANT=lab|kat|kat-rekey|retry|client-natt (last: disposable local Docker only),
 # VPNRS_M3_FAIL_AFTER_STEP=pki|network|gateway|secrets (failure injection for rollback tests).
 #
 # m3-seccomp.json is Docker's default profile (moby/profiles a0fa70805f74,
@@ -33,7 +33,19 @@
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
-source "$here/env.sh"
+# The opt-in local NAT-D lab must not use SSH or a published Docker port:
+# either could mask a client regression behind real address translation.
+if [ "${VPNRS_M3_VARIANT:-lab}" = client-natt ]; then
+    if [ "${VPNRS_DISPOSABLE_DOCKER:-}" != 1 ]; then
+        echo "client-natt requires explicit opt-in on a disposable local Docker lab" >&2
+        exit 1
+    fi
+    unset DOCKER_CONTEXT DOCKER_TLS_VERIFY DOCKER_CERT_PATH
+    export DOCKER_HOST=unix:///var/run/docker.sock
+    vm() { sh -c "$1"; }
+else
+    source "$here/env.sh"
+fi
 FX_TAG="m3-fixture"
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 source "$here/lib-fixture.sh"
@@ -138,8 +150,14 @@ render_strongswan_conf() {
     local out="$1" levels="$2" charon_extra="$3"
     python3 -I -c '
 import sys
-tpl = open(sys.argv[1]).read()
-sys.stdout.write(tpl.replace("@LOG_LEVELS@", sys.argv[2]).replace("@CHARON_EXTRA@", sys.argv[3]))
+# Expand whole placeholder lines only. Both names also occur in the
+# header comment, where a multiline replacement escapes the comment.
+lines = open(sys.argv[1]).read().splitlines()
+fields = {"@LOG_LEVELS@": sys.argv[2], "@CHARON_EXTRA@": sys.argv[3]}
+if any(lines.count(key) != 1 for key in fields):
+    sys.exit("invalid strongswan.conf template")
+for line in lines:
+    print(fields.get(line, line))
 ' "$here/m3-strongswan.conf" "$levels" "$charon_extra" > "$out"
 }
 
@@ -149,7 +167,12 @@ start_charon() {
     vm "docker exec -d '${cname}' /usr/lib/ipsec/charon" || fx_die "cannot start charon in ${cname}"
     vm "i=0; until docker exec '${cname}' test -S /var/run/charon.vici; do
             i=\$((i + 1)); [ \$i -lt 50 ] || exit 1; sleep 0.2
-        done" || fx_die "charon in ${cname} did not open its vici socket"
+        done" || {
+            # VICI has not loaded any credentials yet. Keep only sanitized
+            # startup diagnostics so a fixture failure is distinguishable.
+            vm "docker exec '${cname}' tail -n 15 /var/log/charon.log" 2>/dev/null | sanitize >&2 || true
+            fx_die "charon in ${cname} did not open its vici socket"
+        }
     vm "docker exec '${cname}' swanctl --load-all --noprompt" > "$RUN_DIR/${cname##*-}-load.txt" 2>&1 \
         || { sanitize < "$RUN_DIR/${cname##*-}-load.txt" >&2; fx_die "swanctl --load-all failed in ${cname}"; }
 }
@@ -381,9 +404,32 @@ remove_owned_resources() {
     return "$rc"
 }
 
+# kernel-libipsec otherwise forces UDP even if the connection has encap=no.
+RAW_ESP='    plugins {
+        kernel-libipsec {
+            raw_esp = yes
+        }
+    }'
+
+bridge_ip() {
+    local ip
+    ip="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$1")"
+    is_numeric_ip "$ip" || fx_die "no direct bridge address for $1"
+    printf '%s\n' "$ip"
+}
+
+natt_evidence() {
+    local role="$1" peer="$2" extra=()
+    if [ "$role" = proto ]; then
+        extra=("$RUN_DIR/leak/vpn-client-rs-live_ipsec_echo/trace")
+    fi
+    docker exec "$GATEWAY" cat "/var/log/natt-$role" \
+        | python3 -I "$here/m3-natt-check.py" "$role" "$vm_ip" "$peer" "${extra[@]}"
+}
+
 cmd_up() {
     variant="${VPNRS_M3_VARIANT:-lab}"
-    case "$variant" in lab|kat|kat-rekey|retry) ;; *) fx_die "unknown VPNRS_M3_VARIANT '$variant' (lab, kat, kat-rekey, retry)" ;; esac
+    case "$variant" in lab|kat|kat-rekey|retry|client-natt) ;; *) fx_die "unknown VPNRS_M3_VARIANT '$variant' (lab, kat, kat-rekey, retry, client-natt)" ;; esac
     created_any=0
     setup_ok=0
     on_exit() {
@@ -405,12 +451,16 @@ cmd_up() {
         *rootless*) fx_die "the VM's Docker daemon is rootless; the M3 lab expects a rootful daemon (${docker_security})" ;;
     esac
 
-    vm_ip="$(resolve_vm_ip)"
-    python3 -I -c '
+    local publish=""
+    if [ "$variant" != client-natt ]; then
+        vm_ip="$(resolve_vm_ip)"
+        publish="-p '$(publish_spec "$vm_ip" 4500/udp)'"
+        python3 -I -c '
 import ipaddress, sys
 if ipaddress.ip_address(sys.argv[1]) in ipaddress.ip_network(sys.argv[2]):
     sys.exit(1)
 ' "$vm_ip" "$TUN_NET" || fx_die "VM address ${vm_ip} lies inside the tunnel subnet ${TUN_NET}"
+    fi
 
     check_no_conflicts "$NET_NAME" "$GATEWAY" "$ORACLE"
 
@@ -441,9 +491,19 @@ for s in sys.argv[2].split():
 ' "$TUN_NET" "$subnets" || fx_die "run bridge subnet collides with the tunnel subnet"
     inject_failure network
 
-    vm "docker run -d --name '${GATEWAY}' --label vpnrs.m3=1 --label '${RUN_LABEL}' --label vpnrs.m3.role=gateway --label 'vpnrs.m3.variant=${variant}' --network '${NET_NAME}' --cap-add NET_ADMIN --device /dev/net/tun --sysctl net.ipv4.conf.all.rp_filter=2 --security-opt seccomp=/dev/stdin -p '$(publish_spec "$vm_ip" 4500/udp)' '${IMAGE}' sleep infinity >/dev/null" \
+    vm "docker run -d --name '${GATEWAY}' --label vpnrs.m3=1 --label '${RUN_LABEL}' --label vpnrs.m3.role=gateway --label 'vpnrs.m3.variant=${variant}' --network '${NET_NAME}' --cap-add NET_ADMIN --device /dev/net/tun --sysctl net.ipv4.conf.all.rp_filter=2 --security-opt seccomp=/dev/stdin ${publish} '${IMAGE}' sleep infinity >/dev/null" \
         < "$here/m3-seccomp.json" || fx_die "cannot start gateway container ${GATEWAY}"
-    gw_port="$(published_port "$GATEWAY" 4500/udp)"
+    if [ "$variant" = client-natt ]; then
+        vm_ip="$(bridge_ip "$GATEWAY")"
+        gw_port=4500
+        # The host must reach the gateway on this bridge without a next hop.
+        local bridge
+        bridge="$(docker network inspect -f '{{.Id}}' "$NET_NAME")"
+        ip -4 route get "$vm_ip" | grep -F " dev br-${bridge:0:12} " | grep -v ' via ' >/dev/null \
+            || fx_die "gateway is not directly on the fixture bridge"
+    else
+        gw_port="$(published_port "$GATEWAY" 4500/udp)"
+    fi
     inject_failure gateway
 
     apt_install "$GATEWAY" "$GW_PACKAGES"
@@ -456,8 +516,12 @@ for s in sys.argv[2].split():
     esac
 
     local levels="            ike = 2\n            cfg = 2\n            chd = 2\n            net = 1\n            knl = 1"
-    local charon_extra="" ike_proposals="default"
+    local charon_extra="" ike_proposals="default" encap=yes
     case "$variant" in
+        client-natt)
+            encap=no
+            charon_extra="$RAW_ESP"
+            ;;
         kat|kat-rekey) levels="            ike = 4\n            cfg = 2\n            chd = 4\n            enc = 3\n            net = 3\n            knl = 1" ;;
         # cookie_threshold counts half-open IKE SAs (receiver.c), so the first request on
         # an idle gateway never draws a COOKIE. up leaves one half-open SA from a probe,
@@ -470,7 +534,7 @@ for s in sys.argv[2].split():
     render_strongswan_conf "$RUN_DIR/gw-strongswan.conf" "$(printf '%b' "$levels")" "$(printf '%b' "$charon_extra")"
     write_secrets_conf "$RUN_DIR/gw-secrets.conf" "${USERS[@]}"
     feed_file "$GATEWAY" "$RUN_DIR/gw-strongswan.conf" /etc/strongswan.conf
-    sed "s/@IKE_PROPOSALS@/${ike_proposals}/" "$here/m3-swanctl.conf" > "$RUN_DIR/gw-swanctl.conf"
+    sed "s/@IKE_PROPOSALS@/${ike_proposals}/;s/encap = yes/encap = ${encap}/" "$here/m3-swanctl.conf" > "$RUN_DIR/gw-swanctl.conf"
     feed_file "$GATEWAY" "$RUN_DIR/gw-swanctl.conf" /etc/swanctl/swanctl.conf
     feed_file "$GATEWAY" "$PKI_DIR/ca.crt" /etc/swanctl/x509ca/ca.crt
     feed_file "$GATEWAY" "$PKI_DIR/gw.crt" /etc/swanctl/x509/gw.crt
@@ -487,7 +551,28 @@ for s in sys.argv[2].split():
     module_checkpoint after-start
     compare_modules before after-start || fx_die "starting charon changed the VM's IPsec modules"
 
-    vm "docker exec -d '${GATEWAY}' socat TCP-LISTEN:7,bind=${GW_INNER_IP},reuseaddr,fork EXEC:cat" \
+    local echo_exec=cat
+    if [ "$variant" = client-natt ]; then
+        # Capture the gateway's view while the exact tunnel is active. The
+        # self-check is local; only the two assigned virtual addresses count.
+        echo_exec=/usr/local/bin/natt-echo
+        cat > "$RUN_DIR/natt-echo" <<'ECHO'
+#!/bin/sh
+set -eu
+case "$SOCAT_PEERADDR" in
+    10.209.0.1) exec cat ;;
+    10.209.0.2) user=proto ;;
+    10.209.0.3) user=oracle ;;
+    *) exit 1 ;;
+esac
+umask 077
+swanctl --list-sas --ike "rw-$user" --raw > "/var/log/natt-$user"
+exec cat
+ECHO
+        feed_file "$GATEWAY" "$RUN_DIR/natt-echo" "$echo_exec"
+        docker exec "$GATEWAY" chmod 700 "$echo_exec"
+    fi
+    vm "docker exec -d '${GATEWAY}' socat TCP-LISTEN:7,bind=${GW_INNER_IP},reuseaddr,fork EXEC:${echo_exec}" \
         || fx_die "cannot start TCP echo inside ${GATEWAY}"
     vm "i=0; until [ \"\$(docker exec '${GATEWAY}' sh -c 'echo self-check | socat -T2 - TCP:${GW_INNER_IP}:7' 2>/dev/null)\" = self-check ]; do
             i=\$((i + 1)); [ \$i -lt 25 ] || exit 1; sleep 0.2
@@ -554,7 +639,11 @@ oracle_steps() {
             esp="aes256gcm16"
             ;;
     esac
-    local conf="$RUN_DIR/oracle-swanctl.conf" oid pfs_conn=""
+    local conf="$RUN_DIR/oracle-swanctl.conf" oid pfs_conn="" encap=yes extra=""
+    if [ "$variant" = client-natt ]; then
+        encap=no
+        extra="$RAW_ESP"
+    fi
     oid="$(eap_id oracle)"
     if [ "$variant" = "kat-rekey" ]; then
         # The gateway's rw-rekey-pfs connection: the same IKE suite, ECP-256 in CHILD rekeys.
@@ -591,7 +680,7 @@ ${pfs_conn}
         remote_addrs = ${vm_ip}
         remote_port = ${gw_port}
         local_port = 4500
-        encap = yes
+        encap = ${encap}
         vips = 0.0.0.0
         proposals = ${proposals}
         local {
@@ -613,7 +702,7 @@ ${pfs_conn}
 }
 include conf.d/*.conf
 EOF
-    render_strongswan_conf "$RUN_DIR/oracle-strongswan.conf" "$(printf '            ike = 2\n            cfg = 2\n            chd = 2')" "" \
+    render_strongswan_conf "$RUN_DIR/oracle-strongswan.conf" "$(printf '            ike = 2\n            cfg = 2\n            chd = 2')" "$extra" \
         || fx_die "cannot render the oracle's strongswan.conf"
     if [ "$variant" = "kat-rekey" ]; then
         write_secrets_conf "$RUN_DIR/oracle-secrets.conf" oracle rekey-pfs
@@ -658,6 +747,9 @@ EOF
     [ "$reply" = "$marker" ] || fx_die "oracle echo mismatch (expected '${marker}', got '${reply}')"
     after="$(ipsec0_packets "$GATEWAY")"
     [ "$after" -gt "$before" ] || fx_die "gateway ipsec0 counters did not grow across the echo (${before} -> ${after})"
+    if [ "$variant" = client-natt ]; then
+        natt_evidence oracle "$(bridge_ip "$ORACLE")" || fx_die "control did not negotiate plain ESP"
+    fi
     echo "oracle: tunnel echo returned marker ${marker}"
     echo "userspace-esp: gateway ipsec0 packets ${before} -> ${after}; kernel-libipsec loaded ahead of kernel-netlink; XFRM netlink blocked by seccomp"
     grep -E 'selected proposal|established' "$RUN_DIR/oracle.log" | sed -E 's/^[0-9]{2}\[[A-Z]{3}\] //' | sort -u | head -n 6 \
@@ -812,6 +904,9 @@ cmd_ipsec0() {
 cmd_sas() {
     load_state
     [ -n "${2:-}" ] || fx_die "usage: m3-fixture.sh sas <eap-id>"
+    if [ "$variant" = client-natt ] && [ "$2" != "$(eap_id proto)" ]; then
+        fx_die "client-natt sas expects only its own proto user"
+    fi
     sas_count "$2" 1
 }
 
@@ -917,6 +1012,13 @@ case "$cmd" in
     server-log) cmd_server_log ;;
     sas) cmd_sas "$@" ;;
     ipsec0) cmd_ipsec0 ;;
+    natt-evidence)
+        [ "${VPNRS_M3_VARIANT:-lab}" = client-natt ] || fx_die "not a client-natt run"
+        load_state
+        [ "$variant" = client-natt ] || fx_die "not a client-natt fixture"
+        peer="$(docker network inspect -f '{{(index .IPAM.Config 0).Gateway}}' "$network")"
+        natt_evidence proto "$peer"
+        ;;
     env) cmd_env ;;
     user-env) cmd_user_env "$@" ;;
     dns-stats) cmd_dns_stats ;;

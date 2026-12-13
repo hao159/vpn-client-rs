@@ -441,13 +441,31 @@ impl TunnelSession {
         engine: Arc<dyn VpnEngine>,
         opts: SessionOptions,
     ) -> Result<TunnelSession> {
-        if opts.event_capacity == 0 || opts.packet_capacity == 0 {
+        Self::connect_with_events(engine, opts, None).await
+    }
+
+    /// As [`Self::connect`], but optionally routes events to an application-owned
+    /// receiver from the first attempt through shutdown. With an external sender,
+    /// [`Self::take_events`] returns `None`; there is no second queue or relay task.
+    /// Drain it concurrently with connect: sends are best effort, not backpressure.
+    pub async fn connect_with_events(
+        engine: Arc<dyn VpnEngine>,
+        opts: SessionOptions,
+        events: Option<mpsc::Sender<SessionEvent>>,
+    ) -> Result<TunnelSession> {
+        if (events.is_none() && opts.event_capacity == 0) || opts.packet_capacity == 0 {
             return Err(VpnError::Config(
                 "event_capacity and packet_capacity must be at least 1".into(),
             ));
         }
         let (state_tx, _) = watch::channel(SessionState::Connecting);
-        let (events_tx, events_rx) = mpsc::channel(opts.event_capacity);
+        let (events_tx, events_rx) = match events {
+            Some(tx) => (tx, None),
+            None => {
+                let (tx, rx) = mpsc::channel(opts.event_capacity);
+                (tx, Some(rx))
+            }
+        };
         let session_cancel = opts.cancel.child_token();
 
         match connect_attempts_raw(&engine, &opts, &state_tx, &events_tx, &session_cancel).await {
@@ -467,7 +485,7 @@ impl TunnelSession {
                     capabilities: engine.capabilities(),
                     state_tx,
                     events_tx,
-                    events_rx: Some(events_rx),
+                    events_rx,
                     packets: Some(tunnel.packets),
                     session_cancel,
                     shutdown_timeout: opts.shutdown_timeout,
@@ -590,7 +608,8 @@ impl TunnelSession {
         self.state_tx.subscribe()
     }
 
-    /// Takes the event receiver; returns `None` after the first call.
+    /// Takes the event receiver; returns `None` after the first call, or if
+    /// [`Self::connect_with_events`] was given an external sender.
     pub fn take_events(&mut self) -> Option<mpsc::Receiver<SessionEvent>> {
         self.events_rx.take()
     }

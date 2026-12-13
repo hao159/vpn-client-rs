@@ -198,6 +198,29 @@ fn the_m2_client_config_imports_and_loads() {
 }
 
 #[test]
+fn password_only_import_needs_no_client_key_and_keeps_the_server_pin() {
+    let setup = Setup::new("password-only.ovpn");
+    setup.write("auth.txt", format!("alice\n{PASSWORD}\n").as_bytes());
+    let out = setup.import("password-only.ovpn", &[]);
+    assert_imported(&setup, &out);
+    assert_eq!(setup.written(), ["office.ca.crt", "office.toml"]);
+    assert!(!stderr(&out).contains(PASSWORD));
+    assert!(!String::from_utf8_lossy(&out.stdout).contains(PASSWORD));
+    for name in setup.written() {
+        let text = fs::read_to_string(setup.profiles.path().join(name)).unwrap();
+        assert!(!text.contains(PASSWORD));
+    }
+
+    let config = setup.load();
+    assert!(config.client_cert.is_none());
+    assert_eq!(config.verify_x509_name.as_deref(), Some("vpnrs-m2-server"));
+    assert!(!config.insecure_any_server_name);
+    let auth = config.user_auth.unwrap();
+    assert_eq!(auth.username, "alice");
+    assert!(auth.password.is_none(), "the imported profile must prompt");
+}
+
+#[test]
 fn provider_files_import_with_every_path_listed_and_no_password() {
     let setup = Setup::new("provider-files.ovpn");
     setup.provider_files();

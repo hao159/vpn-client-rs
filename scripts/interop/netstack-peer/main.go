@@ -4,11 +4,11 @@
 // It runs wireguard-go on a userspace network stack, so it needs no TUN device, driver,
 // root or administrator rights, and it shares no code with the client's boringtun
 // engine. It listens for WireGuard on 127.0.0.1:51820 only and fails when that port is
-// taken. Inside the tunnel, at 10.99.0.1, it serves:
+// taken. Inside the tunnel, at 10.99.0.1 and fd99::1, it serves:
 //
 //   - a TCP echo on port 7,
 //   - a UDP echo on port 7,
-//   - DNS over UDP on port 53, where desktop.test has one A record, 10.99.0.7.
+//   - DNS over UDP on port 53: desktop.test A 10.99.0.7 and v6.test AAAA fd99::7.
 //
 // At start it generates both key pairs and writes the client profile <name>.toml and
 // its key file <name>.key into -profile-dir, which must not exist yet (directory 0700
@@ -54,6 +54,7 @@ const (
 	echoPort      = 7
 	dnsPort       = 53
 	dnsName       = "desktop.test."
+	dnsName6      = "v6.test."
 	dnsTTL        = 60
 	handshakeOK   = "HANDSHAKE ok\n"
 	pollInterval  = 100 * time.Millisecond
@@ -63,13 +64,17 @@ const (
 )
 
 var (
-	loopback  = netip.MustParseAddr("127.0.0.1")
-	peerIP    = netip.MustParseAddr("10.99.0.1")
-	clientIP  = netip.MustParseAddr("10.99.0.2")
-	dnsAnswer = netip.MustParseAddr("10.99.0.7")
-	tunnelNet = netip.MustParsePrefix("10.99.0.0/24")
-	validName = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
-	errUsage  = errors.New("usage")
+	loopback   = netip.MustParseAddr("127.0.0.1")
+	peerIP     = netip.MustParseAddr("10.99.0.1")
+	peerIP6    = netip.MustParseAddr("fd99::1")
+	clientIP6  = netip.MustParseAddr("fd99::2")
+	tunnelNet6 = netip.MustParsePrefix("fd99::/64")
+	dnsAnswer6 = netip.MustParseAddr("fd99::7")
+	clientIP   = netip.MustParseAddr("10.99.0.2")
+	dnsAnswer  = netip.MustParseAddr("10.99.0.7")
+	tunnelNet  = netip.MustParsePrefix("10.99.0.0/24")
+	validName  = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+	errUsage   = errors.New("usage")
 )
 
 func main() {
@@ -123,16 +128,16 @@ func run() error {
 		log.Print("negative control: the profile names an unrelated peer public key")
 	}
 
-	tun, tnet, err := netstack.CreateNetTUN([]netip.Addr{peerIP}, nil, tunnelMTU)
+	tun, tnet, err := netstack.CreateNetTUN([]netip.Addr{peerIP, peerIP6}, nil, tunnelMTU)
 	if err != nil {
 		return fmt.Errorf("create netstack: %w", err)
 	}
 	dev := device.NewDevice(tun, &loopbackBind{}, device.NewLogger(device.LogLevelError, "wireguard: "))
 	defer dev.Close()
 	// The peer has no endpoint: it learns the client's address from the handshake.
-	uapi := fmt.Sprintf("private_key=%s\nlisten_port=%d\nreplace_peers=true\npublic_key=%s\nallowed_ip=%s\n",
+	uapi := fmt.Sprintf("private_key=%s\nlisten_port=%d\nreplace_peers=true\npublic_key=%s\nallowed_ip=%s\nallowed_ip=%s\n",
 		hex.EncodeToString(peerKeys.private[:]), listenPort,
-		hex.EncodeToString(clientKeys.public[:]), netip.PrefixFrom(clientIP, 32))
+		hex.EncodeToString(clientKeys.public[:]), netip.PrefixFrom(clientIP, 32), netip.PrefixFrom(clientIP6, 128))
 	if err := dev.IpcSet(uapi); err != nil {
 		return fmt.Errorf("configure device: %w", err)
 	}
@@ -140,21 +145,27 @@ func run() error {
 		return fmt.Errorf("listen on %s: %w", netip.AddrPortFrom(loopback, listenPort), err)
 	}
 
-	tcpEcho, err := tnet.ListenTCP(net.TCPAddrFromAddrPort(netip.AddrPortFrom(peerIP, echoPort)))
-	if err != nil {
-		return fmt.Errorf("tunnel TCP echo listener: %w", err)
+	for _, addr := range []netip.Addr{peerIP, peerIP6} {
+		tcpEcho, err := tnet.ListenTCP(net.TCPAddrFromAddrPort(netip.AddrPortFrom(addr, echoPort)))
+		if err != nil {
+			return fmt.Errorf("tunnel TCP echo listener: %w", err)
+		}
+		defer tcpEcho.Close()
+		udpEcho, err := tnet.ListenUDP(net.UDPAddrFromAddrPort(netip.AddrPortFrom(addr, echoPort)))
+		if err != nil {
+			return fmt.Errorf("tunnel UDP echo listener: %w", err)
+		}
+		defer udpEcho.Close()
+		dns, err := tnet.ListenUDP(net.UDPAddrFromAddrPort(netip.AddrPortFrom(addr, dnsPort)))
+		if err != nil {
+			return fmt.Errorf("tunnel DNS listener: %w", err)
+		}
+		defer dns.Close()
+
+		go serveTCPEcho(tcpEcho)
+		go serveUDPEcho(udpEcho)
+		go serveDNS(dns)
 	}
-	defer tcpEcho.Close()
-	udpEcho, err := tnet.ListenUDP(net.UDPAddrFromAddrPort(netip.AddrPortFrom(peerIP, echoPort)))
-	if err != nil {
-		return fmt.Errorf("tunnel UDP echo listener: %w", err)
-	}
-	defer udpEcho.Close()
-	dns, err := tnet.ListenUDP(net.UDPAddrFromAddrPort(netip.AddrPortFrom(peerIP, dnsPort)))
-	if err != nil {
-		return fmt.Errorf("tunnel DNS listener: %w", err)
-	}
-	defer dns.Close()
 
 	if err := writeProfile(*profileDir, *profileName, clientKeys.private, profilePeerKey); err != nil {
 		return err
@@ -162,9 +173,6 @@ func run() error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	go serveTCPEcho(tcpEcho)
-	go serveUDPEcho(udpEcho)
-	go serveDNS(dns)
 	go watchDevice(ctx, dev, *statusFile)
 
 	fmt.Println("READY")
@@ -212,18 +220,18 @@ func writeProfile(dir, name string, clientPrivate, peerPublic [32]byte) error {
 
 [wireguard]
 private_key_file = %q
-addresses = ["%s"]
+addresses = ["%s", "%s"]
 dns = ["%s"]
 mtu = %d
 
 [wireguard.peer]
 public_key = "%s"
 endpoint = "%s"
-allowed_ips = ["%s"]
+allowed_ips = ["%s", "%s"]
 persistent_keepalive = %d
-`, keyFile, netip.PrefixFrom(clientIP, 32), peerIP, tunnelMTU,
+`, keyFile, netip.PrefixFrom(clientIP, 32), netip.PrefixFrom(clientIP6, 128), peerIP, tunnelMTU,
 		base64.StdEncoding.EncodeToString(peerPublic[:]), netip.AddrPortFrom(loopback, listenPort),
-		tunnelNet, keepaliveSecs)
+		tunnelNet, tunnelNet6, keepaliveSecs)
 	if err := createFile(filepath.Join(dir, name+".toml"), profile); err != nil {
 		return fmt.Errorf("write client profile: %w", err)
 	}
@@ -347,8 +355,8 @@ func serveDNS(c net.PacketConn) {
 	}
 }
 
-// answerDNS answers one query: desktop.test IN A gets one record, other types for that
-// name get an empty NOERROR answer, and every other name gets NXDOMAIN.
+// answerDNS answers one query: desktop.test IN A and v6.test IN AAAA get one record each,
+// other types for either name get an empty NOERROR answer, and every other name gets NXDOMAIN.
 func answerDNS(query []byte) ([]byte, error) {
 	var p dnsmessage.Parser
 	header, err := p.Start(query)
@@ -373,7 +381,9 @@ func answerDNS(query []byte) ([]byte, error) {
 		Authoritative:    true,
 		RecursionDesired: header.RecursionDesired,
 	}
-	known := strings.EqualFold(question.Name.String(), dnsName) && question.Class == dnsmessage.ClassINET
+	v4 := strings.EqualFold(question.Name.String(), dnsName)
+	v6 := strings.EqualFold(question.Name.String(), dnsName6)
+	known := (v4 || v6) && question.Class == dnsmessage.ClassINET
 	switch {
 	case header.OpCode != 0:
 		reply.RCode = dnsmessage.RCodeNotImplemented
@@ -389,12 +399,17 @@ func answerDNS(query []byte) ([]byte, error) {
 	if err := b.Question(question); err != nil {
 		return nil, err
 	}
-	if reply.RCode == dnsmessage.RCodeSuccess && question.Type == dnsmessage.TypeA {
+	if reply.RCode == dnsmessage.RCodeSuccess && ((v4 && question.Type == dnsmessage.TypeA) || (v6 && question.Type == dnsmessage.TypeAAAA)) {
 		if err := b.StartAnswers(); err != nil {
 			return nil, err
 		}
 		rr := dnsmessage.ResourceHeader{Name: question.Name, Class: dnsmessage.ClassINET, TTL: dnsTTL}
-		if err := b.AResource(rr, dnsmessage.AResource{A: dnsAnswer.As4()}); err != nil {
+		if v6 {
+			err = b.AAAAResource(rr, dnsmessage.AAAAResource{AAAA: dnsAnswer6.As16()})
+		} else {
+			err = b.AResource(rr, dnsmessage.AResource{A: dnsAnswer.As4()})
+		}
+		if err != nil {
 			return nil, err
 		}
 	}

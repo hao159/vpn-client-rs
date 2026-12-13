@@ -1,0 +1,31 @@
+[package]
+name = "vpn-sstp"
+description = "SSTP v1 userspace engine with EAP-TLS and IPCP"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+vpn-ppp-eap = { path = "../vpn-ppp-eap", version = "0.1.0" }
+vpn-core.workspace = true
+async-trait.workspace = true
+ipnet.workspace = true
+getrandom.workspace = true
+httparse.workspace = true
+ring.workspace = true
+rustls-webpki.workspace = true
+rustls.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio-rustls.workspace = true
+tokio.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

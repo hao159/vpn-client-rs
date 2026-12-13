@@ -59,7 +59,7 @@ flowchart LR
 | 1 | [Release policy ADR and roadmap](./phase-01-release-policy-adr.md) | Done |
 | 2 | [Parser fuzzing in CI](./phase-02-parser-fuzzing.md) | Merged (#11): 22 targets, 30-minute campaign clean |
 | 3 | [Windows key-file ACL checks](./phase-03-windows-key-file-acl.md) | Merged (#9) |
-| 4 | [Traffic-leak audit](./phase-04-traffic-leak-audit.md) | Merged (#10); live runs blocked on `VPNRS_VM` |
+| 4 | [Traffic-leak audit](./phase-04-traffic-leak-audit.md) | Merged (#10); [M6/M7 live reruns](../../docs/reports/leak-audit-0.1.0.md#live-results) recorded for prior revisions |
 | 5 | [Release-build benchmarks](./phase-05-release-benchmarks.md) | Merged (#12) |
 | 6 | [Security review passes](./phase-06-security-review.md) | Merged (#13 and #9); human review open |
 | 7 | [Release 0.1.0](./phase-07-release-0-1-0.md) | Pending: blocked on M4 closing and user approval |

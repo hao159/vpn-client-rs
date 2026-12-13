@@ -1,0 +1,61 @@
+name: Linux peer lab
+
+# Pushing the dedicated review branch is the opt-in. Never run the privileged
+# Docker peers in a pull_request context or on a self-hosted runner.
+on:
+  push:
+    branches: [ci/linux-peer-lab]
+
+permissions:
+  contents: read
+
+jobs:
+  interop:
+    if: github.repository == 'hao159/vpn-client-rs' && github.ref == 'refs/heads/ci/linux-peer-lab'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [client-natt, auth-only, cli-auth-only, auth-only-token]
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Require native Docker, TUN and tracing; never fall back to a VM
+        run: |
+          test "$(id -u)" != 0
+          test -S /var/run/docker.sock && test -c /dev/net/tun || {
+            echo "::error::Runner lacks local Docker or the TUN device"
+            exit 1
+          }
+          docker --host unix:///var/run/docker.sock version
+          ip -Version
+          strace -yy -o /dev/null true
+          openssl version
+          python3 -I scripts/interop/m3-natt-check.py selftest
+          bash scripts/interop/m2-host-test.sh
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: 1.100.1
+      - run: cargo fetch --locked --quiet
+      - name: Run stock peer and exact live test under audit
+        env:
+          CARGO_NET_OFFLINE: 'true'
+          VPNRS_DISPOSABLE_DOCKER: '1'
+          LAB_CASE: ${{ matrix.case }}
+        run: |
+          umask 077
+          case "$LAB_CASE" in
+            client-natt) scripts/interop/run-m3.sh client-natt ;;
+            auth-only) scripts/interop/run-m2.sh --leak-audit auth-only ;;
+            cli-auth-only) scripts/interop/run-m2.sh cli-auth-only ;;
+            auth-only-token) scripts/interop/run-m2.sh --leak-audit auth-only-token ;;
+            *) exit 2 ;;
+          esac
+          git diff --exit-code -- Cargo.lock
+      # No upload: raw logs, generated credentials and traces never become artifacts.

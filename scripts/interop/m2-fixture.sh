@@ -28,6 +28,8 @@
 #                      renegotiation that replaces it starts
 #   reneg-client       server reneg-sec 0: only the client renegotiates
 #   auth               auth-user-pass-verify via-file script (password from a run file)
+#   auth-only          password only; neither client has a certificate or private key
+#   auth-only-token    auth-only with auth-gen-token, reneg-sec 15, hand-window 6 (local only)
 #   auth-token         auth plus auth-gen-token, reneg-sec 60, hand-window 25
 #   tls-crypt, tls-auth
 #                      a static key from `openvpn --genkey` (tls-auth key direction 0)
@@ -35,14 +37,15 @@
 #   failover-blackhole a second published port whose packets are dropped, no reply
 #   dns                a DNS responder (m1-dns-peer.py) and a UDP echo on 10.208.0.1
 #
-# Environment: VPNRS_VM (required), VPNRS_M2_RUN_ID, VPNRS_M2_RUN_DIR,
+# Environment: VPNRS_VM (except local auth-only), VPNRS_DISPOSABLE_DOCKER=1
+# (auth-only on disposable native Linux Docker, no SSH or published ports), VPNRS_M2_RUN_ID, VPNRS_M2_RUN_DIR,
 # VPNRS_M2_VARIANT (above), VPNRS_M2_IMAGE
 # (default alpine:3.23, falls back to debian:trixie-slim when the pull fails),
 # VPNRS_M2_FAIL_AFTER_STEP=pki|network|server|keys (failure injection for rollback tests).
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
-source "$here/env.sh"
+source "$here/m2-host.sh"
 
 die() {
     echo "m2-fixture: $*" >&2
@@ -53,6 +56,7 @@ if [ "$(id -u)" -eq 0 ]; then
     die "refusing to run as root"
 fi
 
+m2_host "${VPNRS_M2_VARIANT:-lab}"
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 cmd="${1:-}"
 
@@ -91,6 +95,10 @@ AUTH_USER="vpnrs"
 PROTO_ADDR="10.208.0.2/24"
 DEFAULT_IMAGE="alpine:3.23"
 FALLBACK_IMAGE="debian:trixie-slim"
+
+is_certless() {
+    [ "$1" = auth-only ] || [ "$1" = auth-only-token ]
+}
 
 # Replace auth-token values and long hex runs (key or session material) in logs.
 sanitize() {
@@ -347,6 +355,10 @@ EOF
             -subj "/CN=vpnrs-m2-ca-${RUN_ID}" -keyout ca.key -out ca.crt 2>/dev/null
         local name cn eku serial
         for name in server proto oracle; do
+            # No client certificate can be used accidentally in the auth-only run.
+            if is_certless "$variant" && [ "$name" != server ]; then
+                continue
+            fi
             case "$name" in
                 server) cn="vpnrs-m2-server"; eku="serverAuth" ;;
                 proto)  cn="vpnrs-proto";     eku="clientAuth" ;;
@@ -371,11 +383,12 @@ EOF
 
 select_image() {
     local image="${VPNRS_M2_IMAGE:-$DEFAULT_IMAGE}"
+    if [ "$m2_local" = 1 ]; then image="$m2_local_image"; fi
     if vm "docker pull -q '${image}' >/dev/null"; then
         printf '%s\n' "$image"
         return 0
     fi
-    [ -z "${VPNRS_M2_IMAGE:-}" ] || die "cannot pull ${image}"
+    [ "$m2_local" = 0 ] && [ -z "${VPNRS_M2_IMAGE:-}" ] || die "cannot pull ${image}"
     echo "m2-fixture: cannot pull ${DEFAULT_IMAGE}; falling back to ${FALLBACK_IMAGE}" >&2
     vm "docker pull -q '${FALLBACK_IMAGE}' >/dev/null" || die "cannot pull ${FALLBACK_IMAGE}"
     printf '%s\n' "$FALLBACK_IMAGE"
@@ -389,7 +402,13 @@ inject_failure() {
 
 write_server_conf() {
     local out="$1" variant="$2"
-    cat "$here/m2-server.conf" > "$out"
+    if is_certless "$variant"; then
+        # Only this disposable variant authenticates clients by password alone.
+        sed '/^remote-cert-tls client$/d' "$here/m2-server.conf" > "$out"
+        printf 'verify-client-cert none\nusername-as-common-name\n' >> "$out"
+    else
+        cat "$here/m2-server.conf" > "$out"
+    fi
     case "$variant" in
         lab) ;;
         compress-stub-v2)
@@ -412,11 +431,13 @@ write_server_conf() {
         reneg-client)
             printf '# variant: reneg-client (the server never starts a renegotiation)\nreneg-sec 0\n' >> "$out"
             ;;
-        auth|auth-token)
+        auth|auth-only|auth-only-token|auth-token)
             {
                 printf '# variant: %s (username and password checked by a via-file script)\n' "$variant"
                 printf 'script-security 2\nauth-user-pass-verify /etc/openvpn/auth.sh via-file\n'
-                if [ "$variant" = auth-token ]; then
+                if [ "$variant" = auth-only-token ]; then
+                    printf 'auth-gen-token\nreneg-sec 15\nhand-window 6\n'
+                elif [ "$variant" = auth-token ]; then
                     # The token renewal period defaults to reneg-sec and must be at least
                     # twice hand-window, or the server refuses to start.
                     printf 'auth-gen-token\nreneg-sec 60\nhand-window 25\n'
@@ -436,7 +457,7 @@ write_server_conf() {
         dns)
             printf '# variant: dns (DNS responder and UDP echo on the pushed DNS address)\n' >> "$out"
             ;;
-        *) die "unknown VPNRS_M2_VARIANT '$variant' (lab, compress-stub-v2, kat, tls12, reneg, tran-window, reneg-client, auth, auth-token, tls-crypt, tls-auth, failover, failover-blackhole, dns)" ;;
+        *) die "unknown VPNRS_M2_VARIANT '$variant' (lab, compress-stub-v2, kat, tls12, reneg, tran-window, reneg-client, auth, auth-only, auth-only-token, auth-token, tls-crypt, tls-auth, failover, failover-blackhole, dns)" ;;
     esac
 }
 
@@ -472,8 +493,12 @@ write_ovpn_env() {
         printf 'export VPNRS_OVPN_RUN_ID=%q\n' "$RUN_ID"
         printf 'export VPNRS_OVPN_REMOTE=%q\n' "$(format_endpoint "$vm_ip" "$server_port")"
         printf 'export VPNRS_OVPN_CA=%q\n' "$PKI_DIR/ca.crt"
-        printf 'export VPNRS_OVPN_CERT=%q\n' "$PKI_DIR/proto.crt"
-        printf 'export VPNRS_OVPN_KEY=%q\n' "$PKI_DIR/proto.key"
+        if is_certless "$variant"; then
+            echo 'unset VPNRS_OVPN_CERT VPNRS_OVPN_KEY'
+        else
+            printf 'export VPNRS_OVPN_CERT=%q\n' "$PKI_DIR/proto.crt"
+            printf 'export VPNRS_OVPN_KEY=%q\n' "$PKI_DIR/proto.key"
+        fi
         printf 'export VPNRS_OVPN_EXPECTED_ADDR=%q\n' "$PROTO_ADDR"
         printf 'export VPNRS_OVPN_SERVER_LOG=%q\n' "$RUN_DIR/server.log"
         printf 'export VPNRS_OVPN_SERVER_NAME=%q\n' "vpnrs-m2-server"
@@ -494,10 +519,14 @@ write_ovpn_env() {
 # Per-variant server state that must exist before openvpn starts.
 setup_variant() {
     case "$1" in
-        auth|auth-token)
+        auth|auth-only|auth-only-token|auth-token)
+            # In auth-only the username supplies the CCD name. The stock oracle
+            # and Rust client use the same account sequentially, never concurrently.
+            local user="$AUTH_USER"
+            if is_certless "$1"; then user=vpnrs-proto; fi
             (
                 umask 077
-                printf '%s\n%s\n' "$AUTH_USER" "$(head -c 18 /dev/urandom | base64 | tr '+/' '-_')" \
+                printf '%s\n%s\n' "$user" "$(head -c 18 /dev/urandom | base64 | tr '+/' '-_')" \
                     > "$RUN_DIR/auth.txt"
             ) || die "cannot write the run password file"
             feed_file "$SERVER" "$RUN_DIR/auth.txt" /etc/openvpn/auth-user
@@ -558,12 +587,14 @@ cmd_up() {
     vm "test -c /dev/net/tun" || die "/dev/net/tun missing on VM"
 
     local vm_ip
-    vm_ip="$(resolve_vm_ip)"
-    python3 -I -c '
+    if [ "$m2_local" = 0 ]; then
+        vm_ip="$(resolve_vm_ip)"
+        python3 -I -c '
 import ipaddress, sys
 if ipaddress.ip_address(sys.argv[1]) in ipaddress.ip_network(sys.argv[2]):
     sys.exit(1)
 ' "$vm_ip" "$TUN_NET" || die "VM address ${vm_ip} lies inside the tunnel subnet ${TUN_NET}"
+    fi
 
     check_no_conflicts
 
@@ -594,15 +625,22 @@ for s in sys.argv[2].split():
 ' "$TUN_NET" "$subnets" || die "run bridge subnet collides with the tunnel subnet"
     inject_failure network
 
-    local dead_cport publish
-    dead_cport="$(dead_container_port "$variant")"
-    publish="-p '$(publish_spec "$vm_ip" 1194)'"
-    [ -n "$dead_cport" ] && publish="$publish -p '$(publish_spec "$vm_ip" "$dead_cport")'"
+    local dead_cport="" publish=""
+    if [ "$m2_local" = 0 ]; then
+        dead_cport="$(dead_container_port "$variant")"
+        publish="-p '$(publish_spec "$vm_ip" 1194)'"
+        [ -n "$dead_cport" ] && publish="$publish -p '$(publish_spec "$vm_ip" "$dead_cport")'"
+    fi
     vm "docker run -d --name '${SERVER}' --label vpnrs.m2=1 --label '${RUN_LABEL}' --label vpnrs.m2.role=server --label 'vpnrs.m2.variant=${variant}' --network '${NET_NAME}' --cap-add NET_ADMIN --device /dev/net/tun ${publish} '${image}' sleep infinity >/dev/null" \
         || die "cannot start server container ${SERVER}"
     local server_port dead_port=""
-    server_port="$(published_port 1194)"
-    [ -n "$dead_cport" ] && dead_port="$(published_port "$dead_cport")"
+    if [ "$m2_local" = 1 ]; then
+        vm_ip="$(m2_direct_ip "$SERVER" "$NET_NAME")"
+        server_port=1194
+    else
+        server_port="$(published_port 1194)"
+        [ -n "$dead_cport" ] && dead_port="$(published_port "$dead_cport")"
+    fi
     inject_failure server
 
     local pkgs="openvpn socat"
@@ -702,22 +740,28 @@ oracle_steps() {
         echo "remote ${vm_ip} ${server_port}"
         echo "nobind"
         echo "ca /etc/openvpn/pki/ca.crt"
-        echo "cert /etc/openvpn/pki/oracle.crt"
-        echo "key /etc/openvpn/pki/oracle.key"
+        if is_certless "$variant"; then
+            echo "verify-x509-name vpnrs-m2-server name"
+        else
+            echo "cert /etc/openvpn/pki/oracle.crt"
+            echo "key /etc/openvpn/pki/oracle.key"
+        fi
         echo "remote-cert-tls server"
         echo "data-ciphers AES-256-GCM"
         echo "explicit-exit-notify 1"
         echo "verb ${verb}"
         case "$variant" in
-            auth|auth-token) echo "auth-user-pass /etc/openvpn/auth.txt" ;;
+            auth|auth-only|auth-only-token|auth-token) echo "auth-user-pass /etc/openvpn/auth.txt" ;;
             tls-crypt) echo "tls-crypt /etc/openvpn/pki/static.key" ;;
             tls-auth) echo "tls-auth /etc/openvpn/pki/static.key 1" ;;
             reneg-client) echo "reneg-sec 15" ;;
         esac
     } > "$conf"
     feed_file "$ORACLE" "$PKI_DIR/ca.crt" /etc/openvpn/pki/ca.crt
-    feed_file "$ORACLE" "$PKI_DIR/oracle.crt" /etc/openvpn/pki/oracle.crt
-    feed_file "$ORACLE" "$PKI_DIR/oracle.key" /etc/openvpn/pki/oracle.key
+    if ! is_certless "$variant"; then
+        feed_file "$ORACLE" "$PKI_DIR/oracle.crt" /etc/openvpn/pki/oracle.crt
+        feed_file "$ORACLE" "$PKI_DIR/oracle.key" /etc/openvpn/pki/oracle.key
+    fi
     feed_file "$ORACLE" "$conf" /etc/openvpn/client.conf
     if [ -f "$RUN_DIR/auth.txt" ]; then
         feed_file "$ORACLE" "$RUN_DIR/auth.txt" /etc/openvpn/auth.txt
@@ -820,14 +864,17 @@ oracle_variant_check() {
             [ "$n" -ge 2 ] || die "the oracle's own renegotiation did not complete (${n} TLS handshakes)"
             echo "oracle-variant: reneg-client PASS (${n} TLS handshakes with oracle reneg-sec 15, echo after renegotiation)"
             ;;
-        auth)
+        auth|auth-only)
             n="$(evidence_value auth-count)"
             [ "$n" -ge 1 ] || die "the verify script did not run for the oracle"
-            echo "oracle-variant: auth PASS (verify script ran ${n} time(s))"
+            echo "oracle-variant: ${variant} PASS (verify script ran ${n} time(s))"
             ;;
-        auth-token)
+        auth-token|auth-only-token)
+            if [ "$variant" = auth-only-token ]; then
+                [ "$(evidence_value auth-count)" -eq 1 ] || die "expected one oracle authentication"
+            fi
             grep -q 'auth-token' "$RUN_DIR/push-reply.txt" || die "the server pushed no auth-token"
-            echo "oracle-variant: auth-token PASS (PUSH_REPLY carries auth-token)"
+            echo "oracle-variant: ${variant} PASS (PUSH_REPLY carries auth-token)"
             ;;
         tls-crypt|tls-auth)
             echo "oracle-variant: ${variant} PASS (stock client connected with the generated static key)"

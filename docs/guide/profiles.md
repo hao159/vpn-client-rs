@@ -1,6 +1,6 @@
 # Profiles
 
-A profile is a TOML file `<name>.toml` in a profiles directory. Profiles describe WireGuard, OpenVPN and IPsec tunnels; Fortinet SSL VPN is reachable only through the library's `ConnectConfig` ([`profile.rs`](../../crates/vpn-client/src/profile.rs), [ADR 0005](../adr/0005-profiles-and-credentials.md), [ADR 0011](../adr/0011-production-openvpn-and-ipsec.md)). Secrets are never written inline: keys and passwords live in separate files that the profile references by path. OpenVPN and IPsec are experimental and need the `openvpn` and `ipsec` features, which the `vpn-client` binary enables by default; a profile for a protocol compiled out is refused with ``protocol `openvpn` is not enabled in this build``.
+A profile is a TOML file `<name>.toml` in a profiles directory. `Profile::load` accepts WireGuard, OpenVPN, IPsec and opt-in [SSTP](#sstp) profiles; see the [library guide](library.md#other-protocols) for Fortinet SSL VPN and CSTP ([`profile.rs`](../../crates/vpn-client/src/profile.rs), [ADR 0005](../adr/0005-profiles-and-credentials.md), [ADR 0011](../adr/0011-production-openvpn-and-ipsec.md)). Secrets are never written inline: keys and passwords live in separate files that the profile references by path. OpenVPN and IPsec are experimental and need the `openvpn` and `ipsec` features, which the `vpn-client` binary enables by default; a profile for a protocol compiled out is refused with ``protocol `openvpn` is not enabled in this build``.
 
 ## Where profiles live
 
@@ -41,7 +41,7 @@ Unknown fields are refused, so a typo is an error rather than a silently ignored
 
 | Field | Required | Meaning |
 | --- | --- | --- |
-| `protocol` | yes | `"wireguard"` for this table; `"openvpn"` and `"ipsec"` are described below. Any other value is `unsupported protocol`. |
+| `protocol` | yes | `"wireguard"` for this table; `"openvpn"`, `"ipsec"` and `"sstp"` are described below. Any other value is `unsupported protocol`. |
 | `[wireguard]` | yes | The interface table; missing it is `missing [wireguard] table`. |
 | `private_key_file` | yes | Path to a file holding the base64 private key (one 44-character line). |
 | `addresses` | yes | Tunnel addresses in CIDR form: at least one, at most one IPv4 and one IPv6 network. |
@@ -150,11 +150,47 @@ Field rules come from [`profile/ipsec.rs`](../../crates/vpn-client/src/profile/i
 | `fortigate_compat` | no | `true` also offers AES-CBC and accepts the legacy RSA AUTH of FortiGate gateways ([ADR 0008](../adr/0008-fortinet.md)); default `false`. |
 | `push_wait_secs` | no | Seconds, 5 to 120, to wait for an out-of-band push approval after the password. |
 
+## SSTP
+
+Experimental library feature `sstp`, **not a CLI profile**. For a profile
+called `office.toml`, load
+`Profile::load(dir, "office")?.into_connect_config()?` and pass that
+configuration to `VpnClient::connect`. Load it again for each attempt.
+There is no password fallback or automatic reconnect.
+
+```toml
+protocol = "sstp"
+
+[sstp]
+endpoint = "192.0.2.55:443"
+gateway_name = "sstp.example.com"
+gateway_ca_file = "https-ca.pem"
+eap_identity = "anonymous"
+eap_server_name = "auth.example.com"
+eap_ca_file = "eap-ca.pem"
+cert_file = "client.pem"
+key_file = "client.key"
+routes = ["10.0.1.0/24"]
+```
+
+Every field is required. Supply a numeric TCP endpoint (no host DNS lookup),
+the HTTPS and EAP certificate names, and exactly one PEM CA certificate for
+each trust decision. The anchors may be the same if explicitly configured.
+`cert_file` holds the PEM client chain, leaf first. `key_file` holds one
+matching unencrypted PEM private key, subject to the [secret file
+rules](#file-permission-rules). Never include a key or password in TOML.
+
+Supply 1–64 canonical IPv4 split networks, not a default route. Include the
+network of any intended IPCP DNS server. The authenticated [loopback
+test](../../crates/vpn-client/tests/sstp/profile.rs) checks this profile
+path with distinct temporary CAs. It does not establish [RRAS
+interoperability](../research/sstp-transport.md).
+
 ## Paths and password files
 
 A password file holds one line: a trailing newline (`\n` or `\r\n`) is dropped. An empty file, a NUL byte, a second line, text that is not UTF-8, and a password over 127 bytes (OpenVPN) or 255 bytes (IPsec) are refused.
 
-A profile without a password file, or with `otp = "append"`, needs a prompt on every connect attempt. In the library the prompt goes through the `ConnectOptions` prompter ([library.md](library.md)); without one, `connect` refuses the configuration before any attempt (`this profile needs interactive authentication: set SessionOptions::prompter`). The `vpn-client` CLI asks on the terminal of the `connect` or `proxy` command, without echo, and fails without a terminal with `error: profile needs a password; run in a terminal or add password_file`. The daemon keeps a password it was given for the session's reconnects; a one-time code cannot be reused, so a reconnect that needs one ends the session with `reauthentication needed` ([cli.md](cli.md#prompts)). For unattended use, give the profile a `password_file` and no one-time code.
+An OpenVPN username/password or IPsec profile without a password file, or with `otp = "append"`, needs a prompt on every connect attempt. In the library the prompt goes through the `ConnectOptions` prompter ([library.md](library.md)); without one, `connect` refuses the configuration before any attempt (`this profile needs interactive authentication: set SessionOptions::prompter`). The `vpn-client` CLI asks on the terminal of the `connect` or `proxy` command, without echo, and fails without a terminal with `error: profile needs a password; run in a terminal or add password_file`. The daemon keeps a password it was given for the session's reconnects; a one-time code cannot be reused, so a reconnect that needs one ends the session with `reauthentication needed` ([cli.md](cli.md#prompts)). For unattended use, give the profile a `password_file` and no one-time code.
 
 Relative paths resolve against the profiles directory, not the working directory. Absolute paths are used as written. On Windows, a path must be a drive path (`C:\...`) or relative: network (`\\server\share`), device, `\\?\` and `\??\` paths are refused before any file is opened, because a profile written by someone else must not make the client send your credentials to a share or a pipe.
 

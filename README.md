@@ -1,18 +1,22 @@
 # vpn-client-rs
 
-vpn-client-rs is a Rust library for opening isolated VPN sessions inside an application process. Each session has its own tunnel and userspace TCP/IP stack (smoltcp): applications use TCP, UDP and tunnel DNS without a TUN device or changes to the host's interfaces, routes or DNS settings. A command-line client, `vpn-client`, connects WireGuard profiles through a per-user daemon and relays loopback TCP connections into a tunnel.
+vpn-client-rs is a Rust library for opening isolated VPN sessions inside an application process. Each session has its own tunnel and userspace TCP/IP stack (smoltcp): applications use TCP, UDP and tunnel DNS without a TUN device or changes to the host's interfaces, routes or DNS settings. A command-line client, `vpn-client`, connects WireGuard, OpenVPN and IKEv2/IPsec profiles through a per-user daemon and relays loopback TCP connections into a tunnel.
 
 ## Status
 
 Experimental. Nothing is released (version 0.1.0, `publish = false`).
 
-- **WireGuard** (default feature): verified live on Linux against Linux kernel WireGuard 5.15, including UDP, tunnel DNS, overlapping sessions and opt-in rebinding ([interop report](docs/reports/interop-wireguard-2026-12.md), [M1 interop](docs/reports/interop-wireguard-m1-2026-12.md)), and against wireguard-go on the same matrix ([M6 interop](docs/reports/interop-wireguard-m6-2026-12.md)). On macOS and Windows, TCP, UDP and DNS pass in CI against a wireguard-go peer on the same runner, over loopback only.
-- **OpenVPN** (`openvpn`) and **IKEv2/IPsec** (`ipsec`): experimental prototypes behind non-default features, each verified live against one server on Linux (handshake and TCP echo). Fortinet SSL VPN (`fortissl`) is experimental and unverified against a gateway; SSTP, L2TP/IPsec and AnyConnect are not started.
-- **CLI**: WireGuard profiles only.
+- **WireGuard** (default feature): verified live on Linux against Linux kernel WireGuard 5.15, including UDP, tunnel DNS, overlapping sessions and opt-in rebinding ([interop report](docs/reports/interop-wireguard-2026-12.md), [M1 interop](docs/reports/interop-wireguard-m1-2026-12.md)), and against wireguard-go on the same matrix ([M6 interop](docs/reports/interop-wireguard-m6-2026-12.md)). On macOS and Windows [IPv4 and IPv6 inside the tunnel](docs/reports/ci-matrix-2026-12.md#desktop-wireguard-loopback) passed against wireguard-go on the same runner, over IPv4 loopback only.
+- **OpenVPN** (`openvpn`) and **IKEv2/IPsec** (`ipsec`): experimental library features. Each has [Linux interop evidence](docs/reports/interop-openvpn-ipsec-m7-2026-12.md) for one server, including TCP, UDP, DNS, session recovery, key rotation and CLI prompts. OpenVPN also passed [password-only login, echo and token renewal without a client certificate](docs/PROTOCOL_MATRIX.md#feature-matrix-openvpn) against 2.6.14 on Linux. Fortinet SSL VPN (`fortissl`) is experimental and unverified against a gateway.
+- **SSTP** (`sstp`) and **AnyConnect-compatible CSTP** (`anyconnect`): [opt-in library adapters](docs/guide/library.md#other-protocols) verified with scripted peers only. SSTP uses mutual EAP-TLS and IPv4, with [certificate-only TOML profiles](docs/guide/profiles.md#sstp). CSTP uses a caller-supplied cookie and IPv4, with optional inner IPv6. Neither offers a CLI or automatic reconnect.
+- **L2TP/IPsec**: [protected control, PPP login and bounded IPv4 TCP/UDP echo in memory](docs/reports/l2tp-transport-offline.md). No registered engine, application socket API or gateway verification.
+- **CLI**: WireGuard is always enabled; the default CLI build also enables OpenVPN (including `.ovpn` import) and IPsec.
 
 [PROTOCOL_MATRIX](docs/PROTOCOL_MATRIX.md) has the per-feature status with evidence, and [SECURITY_MODEL](docs/SECURITY_MODEL.md) the threat model and known limits.
 
 ## Quick start
+
+[Tiếng Việt: kéo mã, kiểm thử offline và chạy lab Linux riêng](docs/guide/kiem-thu-cuc-bo.md).
 
 Requires Rust 1.100+ and a C compiler ([install.md](docs/guide/install.md)). Put a WireGuard profile `corp.toml` and its key file in `~/.config/vpn-client/profiles/` ([profiles.md](docs/guide/profiles.md)), then:
 
@@ -36,7 +40,11 @@ From Rust, see [`wireguard_tcp.rs`](crates/vpn-client/examples/wireguard_tcp.rs)
 
 ## Testing
 
-Offline, no network needed: `cargo test --workspace --all-features`. Live tests (`crates/vpn-client/tests/live_*.rs`) are `#[ignore]` and need your own peer; the scripts in [`scripts/interop/`](scripts/interop/) start a WireGuard peer in Docker on a test host and run the interop matrix (settings in `scripts/interop/env.sh`).
+Run `scripts/interop/check-features.sh` to build each library engine without default features and verify its public registry. This requires cached dependencies and no gateway.
+
+For the independent wireguard-go peer on POSIX, run `scripts/interop/run-loopback.sh` with `library`, `foreground`, `daemon` or `soak`. These do not use a VM or require a WireGuard driver. See the [behavior report](docs/reports/interop-behavior-2026-12.md) for prerequisites and [hosted results](docs/reports/ci-matrix-2026-12.md) for the daemon and desktop runs.
+
+Offline with dependencies already cached: `cargo test --workspace --all-features`. Live tests (`crates/vpn-client/tests/live_*.rs`) are `#[ignore]` and need your own peer; the VM-based WireGuard scripts in [`scripts/interop/`](scripts/interop/) start a WireGuard peer in Docker on a test host and run the interop matrix (settings in `scripts/interop/env.sh`).
 
 ## License
 

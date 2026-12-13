@@ -108,6 +108,50 @@ async fn password_only_client_connects_without_a_certificate() {
     t.driver.await.unwrap().unwrap();
 }
 
+/// A password-only profile imported without a saved password needs a single
+/// prompt, not a client key or a second prompt when the server rekeys.
+#[tokio::test]
+async fn prompted_password_only_session_switches_to_the_token_without_reprompting() {
+    let pki = Pki::new();
+    let behavior = Behavior {
+        renegotiate: true,
+        ..Behavior::default()
+    };
+    let (addr, obs) = spawn_auth_server(&pki, behavior, false, |a| a.gen_token = true).await;
+    let config = password_config(&pki, vec![addr.to_string()], false, None);
+    let prompter = TestPrompter::new(Some(PASSWORD));
+    let (mut ctx, cancel, _events) = ctx(Duration::from_secs(10));
+    ctx.prompter = Some(prompter.clone());
+    let mut t = OpenVpnEngine::new(config)
+        .unwrap()
+        .connect(ctx)
+        .await
+        .unwrap();
+
+    // The first echo triggers a server renegotiation. Wait for a full data
+    // round trip on the new key rather than assuming a fixed rekey duration.
+    echo(&mut t.packets, ME).await;
+    assert_eq!(obs.lock().unwrap().data_key_ids, [0]);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            echo(&mut t.packets, ME).await;
+            if obs.lock().unwrap().data_key_ids.last() == Some(&1) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("no echo on the new data key");
+    assert_eq!(prompter.asked.lock().unwrap().len(), 1);
+    assert_eq!(
+        obs.lock().unwrap().credentials,
+        [sent(0, PASSWORD), sent(1, "SESS_ID_AT_1")]
+    );
+    cancel.cancel();
+    t.driver.await.unwrap().unwrap();
+}
+
 /// `AUTH_FAILED` in reply to the first push request is a terminal refusal that never
 /// echoes the password, and the next remote is not tried.
 #[tokio::test]

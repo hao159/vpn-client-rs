@@ -21,7 +21,7 @@ cd vpn-client-rs
 cargo build --release --locked -p vpn-cli
 ```
 
-The binary is `target/release/vpn-client` (`vpn-client.exe` on Windows). Copy it to a directory on your `PATH`. The CLI supports WireGuard profiles only; see [cli.md](cli.md).
+The binary is `target/release/vpn-client` (`vpn-client.exe` on Windows). Copy it to a directory on your `PATH`. The default CLI supports WireGuard, OpenVPN and IPsec profiles; see [cli.md](cli.md).
 
 To check a build without a VPN server, run the offline tests:
 
@@ -56,13 +56,15 @@ Features of the `vpn-client-rs` package, from [`crates/vpn-client/Cargo.toml`](.
 | Feature | Default | What it enables | Promise |
 | --- | --- | --- | --- |
 | `wireguard` | yes | Userspace WireGuard (boringtun), TOML profiles | 0.x: patch releases do not break it |
-| `openvpn` | no | OpenVPN over UDP with client certificates; experimental prototype | Experimental: may change in any release |
+| `openvpn` | no | OpenVPN over UDP with client certificates and/or username/password | Experimental: may change in any release |
 | `ipsec` | no | IKEv2/IPsec, EAP-MSCHAPv2, UDP-encapsulated ESP; experimental prototype | Experimental: may change in any release |
-| `fortissl` | no | Fortinet SSL VPN tunnel mode; experimental, not verified against a gateway (PROTOCOL_MATRIX lists Fortinet SSL VPN as not started) | Experimental: may change in any release |
+| `fortissl` | no | Fortinet SSL VPN tunnel mode; experimental, not verified against a gateway | Experimental: may change in any release |
+| `anyconnect` | no | CSTP over TLS, IPv4 or opt-in dual stack, explicit split routes, one caller-authorized cookie; library only | Experimental: scripted peer only |
+| `sstp` | no | IPv4 SSTP over TLS, EAP-TLS client certificate and explicit routes; library only | Experimental: scripted peer only |
 | `mock` | no | An in-process mock engine for tests and offline examples | Test surface: no promise, not for production |
 | `testing` | no | Fuzz entry points, `#[doc(hidden)]` | Test surface: no promise, not for production |
 
-At least one of `wireguard`, `openvpn`, `ipsec`, `fortissl` or `mock` must be enabled ([`lib.rs`](../../crates/vpn-client/src/lib.rs)). The CLI (package `vpn-cli`, binary `vpn-client`) always builds with the default features; its subcommands, flags, exit codes and the `status --json` schema carry the 0.x promise, and its human-readable output carries none.
+At least one of `wireguard`, `openvpn`, `ipsec`, `fortissl`, `anyconnect`, `sstp` or `mock` must be enabled ([`lib.rs`](../../crates/vpn-client/src/lib.rs)). The CLI (package `vpn-cli`, binary `vpn-client`) always includes WireGuard and by default also enables its `openvpn` and `ipsec` features; its subcommands, flags, exit codes and the `status --json` schema carry the 0.x promise, and its human-readable output carries none.
 
 Example: the library with only the experimental OpenVPN engine.
 

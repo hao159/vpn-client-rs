@@ -13,7 +13,7 @@ on:
       - "scripts/interop/netstack-peer/**"
       - ".github/workflows/interop-desktop.yml"
   push:
-    branches: [main]
+    branches: [main, test/wg-dual-stack-desktop]
   workflow_dispatch:
     inputs:
       negative_control:
@@ -42,6 +42,8 @@ jobs:
         shell: pwsh
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: 1.100.1
@@ -56,20 +58,21 @@ jobs:
           $dir = Join-Path $env:RUNNER_TEMP netstack-peer
           New-Item -ItemType Directory -Path $dir | Out-Null
           $exe = Join-Path $dir ($IsWindows ? 'netstack-peer.exe' : 'netstack-peer')
-          go build -trimpath -o $exe .
+          go build -mod=readonly -trimpath -o $exe .
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           "PEER_DIR=$dir" >> $env:GITHUB_ENV
           "PEER_EXE=$exe" >> $env:GITHUB_ENV
 
       - name: Build the live tests
         timeout-minutes: 25
-        run: cargo test -p vpn-client-rs --test live_wireguard --no-run
+        run: cargo test --locked -p vpn-client-rs --test live_wireguard --no-run
 
       - name: Allow the peer's WireGuard port through the firewall
         if: runner.os == 'Windows'
         run: >
           New-NetFirewallRule -DisplayName vpnrs-netstack-peer -Direction Inbound
-          -Protocol UDP -LocalPort 51820 -Program $env:PEER_EXE -Action Allow | Out-Null
+          -Protocol UDP -LocalPort 51820 -LocalAddress 127.0.0.1 -RemoteAddress 127.0.0.1
+          -Program $env:PEER_EXE -Action Allow | Out-Null
 
       # One step: on windows-2025 a peer started in its own step was gone, without a
       # log line, by the time the next step ran.
@@ -112,8 +115,19 @@ jobs:
           Write-Output 'peer READY on 127.0.0.1:51820'
 
           $env:VPNRS_LIVE_PROFILE_DIR = Join-Path $env:PEER_DIR profiles
-          cargo test -p vpn-client-rs --test live_wireguard -- --ignored --exact --test-threads=1 live_echo live_dropped_packets_low live_stalled_reader live_single_peer_udp_dns
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # A misspelled or removed test is not a passing interop case: libtest
+          # can otherwise return success even when the filter matches nothing.
+          $cases = @('live_echo', 'live_dropped_packets_low', 'live_stalled_reader', 'live_single_peer_udp_dns', 'live_dual_stack')
+          $lines = @(cargo test --locked -p vpn-client-rs --test live_wireguard -- --ignored --exact --test-threads=1 --format pretty --color never @cases)
+          $code = $LASTEXITCODE
+          $lines
+          if ($code) { exit $code }
+          foreach ($case in $cases) {
+            if ($lines -cnotcontains "test $case ... ok") { throw "Missing result for $case" }
+          }
+          if (-not ($lines -cmatch '^test result: ok[.] 5 passed; 0 failed; 0 ignored;')) {
+            throw 'Expected five successful WireGuard cases'
+          }
 
       # Runs even when the tests fail, so a negative control also shows the missing
       # handshake. The peer writes the file itself, so stopping it cannot hide it.

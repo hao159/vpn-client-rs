@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use vpn_core::{SessionId, SessionOptions, TunnelSession, VpnEngine};
+use tokio::sync::mpsc;
+use vpn_core::{SessionEvent, SessionId, SessionOptions, TunnelSession, VpnEngine};
 use vpn_netstack::{NetStack, NetStackConfig};
 
 use crate::Error;
@@ -38,6 +39,12 @@ pub enum ConnectConfig {
     /// An experimental userspace Fortinet SSL VPN tunnel (tunnel mode, PPP over TLS).
     #[cfg(feature = "fortissl")]
     FortiSsl(vpn_fortissl::FortiSslConfig),
+    /// Experimental IPv4 or dual-stack CSTP over TLS, with a single-use cookie.
+    #[cfg(feature = "anyconnect")]
+    AnyConnect(vpn_anyconnect::AnyConnectConfig),
+    /// Experimental SSTP with EAP-TLS and IPv4 split routes, one attempt.
+    #[cfg(feature = "sstp")]
+    Sstp(vpn_sstp::SstpConfig),
     /// An in-process mock tunnel for tests.
     #[cfg(feature = "mock")]
     Mock(vpn_core::mock::MockEngine),
@@ -105,6 +112,10 @@ impl fmt::Debug for ConnectConfig {
                 .field("client_certificate", &c.client_certificate.is_some())
                 .field("mru", &c.mru)
                 .finish(),
+            #[cfg(feature = "anyconnect")]
+            ConnectConfig::AnyConnect(_) => f.write_str("ConnectConfig::AnyConnect(<redacted>)"),
+            #[cfg(feature = "sstp")]
+            ConnectConfig::Sstp(_) => f.write_str("ConnectConfig::Sstp(<redacted>)"),
             #[cfg(feature = "mock")]
             ConnectConfig::Mock(_) => f.write_str("ConnectConfig::Mock"),
         }
@@ -124,6 +135,10 @@ impl ConnectConfig {
             ConnectConfig::Ipsec(ref c) => c.needs_prompter(),
             #[cfg(feature = "fortissl")]
             ConnectConfig::FortiSsl(ref c) => c.needs_prompter(),
+            #[cfg(feature = "anyconnect")]
+            ConnectConfig::AnyConnect(_) => false,
+            #[cfg(feature = "sstp")]
+            ConnectConfig::Sstp(_) => false,
             #[cfg(feature = "mock")]
             ConnectConfig::Mock(ref engine) => engine.needs_prompter(),
         }
@@ -131,7 +146,7 @@ impl ConnectConfig {
 
     /// True when [`VpnClient::connect_rebinding`] accepts this configuration: WireGuard,
     /// OpenVPN, IPsec, and a mock engine built with `MockEngine::rebinding`. Fortinet SSL
-    /// VPN and other mock engines connect only through [`VpnClient::connect`].
+    /// VPN, AnyConnect, SSTP and other mock engines connect only through [`VpnClient::connect`].
     pub fn supports_rebinding(&self) -> bool {
         match *self {
             #[cfg(feature = "wireguard")]
@@ -142,6 +157,10 @@ impl ConnectConfig {
             ConnectConfig::Ipsec(_) => true,
             #[cfg(feature = "fortissl")]
             ConnectConfig::FortiSsl(_) => false,
+            #[cfg(feature = "anyconnect")]
+            ConnectConfig::AnyConnect(_) => false,
+            #[cfg(feature = "sstp")]
+            ConnectConfig::Sstp(_) => false,
             #[cfg(feature = "mock")]
             ConnectConfig::Mock(ref engine) => engine.rebinds(),
         }
@@ -163,6 +182,10 @@ fn rebinding_engine(config: ConnectConfig) -> Result<Arc<dyn VpnEngine>, Error> 
         ConnectConfig::Ipsec(c) => Ok(Arc::new(vpn_ipsec::IpsecEngine::new(c)?)),
         #[cfg(feature = "fortissl")]
         ConnectConfig::FortiSsl(_) => Err(rebinding_unsupported()),
+        #[cfg(feature = "anyconnect")]
+        ConnectConfig::AnyConnect(_) => Err(rebinding_unsupported()),
+        #[cfg(feature = "sstp")]
+        ConnectConfig::Sstp(_) => Err(rebinding_unsupported()),
         #[cfg(feature = "mock")]
         ConnectConfig::Mock(engine) if engine.rebinds() => Ok(Arc::new(engine)),
         #[cfg(feature = "mock")]
@@ -170,7 +193,12 @@ fn rebinding_engine(config: ConnectConfig) -> Result<Arc<dyn VpnEngine>, Error> 
     }
 }
 
-#[cfg(any(feature = "fortissl", feature = "mock"))]
+#[cfg(any(
+    feature = "fortissl",
+    feature = "anyconnect",
+    feature = "sstp",
+    feature = "mock"
+))]
 fn rebinding_unsupported() -> Error {
     Error::Vpn(vpn_core::VpnError::Unsupported(
         "session rebinding is supported for WireGuard, OpenVPN and IPsec only",
@@ -211,12 +239,59 @@ impl VpnClient {
     ///
     /// Preserves default expiry behavior: WireGuard handles idle expiry and re-handshake
     /// inside the original driver without replacing the session stack.
+    /// To act on login events before this call returns, use [`Self::connect_with_events`].
     pub async fn connect(
         &self,
         config: ConnectConfig,
         options: ConnectOptions,
     ) -> Result<Session, Error> {
+        self.connect_inner(config, options, None).await
+    }
+
+    /// Like [`Self::connect`], but delivers events to the caller from the first
+    /// connection attempt. Use this for [`SessionEvent::OpenBrowser`] or
+    /// [`SessionEvent::PushPending`] while authentication is still in progress.
+    ///
+    /// Give each connection its own bounded channel and read it concurrently with
+    /// this future. Its capacity replaces `options.session.event_capacity`. Events
+    /// are best effort: a full or closed channel can lose notifications. Dropping
+    /// the receiver does not cancel a login; cancel `options.session.cancel` to
+    /// stop waiting. No browser is opened automatically.
+    ///
+    /// The same channel continues through disconnect; [`Session::take_events`]
+    /// returns `None`. Pass the last sender here if the receiver should observe
+    /// closure when the session and its driver exit or connection fails.
+    pub async fn connect_with_events(
+        &self,
+        config: ConnectConfig,
+        options: ConnectOptions,
+        events: mpsc::Sender<SessionEvent>,
+    ) -> Result<Session, Error> {
+        self.connect_inner(config, options, Some(events)).await
+    }
+
+    async fn connect_inner(
+        &self,
+        config: ConnectConfig,
+        options: ConnectOptions,
+        events: Option<mpsc::Sender<SessionEvent>>,
+    ) -> Result<Session, Error> {
         check_prompter(&config, &options)?;
+        // Both the CSTP cookie and the prepared EAP-TLS state are single-use,
+        // even across deadline failures.
+        #[cfg(any(feature = "anyconnect", feature = "sstp"))]
+        let options = {
+            let mut options = options;
+            #[cfg(feature = "sstp")]
+            if matches!(&config, ConnectConfig::Sstp(_)) {
+                options.session.reconnect.max_attempts = 1;
+            }
+            #[cfg(feature = "anyconnect")]
+            if matches!(&config, ConnectConfig::AnyConnect(_)) {
+                options.session.reconnect.max_attempts = 1;
+            }
+            options
+        };
         let engine: Arc<dyn VpnEngine> = match config {
             #[cfg(feature = "wireguard")]
             ConnectConfig::WireGuard(c) => Arc::new(vpn_wireguard::WireGuardEngine::new(c)?),
@@ -231,11 +306,16 @@ impl VpnClient {
                 vpn_fortissl::FortiSslEngine::new(c)?
                     .with_shutdown_timeout(options.session.shutdown_timeout),
             ),
+            #[cfg(feature = "anyconnect")]
+            ConnectConfig::AnyConnect(c) => Arc::new(vpn_anyconnect::AnyConnectEngine::new(c)),
+            #[cfg(feature = "sstp")]
+            ConnectConfig::Sstp(c) => Arc::new(vpn_sstp::SstpEngine::new(c)),
             #[cfg(feature = "mock")]
             ConnectConfig::Mock(engine) => Arc::new(engine),
         };
         let parent_cancel = options.session.cancel.clone();
-        let mut tunnel = TunnelSession::connect(engine, options.session).await?;
+        let mut tunnel =
+            TunnelSession::connect_with_events(engine, options.session, events).await?;
         let packets = tunnel.take_packets().expect("fresh session has packets");
         let netstack = match NetStack::spawn_with_admission_cancel(
             NetStackConfig::from_tunnel(tunnel.tunnel_config()),

@@ -1,0 +1,267 @@
+//! Verified SSTP duplex POST (MS-SSTP §§3.2.4.1, 4.1).
+use std::io::{Error, ErrorKind, Result};
+use std::sync::Arc;
+use std::time::Duration;
+
+use ring::digest::{SHA256, digest};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, RootCertStore};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::time::timeout;
+use tokio_rustls::{TlsConnector, client::TlsStream};
+use webpki::{EndEntityCert, KeyUsage};
+
+use super::{CONNECT_REQUEST, Call, Event, Zeroizing, packet_len};
+
+const METHOD: &str = "SSTP_DUPLEX_POST /sra_{BA195980-CD49-458b-9E23-C84EE0ADCD75}/ HTTP/1.1";
+const BAD: ErrorKind = ErrorKind::InvalidData;
+
+async fn read_head(stream: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    while buf.len() < 8192 {
+        buf.push(stream.read_u8().await?);
+        if buf.ends_with(b"\r\n\r\n") {
+            return Ok(buf);
+        }
+    }
+    Err(Error::from(BAD))
+}
+
+fn validate_response(buf: &[u8]) -> Result<()> {
+    let mut slots = [httparse::EMPTY_HEADER; 32];
+    let mut res = httparse::Response::new(&mut slots);
+    if res.parse(buf) != Ok(httparse::Status::Complete(buf.len()))
+        || res.version != Some(1)
+        || res.code != Some(200)
+    {
+        return Err(Error::from(BAD));
+    }
+    let mut length = false;
+    for header in res.headers {
+        if header.name.eq_ignore_ascii_case("transfer-encoding") {
+            return Err(Error::from(BAD));
+        }
+        if header.name.eq_ignore_ascii_case("content-length") {
+            if length || header.value != b"18446744073709551615" {
+                return Err(Error::from(BAD));
+            }
+            length = true;
+        }
+    }
+    length.then_some(()).ok_or(Error::from(BAD))
+}
+
+pub(crate) async fn read_frame(io: &mut (impl AsyncRead + Unpin)) -> Result<Zeroizing<Vec<u8>>> {
+    let mut header = [0; 4];
+    io.read_exact(&mut header).await?;
+    let mut buf = Zeroizing::new(vec![0; packet_len(header).map_err(|_| Error::from(BAD))?]);
+    buf[..4].copy_from_slice(&header);
+    io.read_exact(&mut buf[4..]).await?;
+    Ok(buf)
+}
+
+fn request(host: &str) -> Result<String> {
+    let mut id = [0; 16];
+    getrandom::fill(&mut id).map_err(|_| Error::other("correlation ID"))?;
+    id[6] = (id[6] & 0x0f) | 0x40;
+    id[8] = (id[8] & 0x3f) | 0x80;
+    let hex = format!("{:032X}", u128::from_be_bytes(id));
+    let guid = format!(
+        "{{{}-{}-{}-{}-{}}}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    );
+    Ok(format!(
+        "{METHOD}\r\nHost: {host}\r\nContent-Length: {}\r\nSSTPCORRELATIONID: {guid}\r\n\r\n",
+        u64::MAX
+    ))
+}
+
+pub(crate) async fn open<S: AsyncRead + AsyncWrite + Unpin>(
+    channel: S,
+    ca: CertificateDer<'static>,
+    host: &str,
+    port: u16,
+) -> Result<(BufReader<TlsStream<S>>, Call)> {
+    let mut roots = RootCertStore::empty();
+    roots.add(ca).map_err(|_| Error::from(BAD))?;
+    let config = ClientConfig::builder()
+        .with_root_certificates(roots.clone())
+        .with_no_client_auth();
+    let name = ServerName::try_from(host.to_owned()).map_err(|_| Error::from(BAD))?;
+    let tls = TlsConnector::from(Arc::new(config))
+        .connect(name, channel)
+        .await?;
+    let (leaf, intermediates) = tls
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|certs| certs.split_first())
+        .ok_or(Error::from(BAD))?;
+    // Rustls has already verified TLS, the configured CA and hostname. In
+    // addition require an explicit ServerAuth EKU, not an omitted extension.
+    const SERVER_AUTH: &[u8] = &[0x2b, 6, 1, 5, 5, 7, 3, 1];
+    EndEntityCert::try_from(leaf)
+        .map_err(|_| Error::from(BAD))?
+        .verify_for_usage(
+            webpki::ALL_VERIFICATION_ALGS,
+            &roots.roots,
+            intermediates,
+            UnixTime::now(),
+            KeyUsage::required(SERVER_AUTH),
+            None,
+            None,
+        )
+        .map_err(|_| Error::from(BAD))?;
+    let leaf_hash = digest(&SHA256, leaf.as_ref())
+        .as_ref()
+        .try_into()
+        .map_err(|_| Error::from(BAD))?;
+    let mut io = BufReader::new(tls);
+    let mut authority = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
+    if port != 443 {
+        authority.push_str(&format!(":{port}"));
+    }
+    io.write_all(request(&authority)?.as_bytes()).await?;
+    io.flush().await?;
+    let response = timeout(Duration::from_secs(60), read_head(&mut io)).await??;
+    validate_response(&response)?;
+    io.write_all(&CONNECT_REQUEST).await?;
+    io.flush().await?;
+    let mut call = Call::new(leaf_hash);
+    let ack = timeout(Duration::from_secs(60), read_frame(&mut io)).await??;
+    if !matches!(call.receive(&ack), Ok(Event::Authenticate)) {
+        return Err(Error::from(BAD));
+    }
+    Ok((io, call))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rcgen::{
+        BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+    };
+    use rustls::{ServerConfig, pki_types::PrivateKeyDer};
+    use tokio::io::duplex;
+    use tokio_rustls::TlsAcceptor;
+    const SERVER: &str = "sstp.test";
+    const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551615\r\n\r\n";
+    fn pki(eku: bool) -> (TlsAcceptor, CertificateDer<'static>, [u8; 32]) {
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let trusted = ca.self_signed(&ca_key).unwrap().der().clone();
+        let mut params = CertificateParams::new(vec![SERVER.into()]).unwrap();
+        if eku {
+            params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        }
+        let leaf_key = KeyPair::generate().unwrap();
+        let leaf = params
+            .signed_by(&leaf_key, &Issuer::new(ca, ca_key))
+            .unwrap()
+            .der()
+            .clone();
+        let hash = digest(&SHA256, leaf.as_ref()).as_ref().try_into().unwrap();
+        let key = PrivateKeyDer::try_from(leaf_key.serialize_der()).unwrap();
+        let config = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![leaf], key)
+            .unwrap();
+        (TlsAcceptor::from(Arc::new(config)), trusted, hash)
+    }
+
+    #[tokio::test]
+    async fn verified_tls_to_duplex_post_to_ppp_and_disconnect() {
+        let (client, server) = duplex(2048);
+        let (acceptor, ca, leaf) = pki(true);
+        let peer = async {
+            let mut io = BufReader::new(acceptor.accept(server).await.unwrap());
+            let input = String::from_utf8(read_head(&mut io).await.unwrap()).unwrap();
+            assert!(input.starts_with(&format!("{METHOD}\r\nHost: {SERVER}\r\n")));
+            assert!(input.contains("Content-Length: 18446744073709551615\r\n"));
+            assert!(input.contains("SSTPCORRELATIONID: {"));
+            io.write_all(RESPONSE).await.unwrap();
+            io.flush().await.unwrap();
+            assert_eq!(&**read_frame(&mut io).await.unwrap(), &CONNECT_REQUEST);
+            let mut ack = vec![0x10, 1, 0, 48, 0, 2, 0, 1, 0, 4, 0, 40, 0, 0, 0, 2];
+            ack.extend_from_slice(&[11; 32]);
+            // A record boundary bisects the header, then two frames coalesce.
+            io.write_all(&ack[..2]).await.unwrap();
+            io.flush().await.unwrap();
+            ack.extend_from_slice(&[0x10, 0, 0, 12, 0xff, 3, 0xc0, 0x21, 1, 1, 0, 4]);
+            io.write_all(&ack[2..]).await.unwrap();
+            io.flush().await.unwrap();
+            let bound = read_frame(&mut io).await.unwrap();
+            assert_eq!(&bound[16..48], &[11; 32]);
+            assert_eq!(&bound[48..80], &leaf);
+            let close = read_frame(&mut io).await.unwrap();
+            assert_eq!(&close[4..6], &[0, 6]);
+            io.write_all(&[0x10, 1, 0, 8, 0, 7, 0, 0]).await.unwrap();
+            io.flush().await.unwrap();
+        };
+        let user = async {
+            let (mut io, mut call) = open(client, ca, SERVER, 443).await.unwrap();
+            let lcp = read_frame(&mut io).await.unwrap();
+            assert!(matches!(call.receive(&lcp), Ok(Event::Ppp(p)) if p == &lcp[4..]));
+            // A synthetic, local PPP success event. NOT a live PPP authenticator.
+            let packet = call.bind(&Zeroizing::new([8; 32])).unwrap();
+            io.write_all(&packet).await.unwrap();
+            io.write_all(&call.disconnect().unwrap()).await.unwrap();
+            io.flush().await.unwrap();
+            assert!(matches!(
+                call.receive(&read_frame(&mut io).await.unwrap()),
+                Ok(Event::Disconnected)
+            ));
+        };
+        timeout(Duration::from_secs(5), async {
+            tokio::join!(peer, user);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn tls_must_match_gateway_ca_hostname_and_explicit_server_auth_before_post() {
+        for (host, trusted, eku) in [
+            (SERVER, false, true),
+            ("elsewhere.test", true, true),
+            (SERVER, true, false),
+        ] {
+            let (client, server) = duplex(4096);
+            let (acceptor, ca, _) = pki(eku);
+            let roots = if trusted { ca } else { pki(true).1 };
+            let peer = async {
+                if let Ok(mut tls) = acceptor.accept(server).await {
+                    assert!(tls.read_u8().await.is_err());
+                }
+            };
+            timeout(Duration::from_secs(5), async {
+                let (_, result) = tokio::join!(peer, open(client, roots, host, 443));
+                assert!(result.is_err());
+            })
+            .await
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn only_a_successful_duplex_response_opens_the_call() {
+        assert!(validate_response(RESPONSE).is_ok());
+        for response in [
+            "HTTP/1.1 302 Found\r\nContent-Length: 18446744073709551615\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551615\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551615\r\nContent-Length: 18446744073709551615\r\n\r\n",
+        ] {
+            assert!(validate_response(response.as_bytes()).is_err());
+        }
+    }
+}

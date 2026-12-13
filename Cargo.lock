@@ -2232,6 +2232,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
+name = "vpn-anyconnect"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "httparse",
+ "ipnet",
+ "rcgen",
+ "rustls",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "vpn-core",
+ "zeroize",
+]
+
+[[package]]
 name = "vpn-cli"
 version = "0.1.0"
 dependencies = [
@@ -2270,20 +2286,25 @@ dependencies = [
  "ipnet",
  "libc",
  "rcgen",
+ "ring",
  "rustix",
+ "rustls",
  "serde",
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-rustls",
  "tokio-util",
  "toml",
  "tracing",
  "tracing-subscriber",
+ "vpn-anyconnect",
  "vpn-core",
  "vpn-fortissl",
  "vpn-ipsec",
  "vpn-netstack",
  "vpn-openvpn",
+ "vpn-sstp",
  "vpn-wireguard",
  "windows-sys 0.61.2",
  "zeroize",
@@ -2342,9 +2363,11 @@ dependencies = [
  "md4",
  "rcgen",
  "ring",
+ "rustls",
  "rustls-pki-types",
  "rustls-webpki",
  "secrecy",
+ "smoltcp",
  "socket2",
  "subtle",
  "thiserror",
@@ -2354,6 +2377,18 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "vpn-core",
+ "vpn-l2tp",
+ "vpn-netstack",
+ "zeroize",
+]
+
+[[package]]
+name = "vpn-l2tp"
+version = "0.1.0"
+dependencies = [
+ "rcgen",
+ "rustls",
+ "vpn-ppp-eap",
  "zeroize",
 ]
 
@@ -2399,6 +2434,35 @@ dependencies = [
  "tracing-subscriber",
  "vpn-core",
  "vpn-netstack",
+ "zeroize",
+]
+
+[[package]]
+name = "vpn-ppp-eap"
+version = "0.1.0"
+dependencies = [
+ "rustls",
+ "zeroize",
+]
+
+[[package]]
+name = "vpn-sstp"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "getrandom 0.4.4",
+ "httparse",
+ "ipnet",
+ "rcgen",
+ "ring",
+ "rustls",
+ "rustls-webpki",
+ "subtle",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "vpn-core",
+ "vpn-ppp-eap",
  "zeroize",
 ]
 

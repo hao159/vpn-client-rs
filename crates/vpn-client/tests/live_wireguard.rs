@@ -1,4 +1,4 @@
-//! Live interop tests against a kernel WireGuard peer; run via `scripts/interop/run-matrix.sh`.
+//! Live interop tests against WireGuard peers, including the loopback netstack peer.
 //!
 //! Every test is ignored by default and needs `VPNRS_LIVE_PROFILE_DIR` and
 //! `VPNRS_LIVE_PROFILE` pointing at the profiles written by `scripts/interop/up.sh`.
@@ -500,6 +500,71 @@ async fn live_single_peer_udp_dns() {
     })
     .await
     .expect("live_single_peer_udp_dns timed out");
+}
+
+/// Both inner address families on one session over an IPv4 loopback WireGuard
+/// transport. An AAAA answer alone would not prove that IPv6 packets crossed the
+/// tunnel: pin DNS to the IPv6 peer, and independently check TCP and UDP echo.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/interop/netstack-peer with dual-stack echo and DNS"]
+async fn live_dual_stack() {
+    let (dir, name) = live_profile();
+    let ConnectConfig::WireGuard(mut config) = load_live_config(&dir, &name) else {
+        panic!("expected a WireGuard profile");
+    };
+    config.dns = vec!["fd99::1".parse().unwrap()];
+    let remote6: SocketAddr = "[fd99::1]:7".parse().unwrap();
+    timeout(Duration::from_secs(60), async {
+        let client = VpnClient::new();
+        let session = client
+            .connect(ConnectConfig::WireGuard(config), ConnectOptions::default())
+            .await
+            .expect("connect to the loopback peer");
+        let mut tcp4 = session.tcp_connect(remote()).await.expect("IPv4 TCP");
+        let mut tcp6 = session.tcp_connect(remote6).await.expect("IPv6 TCP");
+        tokio::join!(
+            echo_once(&mut tcp4, b"v4 stream"),
+            echo_once(&mut tcp6, b"v6 stream"),
+        );
+
+        // The two sockets should coexist on the same numeric port.
+        let udp6 = session
+            .udp_bind("[::]:0".parse().unwrap())
+            .expect("IPv6 UDP");
+        let port = udp6.local_addr().port();
+        assert_eq!(
+            udp6.local_addr().ip(),
+            "fd99::2".parse::<std::net::IpAddr>().unwrap()
+        );
+        let udp4 = session
+            .udp_bind(SocketAddr::from(([0, 0, 0, 0], port)))
+            .expect("IPv4 UDP");
+        let payload6 = [0x6a; 1232]; // 1280 minus the IPv6 and UDP headers
+        udp6.send_to(&payload6, remote6).await.expect("IPv6 send");
+        udp4.send_to(b"v4 datagram", remote())
+            .await
+            .expect("IPv4 send");
+        let mut buf = [0; 1500];
+        let (n4, from4) = udp4.recv_from(&mut buf).await.expect("IPv4 receive");
+        assert_eq!(from4, remote());
+        assert_eq!(&buf[..n4], b"v4 datagram");
+        let (n6, from6) = udp6.recv_from(&mut buf).await.expect("IPv6 receive");
+        assert_eq!(from6, remote6);
+        assert_eq!(&buf[..n6], &payload6);
+
+        for (domain, ip) in [("desktop.test", "10.99.0.7"), ("v6.test", "fd99::7")] {
+            assert_eq!(
+                session.resolve(domain).await.expect("DNS over IPv6"),
+                vec![ip.parse::<std::net::IpAddr>().unwrap()]
+            );
+        }
+        echo_once(&mut tcp6, b"v6 still connected").await;
+        drop((tcp4, tcp6, udp4, udp6));
+        session.disconnect().await.expect("disconnect");
+        assert!(client.sessions().is_empty());
+    })
+    .await
+    .expect("live_dual_stack timed out");
 }
 
 #[tokio::test(flavor = "multi_thread")]

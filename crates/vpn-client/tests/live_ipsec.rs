@@ -100,6 +100,70 @@ fn engine_log() {
         .try_init();
 }
 
+// strace -yy can annotate a UDP fd with only its inode. On the native Linux
+// NAT-T fixture, sample the kernel's connected tuple on both sides of the echo.
+// Match only sockets owned by this test. Never log the namespace's socket list.
+#[cfg(target_os = "linux")]
+fn connected_udp(gateway: SocketAddr) -> (SocketAddr, u64) {
+    use std::fs;
+
+    fn endpoint(raw: &str) -> Option<SocketAddr> {
+        let (addr, port) = raw.split_once(':')?;
+        let ip = u32::from_str_radix(addr, 16).ok()?.to_ne_bytes();
+        Some(SocketAddr::from((ip, u16::from_str_radix(port, 16).ok()?)))
+    }
+
+    let owned: BTreeSet<_> = fs::read_dir("/proc/self/fd")
+        .expect("read this test's file descriptors")
+        .filter_map(|entry| fs::read_link(entry.ok()?.path()).ok())
+        .filter_map(|target| {
+            target
+                .to_str()?
+                .strip_prefix("socket:[")?
+                .strip_suffix(']')?
+                .parse::<u64>()
+                .ok()
+        })
+        .collect();
+    let table = fs::read_to_string("/proc/self/net/udp").expect("Linux UDP table");
+    let mut matching = table.lines().skip(1).filter_map(|line| {
+        let fields: Vec<_> = line.split_ascii_whitespace().collect();
+        let inode = fields.get(9)?.parse::<u64>().ok()?;
+        if !owned.contains(&inode) || fields[3] != "01" || endpoint(fields[2])? != gateway {
+            return None;
+        }
+        Some((endpoint(fields[1])?, inode))
+    });
+    let socket = matching
+        .next()
+        .expect("no connected UDP socket for this peer");
+    assert!(matching.next().is_none(), "ambiguous peer UDP sockets");
+    socket
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn natt_evidence_matches_own_connected_socket() {
+    use std::net::UdpSocket;
+
+    let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let local = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let gateway = peer.local_addr().unwrap();
+    local.connect(gateway).unwrap();
+    let (addr, inode) = connected_udp(gateway);
+    assert_eq!(addr, local.local_addr().unwrap());
+    assert_ne!(inode, 0);
+}
+
+#[cfg(target_os = "linux")]
+fn record_natt_socket(phase: &str) {
+    if std::env::var("VPNRS_M3_VARIANT").as_deref() == Ok("client-natt") {
+        let gateway = env("VPNRS_IPSEC_GATEWAY").parse().unwrap();
+        let (addr, inode) = connected_udp(gateway);
+        audit(&format!("ike-udp/{phase}/{addr}/{gateway}/{inode}"));
+    }
+}
+
 #[tokio::test]
 #[ignore = "needs the lab strongSwan gateway; see scripts/interop/run-m3.sh echo"]
 async fn live_ipsec_echo() {
@@ -137,7 +201,11 @@ async fn live_ipsec_echo() {
         tunnel.routes
     );
 
+    #[cfg(target_os = "linux")]
+    record_natt_socket("before");
     tcp_echo(&session, &env("VPNRS_IPSEC_MARKER")).await;
+    #[cfg(target_os = "linux")]
+    record_natt_socket("after");
 
     let state = session.watch_state();
     session.disconnect().await.expect("clean disconnect");

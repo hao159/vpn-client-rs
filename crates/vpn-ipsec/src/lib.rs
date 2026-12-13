@@ -31,6 +31,7 @@ mod esp;
 mod exchange;
 mod handshake;
 mod keys;
+mod l2tp_policy;
 mod legacy_sig;
 mod proposal;
 mod rekey;

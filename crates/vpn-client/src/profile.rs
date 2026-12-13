@@ -18,7 +18,12 @@ use serde::de::DeserializeOwned;
 use zeroize::Zeroizing;
 
 use crate::Error;
-#[cfg(any(feature = "wireguard", feature = "openvpn", feature = "ipsec"))]
+#[cfg(any(
+    feature = "wireguard",
+    feature = "openvpn",
+    feature = "ipsec",
+    feature = "sstp"
+))]
 use crate::client::ConnectConfig;
 
 #[cfg(any(windows, test))]
@@ -30,13 +35,20 @@ mod ipsec;
 mod openvpn;
 #[cfg(feature = "openvpn")]
 pub mod ovpn;
+#[cfg(feature = "sstp")]
+mod sstp;
 #[cfg(windows)]
 pub(crate) mod windows_acl;
 mod write;
 
 #[cfg(any(feature = "openvpn", feature = "ipsec"))]
 pub(crate) use files::password_text;
-#[cfg(any(feature = "wireguard", feature = "openvpn", feature = "ipsec"))]
+#[cfg(any(
+    feature = "wireguard",
+    feature = "openvpn",
+    feature = "ipsec",
+    feature = "sstp"
+))]
 use files::read_named_file;
 pub(crate) use files::{FileKind, read_private_file};
 
@@ -44,12 +56,17 @@ pub(crate) use files::{FileKind, read_private_file};
 pub use ipsec::IpsecSection;
 #[cfg(feature = "openvpn")]
 pub use openvpn::{OpenVpnSection, UserAuthSection};
+#[cfg(feature = "sstp")]
+pub use sstp::SstpSection;
 pub use write::{NewFile, write_profile};
 
 /// Longest accepted profile name.
 const MAX_NAME_LEN: usize = 64;
 /// Largest accepted profile file; real profiles are well under 4 KiB.
 const MAX_PROFILE_BYTES: u64 = 64 * 1024;
+
+#[cfg(feature = "anyconnect")]
+mod anyconnect;
 
 /// A loaded connection profile.
 pub struct Profile {
@@ -58,7 +75,12 @@ pub struct Profile {
     /// Protocol named by the profile.
     pub protocol: String,
     #[cfg_attr(
-        not(any(feature = "wireguard", feature = "openvpn", feature = "ipsec")),
+        not(any(
+            feature = "wireguard",
+            feature = "openvpn",
+            feature = "ipsec",
+            feature = "sstp"
+        )),
         allow(dead_code)
     )]
     dir: PathBuf,
@@ -80,6 +102,9 @@ pub enum ProfileSection {
     /// `protocol = "ipsec"` with an `[ipsec]` table.
     #[cfg(feature = "ipsec")]
     Ipsec(IpsecSection),
+    /// `protocol = "sstp"` with a certificate-only `[sstp]` table.
+    #[cfg(feature = "sstp")]
+    Sstp(SstpSection),
 }
 
 impl ProfileSection {
@@ -92,6 +117,8 @@ impl ProfileSection {
             ProfileSection::OpenVpn(_) => "openvpn",
             #[cfg(feature = "ipsec")]
             ProfileSection::Ipsec(_) => "ipsec",
+            #[cfg(feature = "sstp")]
+            ProfileSection::Sstp(_) => "sstp",
         }
     }
 }
@@ -120,6 +147,7 @@ macro_rules! profile_file {
 profile_file!(WireGuardFile, wireguard, WireGuardSection, "wireguard");
 profile_file!(OpenVpnFile, openvpn, OpenVpnSection, "openvpn");
 profile_file!(IpsecFile, ipsec, IpsecSection, "ipsec");
+profile_file!(SstpFile, sstp, SstpSection, "sstp");
 
 /// `[wireguard]` table.
 #[doc(hidden)]
@@ -217,6 +245,12 @@ impl Profile {
                     .ipsec
                     .ok_or_else(|| missing_table(name, "ipsec"))?,
             )),
+            #[cfg(feature = "sstp")]
+            "sstp" => Some(ProfileSection::Sstp(
+                parse::<SstpFile>(name, text)?
+                    .sstp
+                    .ok_or_else(|| missing_table(name, "sstp"))?,
+            )),
             _ => None,
         };
         let Some(section) = section else {
@@ -238,7 +272,12 @@ impl Profile {
 
     /// Reads the files the profile names, checking each under the rule for its kind,
     /// and builds the connect configuration.
-    #[cfg(any(feature = "wireguard", feature = "openvpn", feature = "ipsec"))]
+    #[cfg(any(
+        feature = "wireguard",
+        feature = "openvpn",
+        feature = "ipsec",
+        feature = "sstp"
+    ))]
     pub fn into_connect_config(self) -> Result<ConnectConfig, Error> {
         self.connect_config_with(&mut read_named_file)
     }
@@ -246,7 +285,12 @@ impl Profile {
     /// Builds the connect configuration, getting the contents of each file the profile
     /// names from `read` (path resolved against the profile directory, field name,
     /// kind). `read` returns at most the kind's size limit.
-    #[cfg(any(feature = "wireguard", feature = "openvpn", feature = "ipsec"))]
+    #[cfg(any(
+        feature = "wireguard",
+        feature = "openvpn",
+        feature = "ipsec",
+        feature = "sstp"
+    ))]
     pub(crate) fn connect_config_with(
         self,
         read: &mut FileReader<'_>,
@@ -263,6 +307,8 @@ impl Profile {
             ProfileSection::OpenVpn(section) => openvpn::connect_config(files, section),
             #[cfg(feature = "ipsec")]
             ProfileSection::Ipsec(section) => ipsec::connect_config(files, section),
+            #[cfg(feature = "sstp")]
+            ProfileSection::Sstp(section) => sstp::connect_config(files, section),
         }
     }
 }
@@ -273,7 +319,12 @@ pub(crate) type FileReader<'a> =
 
 /// The files of one profile being converted.
 #[cfg_attr(
-    not(any(feature = "wireguard", feature = "openvpn", feature = "ipsec")),
+    not(any(
+        feature = "wireguard",
+        feature = "openvpn",
+        feature = "ipsec",
+        feature = "sstp"
+    )),
     allow(dead_code)
 )]
 pub(crate) struct NamedFiles<'a, 'r> {
@@ -284,7 +335,12 @@ pub(crate) struct NamedFiles<'a, 'r> {
 }
 
 #[cfg_attr(
-    not(any(feature = "wireguard", feature = "openvpn", feature = "ipsec")),
+    not(any(
+        feature = "wireguard",
+        feature = "openvpn",
+        feature = "ipsec",
+        feature = "sstp"
+    )),
     allow(dead_code)
 )]
 impl NamedFiles<'_, '_> {
@@ -382,7 +438,12 @@ fn parse<T: DeserializeOwned>(name: &str, text: &str) -> Result<T, Error> {
 
 /// The error for a profile without the table its protocol needs.
 #[cfg_attr(
-    not(any(feature = "wireguard", feature = "openvpn", feature = "ipsec")),
+    not(any(
+        feature = "wireguard",
+        feature = "openvpn",
+        feature = "ipsec",
+        feature = "sstp"
+    )),
     allow(dead_code)
 )]
 fn missing_table(name: &str, table: &str) -> Error {
@@ -392,7 +453,7 @@ fn missing_table(name: &str, table: &str) -> Error {
 /// The error for a protocol this build cannot load.
 fn unknown_protocol(protocol: &str) -> Error {
     Error::Profile(match protocol {
-        "wireguard" | "openvpn" | "ipsec" => {
+        "wireguard" | "openvpn" | "ipsec" | "sstp" => {
             format!("protocol `{protocol}` is not enabled in this build")
         }
         _ => format!("unsupported protocol {protocol:?}"),
@@ -448,7 +509,12 @@ fn config_base() -> Option<PathBuf> {
 /// path is made absolute without I/O and must not resolve to a device or verbatim path
 /// either (an NT `\??\` path, a legacy device name such as `COM1`).
 #[cfg_attr(
-    not(any(feature = "wireguard", feature = "openvpn", feature = "ipsec")),
+    not(any(
+        feature = "wireguard",
+        feature = "openvpn",
+        feature = "ipsec",
+        feature = "sstp"
+    )),
     allow(dead_code)
 )]
 fn key_path(dir: &Path, file: &Path, field: &str) -> Result<PathBuf, Error> {
@@ -727,7 +793,7 @@ mod tests {
 
     #[test]
     fn known_protocols_compiled_out_are_named_and_others_are_unsupported() {
-        for protocol in ["wireguard", "openvpn", "ipsec"] {
+        for protocol in ["wireguard", "openvpn", "ipsec", "sstp"] {
             let text = super::unknown_protocol(protocol).to_string();
             assert!(
                 text.contains(&format!(
@@ -738,6 +804,16 @@ mod tests {
         }
         let text = super::unknown_protocol("pptp").to_string();
         assert!(text.contains("unsupported protocol \"pptp\""), "{text}");
+    }
+
+    #[cfg(not(feature = "sstp"))]
+    #[test]
+    fn sstp_profiles_are_not_enabled_by_default() {
+        let error =
+            super::Profile::from_text(std::path::Path::new("."), "test", r#"protocol = "sstp""#)
+                .err()
+                .expect("SSTP must be opt-in");
+        assert!(error.to_string().contains("protocol `sstp` is not enabled"));
     }
 
     #[test]

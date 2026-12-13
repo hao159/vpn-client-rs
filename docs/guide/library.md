@@ -62,7 +62,7 @@ Run it: `cargo run -p vpn-client-rs --example udp_dns -- <profiles-dir> <profile
 - Names are absolute: no search domains are appended. A lookup queries A and AAAA in parallel and returns the addresses found for either. Each exchange waits at most 1 second. A server that does not answer is asked again in later rounds, up to 3 tries per server and family, all within a 5-second overall deadline, so one lost datagram does not lose a family, and a silent server fails a lookup in about 3 seconds (`DnsError::Timeout`). A truncated UDP answer is retried over TCP through the tunnel, and CNAME chains are followed. Offline tests: [`crates/vpn-client/tests/tunnel_dns.rs`](../../crates/vpn-client/tests/tunnel_dns.rs).
 - Errors are `Error::Dns(DnsError)`: `InvalidName`, `NoServers`, `NotFound` (NXDOMAIN), `NoRecords` (no A or AAAA), `Timeout`, `Protocol`, `Net`, `Io`; the enum is `#[non_exhaustive]` ([`error.rs`](../../crates/vpn-client/src/error.rs)).
 
-UDP and tunnel DNS are verified live for WireGuard on Linux ([PROTOCOL_MATRIX](../PROTOCOL_MATRIX.md#feature-matrix-wireguard)); through OpenVPN and IPsec sessions they are implemented but unverified live.
+UDP and tunnel DNS are verified live for WireGuard on Linux ([PROTOCOL_MATRIX](../PROTOCOL_MATRIX.md#feature-matrix-wireguard)); [M7](../reports/interop-openvpn-ipsec-m7-2026-12.md) also verified them against one OpenVPN and one IPsec peer on Linux. Scripted tests are not live vendor verification.
 
 ## Timeouts, retries and cancellation
 
@@ -136,17 +136,19 @@ session.disconnect().await?;
 Run it: `cargo run -p vpn-client-rs --example session_events -- <profiles-dir> <profile>`, then press Ctrl-C.
 
 - `watch_state` follows `SessionState`: `Connecting`, `Reconnecting { attempt }`, `Connected`, `Disconnecting`, `Disconnected` (ended cleanly) and `Failed`. The allowed transitions are drawn in [ARCHITECTURE](../ARCHITECTURE.md#control-path).
-- `take_events` hands out the event receiver once. `SessionEvent` reports state changes, `HandshakeCompleted`, `ConnectionExpired`, `PacketsDropped`, warnings, and, for engines that need them, `OpenBrowser { url }` and `PushPending`. The channel is bounded; events are dropped when you do not read them.
+- On `connect` and `connect_rebinding`, `take_events` hands out the event receiver once. `SessionEvent` reports state changes, `HandshakeCompleted`, `ConnectionExpired`, `PacketsDropped`, warnings, and, for engines that need them, `OpenBrowser { url }` and `PushPending`. The channel is bounded; events are dropped when you do not read them.
 - With plain `connect`, WireGuard handles idle expiry and re-handshakes inside the same tunnel; a tunnel that fails after `Connected` ends the session as `Failed`.
-- `connect_rebinding` (WireGuard, OpenVPN and IPsec; Fortinet SSL VPN and the mock engine return `Unsupported`, and `ConnectConfig::supports_rebinding()` says which) replaces a lost tunnel with a freshly authenticated one on the same `Session`. A tunnel is lost on WireGuard connection expiry, on OpenVPN `ping-restart` or a server exit notification, and on an IPsec liveness failure, a gateway DELETE of the IKE or child SA, an SA that expires without a successful rekey, or 90 % of a gateway `AUTH_LIFETIME`, which needs a fresh authentication (rekeys in either direction keep the tunnel). The session goes `Reconnecting`, then `Connecting`, and retries under `ReconnectPolicy`. A tunnel lost less than `max_backoff` after it came up counts as a failed attempt: the reconnect first waits the backoff for the number of such tunnels in a row (0.5 s, 1 s, 2 s, ... up to 8 s by default), so a server that ends every tunnel at once cannot make the session reconnect in a tight loop. A tunnel that stayed up longer reconnects at once and resets the count. Sockets and lookups from before the replacement fail closed; open new ones.
+- `connect_rebinding` (WireGuard, OpenVPN and IPsec; Fortinet SSL VPN, SSTP, CSTP and ordinary mock engines return `Unsupported`; check `ConnectConfig::supports_rebinding()`) replaces a lost tunnel with a freshly authenticated one on the same `Session`. A tunnel is lost on WireGuard connection expiry, on OpenVPN `ping-restart` or a server exit notification, and on an IPsec liveness failure, a gateway DELETE of the IKE or child SA, an SA that expires without a successful rekey, or 90 % of a gateway `AUTH_LIFETIME`, which needs a fresh authentication (rekeys in either direction keep the tunnel). The session goes `Reconnecting`, then `Connecting`, and retries under `ReconnectPolicy`. A tunnel lost less than `max_backoff` after it came up counts as a failed attempt: the reconnect first waits the backoff for the number of such tunnels in a row (0.5 s, 1 s, 2 s, ... up to 8 s by default), so a server that ends every tunnel at once cannot make the session reconnect in a tight loop. A tunnel that stayed up longer reconnects at once and resets the count. Sockets and lookups from before the replacement fail closed; open new ones.
   - A reconnect that negotiates a different address, routes, DNS servers or MTU ends the session as `Failed`, with a warning that the negotiated configuration changed.
   - A reconnect that needs a prompt the user dismisses ends as `Failed` with a warning naming the dismissed prompt; disconnecting during the reconnect still ends as `Disconnected`.
-  - WireGuard rebinding is verified live on Linux (`live_session_rebind`, [M1 interop](../reports/interop-wireguard-m1-2026-12.md)); OpenVPN and IPsec rebinding are verified offline only.
+  - WireGuard rebinding is verified live on Linux (`live_session_rebind`, [M1 interop](../reports/interop-wireguard-m1-2026-12.md)); OpenVPN and IPsec have [Linux rebind results](../reports/interop-openvpn-ipsec-m7-2026-12.md) for ping restart and authentication lifetime, respectively.
 - The CLI daemon and `vpn-client proxy --foreground` connect with `connect_rebinding` for every protocol that supports it.
 
 ## Interactive authentication
 
-WireGuard profiles never prompt. The experimental IPsec and Fortinet SSL VPN engines can ask for a password or one-time code; `ConnectConfig::needs_prompter()` says whether a configuration may prompt, and such a configuration is refused before any attempt when `SessionOptions::prompter` is unset. `prompt_channel` gives a `ChannelPrompter` and the receiving end. From [`prompter.rs`](../../crates/vpn-client/examples/prompter.rs), which uses the mock engine so it runs offline:
+For browser login or push notifications that must be handled *during* authentication, use `VpnClient::connect_with_events(config, options, tx)`. Pass a bounded Tokio MPSC sender and drain its receiver concurrently, before awaiting the final session. This path uses that same receiver after connection, so `session.take_events()` returns `None`. Events can be dropped if the queue fills. Closing the receiver does not request cancellation: use `options.session.cancel`. See the [offline browser and push tests](../../crates/vpn-client/tests/fortissl_offline.rs).
+
+WireGuard profiles never prompt. OpenVPN can ask for a password. The experimental IPsec and Fortinet SSL VPN engines can ask for a password or one-time code; `ConnectConfig::needs_prompter()` says whether a configuration may prompt, and such a configuration is refused before any attempt when `SessionOptions::prompter` is unset. `prompt_channel` gives a `ChannelPrompter` and the receiving end. From [`prompter.rs`](../../crates/vpn-client/examples/prompter.rs), which uses the mock engine so it runs offline:
 
 ```rust
 // A configuration that may prompt is refused before any attempt without a prompter.
@@ -203,7 +205,34 @@ Run it: `cargo run -p vpn-client-rs --features mock --example multi_session`. Ov
 
 ## Other protocols
 
-`ConnectConfig` also has `OpenVpn`, `Ipsec` and `FortiSsl` variants behind the non-default features of the same names. They are experimental: they may change in any release, they have no profile format or CLI support, and their verified scope is narrow. OpenVPN (UDP, client certificates) and IKEv2/IPsec (EAP-MSCHAPv2, UDP-encapsulated ESP) passed a handshake and TCP echo against one server each on Linux; PROTOCOL_MATRIX lists Fortinet SSL VPN as not started, so treat `fortissl` as unverified. OpenVPN also takes a username and password (`UserAuth`, with or without a `ClientCert`) and up to eight remotes tried in turn; both are verified offline only. An OpenVPN configuration whose `UserAuth` has no password asks for it through `SessionOptions::prompter` on each connect attempt (`ConnectConfig::needs_prompter` says so). Read [PROTOCOL_MATRIX](../PROTOCOL_MATRIX.md) before you use them, and the rustdoc of `OpenVpnConfig`, `IpsecConfig` and `FortiSslConfig` for their fields. `vpn_client::protocols()` lists the capabilities of the compiled-in engines.
+`ConnectConfig` also has `OpenVpn`, `Ipsec` and `FortiSsl` variants behind the non-default features of the same names. They are experimental and may change in any release. OpenVPN (UDP) and IKEv2/IPsec (EAP-MSCHAPv2, UDP-encapsulated ESP) have [profile](profiles.md) and [CLI](cli.md) support and [Linux evidence](../reports/interop-openvpn-ipsec-m7-2026-12.md) against one server each. The Fortinet SSL engine is library-only and has not been verified against a FortiGate. OpenVPN accepts a username and password (`UserAuth`, with or without a `ClientCert`) and tries up to eight remotes in turn. Password-only login, echo and token renewal without a client certificate passed against [stock OpenVPN 2.6.14 on Linux](../PROTOCOL_MATRIX.md#feature-matrix-openvpn). An OpenVPN configuration whose `UserAuth` has no password asks for it through `SessionOptions::prompter` on each connect attempt (`ConnectConfig::needs_prompter` says so). Read [PROTOCOL_MATRIX](../PROTOCOL_MATRIX.md) before you use them, and the rustdoc of `OpenVpnConfig`, `IpsecConfig` and `FortiSslConfig` for their fields. `vpn_client::protocols()` lists the capabilities of the compiled-in engines.
+
+### Experimental library adapters
+
+These use `VpnClient::connect` and **one attempt only**, even with a retry policy.
+Pass a fresh configuration for each new connection. Neither supports
+`connect_rebinding`. Both require a numeric endpoint,
+explicit trust anchors and an IPv4 route allowlist.
+
+- `ConnectConfig::AnyConnect` (feature `anyconnect`): build `AnyConnectConfig`
+  with an already-authorized, single-use cookie, server identity, DER CA and
+  local routes. Only the intersection of local routes and server includes,
+  minus all exclusions, is admitted. IPv4 is the default. For dual stack,
+  call `config.with_ipv6_routes(allowed_ipv6_routes)?` **before** wrapping
+  the config. Both address families must then negotiate usable routes;
+  no silent IPv4 fallback. [CSTP limits](../../crates/vpn-anyconnect/README.md).
+  No interactive login or DTLS.
+  [Synthetic client fixture](../../crates/vpn-client/tests/anyconnect_offline.rs).
+- `ConnectConfig::Sstp` (feature `sstp`): build `SstpConfig` with `SstpGateway`
+  and `SstpEapTls`, or use a [checked TOML profile](profiles.md#sstp).
+  Validate the HTTPS server and inner EAP server separately;
+  the latter requires a client certificate. IPCP does not supply routes.
+  [SSTP](../research/sstp-transport.md) is IPv4 only, including the path
+  to its DNS servers. An AAAA result does not change that.
+  [Synthetic client fixture](../../crates/vpn-client/tests/sstp.rs).
+
+[Verified scope and omissions](../PROTOCOL_MATRIX.md#scripted-adapters-and-protected-setup).
+Neither scripted peer establishes compatibility with a real gateway.
 
 ## Errors
 
