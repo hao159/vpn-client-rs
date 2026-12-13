@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        case: [client-natt, auth-only, cli-auth-only]
+        case: [client-natt, auth-only, cli-auth-only, auth-only-token]
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
@@ -54,6 +54,7 @@ jobs:
             client-natt) scripts/interop/run-m3.sh client-natt ;;
             auth-only) scripts/interop/run-m2.sh --leak-audit auth-only ;;
             cli-auth-only) scripts/interop/run-m2.sh cli-auth-only ;;
+            auth-only-token) scripts/interop/run-m2.sh --leak-audit auth-only-token ;;
             *) exit 2 ;;
           esac
           git diff --exit-code -- Cargo.lock
