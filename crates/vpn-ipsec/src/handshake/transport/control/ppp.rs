@@ -1,7 +1,7 @@
 //! Move the same protected call through PPP setup. Address diagnostics and
 //! teardown only, unless the narrow point-to-point data path is opted in.
 
-use super::{Control, ReviewTransport, Transport, Window, expired, lost};
+use super::{Control, Provider, ReviewTransport, Window, expired, lost};
 use tokio::time::Instant;
 use vpn_core::VpnError;
 use vpn_l2tp::{EapTls, Phase, PppError, PppLink, PppSetup, ProtectedError};
@@ -11,7 +11,7 @@ pub(in crate::handshake) mod ipv4;
 
 pub(in crate::handshake) struct Ppp<'a> {
     parent: &'a mut ReviewTransport,
-    setup: PppSetup<Transport>,
+    setup: PppSetup<Provider>,
     window: Window,
     pending: bool,
 }
@@ -36,7 +36,7 @@ impl<'a> Control<'a> {
         self.window.reset_retry(now);
         Ok((
             Ppp {
-                parent: self._parent,
+                parent: self.parent,
                 setup,
                 window: self.window,
                 pending: true,
@@ -110,7 +110,7 @@ impl<'a> Ppp<'a> {
             .finish()
             .ok_or_else(|| VpnError::Handshake("incomplete L2TP PPP negotiation".into()))?;
         let control = Control {
-            _parent: self.parent,
+            parent: self.parent,
             call,
             window: self.window,
         };

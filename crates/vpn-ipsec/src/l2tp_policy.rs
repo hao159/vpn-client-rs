@@ -14,9 +14,9 @@ use crate::sk::IkeSaCrypto;
 use crate::wire::{Header, Notify, Payload, TrafficSelector, exchange, flags};
 
 // RFC 7296 §§1.3.1, 3.10.1. This status has no protocol, SPI or data.
-const USE_TRANSPORT_MODE: u16 = 16391;
+pub(crate) const USE_TRANSPORT_MODE: u16 = 16391;
 
-fn selector(endpoint: SocketAddrV4) -> TrafficSelector {
+pub(crate) fn selector(endpoint: SocketAddrV4) -> TrafficSelector {
     TrafficSelector {
         ip_protocol: 17,
         start_port: endpoint.port(),

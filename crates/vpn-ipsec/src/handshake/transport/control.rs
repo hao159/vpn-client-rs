@@ -15,6 +15,11 @@ use crate::keys::{Role, derive_child_keys};
 #[cfg(feature = "l2tp-eap-tls")]
 pub(in crate::handshake) mod ppp;
 
+#[cfg(feature = "l2tp-rekey")]
+use ppp::ipv4::renewal::{Provider, Slot};
+#[cfg(not(feature = "l2tp-rekey"))]
+type Provider = Transport;
+
 const BUDGET: Duration = Duration::from_secs(30);
 const FIRST_RETRY: Duration = Duration::from_secs(1);
 
@@ -28,13 +33,15 @@ fn expired() -> VpnError {
 /// Own the only ESP sequence space for this confirmation. Exclusively borrow
 /// its parent until cancellation/drop, so IKE cleanup cannot race the child.
 pub(in crate::handshake) struct Control<'a> {
-    _parent: &'a mut ReviewTransport,
-    call: ProtectedCall<Transport>,
+    parent: &'a mut ReviewTransport,
+    call: ProtectedCall<Provider>,
     window: Window,
 }
 
 // One common deadline for both stages: negotiation never renews the child.
 struct Window {
+    #[cfg(feature = "l2tp-rekey")]
+    child: Option<Slot>,
     deadline: Instant,
     retry_at: Instant,
     backoff: Duration,
@@ -95,13 +102,17 @@ impl<'a> Control<'a> {
         })
         .map_err(|err| VpnError::Engine(err.to_string()))?;
         let provider = Transport::new(esp, &agreement);
+        #[cfg(feature = "l2tp-rekey")]
+        let (provider, child) = Provider::bind(provider, agreement);
         let (call, packet) = ProtectedCall::start(provider, ids, serial, speed)
             .map_err(|_| VpnError::Engine("cannot protect L2TP start".into()))?;
         Ok((
             Self {
-                _parent: parent,
+                parent,
                 call,
                 window: Window {
+                    #[cfg(feature = "l2tp-rekey")]
+                    child: Some(child),
                     deadline,
                     retry_at: now + FIRST_RETRY,
                     backoff: FIRST_RETRY,

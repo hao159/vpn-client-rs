@@ -219,12 +219,45 @@ cargo test --offline --locked -p vpn-ipsec --lib --features l2tp-ipv4 transport_
 cargo test --offline --locked --all-features --lib -p vpn-ipsec -p vpn-l2tp
 ```
 
-All-feature library total including those four: 278 IPsec + 19 L2TP, none
+At the IPv4 checkpoint, the all-feature run passed 278 IPsec + 19 L2TP, none
 ignored. Feature builds and the fmt, clippy and rustdoc checks above passed.
 
+## One private, client-initiated transport child renewal
+
+From the workspace root, with the pinned toolchain and dependencies cached,
+run the complete in-memory IPv4 and renewal group. This command uses no
+endpoint, machine routing, external account, appliance or CI service:
+
+```sh
+cargo test --offline --locked -p vpn-ipsec --lib --features l2tp-rekey transport_review::control::ppp::ipv4
+```
+
+**Observed on Linux:** 7 passed, 0 failed (the 4 IPv4 cases plus
+[3 renewal cases](../../crates/vpn-ipsec/src/handshake/tests/transport_review/control/ppp/ipv4/renewal.rs)).
+The all-feature library run included these: 281 IPsec + 19 L2TP, no ignores.
+Default, IPv4-only and rekey builds, formatting, clippy and rustdoc passed.
+
+The [opt-in renewal](../../crates/vpn-ipsec/src/handshake/transport/control/ppp/ipv4/renewal.rs)
+consumes the data handle until a protected CREATE_CHILD_SA and an explicit
+old-child DELETE round trip succeed. The client's and scripted responder's
+new ESP state come from the existing IKE key schedule and their own fresh
+key shares. The response must confirm the same transport mode, exact outer
+UDP selectors, original cipher, current KE group (PFS) and fresh SPIs.
+A retry reuses the original sealed IKE datagram. A wrong message ID cannot
+advance the exchange; an authenticated refusal cannot be retried as success.
+
+After the exact DELETE acknowledgement, the same PPP call can exchange
+packets on the replacement child. Delayed old-SA data and replays drop.
+The IPv4 endpoints, MRU, remaining packet allowance and 30-second absolute
+deadline do not reset. Only one such rotation is allowed. This is a controlled
+pause, not lossless cutover. No background scheduling, overlap window,
+peer-driven or simultaneous rotation, parent IKE rekey, DPD or live listener.
+Any parent loss, unexpected peer rekey, cancellation or send failure still
+requires the harness to discard the call and clean up its authenticated parent.
+
 **Not run:** independent L2TP server, IPsec gateway, live address binding,
-NAT or platform networking. No rekey, DNS, generalized routing or public
-session in this path. L2TP stays out of the public engine list until
+NAT or platform networking. No DNS, generalized routing or public session in
+this path. L2TP stays out of the public engine list until
 the [remaining gates](../PROTOCOL_EXPANSION.md) have a working implementation.
 
 **Next gate:** choose and record each peer's actual IKE and PPP policy. For

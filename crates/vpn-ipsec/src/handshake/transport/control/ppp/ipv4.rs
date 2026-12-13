@@ -10,6 +10,9 @@ use vpn_core::{VpnError, inbound_allowed, ipv4_source, outbound_allowed};
 use vpn_l2tp::{Incoming, Phase, ProtectedError};
 use zeroize::Zeroizing;
 
+#[cfg(feature = "l2tp-rekey")]
+pub(in crate::handshake) mod renewal;
+
 const PPP_IP: [u8; 4] = [255, 3, 0, 0x21];
 const MAX_PACKETS: usize = 1024;
 

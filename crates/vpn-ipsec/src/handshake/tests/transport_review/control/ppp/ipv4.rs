@@ -244,3 +244,6 @@ async fn deadline_and_packet_bounds_survive_the_data_handoff() {
         assert_eq!(gateway.deletes, 1);
     }
 }
+
+#[cfg(feature = "l2tp-rekey")]
+mod renewal;
