@@ -20,12 +20,29 @@ const BAD: ErrorKind = ErrorKind::InvalidData;
 const LCP: u16 = 0xc021;
 const EAP: u16 = 0xc227;
 const IPCP: u16 = 0x8021;
+const IPV6CP: u16 = 0x8057;
+const CCP: u16 = 0x80fd;
 const IP: u16 = 0x0021;
 const LIMIT: usize = 1500;
 
 struct Channel<S> {
     io: BufReader<TlsStream<S>>,
     call: Call,
+    rejects: ProtocolRejects,
+}
+
+// RFC 1661 §5.7: consecutive rejects need distinct identifiers. The peer's
+// negotiated MRU bounds the entire LCP packet, including its 4-byte header.
+struct ProtocolRejects {
+    id: u8,
+    mru: usize,
+}
+
+impl ProtocolRejects {
+    fn reply(&mut self, packet: &[u8]) -> Vec<u8> {
+        self.id = self.id.wrapping_add(1);
+        control(8, self.id, &packet[..packet.len().min(self.mru - 4)])
+    }
 }
 
 enum Inbound<'a> {
@@ -43,7 +60,11 @@ fn encapsulate(call: &Call, proto: u16, bytes: &[u8]) -> Result<Zeroizing<Vec<u8
 
 // Both the serial link and the userspace driver enforce the same framing,
 // negotiated receive limit and control packet handling.
-fn inbound<'a>(call: &mut Call, frame: &'a [u8]) -> Result<Inbound<'a>> {
+fn inbound<'a>(
+    call: &mut Call,
+    rejects: &mut ProtocolRejects,
+    frame: &'a [u8],
+) -> Result<Inbound<'a>> {
     match call.receive(frame).map_err(|_| Error::from(BAD))? {
         Event::Ppp(bytes) => {
             let bytes = bytes.strip_prefix(&[0xff, 3]).unwrap_or(bytes);
@@ -51,6 +72,14 @@ fn inbound<'a>(call: &mut Call, frame: &'a [u8]) -> Result<Inbound<'a>> {
                 return Err(Error::from(BAD));
             }
             let proto = u16::from_be_bytes([bytes[0], bytes[1]]);
+            // Some peers open multiple NCPs in parallel. Decline only these
+            // optional protocols; do not end an authenticated IPv4 call or
+            // pretend to support compressed traffic or IPv6. Call::receive
+            // forbids either NCP before successful authentication and binding.
+            if matches!(proto, CCP | IPV6CP) {
+                let wire = encapsulate(call, LCP, &rejects.reply(bytes))?;
+                return Ok(Inbound::Reply(wire, false));
+            }
             if proto == LCP && bytes[2] == 9 {
                 let (_, id, data) = parse(&bytes[2..])?;
                 if data.len() < 4 {
@@ -85,7 +114,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
     async fn next(&mut self) -> Result<(u16, Zeroizing<Vec<u8>>)> {
         loop {
             let frame = read_frame(&mut self.io).await?;
-            match inbound(&mut self.call, &frame)? {
+            match inbound(&mut self.call, &mut self.rejects, &frame)? {
                 Inbound::Data(proto, payload) => {
                     return Ok((proto, Zeroizing::new(payload.to_vec())));
                 }
@@ -151,13 +180,28 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
     }
 
     async fn authenticate(&mut self, mut peer: Peer) -> Result<()> {
+        // RFC 3748 §4.1: answer a repeated Request with the exact previous
+        // Response. Re-entering TLS would advance the fragment/handshake state.
+        // Only a byte-identical Request on this link can use the one-entry
+        // cache. Success/Failure (including a reused ID) still go through Peer.
+        let mut last = None::<(Zeroizing<Vec<u8>>, Zeroizing<Vec<u8>>)>;
         for _ in 0..256 {
             let (proto, packet) = self.next().await?;
             if proto != EAP {
                 return Err(Error::from(BAD));
             }
+            if let Some((request, response)) = &last
+                && packet.as_slice() == request.as_slice()
+            {
+                self.send(EAP, response).await?;
+                continue;
+            }
             match peer.step(&packet)? {
-                Action::Reply(bytes) => self.send(EAP, &bytes).await?,
+                Action::Reply(bytes) => {
+                    let response = Zeroizing::new(bytes);
+                    self.send(EAP, &response).await?;
+                    last = Some((packet, response));
+                }
                 Action::Authenticated(key) => {
                     let binding = self.call.bind(&key).map_err(|_| Error::from(BAD))?;
                     return self.write(&binding).await;
@@ -317,8 +361,13 @@ async fn negotiate<S: AsyncRead + AsyncWrite + Unpin>(
 ) -> Result<Session<S>> {
     timeout(Duration::from_secs(60), async move {
         let (io, call) = open(stream, gateway.ca, &gateway.name, port).await?;
-        let mut channel = Channel { io, call };
+        let mut channel = Channel {
+            io,
+            call,
+            rejects: ProtocolRejects { id: 0, mru: LIMIT },
+        };
         let mtu = channel.lcp().await?;
+        channel.rejects.mru = mtu;
         channel.authenticate(peer).await?;
         let (address, dns) = channel.ipcp().await?;
         Ok(Session {
