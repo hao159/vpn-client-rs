@@ -37,8 +37,8 @@
 #   failover-blackhole a second published port whose packets are dropped, no reply
 #   dns                a DNS responder (m1-dns-peer.py) and a UDP echo on 10.208.0.1
 #
-# Environment: VPNRS_VM (except local auth-only), VPNRS_DISPOSABLE_DOCKER=1
-# (auth-only on disposable native Linux Docker, no SSH or published ports), VPNRS_M2_RUN_ID, VPNRS_M2_RUN_DIR,
+# Environment: VPNRS_VM (except local auth-only or dns), VPNRS_DISPOSABLE_DOCKER=1
+# (auth-only or dns on disposable native Linux Docker, no SSH or published ports), VPNRS_M2_RUN_ID, VPNRS_M2_RUN_DIR,
 # VPNRS_M2_VARIANT (above), VPNRS_M2_IMAGE
 # (default alpine:3.23, falls back to debian:trixie-slim when the pull fails),
 # VPNRS_M2_FAIL_AFTER_STEP=pki|network|server|keys (failure injection for rollback tests).
@@ -726,7 +726,12 @@ oracle_steps() {
         || die "oracle container ${ORACLE} already exists"
     vm "docker run -d --name '${ORACLE}' --label vpnrs.m2=1 --label '${RUN_LABEL}' --label vpnrs.m2.role=oracle --network '${network}' --cap-add NET_ADMIN --device /dev/net/tun '${image}' sleep infinity >/dev/null" \
         || die "cannot start oracle container ${ORACLE}"
-    install_packages "$ORACLE" openvpn socat
+    # BusyBox includes nslookup; the digest-pinned Debian slim image does not.
+    if [ "$variant" = dns ] && [ "$m2_local" = 1 ]; then
+        install_packages "$ORACLE" openvpn socat bind9-dnsutils
+    else
+        install_packages "$ORACLE" openvpn socat
+    fi
 
     local conf="$RUN_DIR/oracle-client.conf"
     {

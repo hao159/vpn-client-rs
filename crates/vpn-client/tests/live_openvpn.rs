@@ -356,6 +356,16 @@ async fn live_openvpn_udp_dns() {
     assert_eq!(answers, expected, "A and AAAA answers for {DNS_NAME}");
     println!("resolved {DNS_NAME} through the tunnel: {answers:?}");
 
+    // Both UDP queries for this name return TC=1 without answers. The fixture
+    // checks new UDP and TCP queries separately for A and AAAA. Only the
+    // subsequent TCP A reply carries an address; AAAA is NOERROR/NODATA.
+    let fallback = timeout(Duration::from_secs(10), session.resolve("tcp.m2.test"))
+        .await
+        .expect("truncated DNS reply fallback in time")
+        .expect("DNS TCP fallback through OpenVPN");
+    assert_eq!(fallback, ["10.208.0.12".parse::<IpAddr>().unwrap()]);
+    println!("resolved tcp.m2.test after UDP truncation: {fallback:?}");
+
     session.disconnect().await.expect("clean disconnect");
     audit("session-end");
 }

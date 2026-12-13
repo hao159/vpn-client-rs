@@ -6,8 +6,8 @@ umask 077
 here="$(cd "$(dirname "$0")" && pwd)"
 cd "$here/../.."
 case "${1:-library}" in
-    library|soak|foreground|daemon) test_case=${1:-library} ;;
-    *) echo 'usage: run-loopback.sh [library|soak|foreground|daemon]' >&2; exit 2 ;;
+    library|ipv6-psk|soak|foreground|daemon) test_case=${1:-library} ;;
+    *) echo 'usage: run-loopback.sh [library|ipv6-psk|soak|foreground|daemon]' >&2; exit 2 ;;
 esac
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/vpnrs-wg.XXXXXXXX")
 pid=""
@@ -38,7 +38,9 @@ fi
 
 export VPNRS_LIVE_PROFILE_DIR="$tmp/profiles" VPNRS_LIVE_PROFILE=desktop
 unset VPNRS_LIVE_UDP_ECHO VPNRS_LIVE_DNS_NAME VPNRS_LIVE_DNS_ADDR
-"$tmp/peer" -profile-dir "$VPNRS_LIVE_PROFILE_DIR" -status-file "$tmp/handshake" >"$tmp/peer.log" 2>&1 &
+peer_args=()
+if [ "$test_case" = ipv6-psk ]; then peer_args=(-outer6 -psk); fi
+"$tmp/peer" "${peer_args[@]}" -profile-dir "$VPNRS_LIVE_PROFILE_DIR" -status-file "$tmp/handshake" >"$tmp/peer.log" 2>&1 &
 pid=$!
 for ((i = 0; i < 200; i++)); do
     grep -qx READY "$tmp/peer.log" && break
@@ -59,3 +61,10 @@ for name in "${tests[@]}"; do
 done
 grep -Fq "test result: ok. ${#tests[@]} passed; 0 failed; 0 ignored;" "$tmp/runner.log"
 grep -Fxq 'HANDSHAKE ok' "$tmp/handshake"
+if [ "$test_case" = ipv6-psk ]; then
+    grep -Fxq 'endpoint = "[::1]:51820"' "$VPNRS_LIVE_PROFILE_DIR/desktop.toml"
+    grep -Fxq 'preshared_key_file = "desktop.psk"' "$VPNRS_LIVE_PROFILE_DIR/desktop.toml"
+    grep -Fq 'first datagram from [::1]:' "$tmp/peer.log"
+    grep -Fq 'first datagram to [::1]:' "$tmp/peer.log"
+    echo "PASS IPv6 outer + PSK"
+fi

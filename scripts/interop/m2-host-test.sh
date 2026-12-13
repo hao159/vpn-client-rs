@@ -30,6 +30,8 @@ VPNRS_VM=invalid reject "VM and image overrides" m2_host auth-only
 VPNRS_M2_IMAGE=invalid reject "VM and image overrides" m2_host auth-only
 DOCKER_HOST=tcp://invalid reject "remote Docker configuration" m2_host auth-only
 DOCKER_CONTEXT=remote reject "remote Docker configuration" m2_host auth-only
+VPNRS_VM=invalid reject "VM and image overrides" m2_host dns
+DOCKER_HOST=tcp://invalid reject "remote Docker configuration" m2_host dns
 
 metadata_fixture="0 1 lab 192.0.2.2"
 route_fixture="192.0.2.2 dev br-000000000000 src 192.0.2.1"
@@ -41,4 +43,4 @@ metadata_fixture="0 1 lab bad" reject "not isolated" m2_direct_ip server lab
 route_fixture="192.0.2.2 via 192.0.2.3 dev br-000000000000 src 192.0.2.1" \
     reject "not directly" m2_direct_ip server lab
 route_fixture="192.0.2.2 dev eth0 src 192.0.2.1" reject "not directly" m2_direct_ip server lab
-echo "M2 bridge checks: one synthetic direct route and twelve rejections passed"
+echo "M2 bridge checks: one synthetic direct route and fourteen rejections passed"

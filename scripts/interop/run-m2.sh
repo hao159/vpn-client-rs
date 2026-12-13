@@ -35,7 +35,7 @@
 #                     profiles import of a .ovpn, connect with the password typed into the
 #                     relayed prompt on a pseudo-terminal, status --json, proxy, disconnect,
 #                     then audit.sh --daemon and its negative control
-# VPNRS_DISPOSABLE_DOCKER=1 opts the three auth-only cases into the
+# VPNRS_DISPOSABLE_DOCKER=1 opts auth-only cases and dns into the
 # local native Linux bridge, with no SSH fallback or published host ports.
 # For manual Cargo runs, use m2-fixture.sh up / down instead.
 set -euo pipefail
@@ -138,7 +138,7 @@ run_exact_live_test() {
 }
 
 # --leak-audit (first argument): run the case's audited test under the leak-audit rules.
-declare -A LEAK_AUDIT_CASES=([echo]=live_openvpn_echo [auth-only]=live_openvpn_password_echo [auth-only-token]=live_password_only_token [reneg]=live_reneg_soak)
+declare -A LEAK_AUDIT_CASES=([echo]=live_openvpn_echo [dns]=live_openvpn_udp_dns [auth-only]=live_openvpn_password_echo [auth-only-token]=live_password_only_token [reneg]=live_reneg_soak)
 LEAK_AUDIT=0
 LEAK_AUDIT_TEST=""
 if [ "${1:-}" = "--leak-audit" ]; then
@@ -190,7 +190,7 @@ if [ "$LEAK_AUDIT" = 1 ]; then
     for c in "${cargo_cases[@]}"; do
         LEAK_AUDIT_TEST="${LEAK_AUDIT_CASES[$c]:-$LEAK_AUDIT_TEST}"
     done
-    [ -n "$LEAK_AUDIT_TEST" ] || die "--leak-audit needs a case that runs echo, auth-only or reneg"
+    [ -n "$LEAK_AUDIT_TEST" ] || die "--leak-audit needs a case that runs echo, auth-only, dns or reneg"
 fi
 # The tunnel-DNS case proves that no lookup leaves through the host: always audited.
 if [ "$case_cmd" = dns ]; then
@@ -411,9 +411,10 @@ import json, sys
 before = json.loads(sys.argv[1]).get("names", {})
 after = json.loads(sys.argv[2]).get("names", {})
 for qtype in (1, 28):
-    key = f"udp:service.m2.test.:{qtype}"
-    if after.get(key, 0) - before.get(key, 0) < 1:
-        sys.exit(f"no UDP query of type {qtype} for service.m2.test reached the responder during the test")
+    for channel in ("udp:service.m2.test.", "udp:tcp.m2.test.", "tcp:tcp.m2.test."):
+        key = f"{channel}:{qtype}"
+        if after.get(key, 0) - before.get(key, 0) < 1:
+            sys.exit(f"missing new tunnel DNS query: {key}")
 ' "$before" "$stats" || die "dns: the tunnel queries did not reach the responder"
             ;;
         tran-window)

@@ -521,6 +521,11 @@ for s in sys.argv[2].split():
         client-natt)
             encap=no
             charon_extra="$RAW_ESP"
+            if [ "${VPNRS_M3_TEST_FRAGMENT:-0}" = 1 ]; then
+                # strongSwan 6.0+ caps the complete IPv4 datagram here.
+                # The gateway, not the test client, performs IKE fragmentation.
+                charon_extra="${charon_extra}\n    fragment_size_v4 = 576"
+            fi
             ;;
         kat|kat-rekey) levels="            ike = 4\n            cfg = 2\n            chd = 4\n            enc = 3\n            net = 3\n            knl = 1" ;;
         # cookie_threshold counts half-open IKE SAs (receiver.c), so the first request on
