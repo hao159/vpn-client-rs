@@ -38,6 +38,17 @@ async fn authenticated_client_and_server_agree_on_binding_ipcp_echo_and_teardown
         io.write_all(&[16, 1, 0, 8, 0, 8, 0, 0]).await.unwrap();
         io.flush().await.unwrap();
         assert_eq!(frame(&mut io).await, [16, 1, 0, 8, 0, 9, 0, 0]);
+        // A parallel NCP is rejected without terminating IPCP, even when
+        // the peer's MRU requires truncating the original PPP information.
+        for id in [1, 2] {
+            let mut request = vec![1, id, 0x05, 0xdc];
+            request.resize(1500, 0);
+            send(&mut io, 0x8057, &request).await;
+            let reject = read(&mut io, 0xc021).await;
+            assert_eq!(reject.len(), 1400);
+            assert_eq!(&reject[..6], &[8, id, 5, 120, 0x80, 0x57]);
+            assert_eq!(&reject[6..], &request[..1394]);
+        }
         send(&mut io, 0x21, &response).await;
         assert_eq!(&frame(&mut io).await[4..6], &[0, 6]);
         io.write_all(&[16, 1, 0, 8, 0, 7, 0, 0]).await.unwrap();
@@ -115,4 +126,60 @@ fn engine_needs_explicit_split_routes_before_any_socket_is_opened() {
         let nets = routes.into_iter().map(|s| s.parse().unwrap()).collect();
         assert!(SstpConfig::new(endpoint, gateway, auth, nets).is_err());
     }
+}
+
+#[tokio::test]
+async fn identical_final_request_is_replayed_but_success_must_still_match() {
+    for matching in [true, false] {
+        let (client, server) = duplex(8192);
+        let Fixture {
+            gateway,
+            auth,
+            tls,
+            mut inner,
+            digest,
+        } = fixture(true);
+        let peer = async {
+            let mut io = tls.accept(server).await.unwrap();
+            preface(&mut io, 443).await;
+            let id = common::eap(&mut io, &mut inner, true).await;
+            assert_eq!(read(&mut io, EAP).await, [2, id, 0, 6, 13, 0]);
+            let success_id = if matching { id } else { id.wrapping_add(1) };
+            send(&mut io, EAP, &[3, success_id, 0, 4]).await;
+            if matching {
+                common::verify_binding(&mut io, &inner, digest).await;
+                common::negotiate_ipcp(&mut io).await;
+            } else {
+                assert!(io.read_u8().await.is_err());
+            }
+        };
+        timeout(Duration::from_secs(8), async {
+            let (_, result) = tokio::join!(peer, connect(client, gateway, auth));
+            assert_eq!(result.is_ok(), matching);
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn same_identifier_does_not_replay_a_response_to_a_different_request() {
+    let (client, server) = duplex(8192);
+    let Fixture {
+        gateway, auth, tls, ..
+    } = fixture(true);
+    let peer = async {
+        let mut io = tls.accept(server).await.unwrap();
+        preface(&mut io, 443).await;
+        let hello = read(&mut io, EAP).await;
+        assert_eq!(hello[1], 2);
+        send(&mut io, EAP, &[1, 2, 0, 5, 1]).await;
+        assert!(io.read_u8().await.is_err());
+    };
+    timeout(Duration::from_secs(8), async {
+        let (_, result) = tokio::join!(peer, connect(client, gateway, auth));
+        assert!(result.is_err());
+    })
+    .await
+    .unwrap();
 }
