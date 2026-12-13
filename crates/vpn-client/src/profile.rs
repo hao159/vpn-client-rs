@@ -51,6 +51,9 @@ const MAX_NAME_LEN: usize = 64;
 /// Largest accepted profile file; real profiles are well under 4 KiB.
 const MAX_PROFILE_BYTES: u64 = 64 * 1024;
 
+#[cfg(feature = "anyconnect")]
+mod anyconnect;
+
 /// A loaded connection profile.
 pub struct Profile {
     /// Profile name (file stem).

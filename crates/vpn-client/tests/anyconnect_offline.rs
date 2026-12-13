@@ -535,3 +535,120 @@ async fn disjoint_ipv6_policy_cannot_downgrade_to_ipv4_only() {
     .await
     .unwrap();
 }
+
+#[cfg(unix)]
+fn profile_dir(text: &str) -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("local.toml");
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(&path, text).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    dir
+}
+
+#[cfg(unix)]
+#[test]
+fn profile_refuses_credentials_origin_changes_and_invalid_policy() {
+    use std::os::unix::fs::PermissionsExt;
+    let addr: SocketAddr = "127.0.0.1:8443".parse().unwrap();
+    let (ca, _) = fixture();
+    let base = r#"protocol = "anyconnect"
+[anyconnect]
+endpoint = "127.0.0.1:8443"
+server_name = "cstp.test"
+allowed_routes = ["192.0.2.0/25"]
+"#;
+    let load = |dir: &std::path::Path, name: &str| {
+        vpn_client::Profile::load_anyconnect(
+            dir,
+            name,
+            addr,
+            HOST,
+            ca.clone(),
+            b"ephemeral-marker".to_vec(),
+        )
+    };
+    let dir = profile_dir(base);
+    let config = load(dir.path(), "local").unwrap();
+    assert!(!format!("{config:?}").contains("ephemeral-marker"));
+    assert!(load(dir.path(), "../local").is_err());
+    std::fs::set_permissions(
+        dir.path().join("local.toml"),
+        std::fs::Permissions::from_mode(0o666),
+    )
+    .unwrap();
+    assert!(load(dir.path(), "local").is_err());
+
+    for refused in [
+        base.replace("\"anyconnect\"", "\"unknown\""),
+        base.replace("8443", "443"),
+        base.replace("127.0.0.1", "127.0.0.2"),
+        base.replace("cstp.test", "other.test"),
+        base.replace("192.0.2.0/25", "0.0.0.0/0"),
+        base.replace("192.0.2.0/25", "192.0.2.1/25"),
+        format!("{base}allowed_ipv6_routes = []"),
+        format!("{base}allowed_ipv6_routes = [\"::/0\"]"),
+        format!("{base}cookie = \"inline-marker\""),
+        format!("{base}cookie_file = \"inline-marker\""),
+        format!("{base}ca_file = \"inline-marker\""),
+        format!("password = \"inline-marker\"\n{base}"),
+    ] {
+        let dir = profile_dir(&refused);
+        let error = load(dir.path(), "local").unwrap_err();
+        let display = format!("{error:?} {error}");
+        assert!(!display.contains("inline-marker") && !display.contains("ephemeral-marker"));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn nonsecret_profile_dual_stack_uses_authorized_origin_and_routes() {
+    let (ca, acceptor) = fixture();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let dir = profile_dir(&format!(
+        r#"protocol = "anyconnect"
+[anyconnect]
+endpoint = "{addr}"
+server_name = "{HOST}"
+allowed_routes = ["192.0.2.1/32"]
+allowed_ipv6_routes = ["2001:db8:1::1/128"]
+"#
+    ));
+    let cfg = vpn_client::Profile::load_anyconnect(
+        dir.path(),
+        "local",
+        addr,
+        HOST,
+        ca,
+        b"synthetic-cookie".to_vec(),
+    )
+    .unwrap();
+    let client = VpnClient::new();
+    let exercise = async {
+        let session = client
+            .connect(cfg, ConnectOptions::default())
+            .await
+            .unwrap();
+        let config = session.tunnel_config();
+        assert_eq!(config.routes.len(), 2);
+        assert!(config.routes.contains(&"192.0.2.1/32".parse().unwrap()));
+        assert!(
+            config
+                .routes
+                .contains(&"2001:db8:1::1/128".parse().unwrap())
+        );
+        assert_eq!(
+            session.resolve("echo.test").await.unwrap(),
+            [IpAddr::V6(PEER6)]
+        );
+        session.disconnect().await.unwrap();
+        assert!(client.sessions().is_empty());
+    };
+    timeout(Duration::from_secs(15), async {
+        tokio::join!(exercise, peer(listener, acceptor, PEER6.into()))
+    })
+    .await
+    .unwrap();
+}

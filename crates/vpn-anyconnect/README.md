@@ -3,7 +3,7 @@
 **Not verified against a vendor gateway.** The userspace `AnyConnectEngine`
 opens one TCP connection to a caller-selected numeric endpoint, never resolves
 the gateway through host DNS, and does not change OS settings, drive a browser,
-or acquire a login token. It has no profile or CLI support.
+or acquire a login token. It has no CLI, profile writer or automatic login.
 
 To use the library, enable feature `anyconnect` on `vpn-client-rs`. Wrap
 `AnyConnectConfig::new(endpoint, tls_name, ca_der, cookie, allowed_routes)?`
@@ -21,6 +21,33 @@ split-tunnel subset. It never infers a full tunnel. It checks source and
 destination in both directions and uses bounded packet queues. A peer probe
 gets a reply. Dead-peer detection and keepalives follow the negotiated timers.
 One engine consumes one login. Reconnection requires a new configuration.
+
+## Nonsecret named policy (library only)
+
+With the same `anyconnect` feature,
+`Profile::load_anyconnect(dir, name, endpoint, server_name, ca_der, cookie)?`
+returns a `ConnectConfig` for one attempt. Use the **independently authorized**
+numeric endpoint, exact TLS name and DER CA from the caller's login context,
+not values copied from the file. For example, `name = "office"` reads a
+trusted `<dir>/office.toml` under the usual profile name, file size and
+ownership/permission checks:
+
+```toml
+protocol = "anyconnect"
+[anyconnect]
+endpoint = "192.0.2.10:443"
+server_name = "gateway.test"
+allowed_routes = ["198.51.100.0/24"]
+# Optional. If present, IPv6 is mandatory:
+allowed_ipv6_routes = ["2001:db8:1::/64"]
+```
+
+A different IP, port or TLS name is refused. Only the listed keys are
+accepted. No credential, auth command, CA override or cookie path belongs in
+this file. Supply a fresh cookie in memory even on retry. Generic
+`Profile::load` does not authorize an AnyConnect session. The dedicated
+reader uses the existing TLS and split-policy validation; loading a profile
+by itself does not open a socket.
 
 ## Optional inner IPv6
 
@@ -110,8 +137,10 @@ cargo test --locked -p vpn-client-rs --no-default-features --features anyconnect
 2. Add rekey and fresh-login reconnect, then further parser checks
    to the repository's network-input testing pipeline before live trials. Compression,
    IPv6-only mode and DTLS are not implemented.
-3. **NOT RUN:** a pinned isolated ocserv peer, then an authorized Cisco ASA
-   or FTD lab with firmware and authentication mode recorded separately.
+3. **Pending:** a stock ocserv IPv4 trial at `cd9a33e` reached split policy
+   and DNS after stock OpenConnect login, but did not confirm TCP or UDP echo
+   and disconnect. An authorized Cisco ASA or FTD lab is **NOT RUN**;
+   record firmware and authentication mode separately.
    Verify assignment, TCP/UDP echo and DNS through the session, idle detection,
    teardown and host invariants. Passing ocserv would not prove Cisco support.
 
