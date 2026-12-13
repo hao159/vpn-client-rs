@@ -178,6 +178,14 @@ impl<'a> Control<'a> {
         self.call.retransmit().map_err(|_| lost())
     }
 
+    /// Finish the pending call request but never admit PPP on this call.
+    pub(in crate::handshake) fn stop_before_ppp(&mut self) -> Result<(), VpnError> {
+        self.check()?;
+        self.call
+            .stop_before_ppp()
+            .map_err(|_| VpnError::Handshake("no pending L2TP request".into()))
+    }
+
     /// Stop after the last control flight is acknowledged.
     pub(in crate::handshake) fn stop(&mut self) -> Result<Vec<u8>, VpnError> {
         let now = self.check()?;

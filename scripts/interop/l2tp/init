@@ -1,0 +1,97 @@
+#!/bin/bash
+# PID 1, only within the isolated guest created in Dockerfile.
+set -euo pipefail
+[[ $$ == 1 ]] || exit 2
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+stage() { echo "LAB: $*"; }
+stop() {
+    trap - EXIT
+    busybox poweroff -f
+}
+trap stop EXIT
+trap 'stage "failed at guest line $LINENO"' ERR
+stage boot
+mount -t devtmpfs devtmpfs /dev
+exec </dev/console >/dev/console 2>&1
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t tmpfs tmpfs /run
+[[ $(ls /sys/class/net) == lo ]]
+stage "kernel $(uname -r)"
+for p in strongswan-charon xl2tpd; do
+    stage "$p $(dpkg-query -W -f='${Version}' "$p")"
+done
+modprobe veth
+modprobe xfrm_user
+modprobe esp4
+modprobe aesni_intel || true
+ip link set lo up
+ip netns add client
+ip link add gateway type veth peer name rust
+ip link set rust netns client
+ip addr add 192.0.2.5/24 dev gateway
+ip link set gateway up
+ip -n client link set lo up
+ip -n client addr add 192.0.2.4/24 dev rust
+ip -n client link set rust up
+[[ -z "$(ip route show default)" && -z "$(ip -n client route show default)" ]]
+stage "private link ready"
+umask 077
+mkdir -p /run/xl2tpd /run/client /etc/swanctl/{x509ca,x509,private,conf.d}
+cd /run
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 \
+    -subj /CN=temporary.lab.test -addext basicConstraints=critical,CA:TRUE \
+    -addext keyUsage=critical,keyCertSign,cRLSign -keyout ca.key -out client/ca.crt 2>/dev/null
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=gateway.lab.test \
+    -keyout /etc/swanctl/private/gw.key -out gw.csr 2>/dev/null
+cat > gw.ext <<'EXT'
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature
+extendedKeyUsage=serverAuth,1.3.6.1.5.5.7.3.17
+subjectAltName=DNS:gateway.lab.test
+subjectKeyIdentifier=hash
+authorityKeyIdentifier=keyid
+EXT
+openssl x509 -req -in gw.csr -CA client/ca.crt -CAkey ca.key -days 2 -extfile gw.ext \
+    -out /etc/swanctl/x509/gw.crt 2>/dev/null
+cp client/ca.crt /etc/swanctl/x509ca/ca.crt
+openssl rand -hex 16 | tr -d '\n' > client/pass
+printf 'secrets {\n eap-lab {\n id = vpnrs@lab.test\n secret = "%s"\n }\n}\n' \
+    "$(cat client/pass)" > /etc/swanctl/conf.d/lab.conf
+chown -R 65534:65534 /run/client
+stage "PKI ready"
+/usr/lib/ipsec/charon > /run/daemon.log 2>&1 &
+for _ in {1..70}; do [[ ! -S /run/charon.vici ]] || break; sleep .15; done
+swanctl --load-all --noprompt > /run/load.log 2>&1
+xl2tpd -D > /run/lns.log 2>&1 &
+lns_pid=$!
+for _ in {1..70}; do ss -lun | grep -q '192.0.2.5:1701' && break; sleep .15; done
+kill -0 "$lns_pid"
+ss -lun | grep -q '192.0.2.5:1701'
+stage "stock gateway ready"
+result=0
+ip netns exec client setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs \
+    env -i VPNRS_L2TP_GUEST=1 /client --exact --ignored --nocapture \
+    handshake::transport::socket::stock_transport_control >/run/test.log 2>&1 || result=$?
+for match in 'child confirmed' 'control and delete acknowledged'; do
+    if grep -Fq "l2tp: $match" /run/test.log; then stage "$match"; fi
+done
+if grep -Eq 'CHILD_SA l2tp\{[0-9]+\} established' /run/charon.log; then stage "peer installed child"; fi
+if grep -Fq 'Connection established' /run/lns.log; then stage "peer tunnel up"; fi
+if [[ "$result" != 0 ]]; then
+    for marker in 'IKE_SA_INIT' 'IKE_AUTH' 'L2TP child' 'L2TP control' 'DELETE' 'Timeout' 'invalid protected' 'Rejected'; do
+        if grep -Fq "$marker" /run/test.log; then stage "client failed: $marker"; fi
+    done
+    for marker in 'NO_PROPOSAL_CHOSEN' 'AUTHENTICATION_FAILED' 'TS_UNACCEPTABLE' 'failed to install' 'EAP method' 'unsupported' 'invalid' 'no matching'; do
+        if grep -Fq "$marker" /run/charon.log; then stage "peer saw: $marker"; fi
+    done
+    stage "test exit $result"
+    exit 1
+fi
+grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored;' /run/test.log
+grep -Fq 'l2tp: control and delete acknowledged' /run/test.log
+grep -Eq 'CHILD_SA l2tp\{[0-9]+\} established' /run/charon.log
+swanctl --list-sas >/run/sas.log 2>/dev/null
+[[ ! -s /run/sas.log ]]
+ip xfrm state count | grep -Eq '^SAD count 0'
+stage passed

@@ -1,0 +1,25 @@
+name: L2TP transport lab
+on:
+  push:
+    branches: [ci/night-lab-l2tp]
+permissions:
+  contents: read
+jobs:
+  isolated:
+    if: github.repository == 'hao159/vpn-client-rs' && github.ref == 'refs/heads/ci/night-lab-l2tp'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: 1.100.1
+      - run: cargo fetch --locked --quiet
+      - name: Test stock strongSwan and xl2tpd inside an offline guest
+        run: bash scripts/interop/l2tp/run.sh --guest

@@ -169,3 +169,32 @@ fn authenticated_l2tp_is_not_authenticated_ppp() {
 
 #[cfg(feature = "l2tp-eap-tls")]
 mod ppp;
+
+#[test]
+fn cancelling_a_request_never_admits_ppp_and_requires_the_final_ack() {
+    let (mut review, mut gateway, mut peer) = confirmed();
+    let (mut call, first) = review.start_call(IDS, 1, 1500).unwrap();
+    assert!(peer.open(&first).unwrap().is_some());
+    assert!(call.stop_before_ppp().is_err());
+    for (reply, expected) in [(SCCRP, 3), (ack(1, 2).as_slice(), 10)] {
+        let packet = call.receive(&peer.seal(reply).unwrap()).unwrap().unwrap();
+        let frame = peer.open(&packet).unwrap().unwrap();
+        assert_eq!(&frame[18..20], &[0, expected]);
+    }
+    call.stop_before_ppp().unwrap();
+    assert_eq!(call.phase(), CallPhase::WaitCall);
+    let stop = call.receive(&peer.seal(ICRP).unwrap()).unwrap().unwrap();
+    let frame = peer.open(&stop).unwrap().unwrap();
+    assert_eq!(&frame[18..20], &[0, 4]);
+    assert_eq!(call.phase(), CallPhase::Stopping);
+    assert!(call.stop_before_ppp().is_err());
+    for stale in [ack(2, 3), ack(2, 4)] {
+        assert!(call.receive(&peer.seal(&stale).unwrap()).unwrap().is_none());
+        if stale[11] == 3 {
+            assert_eq!(call.phase(), CallPhase::Stopping);
+        }
+    }
+    assert_eq!(call.phase(), CallPhase::Closed);
+    cleanup(review, &mut gateway);
+    assert_eq!(gateway.deletes, 1);
+}

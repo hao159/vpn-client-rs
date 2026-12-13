@@ -9,6 +9,9 @@ use std::num::NonZeroU16;
 #[cfg(any(test, feature = "l2tp-transport"))]
 pub(super) mod control;
 
+#[cfg(feature = "l2tp-transport")]
+mod socket;
+
 pub(super) struct ReviewTransport {
     auth: AuthSession,
     offer: Option<Offer>,
