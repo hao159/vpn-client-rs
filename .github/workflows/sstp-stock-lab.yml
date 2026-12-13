@@ -1,0 +1,31 @@
+name: SSTP stock peer lab
+on:
+  push:
+    branches: [ci/night-lab-sstp-stock]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  softether:
+    # No pull_request or pull_request_target trigger. Do not consume an
+    # arbitrary ref, endpoint, secret or prebuilt artifact from a PR.
+    if: >-
+      github.repository == 'hao159/vpn-client-rs' &&
+      ((github.event_name == 'push' && github.ref == 'refs/heads/ci/night-lab-sstp-stock') ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: 1.100.1
+      - run: cargo fetch --locked --quiet
+      - name: Build pinned upstream release and check a networkless virtual hub
+        run: bash scripts/interop/softether/run.sh
