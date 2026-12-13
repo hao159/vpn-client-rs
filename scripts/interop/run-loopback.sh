@@ -6,8 +6,8 @@ umask 077
 here="$(cd "$(dirname "$0")" && pwd)"
 cd "$here/../.."
 case "${1:-library}" in
-    library|foreground|daemon) test_case=${1:-library} ;;
-    *) echo 'usage: run-loopback.sh [library|foreground|daemon]' >&2; exit 2 ;;
+    library|soak|foreground|daemon) test_case=${1:-library} ;;
+    *) echo 'usage: run-loopback.sh [library|soak|foreground|daemon]' >&2; exit 2 ;;
 esac
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/vpnrs-wg.XXXXXXXX")
 pid=""
@@ -21,7 +21,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
 (cd "$here/netstack-peer" && go build -mod=readonly -trimpath -o "$tmp/peer" .)
-if [ "$test_case" != library ]; then
+if [ "$test_case" = foreground ] || [ "$test_case" = daemon ]; then
     bin=$(cargo build --locked -p vpn-cli --message-format=json | python3 -I -c '
 import json,sys
 bins = [m["executable"] for m in map(json.loads, sys.stdin)
@@ -46,9 +46,14 @@ for ((i = 0; i < 200; i++)); do
     sleep 0.1
 done
 grep -qx READY "$tmp/peer.log" || { cat "$tmp/peer.log" >&2; exit 1; }
-tests=(live_echo live_dropped_packets_low live_stalled_reader live_single_peer_udp_dns live_dual_stack)
+if [ "$test_case" = soak ]; then
+    unset VPNRS_BULK_MB VPNRS_BULK_TIMEOUT_S
+    tests=(live_bulk_verified live_rekey_soak_200s)
+else
+    tests=(live_echo live_dropped_packets_low live_stalled_reader live_single_peer_udp_dns live_dual_stack)
+fi
 cargo test --locked -p vpn-client-rs --test live_wireguard -- \
-  --ignored --exact --test-threads=1 "${tests[@]}" | tee "$tmp/runner.log"
+  --ignored --exact --test-threads=1 --show-output "${tests[@]}" | tee "$tmp/runner.log"
 for name in "${tests[@]}"; do
     grep -Fxq "test $name ... ok" "$tmp/runner.log" || { echo "missing result for $name" >&2; exit 1; }
 done
