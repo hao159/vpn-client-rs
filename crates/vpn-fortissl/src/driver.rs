@@ -94,6 +94,7 @@ struct State {
     next_report: Instant,
     dropped_in: u64,
     dropped_out: u64,
+    write_pending: bool,
     cancel: CancellationToken,
 }
 
@@ -119,14 +120,19 @@ impl State {
     }
 
     /// Writes one frame. A write the gateway does not take within the liveness window
-    /// loses the tunnel; cancellation while it waits returns `Cancelled`, and the
-    /// connection, possibly mid-frame, is not used again.
+    /// loses the tunnel. Only a write actually polled before cancellation can
+    /// leave a partial frame. The biased select may never poll the write at all.
     async fn send<W: AsyncWrite + Unpin>(&mut self, w: &mut W, ppp: &[u8]) -> Result<(), VpnError> {
         let stall = self.idle * MISSED_ECHOES;
         tokio::select! {
             biased;
             _ = self.cancel.cancelled() => return Err(VpnError::Cancelled),
-            r = tokio::time::timeout(stall, write_frame(w, ppp)) => match r {
+            r = tokio::time::timeout(stall, async {
+                self.write_pending = true;
+                let result = write_frame(w, ppp).await;
+                self.write_pending = false;
+                result
+            }) => match r {
                 Ok(r) => r.map_err(|e| VpnError::TunnelLost(format!("tunnel write: {e}")))?,
                 Err(_) => {
                     return Err(VpnError::TunnelLost(format!(
@@ -282,6 +288,7 @@ where
         next_report: now + REPORT_INTERVAL,
         dropped_in: 0,
         dropped_out: 0,
+        write_pending: false,
         cancel: cancel.clone(),
     };
     let (mut rd, mut wr) = tokio::io::split(tls);
@@ -317,15 +324,15 @@ where
     }
     .await;
     match outcome {
-        Ok(()) => {
-            disconnect(rd, wr, st.link, st.decoder, guard, shutdown_timeout).await;
-            Ok(())
-        }
         // Cancelled inside a stalled write: the stream may hold half a frame, so no LCP
         // Terminate follows; dropping the guard logs out on a fresh connection.
-        Err(VpnError::Cancelled) => {
+        Err(VpnError::Cancelled) if st.write_pending => {
             tracing::debug!("cancelled during a stalled write");
             drop(guard);
+            Ok(())
+        }
+        Ok(()) | Err(VpnError::Cancelled) => {
+            disconnect(rd, wr, st.link, st.decoder, guard, shutdown_timeout).await;
             Ok(())
         }
         Err(e) => Err(e),
