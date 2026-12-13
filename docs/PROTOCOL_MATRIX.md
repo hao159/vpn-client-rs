@@ -1,6 +1,11 @@
 # Protocol matrix
 
-Status values: `experimental` (implemented and tested; the API promise of each feature is set by [ADR 0009](adr/0009-versioning-and-releases.md)), `foundation` (standalone offline protocol work; no registered engine). See the [expansion plan](PROTOCOL_EXPANSION.md) and [adapter verification](reports/interop-adapters-2026-12.md). A cell says only what its evidence column supports. Live evidence: [initial interop](reports/interop-wireguard-2026-12.md), [M1 interop](reports/interop-wireguard-m1-2026-12.md) [OpenVPN M2 interop](reports/interop-openvpn-m2-2026-12.md) and [IKEv2/IPsec M3 interop](reports/interop-ipsec-m3-2026-12.md) and [WireGuard M6 interop](reports/interop-wireguard-m6-2026-12.md) and [OpenVPN and IPsec M7 interop](reports/interop-openvpn-ipsec-m7-2026-12.md). Research: [protocol landscape](research/protocol-landscape.md).
+**Mode A** is an application-scoped session. No listed protocol implements
+system TUN, route or DNS management (Mode B). `experimental` means there is
+an engine, **not** that every peer, platform or login method works. A
+`foundation` has no registered client session. See [API policy](adr/0009-versioning-and-releases.md),
+[CI by revision](reports/ci-matrix-2026-12.md), [acceptance gates](PROTOCOL_EXPANSION.md)
+and [other protocol families](research/protocol-landscape.md).
 
 | Protocol | Status | Mode A (userspace) | Mode B (system) | Auth | Verified against | Evidence |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -10,8 +15,38 @@ Status values: `experimental` (implemented and tested; the API promise of each f
 | Fortinet IPsec | experimental options of `ipsec` | implemented, offline | no | certificate + EAP, optional appended OTP or push wait | no live FortiGate session | [ADR 0008](adr/0008-fortinet.md), [behavior report](reports/interop-behavior-2026-12.md); capture verification alone is not gateway interop |
 | Fortinet SSL VPN | experimental library feature `fortissl` | implemented, offline | no | password, OTP/push, browser login, cookie | scripted peer only, not FortiGate | [offline tests](../crates/vpn-client/tests/fortissl_offline.rs), [ADR 0008](adr/0008-fortinet.md) |
 | SSTP | experimental library feature `sstp` | IPv4, offline | no | mutual EAP-TLS 1.3 over verified HTTPS | scripted TLS peer only; no RRAS | [binding and IPCP](research/sstp-transport.md), [socket checks](reports/interop-adapters-2026-12.md) |
-| L2TP/IPsec | foundation | no | no | no PPP login; synthetic ESP associations | in-memory test only; no IKE transport-mode negotiation | [L2TPv2 calls, protected UDP, PPP framing and address-only IPCP](reports/l2tp-transport-offline.md) |
+| L2TP/IPsec | foundation | no | no | separate guarded IKEv2 and synthetic ESP fixtures | in memory only; no registered driver, PPP login or independent peer | [Protected UDP, IPCP and authenticated transport-mode review](reports/l2tp-transport-offline.md) |
 | AnyConnect-compatible CSTP | experimental library feature `anyconnect` | IPv4, offline | no | caller-supplied cookie; no login | scripted TLS peer only; no ocserv or Cisco appliance | [CSTP over verified TLS](../crates/vpn-anyconnect/README.md), [socket and DNS checks](reports/interop-adapters-2026-12.md) |
+
+## Which client can open a session?
+
+| Library feature | Profile and CLI | `connect_rebinding` | Boundary |
+| --- | --- | --- | --- |
+| `wireguard` (default) | TOML, always in CLI | yes | One peer per session |
+| `openvpn` | TOML, `.ovpn` importer, default CLI | yes | UDP, supported split-route subset |
+| `ipsec` | TOML, default CLI | yes | IKEv2 tunnel mode; Fortinet options share this engine |
+| `fortissl` | none | no | Fortinet SSL, not a generic PPP profile |
+| `sstp`, `anyconnect` | none | no | One attempt per configuration; [caller supplies authentication and routes](guide/library.md#other-protocols) |
+
+This gives **six** network engines. Fortinet IPsec is an option,
+L2TP is not registered and `mock` is a test engine. The [public registry](../crates/vpn-client/tests/registry.rs)
+reports compiled capabilities, not what a particular peer granted. Inspect the
+negotiated session configuration before using a route or address family.
+
+## Independent peer results by client OS
+
+| Family | Linux | macOS | Windows |
+| --- | --- | --- | --- |
+| WireGuard | [Lab](reports/interop-wireguard-m6-2026-12.md), [loopback](reports/interop-behavior-2026-12.md) | wireguard-go loopback | wireguard-go loopback |
+| OpenVPN / IKEv2 | [Lab: OpenVPN and strongSwan](reports/interop-openvpn-ipsec-m7-2026-12.md) | not run | not run |
+| Fortinet IPsec / SSL | licence pending | licence pending | licence pending |
+| SSTP / CSTP | not run | not run | not run |
+| L2TP/IPsec | no registered session | no registered session | no registered session |
+
+The peer table deliberately excludes [scripted adapters](reports/interop-adapters-2026-12.md)
+and workspace CI. A successful Windows client test with a scripted peer does not
+verify a Windows RRAS server. For WireGuard, loopback does not test a desktop
+kernel driver, a routed path, NAT or the path MTU.
 
 WireGuard interop has been checked on Linux against two independent peer implementations, Linux kernel WireGuard 5.15 and wireguard-go, plus boringtun-cli, which shares the client's core and so checks packaging only ([M6 interop](reports/interop-wireguard-m6-2026-12.md)). Behaviour with other peers is unverified.
 
@@ -24,7 +59,7 @@ WireGuard interop has been checked on Linux against two independent peer impleme
 | Overlapping session CIDRs | verified on Linux | `live_overlapping_cidrs`: two peers share an inner endpoint; no cross-delivery ([M1 interop](reports/interop-wireguard-m1-2026-12.md)) |
 | UDP sockets | verified on Linux | `live_udp_echo` and offline [packet pipe tests](../crates/vpn-netstack/tests/pipe_udp.rs) |
 | Tunnel DNS | verified on Linux | A/AAAA, UDP and TCP fallback; no host DNS observed ([M1 interop](reports/interop-wireguard-m1-2026-12.md)) |
-| IPv6 inner traffic | Linux loopback interop, IPv4 outer only | `live_dual_stack`: IPv4 and IPv6 TCP, same-port UDP and DNS over IPv6 against [wireguard-go](reports/interop-behavior-2026-12.md) |
+| IPv6 inner traffic | Linux, macOS and Windows loopback; IPv4 outer only | `live_dual_stack`: IPv4 and IPv6 TCP, same-port UDP and DNS over IPv6 against wireguard-go on [Linux](reports/interop-behavior-2026-12.md) and [desktop CI](reports/ci-matrix-2026-12.md#desktop-wireguard-loopback) |
 | Multiple peers | not supported | `WireGuardConfig` has one `peer` |
 | Session-level reconnect after drop | opt-in in the library (`connect_rebinding`), always on in the CLI daemon and `proxy --foreground`; verified on Linux | `live_session_rebind`: fresh authenticated tunnel on the same session, old handles fail closed ([M1 interop](reports/interop-wireguard-m1-2026-12.md)); [CLI foreground recovery](reports/interop-behavior-2026-12.md) passed on Linux loopback; daemon recovery not yet verified |
 | Rekey | verified | `live_rekey_soak_200s`: handshake received 120.3 s after connect (> 115 s), plus VM `wg show wg0 latest-handshakes` advanced from 1796659457 to 1796659610 (153 s, ≥ 100 s) |
@@ -33,7 +68,7 @@ WireGuard interop has been checked on Linux against two independent peer impleme
 | Backpressure with a stalled reader | verified | `live_stalled_reader`: a stalled stream did not block 30 echo round trips on a second stream |
 | Proxy CLI | verified | `cli-proxy` step: loopback-only listener, `nc` round trip, SIGINT exit 0; offline `cli_rejects_non_loopback_listen` |
 | Host network untouched | verified | `host-unchanged` step: routes, addresses, links, `/etc/resolv.conf` and tun devices identical before and after; client non-root |
-| macOS / Windows | live: TCP, UDP, DNS against a wireguard-go netstack peer on the same runner (loopback) | `live_echo`, `live_dropped_packets_low`, `live_stalled_reader` and `live_single_peer_udp_dns` pass, and the peer's handshake status file is checked, on macos-26 and windows-2025 ([interop-desktop run 48540613579](https://github.com/hao159/vpn-client-rs/actions/runs/48540613579)); a wrong peer key fails the job. Loopback does not exercise a real network path, NAT or MTU. Build, Clippy and offline tests pass in CI ([M1 report](reports/interop-wireguard-m1-2026-12.md)) |
+| macOS / Windows | independent userspace loopback only | Five named tests and the handshake marker passed on [macOS 26 and Windows Server 2025](reports/ci-matrix-2026-12.md#desktop-wireguard-loopback). No native driver or external path was tested. |
 
 ## Feature matrix (IPsec/IKEv2)
 
