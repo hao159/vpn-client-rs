@@ -1,0 +1,17 @@
+[package]
+name = "vpn-anyconnect"
+description = "Offline IPv4 CSTP v1 negotiation and stream codec; not a VPN engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+httparse.workspace = true
+ipnet.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
