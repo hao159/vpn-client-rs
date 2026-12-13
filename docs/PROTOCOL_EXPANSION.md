@@ -5,6 +5,34 @@ The baseline is [M1–M7](ROADMAP.md) at `f3152e6`; use the [protocol matrix](PR
 and dated interop reports for actual results. The target is every protocol family
 in that matrix, not every historic algorithm or every vendor appliance.
 
+## Offline checkpoint
+
+Linux x86_64, Rust 1.100.1, 2026-12-13, code revision `81dc706`. These are
+standalone tests, not VPN client profiles. No independent or vendor gateway
+was contacted for these three protocols.
+
+| Area | Cases passed | Evidence | Missing before a usable client |
+| --- | ---: | --- | --- |
+| SSTP | 12 | [HTTPS duplex, PPP, mutual EAP-TLS, binding, IPCP and IPv4](research/sstp-transport.md) | Full-duplex client integration, policy, liveness and independent server interop |
+| L2TP/IPsec | 8 + 4 | [Single-call framing plus four ESP transport fixtures](reports/l2tp-transport-offline.md) | IKE transport negotiation, live associations, PPP authentication, address assignment and client integration |
+| AnyConnect-compatible CSTP | 8 + 9 | [Stream messages plus nine verified-TLS fixtures](../crates/vpn-anyconnect/README.md) | Login, client integration, real tunnel policy, independent and vendor interop |
+
+Run from the repository root with dependencies cached:
+
+```sh
+cargo test --locked --offline -p vpn-sstp -p vpn-l2tp -p vpn-anyconnect
+cargo test --locked --offline --all-features -p vpn-ipsec --lib esp::l2tp::
+```
+
+The four L2TP/ESP cases live in the IPsec crate and count once only.
+With the [same workspace command](reports/interop-behavior-2026-12.md#workspace)
+the result was **942 passed, 21 failed, 41 ignored**: 41 additional passes and
+exactly the same Unix-socket failures as before. Formatting, workspace Clippy
+and rustdoc passed. No ignored test was counted as a pass.
+All independent checks below for these three protocols remain **NOT RUN**.
+Check compatibility with a named gateway only after a working flow exists;
+the references are acceptance criteria, not working lab scripts.
+
 ## What counts as support
 
 Track one row per **client revision + OS + peer/version + transport + auth method + inner
@@ -34,10 +62,10 @@ substitute a native client or host routing change to get a passing test.
 
 | Track | Baseline | Next independent check | Feature work beyond that check |
 | --- | --- | --- | --- |
-| WireGuard | [M6](reports/interop-wireguard-m6-2026-12.md); CLI and overlapping sessions on Linux | Dual-stack inner TCP/UDP over a loopback wireguard-go peer; verify payload addresses, not just AAAA answers. Restart the peer and exercise the CLI proxy across rebinding. | Separate single-peer sessions from any future multi-peer configuration. Require deterministic destination and inbound source policy before adding the latter. |
+| WireGuard | [M6](reports/interop-wireguard-m6-2026-12.md); CLI and overlapping sessions on Linux | [Dual-stack and foreground CLI recovery passed on Linux loopback](reports/interop-behavior-2026-12.md) using peer pause/resume. Repeat with a working daemon and separately test a full peer restart. | Separate single-peer sessions from any future multi-peer configuration. Require deterministic destination and inbound source policy before adding the latter. |
 | OpenVPN | [M7](reports/interop-openvpn-ipsec-m7-2026-12.md); UDP, certificates and certificate plus password | Stock server configured for password-only clients, **no client certificate**; keep server identity verification, reauthenticate and verify echo after renegotiation. | Add TCP as a separate transport with stream framing, partial writes, loss/close semantics and profile import. Test IPv6 routes and each challenge mode separately, not as generic `.ovpn` compatibility. |
 | IKEv2/IPsec | [M7](reports/interop-openvpn-ipsec-m7-2026-12.md); EAP-MSCHAPv2, ESP tunnel mode and rekeys | Prove client-requested UDP encapsulation on a path with no actual NAT and a gateway that can use native ESP. First prove the control uses native ESP; then require the client SA to use UDP and carry an echo. | Add certificate-based client authentication and EAP-TLS as distinct rows; test selector narrowing, IPv6 and rekey per suite. Do not enable vendor compatibility globally. |
-| Fortinet IPsec and SSL VPN | [M4](adr/0008-fortinet.md); distinct IPsec options and legacy SSL engine | Offline fixtures for interactive events, cancellation, login completion and cleanup. Actual FortiGate runs are **not run** pending a licensed isolated peer; record firmware, enabled services, auth policy and test each tunnel independently. | Confirm assigned subnets, per-session DNS, token/push and SAML policies where available. A strongSwan result cannot close the FortiGate IPsec row; SSL tunnel mode must actually be available on the tested firmware. |
+| Fortinet IPsec and SSL VPN | [M4](adr/0008-fortinet.md); distinct IPsec options and legacy SSL engine | [Offline fixtures passed](reports/interop-behavior-2026-12.md) for interactive events, cancellation, login completion and cleanup. Actual FortiGate runs are **not run** pending a licensed isolated peer; record firmware, enabled services, auth policy and test each tunnel independently. | Confirm assigned subnets, per-session DNS, token/push and SAML policies where available. A strongSwan result cannot close the FortiGate IPsec row; SSL tunnel mode must actually be available on the tested firmware. |
 
 Run the library and daemon paths on Linux, Windows and macOS separately. For OpenVPN
 and IKEv2, desktop offline CI is not desktop interop. An independent stock peer must
