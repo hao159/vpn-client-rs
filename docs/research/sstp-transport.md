@@ -51,21 +51,35 @@ CA, client chain and key) and explicit IPv4 split networks. Pass it through
 configuration for each attempt. No automatic retry, profile or rebinding.
 IPCP DNS servers are exposed only if covered by the client's routes.
 
-The [facade test](../../crates/vpn-client/tests/sstp.rs) uses a single
-loopback TCP listener, the certificate fixture and a second userspace IP
-stack. It checks split control framing amid outbound traffic, route filtering,
-IPCP configuration, bidirectional UDP and TCP data and disconnect. The
-[driver](../../crates/vpn-sstp/src/link/engine.rs) keeps partial reads intact
+The [facade tests](../../crates/vpn-client/tests/sstp.rs) use loopback TLS,
+the certificate fixture and a second userspace IP stack for payload traffic.
+They check split control framing amid outbound traffic, route filtering,
+IPCP configuration, bidirectional UDP and TCP data and disconnect.
+`Session::resolve("service.sstp.test")` sends A and AAAA queries to the
+IPCP resolver on UDP port 53. The peer answers A, sets TC on the AAAA
+reply, and supplies the AAAA record **only** on a length-prefixed TCP retry.
+Both transports are IPv4. Excluding the offered resolver from the split
+route yields an empty DNS list and `DnsError::NoServers`; the first frame
+after IPCP is the disconnect, not an IP packet. Neither test configures
+a host DNS service or establishes system-wide leak protection.
+
+The [driver](../../crates/vpn-sstp/src/link/engine.rs) keeps partial reads intact
 across outbound writes; idle links send an echo after 60 seconds without an
-inbound frame and expire after another 60 seconds without a frame. Writes
-are bounded; local close is best effort.
+inbound frame and expire after another 60 seconds without a frame.
+[Loopback engine tests](../../crates/vpn-sstp/tests/driver.rs) advance Tokio
+time between real socket operations to check reset on inbound frames, an
+answered probe, a silent probe producing a single `ConnectionExpired` event,
+and a peer-requested disconnect with an acknowledgement and no expiry.
+Writes are bounded; local close is best effort.
 
 Run after fetching dependencies:
 
 ```sh
 cargo test --offline --locked -p vpn-sstp
 cargo test --offline --locked -p vpn-client-rs --no-default-features --features sstp --test sstp
+cargo test --offline --locked -p vpn-client-rs --all-features --test sstp
 cargo clippy --offline --locked -p vpn-sstp --all-targets -- -D warnings
+cargo clippy --offline --locked -p vpn-client-rs --no-default-features --features sstp --test sstp -- -D warnings
 ```
 
 ## Limits and next checks
@@ -77,9 +91,9 @@ retransmission cache, PPP reconfiguration, IPv6 or non-EAP-TLS method.
 Keep the HTTPS and EAP-TLS names and trust roots explicit. An application
 must enforce its route policy and callers must impose data-path deadlines.
 There is a 60-second overall negotiation timeout and a five-second disconnect
-timeout for the serial API. Independent gateway interoperability, live TCP
-traffic, DNS queries, reconnect, idle-expiry timing, host leak checks and
-desktop runs: **NOT RUN**.
+timeout for the serial API. Independent gateway interoperability, TCP or DNS
+through a real gateway, reconnect, wall-clock idle soak, host leak checks
+and live desktop runs: **NOT RUN**.
 
 ## Protocol references
 
