@@ -4,7 +4,7 @@ Current state: Mode A WireGuard plus experimental OpenVPN and IKEv2/IPsec (non-d
 
 Milestones are ordered; each starts only after the previous one meets its exit criteria. None has a date. Three exceptions, by user decision: M5 runs in parallel with M4 while M4's live steps wait for a FortiGate licence (2026-12-09), M6 starts while M4 waits for that licence and M5's `0.1.0` tag waits for M4 (2026-12-09), and M7 starts while both still wait (2026-12-11).
 
-Parallel work beyond the existing engines: [protocol expansion and acceptance gates](PROTOCOL_EXPANSION.md). The standalone SSTP, protected L2TP and CSTP fixtures exercise parts of the wire protocols. They do not count as completed Mode A or Mode B support and do not change M4/M5 release prerequisites.
+Parallel work beyond the existing engines: [protocol expansion and acceptance gates](PROTOCOL_EXPANSION.md). [Experimental SSTP and CSTP adapters](reports/interop-adapters-2026-12.md) exercise Mode A through scripted peers. L2TP/IPsec is still a standalone foundation. These results do not establish vendor compatibility or Mode B support, or change M4/M5 release prerequisites.
 
 ## M1 — Multi-session hardening (master prompt Phase 3)
 

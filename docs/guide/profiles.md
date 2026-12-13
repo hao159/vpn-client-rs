@@ -1,6 +1,6 @@
 # Profiles
 
-A profile is a TOML file `<name>.toml` in a profiles directory. Profiles describe WireGuard, OpenVPN and IPsec tunnels; Fortinet SSL VPN is reachable only through the library's `ConnectConfig` ([`profile.rs`](../../crates/vpn-client/src/profile.rs), [ADR 0005](../adr/0005-profiles-and-credentials.md), [ADR 0011](../adr/0011-production-openvpn-and-ipsec.md)). Secrets are never written inline: keys and passwords live in separate files that the profile references by path. OpenVPN and IPsec are experimental and need the `openvpn` and `ipsec` features, which the `vpn-client` binary enables by default; a profile for a protocol compiled out is refused with ``protocol `openvpn` is not enabled in this build``.
+A profile is a TOML file `<name>.toml` in a profiles directory. Profiles describe WireGuard, OpenVPN and IPsec tunnels; Fortinet SSL VPN, SSTP and CSTP are reachable only through the library's `ConnectConfig` ([`profile.rs`](../../crates/vpn-client/src/profile.rs), [ADR 0005](../adr/0005-profiles-and-credentials.md), [ADR 0011](../adr/0011-production-openvpn-and-ipsec.md)). Secrets are never written inline: keys and passwords live in separate files that the profile references by path. OpenVPN and IPsec are experimental and need the `openvpn` and `ipsec` features, which the `vpn-client` binary enables by default; a profile for a protocol compiled out is refused with ``protocol `openvpn` is not enabled in this build``.
 
 ## Where profiles live
 

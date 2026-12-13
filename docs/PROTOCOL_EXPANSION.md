@@ -5,6 +5,12 @@ The baseline is [M1–M7](ROADMAP.md) at `f3152e6`; use the [protocol matrix](PR
 and dated interop reports for actual results. The target is every protocol family
 in that matrix, not every historic algorithm or every vendor appliance.
 
+## Current implementation
+
+See the [adapter report](reports/interop-adapters-2026-12.md) for the later opt-in SSTP and CSTP
+library paths, the expanded L2TP/IPCP foundation, executed commands and remaining
+gates. The following earlier snapshot is retained for comparison.
+
 ## Offline checkpoint
 
 Linux x86_64, Rust 1.100.1, 2026-12-13, code revision `81dc706`. These are

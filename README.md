@@ -8,7 +8,8 @@ Experimental. Nothing is released (version 0.1.0, `publish = false`).
 
 - **WireGuard** (default feature): verified live on Linux against Linux kernel WireGuard 5.15, including UDP, tunnel DNS, overlapping sessions and opt-in rebinding ([interop report](docs/reports/interop-wireguard-2026-12.md), [M1 interop](docs/reports/interop-wireguard-m1-2026-12.md)), and against wireguard-go on the same matrix ([M6 interop](docs/reports/interop-wireguard-m6-2026-12.md)). On macOS and Windows, TCP, UDP and DNS pass in CI against a wireguard-go peer on the same runner, over loopback only.
 - **OpenVPN** (`openvpn`) and **IKEv2/IPsec** (`ipsec`): experimental library features. Each has [Linux interop evidence](docs/reports/interop-openvpn-ipsec-m7-2026-12.md) for one server, including TCP, UDP, DNS, session recovery, key rotation and CLI prompts. Fortinet SSL VPN (`fortissl`) is experimental and unverified against a gateway.
-- **SSTP**, **L2TP/IPsec** and **AnyConnect-compatible CSTP**: [offline protocol work](docs/PROTOCOL_EXPANSION.md#offline-checkpoint) in separate crates. They are not yet registered with `VpnClient`, enabled in the CLI or verified on independent gateways.
+- **SSTP** (`sstp`) and **AnyConnect-compatible CSTP** (`anyconnect`): [experimental, opt-in IPv4 library adapters](docs/reports/interop-adapters-2026-12.md), verified with scripted peers only. Neither has CLI, profile, vendor verification or automatic reconnect support.
+- **L2TP/IPsec**: [offline framing, synthetic ESP and IPCP](docs/reports/l2tp-transport-offline.md) only. No registered engine or client session.
 - **CLI**: WireGuard is always enabled; the default CLI build also enables OpenVPN (including `.ovpn` import) and IPsec.
 
 [PROTOCOL_MATRIX](docs/PROTOCOL_MATRIX.md) has the per-feature status with evidence, and [SECURITY_MODEL](docs/SECURITY_MODEL.md) the threat model and known limits.
@@ -36,6 +37,8 @@ From Rust, see [`wireguard_tcp.rs`](crates/vpn-client/examples/wireguard_tcp.rs)
 - Design: [ARCHITECTURE](docs/ARCHITECTURE.md), [ADRs](docs/adr/), [ROADMAP](docs/ROADMAP.md), [CHANGELOG](CHANGELOG.md).
 
 ## Testing
+
+Run `scripts/interop/check-features.sh` to build each library engine without default features and verify its public registry. This requires cached dependencies and no gateway.
 
 For the independent wireguard-go peer on POSIX, run `scripts/interop/run-loopback.sh library` or `scripts/interop/run-loopback.sh foreground`. These do not use a VM or require a WireGuard driver. See the [behavior report](docs/reports/interop-behavior-2026-12.md) for prerequisites, results and pending cases.
 
