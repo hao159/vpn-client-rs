@@ -120,7 +120,12 @@ for the independent controls and how to interpret them.
 For runner prerequisites and the exact isolated commands see the
 [Linux peer lab report](linux-peer-lab-2026-12.md).
 
-## ocserv preflight
+## ocserv IPv4
+
+[Separate Linux job `60495a4`](https://github.com/hao159/vpn-client-rs/actions/runs/49129730930/job/151129746197)
+passed one IPv4 split session after stock OpenConnect login: Rust TLS,
+DNS, TCP and UDP echoes, disconnect and listener/TUN cleanup.
+See [versions, scope and earlier failures](../../scripts/interop/ocserv/README.md).
 
 The [first dedicated job, `d3bb23e`](https://github.com/hao159/vpn-client-rs/actions/runs/49126014593/job/151117822006)
 failed during the stock OpenConnect login stage, **before** the Rust CSTP

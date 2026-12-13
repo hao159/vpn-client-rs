@@ -137,12 +137,11 @@ cargo test --locked -p vpn-client-rs --no-default-features --features anyconnect
 2. Add rekey and fresh-login reconnect, then further parser checks
    to the repository's network-input testing pipeline before live trials. Compression,
    IPv6-only mode and DTLS are not implemented.
-3. **Pending:** a stock ocserv IPv4 trial at `cd9a33e` reached split policy
-   and DNS after stock OpenConnect login, but did not confirm TCP or UDP echo
-   and disconnect. An authorized Cisco ASA or FTD lab is **NOT RUN**;
-   record firmware and authentication mode separately.
-   Verify assignment, TCP/UDP echo and DNS through the session, idle detection,
-   teardown and host invariants. Passing ocserv would not prove Cisco support.
+3. The [isolated Linux ocserv 1.3.0-2 lab](../../scripts/interop/ocserv/README.md)
+   passed one IPv4 split session at `60495a4`: OpenConnect login, Rust TLS,
+   DNS, TCP/UDP echo and teardown. This does not cover native Rust login,
+   idle/rekey, independent IPv6 or DTLS. Cisco ASA and FTD are **NOT RUN**;
+   verify each firmware and login policy separately, including host invariants.
 
 ## Protocol references
 

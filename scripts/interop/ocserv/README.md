@@ -1,12 +1,28 @@
 # Manual, isolated stock ocserv IPv4 lab
 
-**Pending, not a pass.** The previous stock trial at `cd9a33e` confirmed
-stock OpenConnect login, a single opaque cookie, Rust TLS/CSTP, IPv4 lease,
-split policy and DNS. It stopped after DNS, before confirming TCP echo.
-No UDP echo or disconnect was confirmed there. This version separates TCP
-connect, write, read and payload validation, and attempts UDP and disconnect
-after ordinary TCP errors or a bounded TCP timeout. It does not assume the
-cause was a short read. A simulated test is **not** stock interoperability.
+**One Linux IPv4 split session passed** on the [separate hosted fixture
+`60495a4`](https://github.com/hao159/vpn-client-rs/actions/runs/49129730930/job/151129746197).
+Stock OpenConnect 9.12-3+deb13u2 logged in to ocserv 1.3.0-2. Rust used
+the resulting one-use cookie over verified TLS. The job verified an IPv4
+lease, one split route, two DNS requests, exact fresh 32-byte TCP and UDP
+echoes and the same VPN source across all three services. No rejected
+sources, peer errors, resets or timeouts. The session disconnected and
+the server listener and TUN were removed. This manual runner ports those
+checks; the hosted result does not certify a new build or a local VM.
+
+The [earlier attempt](https://github.com/hao159/vpn-client-rs/actions/runs/49129115818/job/151127769322)
+saw IPv6 multicast and an invalid record. The IPv4-only lab now disables
+automatic IPv6 on **new interfaces in the container namespace only**.
+The passing trial saw no IPv6 multicast; correlation does not identify the
+offending packet. Client TLS, framing and route checks are unchanged.
+
+The [first controlled trial](https://github.com/hao159/vpn-client-rs/actions/runs/49129407013/job/151128699105)
+echoed both payloads but failed its teardown checker. The fixture now
+separates the data phase from explicit disconnect: no prior warning is
+accepted. After complete data checks and a successful disconnect, it
+requires final `Disconnected`, an empty session registry and either the
+ordinary transition or the exact clean driver-exit sequence when the
+userspace stack retires first. No other warning is accepted.
 
 ## Run by hand, from the repository root
 
