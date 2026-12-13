@@ -13,8 +13,12 @@ if [[ $(id -u) == 0 || $(uname -sm) != 'Linux x86_64' ]]; then
     exit 2
 fi
 if [[ "$1" != --preflight ]]; then
-    if [[ -n ${CI:-} || -n ${GITHUB_ACTIONS:-} ]]; then
-        echo "This disposable lab is for manual local use only; refusing CI" >&2
+    if [[ "$GITHUB_REPOSITORY" != hao159/vpn-client-rs ||
+          "$GITHUB_EVENT_NAME" != push ||
+          "$GITHUB_REF" != refs/heads/ci/night-lab-ocserv ||
+          "$RUNNER_ENVIRONMENT" != github-hosted ||
+          "$RUNNER_OS" != Linux || "$RUNNER_ARCH" != X64 ]]; then
+        echo "Disposable runner must be hosted on the dedicated branch" >&2
         exit 2
     fi
     if [[ ! -S /var/run/docker.sock || ! -w /var/run/docker.sock ]]; then
