@@ -210,8 +210,8 @@ Run it: `cargo run -p vpn-client-rs --features mock --example multi_session`. Ov
 ### Experimental library adapters
 
 These use `VpnClient::connect` and **one attempt only**, even with a retry policy.
-Pass a fresh configuration for each new connection. Neither adapter reads a
-profile or supports `connect_rebinding`. Both require a numeric endpoint,
+Pass a fresh configuration for each new connection. Neither supports
+`connect_rebinding`. Both require a numeric endpoint,
 explicit trust anchors and an IPv4 route allowlist.
 
 - `ConnectConfig::AnyConnect` (feature `anyconnect`): build `AnyConnectConfig`
@@ -224,7 +224,8 @@ explicit trust anchors and an IPv4 route allowlist.
   No interactive login or DTLS.
   [Synthetic client fixture](../../crates/vpn-client/tests/anyconnect_offline.rs).
 - `ConnectConfig::Sstp` (feature `sstp`): build `SstpConfig` with `SstpGateway`
-  and `SstpEapTls`. Validate the HTTPS server and inner EAP server separately;
+  and `SstpEapTls`, or use a [checked TOML profile](profiles.md#sstp).
+  Validate the HTTPS server and inner EAP server separately;
   the latter requires a client certificate. IPCP does not supply routes.
   [SSTP](../research/sstp-transport.md) is IPv4 only, including the path
   to its DNS servers. An AAAA result does not change that.

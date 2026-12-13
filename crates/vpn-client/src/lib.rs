@@ -13,7 +13,7 @@
 //!
 //! #[tokio::main]
 //! async fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! # #[cfg(any(feature = "wireguard", feature = "ipsec", feature = "openvpn"))]
+//! # #[cfg(any(feature = "wireguard", feature = "ipsec", feature = "openvpn", feature = "sstp"))]
 //! # {
 //!     let profile = Profile::load(Path::new("/etc/vpn-client/profiles"), "company")?;
 //!     let client = VpnClient::new();
@@ -34,7 +34,7 @@
 //!
 //! # Overview
 //!
-//! - [`Profile`] loads a WireGuard, OpenVPN or IPsec profile and its permission-checked files into a
+//! - [`Profile`] loads a WireGuard, OpenVPN, IPsec or SSTP profile and its checked files into a
 //!   [`ConnectConfig`]; other protocols build their `ConnectConfig` variant directly.
 //! - [`VpnClient::connect`] establishes the tunnel and returns a [`Session`];
 //!   [`VpnClient::connect_rebinding`] also replaces a lost WireGuard, OpenVPN or IPsec
@@ -54,7 +54,7 @@
 //! | `ipsec` | no | IKEv2/IPsec, EAP-MSCHAPv2, UDP-encapsulated ESP | experimental |
 //! | `fortissl` | no | Fortinet SSL VPN tunnel mode | experimental |
 //! | `anyconnect` | no | IPv4 or dual-stack split CSTP over TLS, caller-authorized cookie | experimental |
-//! | `sstp` | no | SSTP over verified TLS, EAP-TLS 1.3 and IPv4 split routes | experimental |
+//! | `sstp` | no | SSTP TOML profiles, verified TLS, EAP-TLS 1.3 and IPv4 split routes | experimental |
 //! | `mock` | no | In-process mock engine for tests | test surface, no promise |
 //!
 //! [`protocols`] lists the compiled-in engines. The stability classes come from ADR 0009
@@ -97,6 +97,9 @@ pub use error::{DnsError, Error};
 #[doc(hidden)]
 pub use profile::IpsecSection;
 pub use profile::Profile;
+#[cfg(feature = "sstp")]
+#[doc(hidden)]
+pub use profile::SstpSection;
 #[cfg(feature = "openvpn")]
 #[doc(hidden)]
 pub use profile::ovpn;

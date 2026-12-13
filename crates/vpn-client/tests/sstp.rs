@@ -3,6 +3,8 @@
 
 #[path = "../../vpn-sstp/tests/common/mod.rs"]
 mod peer;
+#[path = "sstp/profile.rs"]
+mod profile;
 use hickory_proto::{
     op::{Message, MessageType, OpCode},
     rr::{

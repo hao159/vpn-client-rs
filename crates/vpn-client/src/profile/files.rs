@@ -1,7 +1,12 @@
 //! Reading the files a profile names, each under the rule for its kind.
 // Without a protocol, only `read_private_file` is used (by the runtime directory check).
 #![cfg_attr(
-    not(any(feature = "wireguard", feature = "openvpn", feature = "ipsec")),
+    not(any(
+        feature = "wireguard",
+        feature = "openvpn",
+        feature = "ipsec",
+        feature = "sstp"
+    )),
     allow(dead_code)
 )]
 
@@ -97,7 +102,12 @@ impl FileKind {
 /// [`read_private_file`], certificates under the profile-file rules. A file over the
 /// kind's limit is refused. I/O errors name `field`, never the path; no error quotes
 /// the contents.
-#[cfg(any(feature = "wireguard", feature = "openvpn", feature = "ipsec"))]
+#[cfg(any(
+    feature = "wireguard",
+    feature = "openvpn",
+    feature = "ipsec",
+    feature = "sstp"
+))]
 pub(crate) fn read_named_file(
     path: &Path,
     field: &str,

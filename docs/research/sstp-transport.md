@@ -1,7 +1,8 @@
 # SSTP v1: experimental userspace IPv4 via HTTPS and EAP-TLS
 
 **Local fixtures only.** The optional `sstp` library feature adds a Mode A
-engine to `vpn-client-rs`, not a profile, CLI or system VPN. No Windows RRAS
+engine and [TOML profile](../guide/profiles.md#sstp) to `vpn-client-rs`,
+not a CLI or system VPN. No Windows RRAS
 server, independent SSTP implementation or real routed network was used.
 The standalone library still accepts a caller-supplied byte transport. The
 [landscape](protocol-landscape.md#sstp) describes the earlier research snapshot.
@@ -48,8 +49,16 @@ auth, routes)` with a numeric TCP address, `SstpGateway` (HTTPS server name
 and DER CA), `SstpEapTls` (identity, separate authentication server name and
 CA, client chain and key) and explicit IPv4 split networks. Pass it through
 `VpnClient::connect(ConnectConfig::Sstp(config), options)`. Supply a fresh
-configuration for each attempt. No automatic retry, profile or rebinding.
-IPCP DNS servers are exposed only if covered by the client's routes.
+configuration for each attempt. No automatic retry or rebinding. IPCP
+DNS servers are exposed only if covered by the client's routes.
+
+Alternatively, `Profile::load(dir, "office")?.into_connect_config()?` reads
+the [certificate-only profile](../../crates/vpn-client/src/profile/sstp.rs).
+The [profile tests](../../crates/vpn-client/tests/sstp/profile.rs) exercise
+the writer, checked file reads, independent HTTPS and EAP roots, mutual
+authentication and negotiated IPCP over loopback. Invalid profile fields,
+multiple CA certificates, mismatched or oversized keys and permissive
+Unix modes are rejected. The temporary credentials never enter the tree.
 
 The [facade tests](../../crates/vpn-client/tests/sstp.rs) use loopback TLS,
 the certificate fixture and a second userspace IP stack for payload traffic.

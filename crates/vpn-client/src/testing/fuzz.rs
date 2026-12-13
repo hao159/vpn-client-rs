@@ -52,7 +52,12 @@ fn convert_profile(data: &[u8]) -> Option<Result<crate::ConnectConfig, crate::Er
     let mut parts = data.split(|&b| b == 0);
     let text = std::str::from_utf8(parts.next()?).ok()?;
     let profile = Profile::from_text(Path::new(PROFILE_DIR), PROFILE_NAME, text).ok()?;
-    #[cfg(any(feature = "wireguard", feature = "openvpn", feature = "ipsec"))]
+    #[cfg(any(
+        feature = "wireguard",
+        feature = "openvpn",
+        feature = "ipsec",
+        feature = "sstp"
+    ))]
     return Some(profile.connect_config_with(&mut |path, field, kind| {
         let raw = parts.next().unwrap_or_else(|| default_file(field, kind));
         if raw.len() > kind.limit() {
@@ -60,7 +65,12 @@ fn convert_profile(data: &[u8]) -> Option<Result<crate::ConnectConfig, crate::Er
         }
         Ok(zeroize::Zeroizing::new(raw.to_vec()))
     }));
-    #[cfg(not(any(feature = "wireguard", feature = "openvpn", feature = "ipsec")))]
+    #[cfg(not(any(
+        feature = "wireguard",
+        feature = "openvpn",
+        feature = "ipsec",
+        feature = "sstp"
+    )))]
     {
         let _ = (profile, parts);
         None
@@ -69,7 +79,12 @@ fn convert_profile(data: &[u8]) -> Option<Result<crate::ConnectConfig, crate::Er
 
 /// A valid file of `kind` for `field`.
 #[cfg_attr(
-    not(any(feature = "wireguard", feature = "openvpn", feature = "ipsec")),
+    not(any(
+        feature = "wireguard",
+        feature = "openvpn",
+        feature = "ipsec",
+        feature = "sstp"
+    )),
     allow(dead_code)
 )]
 fn default_file(field: &str, kind: FileKind) -> &'static [u8] {
@@ -233,6 +248,22 @@ fortigate_compat = true
 push_wait_secs = 30
 "#;
 
+/// Certificate-only SSTP with distinct outer and inner server names.
+#[cfg(feature = "sstp")]
+const SSTP_SEED: &str = r#"protocol = "sstp"
+
+[sstp]
+endpoint = "192.0.2.55:443"
+gateway_name = "sstp.test"
+gateway_ca_file = "gateway.pem"
+eap_identity = "anonymous"
+eap_server_name = "auth.test"
+eap_ca_file = "auth.pem"
+cert_file = "client.pem"
+key_file = "client.key"
+routes = ["10.0.1.0/24"]
+"#;
+
 /// A provider-style `.ovpn` with every file by path, tls-crypt and ignored directives.
 #[cfg(feature = "openvpn")]
 const OVPN_FILES_SEED: &str = "client
@@ -381,6 +412,8 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
         OPENVPN_TLS_AUTH_SEED,
         IPSEC_SEED,
         IPSEC_PROMPT_SEED,
+        #[cfg(feature = "sstp")]
+        SSTP_SEED,
     ] {
         out.push(("profile_toml", text.as_bytes().to_vec()));
     }
@@ -486,6 +519,15 @@ mod tests {
     #[test]
     fn profile_entry_survives_seeds_and_junk() {
         run("profile_toml", profile_toml);
+    }
+
+    #[cfg(feature = "sstp")]
+    #[test]
+    fn sstp_seed_builds_a_certificate_configuration_in_memory() {
+        assert!(matches!(
+            convert_profile(SSTP_SEED.as_bytes()),
+            Some(Ok(crate::ConnectConfig::Sstp(_)))
+        ));
     }
 
     #[cfg(feature = "openvpn")]

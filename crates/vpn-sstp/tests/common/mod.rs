@@ -45,13 +45,23 @@ pub(super) struct Fixture {
     pub(super) inner: ServerConnection,
 }
 
-pub(super) fn fixture(mutual: bool) -> Fixture {
+fn authority() -> (CertificateDer<'static>, Issuer<'static, KeyPair>) {
     let key = KeyPair::generate().unwrap();
     let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
     ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     let trust = ca.self_signed(&key).unwrap().der().clone();
-    let issuer = Issuer::new(ca, key);
-    let (outer, secret) = certificate(&issuer, "sstp.test", ExtendedKeyUsagePurpose::ServerAuth);
+    (trust, Issuer::new(ca, key))
+}
+
+pub(super) fn fixture(mutual: bool) -> Fixture {
+    // Separate issuers catch accidental reuse of the HTTPS trust root for EAP.
+    let (https_ca, https_issuer) = authority();
+    let (trust, issuer) = authority();
+    let (outer, secret) = certificate(
+        &https_issuer,
+        "sstp.test",
+        ExtendedKeyUsagePurpose::ServerAuth,
+    );
     let digest = digest(&SHA256, outer.as_ref()).as_ref().try_into().unwrap();
     let https = ServerConfig::builder()
         .with_no_client_auth()
@@ -75,7 +85,7 @@ pub(super) fn fixture(mutual: bool) -> Fixture {
     Fixture {
         gateway: Gateway {
             name: "sstp.test".into(),
-            ca: trust.clone(),
+            ca: https_ca,
         },
         auth: EapTls {
             identity: "anonymous".into(),
