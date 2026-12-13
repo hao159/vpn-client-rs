@@ -189,7 +189,11 @@ async fn run(
         return Err(lost());
     };
     let mtu = usize::from(config.mtu);
-    let Channel { io, mut call } = channel;
+    let Channel {
+        io,
+        mut call,
+        mut rejects,
+    } = channel;
     let (mut reader, mut writer) = split(io);
     let dropped = |direction| {
         let _ = ctx.events.try_send(SessionEvent::PacketsDropped {
@@ -228,7 +232,7 @@ async fn run(
                 }
             }
         };
-        match inbound(&mut call, &frame).map_err(|_| lost())? {
+        match inbound(&mut call, &mut rejects, &frame).map_err(|_| lost())? {
             Inbound::Echoed => {}
             Inbound::Reply(wire, closing) => {
                 write(&mut writer, &wire, &ctx).await?;

@@ -3,7 +3,7 @@
 **Local fixtures only.** The optional `sstp` library feature adds a Mode A
 engine and [TOML profile](../guide/profiles.md#sstp) to `vpn-client-rs`,
 not a CLI or system VPN. No Windows RRAS
-server, independent SSTP implementation or real routed network was used.
+server, stock SSTP gateway or real routed network was used.
 The standalone library still accepts a caller-supplied byte transport. The
 [landscape](protocol-landscape.md#sstp) describes the earlier research snapshot.
 
@@ -81,6 +81,21 @@ answered probe, a silent probe producing a single `ConnectionExpired` event,
 and a peer-requested disconnect with an acknowledgement and no expiry.
 Writes are bounded; local close is best effort.
 
+The [scripted Go peer](../../scripts/interop/sstp/README.md) separately
+uses Go TLS and X.509 for both layers and verifies the exported key binding,
+a small IPv4 UDP exchange and a real-time idle probe. It is a test fixture,
+not evidence of compatibility with a stock server.
+
+- [RFC 3748 §4.1](https://www.rfc-editor.org/rfc/rfc3748.html#section-4.1):
+  inside the existing SSTP authentication budget, the client answers only
+  a byte-identical duplicate of the latest EAP Request from a one-entry
+  per-attempt zeroizing cache. Changed requests with the same ID still fail.
+  Protected success and a matching EAP-Success remain mandatory.
+- [RFC 1661 §5.7](https://www.rfc-editor.org/rfc/rfc1661.html#section-5.7):
+  after authentication and binding, concurrent CCP or IPv6CP packets
+  elicit LCP Protocol-Reject, bounded by the negotiated peer MRU, without
+  aborting the IPv4 link. Neither protocol is enabled by this behavior.
+
 Run after fetching dependencies:
 
 ```sh
@@ -95,13 +110,13 @@ cargo clippy --offline --locked -p vpn-client-rs --no-default-features --feature
 
 The standalone API owns its verified stream and exposes IPv4 datagrams only.
 It is serial: echo replies are processed on reads; dropping a pending
-operation closes the link. No reconnect, active liveness timer, EAP
-retransmission cache, PPP reconfiguration, IPv6 or non-EAP-TLS method.
+operation closes the link. No reconnect, active liveness timer on the serial API,
+PPP reconfiguration, IPv6 or non-EAP-TLS method.
 Keep the HTTPS and EAP-TLS names and trust roots explicit. An application
 must enforce its route policy and callers must impose data-path deadlines.
 There is a 60-second overall negotiation timeout and a five-second disconnect
 timeout for the serial API. Independent gateway interoperability, TCP or DNS
-through a real gateway, reconnect, wall-clock idle soak, host leak checks
+through a real gateway, reconnect, stock gateway idle soak, host leak checks
 and live desktop runs: **NOT RUN**.
 
 ## Protocol references
