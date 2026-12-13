@@ -227,13 +227,28 @@ async fn connected() -> (Exchanger, ReviewTransport) {
 #[cfg(all(test, target_os = "linux"))]
 #[tokio::test]
 #[ignore = "isolated stock strongSwan/xl2tpd guest only"]
-async fn stock_transport_control() {
+async fn stock_checksum_policy() {
+    use crate::esp::l2tp::{IDS, take_missing_checksum_sccrp};
     let (ex, mut client) = connected().await;
-    let control = control_only(&ex, &mut client).await;
-    let deletion = close(&ex, client).await;
-    control.unwrap();
-    deletion.unwrap();
-    eprintln!("l2tp: control and delete acknowledged");
+    let (mut call, first) = client.start_call(IDS, 1, 10_000_000).unwrap();
+    assert!(!take_missing_checksum_sccrp());
+    ex.send_raw(&first).await.unwrap();
+    let mut buf = vec![0; 65536];
+    let result = tokio::time::timeout(Duration::from_secs(8), ex.recv_raw(&mut buf)).await;
+    let refused = result.is_ok_and(|n| {
+        n.is_ok_and(|n| {
+            call.receive(&buf[..n]).is_ok_and(|result| result.is_none())
+                && call.phase() == CallPhase::WaitTunnel
+                && take_missing_checksum_sccrp()
+        })
+    });
+    call.cancel();
+    drop(call);
+    close(&ex, client).await.unwrap();
+    // A timeout, malformed input, failed authentication or missing DELETE
+    // acknowledgement can never count as the expected policy refusal.
+    assert!(refused);
+    eprintln!("l2tp: authenticated SCCRP missing checksum refused and IKE DELETE acknowledged");
 }
 
 #[cfg(all(test, target_os = "linux", feature = "l2tp-ipv4"))]

@@ -18,7 +18,7 @@ cleanup() {
     rm -rf -- "$work"
 }
 trap cleanup EXIT
-case_name=handshake::transport::socket::stock_transport_control
+case_name=handshake::transport::socket::stock_checksum_policy
 cargo test --locked --offline --lib -p vpn-ipsec --features l2tp-ipv4 --no-run --message-format=json |
     python3 -I -c '
 import json, sys, shutil, os

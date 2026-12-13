@@ -7,17 +7,19 @@ IPsec tunnel. Three distinct levels of evidence are kept separate:
 1. **Loopback:** a synthetic authenticated IKE exchange derives both ESP
    associations. Real connected UDP sockets carry protected L2TP, mutual
    PPP EAP-TLS, IPCP, IPv4 echo and stop. No third-party implementation.
-2. **Stock control:** a Linux guest runs the distribution's strongSwan,
-   kernel XFRM and xl2tpd. The client authenticates the gateway, requests
-   exact UDP/45020 to UDP/1701 transport selectors, negotiates the tunnel
-   and incoming call through ICRP, and deliberately sends StopCCN instead
-   of ICCN. Both the control stop and IKE DELETE require acknowledgements.
-   This does not start pppd.
-3. **Stock IPsec + scripted LNS:** a fresh authenticated exchange with
-   strongSwan, but a test peer replaces xl2tpd behind XFRM. It confirms
+2. **Stock IPsec + scripted LNS:** a Linux guest runs the distribution
+   strongSwan and a test peer behind kernel XFRM, without xl2tpd. It confirms
    ICCN and negotiates mutual EAP-TLS 1.3 and IPCP. Two userspace stacks
    must echo random 996-byte UDP and 4096-byte TCP payloads byte-for-byte
-   across this same protected call, followed by acknowledged teardown.
+   across this same protected call, followed by acknowledged StopCCN
+   and IKE DELETE. The client requests exact UDP/45020 to UDP/1701 selectors.
+3. **Negative diagnostic with unmodified xl2tpd:** a new authenticated
+   transport child carries SCCRQ and the initial reply. The client must
+   reject an authenticated SCCRP with the right ports and tunnel ID but
+   **no IPv4 UDP checksum**, stay in the initial state and acknowledge IKE
+   teardown. [xl2tpd sets SO_NO_CHECK](https://github.com/xelerance/xl2tpd/blob/master/network.c#L52-L56).
+   A timeout, generic drop or unexpected acceptance fails this diagnostic.
+   This is **not** successful stock L2TP call establishment or stock PPP.
 
 The guest is x86-64, software-emulated (TCG), with no NIC, no host mounts
 or host devices passed through. Its only network is a guest-local veth pair

@@ -160,16 +160,20 @@ impl Lns {
 async fn scripted_lns() {
     require_guest();
     let socket = std::net::UdpSocket::bind("192.0.2.5:1701").unwrap();
-    socket.connect("192.0.2.4:45020").unwrap();
     socket
         .set_read_timeout(Some(Duration::from_secs(35)))
         .unwrap();
-    let mut server = Lns(socket, Protection::GuestXfrm);
     let (auth, mut tls) = peer::identities(true);
     std::fs::write("/run/lns/ca.der", &auth.server.ca).unwrap();
     std::fs::write("/run/lns/client.der", &auth.chain[0]).unwrap();
     std::fs::write("/run/lns/key.der", auth.private_key.secret_der()).unwrap();
     std::fs::write("/run/lns/ready", b"ready").unwrap();
+    // The gateway blocks outbound L2TP before XFRM installs the exact
+    // child policy. Do not perform even a connected route lookup earlier.
+    let expected: SocketAddr = "192.0.2.4:45020".parse().unwrap();
+    assert_eq!(socket.peek_from(&mut [0; 1]).unwrap().1, expected);
+    socket.connect(expected).unwrap();
+    let mut server = Lns(socket, Protection::GuestXfrm);
     server.setup(&mut tls);
     assert_eq!(tls.peer_certificates().unwrap()[0], auth.chain[0]);
     serve(server).await;
