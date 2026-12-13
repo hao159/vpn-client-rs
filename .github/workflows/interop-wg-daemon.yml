@@ -1,0 +1,45 @@
+name: WireGuard daemon loopback
+
+# A dedicated review branch only. No VM, native driver, host changes,
+# deployment credentials, or dependency on a developer's existing daemon.
+on:
+  push:
+    branches: [test/wg-daemon-loopback]
+
+permissions:
+  contents: read
+
+jobs:
+  daemon:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.100.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: scripts/interop/netstack-peer/go.mod
+          cache: false
+      - name: Check recovery over the original listener and session
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$EUID" -ne 0
+          result=$(scripts/interop/run-loopback.sh daemon)
+          printf '%s\n' "$result"
+          grep -Exq 'old relay closed after [0-9]+[.][0-9]s; new handshake and echo on original listener' <<<"$result"
+          grep -Fxq 'PASS daemon' <<<"$result"
+      - name: Confirm daemon shutdown
+        if: always()
+        shell: bash
+        run: |
+          for _ in {1..20}; do
+            if ! pgrep -x vpn-client >/dev/null; then exit 0; fi
+            sleep 0.25
+          done
+          echo 'vpn-client process still present' >&2
+          exit 1
