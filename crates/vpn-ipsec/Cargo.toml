@@ -38,7 +38,7 @@ zeroize.workspace = true
 
 [dev-dependencies]
 # Socket-free ESP transport-mode interop with the L2TP state machine.
-vpn-l2tp = { path = "../vpn-l2tp" }
+vpn-l2tp = { path = "../vpn-l2tp", version = "0.1.0" }
 smoltcp.workspace = true
 criterion.workspace = true
 rcgen.workspace = true
