@@ -245,6 +245,7 @@ def only_loopback():
 def fixture():
     require(os.getuid() == 0 and only_loopback() and not listening())
     require(Path("/dev/net/tun").is_char_device())
+    require(Path("/proc/sys/net/ipv6/conf/default/disable_ipv6").read_text().strip() == "1")
     LAB.mkdir()
     LAB.chmod(0o755)
     stage("ephemeral TLS fixtures")

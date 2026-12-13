@@ -73,13 +73,16 @@ image="$tag"
 # Private namespace: no host mounts, network, port publishing or host routes.
 # Only the local server and setup need privileges. No NEWNET/SYS_ADMIN,
 # disabled seccomp, privileged mode or host Docker access inside the fixture.
+# The server and negotiated lease are IPv4-only. Prevent the kernel from
+# enabling automatic IPv6 traffic on the newly created TUN in THIS isolated
+# namespace. The real CSTP parser still rejects unnegotiated IPv6 records.
 cid="$(docker_local create \
     --network none --read-only --security-opt=no-new-privileges \
     --cap-drop ALL --cap-add NET_ADMIN --cap-add SETUID --cap-add SETGID \
     --cap-add CHOWN --cap-add KILL --device /dev/net/tun:/dev/net/tun:rw \
     --tmpfs /run:rw,nosuid,nodev,noexec,size=16m,mode=755 \
     --tmpfs /tmp:rw,nosuid,nodev,noexec,size=16m,mode=1777 \
-    --sysctl net.ipv4.ip_unprivileged_port_start=0 \
+    --sysctl net.ipv4.ip_unprivileged_port_start=0 --sysctl net.ipv6.conf.default.disable_ipv6=1 \
     --pids-limit 96 --ulimit core=0 --log-driver none "$image")"
 timeout --kill-after=10s 110s docker --host unix:///var/run/docker.sock start -a "$cid"
 [[ "$(docker_local inspect --format '{{.State.Status}}:{{.State.ExitCode}}' "$cid")" == exited:0 ]]
