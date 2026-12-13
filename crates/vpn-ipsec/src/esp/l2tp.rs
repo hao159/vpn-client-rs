@@ -218,3 +218,60 @@ fn existing_tunnel_mode_still_rejects_transport_datagrams() {
         Err(EspDrop::NextHeader(17))
     );
 }
+
+#[test]
+fn address_only_ipcp_negotiates_both_endpoints_over_protected_ppp() {
+    let (sa, mut peer) = pair();
+    let (mut client, _) = ProtectedCall::start(sa, IDS, 1, 1500).unwrap();
+    exchange(&mut client, &mut peer, SCCRP);
+    exchange(&mut client, &mut peer, &ack(1, 2));
+    exchange(&mut client, &mut peer, ICRP);
+    let established = peer.seal(&ack(2, 4)).unwrap();
+    assert_eq!(client.receive(&established).unwrap(), Incoming::Consumed);
+
+    // Start directly at IPCP for this isolated exercise. LCP and the required
+    // PPP authentication are not simulated, and no IP traffic is authorized.
+    let (mut ipcp, first) = vpn_l2tp::Ipcp::start(7);
+    let request = client.send_ppp(&first).unwrap();
+    assert_eq!(
+        peer.open(&request).unwrap().unwrap(),
+        [
+            0, 2, 0, 5, 0, 7, 0xff, 3, 0x80, 0x21, 1, 7, 0, 10, 3, 6, 0, 0, 0, 0
+        ]
+    );
+    // The remote address request arrives first; the Nak then suggests
+    // the client's address, which must be requested again with a new id.
+    for (code, id, host, expected_reply) in [
+        (1, 21, 1, Some((2, 21))),
+        (3, 7, 42, Some((1, 8))),
+        (2, 8, 42, None),
+    ] {
+        assert_eq!(ipcp.addresses(), None);
+        let incoming = peer
+            .seal(&[
+                0, 2, 0x12, 0x34, 0, 0x56, 0xff, 3, 0x80, 0x21, code, id, 0, 10, 3, 6, 192, 0, 2,
+                host,
+            ])
+            .unwrap();
+        let Incoming::Ppp(ppp) = client.receive(&incoming).unwrap() else {
+            panic!("expected IPCP in an authenticated L2TP datagram");
+        };
+        let reply = ipcp.receive(&ppp).unwrap();
+        if let Some((reply_code, reply_id)) = expected_reply {
+            let sealed = client.send_ppp(&reply.unwrap()).unwrap();
+            assert_eq!(
+                peer.open(&sealed).unwrap().unwrap(),
+                [
+                    0, 2, 0, 5, 0, 7, 0xff, 3, 0x80, 0x21, reply_code, reply_id, 0, 10, 3, 6, 192,
+                    0, 2, host,
+                ]
+            );
+        } else {
+            assert!(reply.is_none());
+        }
+    }
+    assert_eq!(
+        ipcp.addresses(),
+        Some(([192, 0, 2, 42].into(), [192, 0, 2, 1].into()))
+    );
+}

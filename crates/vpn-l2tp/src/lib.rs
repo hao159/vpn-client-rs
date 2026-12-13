@@ -240,3 +240,6 @@ mod tests;
 
 mod protected;
 pub use protected::{EspTransport, Incoming, ProtectedCall, ProtectedError};
+
+mod ipcp;
+pub use ipcp::Ipcp;
