@@ -55,6 +55,7 @@ pub(crate) enum Refusal {
     Exchange,
     Authentication,
     Peer,
+    Reauthentication,
     Mode,
     Selectors,
     Proposal,
@@ -144,6 +145,10 @@ impl Offer {
         for payload in answer.0 {
             match payload {
                 Payload::Notify(n) if n.is_error() => return Err(Refusal::Peer),
+                // This short-lived control profile cannot renew authentication.
+                Payload::Notify(n) if n.kind == crate::wire::notify::AUTH_LIFETIME => {
+                    return Err(Refusal::Reauthentication);
+                }
                 Payload::Notify(n) if n.kind == USE_TRANSPORT_MODE => {
                     if confirmed || n != Notify::new(USE_TRANSPORT_MODE, vec![]) {
                         return Err(Refusal::Mode);

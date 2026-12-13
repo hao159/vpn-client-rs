@@ -27,12 +27,12 @@ use crate::sk::{ICV_LEN, IV_LEN, SkError, nonce, split_key};
 /// SPI and sequence number.
 const HEADER_LEN: usize = 8;
 /// RFC 4303 §3.1: the protected payload must match the SA mode.
-/// Only the offline transport-mode fixture can currently select UDP.
+/// Only the private L2TP transport path selects UDP.
 #[derive(Clone, Copy)]
 #[repr(u8)]
 enum Payload {
     TunnelIpv4 = 4,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "l2tp-transport"))]
     TransportUdp = 17,
 }
 /// Next header value of a dummy packet (RFC 4303 §2.6), discarded silently.
@@ -343,6 +343,8 @@ fn append_payload(out: &mut Vec<u8>, inner: &[u8], block: usize, payload: Payloa
 }
 
 #[cfg(test)]
-mod l2tp;
+pub(crate) mod l2tp;
 #[cfg(test)]
 mod tests;
+#[cfg(any(test, feature = "l2tp-transport"))]
+pub(crate) mod transport;

@@ -3,7 +3,6 @@
 
 use super::*;
 use crate::handshake::transport::{ReviewTransport, Step};
-use crate::l2tp_policy::Agreement;
 use std::net::SocketAddrV4;
 
 const LOCAL: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 4), 45020);
@@ -175,7 +174,7 @@ fn cleanup(client: ReviewTransport, gateway: &mut Gateway) {
     assert!(payloads.is_empty());
 }
 
-fn negotiate(b: Behaviour) -> (Result<Agreement, Failure>, Gateway) {
+fn negotiate(b: Behaviour) -> (Result<ReviewTransport, Failure>, Gateway) {
     let (auth, mut peer) = pair(b, false);
     let spi = auth.inbound_spi;
     let (mut review, mut request) = ReviewTransport::start(auth, LOCAL, GW).unwrap();
@@ -193,10 +192,10 @@ fn negotiate(b: Behaviour) -> (Result<Agreement, Failure>, Gateway) {
         match review.receive(&response) {
             Ok(Step::Ignore) => panic!("expected a single unfragmented response"),
             Ok(Step::Send(next)) => request = next,
-            Ok(Step::Confirmed(params)) => {
-                assert_eq!(params.inbound_spi, spi);
+            Ok(Step::Confirmed) => {
+                assert_eq!(review.agreement().unwrap().inbound_spi, spi);
                 assert!(matches!(review.receive(&response), Ok(Step::Ignore)));
-                return (Ok(params), peer);
+                return (Ok(review), peer);
             }
             Err(failure) => {
                 assert!(matches!(review.receive(&response), Ok(Step::Ignore)));
@@ -216,7 +215,8 @@ fn transport_confirmed_after_the_same_certificate_eap_and_final_auth_gates() {
             eap_identity_round: identity,
             ..Default::default()
         });
-        let agreement = result.unwrap();
+        let review = result.unwrap();
+        let agreement = review.agreement().unwrap();
         assert_eq!(agreement.local, LOCAL);
         assert_eq!(agreement.peer, SocketAddrV4::new(*GW.ip(), 1701));
         assert_eq!(agreement.esp.cipher, Cipher::Gcm { key_len: 32 });
@@ -256,3 +256,5 @@ fn authenticated_child_refusal_or_missing_final_auth_ends_in_one_ike_delete() {
         assert_eq!(peer.init_count, 1);
     }
 }
+
+mod control;

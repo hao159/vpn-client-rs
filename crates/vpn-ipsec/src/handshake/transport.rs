@@ -1,20 +1,24 @@
-//! Explicit, socket-free first-child opt-in for review. This is not a driver:
-//! it returns no tunnel parameters or keys and cannot install an SA.
+//! Explicit, socket-free first-child opt-in for review. Only the private
+//! protected control path can consume a confirmation. No tunnel or key export.
 
 use super::*;
 use crate::l2tp_policy::{Agreement, FinalAnswer, Offer, Refusal};
 use std::net::SocketAddrV4;
 use std::num::NonZeroU16;
 
+#[cfg(any(test, feature = "l2tp-transport"))]
+mod control;
+
 pub(super) struct ReviewTransport {
     auth: AuthSession,
     offer: Option<Offer>,
+    confirmed: Option<(Agreement, Instant)>,
 }
 
 pub(super) enum Step {
     Ignore,
     Send(Vec<u8>),
-    Confirmed(Agreement),
+    Confirmed,
 }
 
 impl ReviewTransport {
@@ -57,6 +61,7 @@ impl ReviewTransport {
             Self {
                 auth,
                 offer: Some(offer),
+                confirmed: None,
             },
             first,
         ))
@@ -103,13 +108,31 @@ impl ReviewTransport {
         let offer = self.offer.take().ok_or_else(|| {
             Failure::Final(VpnError::Engine("transport offer already consumed".into()))
         })?;
-        answer
+        let agreement = answer
             .and_then(|reply| offer.confirm(reply))
-            .map(Step::Confirmed)
-            .map_err(|reason| Failure::Final(rejected(format!("L2TP child: {reason:?}"))))
+            .map_err(|reason| Failure::Final(rejected(format!("L2TP child: {reason:?}"))))?;
+        self.confirmed = Some((agreement, Instant::now()));
+        Ok(Step::Confirmed)
     }
 
-    /// Return the session only for an authenticated failure's IKE DELETE.
+    #[cfg(test)]
+    pub(super) fn agreement(&self) -> Option<&Agreement> {
+        self.confirmed.as_ref().map(|(agreement, _)| agreement)
+    }
+
+    /// Consume the confirmation exactly once. No shared SA can restart its
+    /// ESP sequence by starting another control call on this transcript.
+    #[cfg(any(test, feature = "l2tp-transport"))]
+    pub(super) fn start_call(
+        &mut self,
+        ids: vpn_l2tp::Ids,
+        serial: u32,
+        speed: u32,
+    ) -> Result<(control::Control<'_>, Vec<u8>), VpnError> {
+        control::Control::start(self, ids, serial, speed)
+    }
+
+    /// Return the session only for an authenticated IKE DELETE.
     /// Consuming this adapter prevents another request or a tunnel fallback.
     pub(super) fn into_cleanup(self) -> Option<SaContextOwner> {
         self.auth

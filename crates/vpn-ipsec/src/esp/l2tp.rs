@@ -6,77 +6,25 @@ use std::net::SocketAddrV4;
 use std::num::NonZeroU16;
 use std::time::Instant;
 
-use smoltcp::wire::{IpAddress, UdpPacket};
 use vpn_l2tp::{EspTransport, Ids, Incoming, Phase, ProtectedCall, ProtectedError};
 
-use super::{EspDrop, EspInbound, EspSa, Payload, SealError};
+use super::transport::{Failure, Transport};
+use super::{EspDrop, EspSa, SealError};
 use crate::testing::esp_pair;
 
 // Fixed non-routed selectors. This is not an IKE-negotiated child SA.
 const LOCAL: SocketAddrV4 = SocketAddrV4::new(std::net::Ipv4Addr::new(192, 0, 2, 4), 45020);
 const PEER: SocketAddrV4 = SocketAddrV4::new(std::net::Ipv4Addr::new(192, 0, 2, 5), 1701);
-const IDS: Ids = Ids {
+pub(crate) const IDS: Ids = Ids {
     tunnel: NonZeroU16::new(0x1234).unwrap(),
     session: NonZeroU16::new(0x56).unwrap(),
 };
 
-struct Transport {
-    esp: EspSa,
-    local: SocketAddrV4,
-    remote: SocketAddrV4,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum Failure {
-    Size,
-    Protection(SealError),
-}
-
-impl EspTransport for Transport {
-    type Packet = Vec<u8>;
-    type Failure = Failure;
-
-    fn seal(&mut self, frame: &[u8]) -> Result<Vec<u8>, Failure> {
-        // RFC 4303 transport-mode plaintext starts with UDP, not an IP header.
-        let len = u16::try_from(8 + frame.len()).map_err(|_| Failure::Size)?;
-        let mut udp = UdpPacket::new_unchecked(vec![0; usize::from(len)]);
-        udp.set_src_port(self.local.port());
-        udp.set_dst_port(self.remote.port());
-        udp.set_len(len);
-        udp.payload_mut().copy_from_slice(frame);
-        udp.fill_checksum(
-            &IpAddress::Ipv4(*self.local.ip()),
-            &IpAddress::Ipv4(*self.remote.ip()),
-        );
-        let mut packet = Vec::new();
-        self.esp
-            .seal_as(Payload::TransportUdp, udp.as_ref(), &mut packet)
-            .map_err(Failure::Protection)?;
-        Ok(packet)
-    }
-
-    fn open(&mut self, packet: &[u8]) -> Result<Option<Vec<u8>>, Failure> {
-        let Ok(EspInbound::Packet(bytes)) =
-            self.esp
-                .open_as(Payload::TransportUdp, packet, Instant::now())
-        else {
-            return Ok(None);
-        };
-        let Ok(udp) = UdpPacket::new_checked(bytes.as_slice()) else {
-            return Ok(None);
-        };
-        if usize::from(udp.len()) != bytes.len()
-            || udp.src_port() != self.remote.port()
-            || udp.dst_port() != self.local.port()
-            || udp.checksum() == 0
-            || !udp.verify_checksum(
-                &IpAddress::Ipv4(*self.remote.ip()),
-                &IpAddress::Ipv4(*self.local.ip()),
-            )
-        {
-            return Ok(None);
-        }
-        Ok(Some(udp.payload().to_vec()))
+pub(crate) fn responder(esp: EspSa) -> Transport {
+    Transport {
+        esp,
+        local: PEER,
+        remote: LOCAL,
     }
 }
 
@@ -88,26 +36,22 @@ fn pair() -> (Transport, Transport) {
             local: LOCAL,
             remote: PEER,
         },
-        Transport {
-            esp: peer,
-            local: PEER,
-            remote: LOCAL,
-        },
+        responder(peer),
     )
 }
 
 // Independent LNS-side byte fixtures (RFC 2661 §6).
-const SCCRP: &[u8] = &[
+pub(crate) const SCCRP: &[u8] = &[
     0xc8, 2, 0, 55, 0x12, 0x34, 0, 0, 0, 0, 0, 1, 0x80, 8, 0, 0, 0, 0, 0, 2, 0x80, 8, 0, 0, 0, 2,
     1, 0, 0x80, 10, 0, 0, 0, 3, 0, 0, 0, 3, 0x80, 9, 0, 0, 0, 7, b'l', b'n', b's', 0x80, 8, 0, 0,
     0, 9, 0, 5,
 ];
-const ICRP: &[u8] = &[
+pub(crate) const ICRP: &[u8] = &[
     0xc8, 2, 0, 28, 0x12, 0x34, 0, 0x56, 0, 1, 0, 3, 0x80, 8, 0, 0, 0, 0, 0, 11, 0x80, 8, 0, 0, 0,
     14, 0, 7,
 ];
 
-fn ack(ns: u8, nr: u8) -> [u8; 12] {
+pub(crate) fn ack(ns: u8, nr: u8) -> [u8; 12] {
     [0xc8, 2, 0, 12, 0x12, 0x34, 0, 0, 0, ns, 0, nr]
 }
 

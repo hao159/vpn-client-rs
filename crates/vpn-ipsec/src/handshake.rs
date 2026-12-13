@@ -1284,6 +1284,6 @@ fn exchange_failure(e: ExchangeError, note: Option<String>, budget: Duration) ->
 #[cfg(test)]
 pub(crate) mod tests;
 
-// Review-only, no socket driver or public configuration switch.
-#[cfg(any(test, feature = "testing"))]
+// Private sans-I/O opt-in; never selected by the regular socket driver.
+#[cfg(any(test, feature = "testing", feature = "l2tp-transport"))]
 mod transport;

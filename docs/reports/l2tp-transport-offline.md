@@ -8,8 +8,9 @@ retries and shutdown, require a fresh seal. A provider failure retires the call.
 
 The [integration fixture](../../crates/vpn-ipsec/src/esp/l2tp.rs) uses the
 workspace's AES-GCM ESP code and smoltcp UDP framing with two synthetic security
-associations and fixed IPv4 selectors. It selects UDP (next header 17) only in
-tests; the regular IPsec engine still selects inner IPv4 (next header 4).
+associations and fixed IPv4 selectors. The [provider](../../crates/vpn-ipsec/src/esp/transport.rs) selects UDP
+(next header 17) only in tests or the private `l2tp-transport` feature;
+the regular IPsec engine still selects inner IPv4 (next header 4).
 See [RFC 4303 §3.1.1](https://www.rfc-editor.org/rfc/rfc4303.html#section-3.1.1)
 for the difference. No outer IP or NAT traversal path is simulated.
 
@@ -71,7 +72,7 @@ The existing live tunnel profile and its rekey path do not use this code.
 ## Shared IKE_AUTH review (not a live transport path)
 
 The [review adapter](../../crates/vpn-ipsec/src/handshake/transport.rs)
-is private and built only for tests or the `testing` feature. A caller must
+is private and built for tests, `testing` or `l2tp-transport`. A caller must
 explicitly give it a fresh, non-legacy IKE session, a local L2TP endpoint and
 the IKE destination. It checks the latter against our own INIT request. This
 is a consistency check, not authentication or proof of socket ownership.
@@ -109,14 +110,48 @@ RUSTDOCFLAGS="-D warnings" cargo doc --offline --locked -p vpn-ipsec --all-featu
 At `c184050`, the first two runs passed 22 handshake tests and 260 IPsec +
 11 L2TP tests. The review adds five: 27 handshake tests and 265 IPsec + 11
 L2TP tests passed with none ignored. The handshake subset is not additive.
-All four remaining checks passed. Final transport replies are unfragmented;
-there is no live address binding, NAT substitution, SA installation or rekey.
+All four remaining checks passed at the review checkpoint. Final transport
+replies are unfragmented.
 
-**Not run:** any independent L2TP server or IPsec gateway. The driver does
-not yet negotiate IKE transport mode, install or refresh selectors, schedule retries,
-authenticate PPP, negotiate DNS, or deliver application IP. L2TP must stay out of
-the public engine list until the [remaining gates](../PROTOCOL_EXPANSION.md)
-have a working implementation.
+## One transcript through protected control (after `792fc83`)
+
+The [private control driver](../../crates/vpn-ipsec/src/handshake/transport/control.rs)
+is built for tests or explicitly via `vpn-ipsec/l2tp-transport`. It consumes a
+confirmed transport agreement **once**, derives the first child from that
+session's SK_d and both INIT nonces, and uses only the negotiated SPIs, cipher
+and fixed UDP endpoints. The caller cannot provide keys or selectors at call
+start. No public configuration, registry entry, socket or fallback was added.
+
+The [six additional cases](../../crates/vpn-ipsec/src/handshake/tests/transport_review/control.rs)
+reuse the disposable IKE responder's independently derived ESP state and the
+scripted LNS messages. They exercise:
+
+- Protected SCCRQ through ICCN and StopCCN/ACK before a protected IKE DELETE.
+- Fresh ESP sequences on retries, starting at 1 s with exponential backoff,
+  reset on flight progress only. The monotonic 30 s deadline starts at child
+  confirmation and never moves. The caller must poll or cancel on link loss.
+- Session separation, replay drops, cancellation, rejection of stale or reused
+  confirmations, and refusal of a requested reauthentication lifetime.
+- No PPP data or IP access merely because the protected call opens. Without
+  a bound authentication handler, an inbound PPP frame retires this call.
+
+Additional checks (Linux in memory, 2026-12-13):
+
+```sh
+cargo test --offline --locked -p vpn-ipsec --lib --no-default-features handshake::tests::
+cargo test --offline --locked -p vpn-ipsec --lib --all-features transport_review
+cargo check --offline --locked -p vpn-ipsec --lib --no-default-features --features l2tp-transport
+cargo check --offline --locked -p vpn-ipsec --lib --features testing
+```
+
+33 default handshake tests and 11 transport review tests passed (overlap).
+The combined all-feature library run above passed 271 IPsec + 11 L2TP tests,
+none ignored. Default/opt-in builds, fmt, clippy and rustdoc passed.
+
+**Not run:** independent L2TP server, IPsec gateway, live address binding,
+NAT or platform networking. No rekey, PPP authentication handoff, DNS or
+application IP in this path. L2TP stays out of the public engine list until
+the [remaining gates](../PROTOCOL_EXPANSION.md) have a working implementation.
 
 **Next gate:** choose and record each peer's actual IKE and PPP policy. For
 IKEv2, require authenticated [USE_TRANSPORT_MODE agreement](https://www.rfc-editor.org/rfc/rfc7296.html#section-2.23)
