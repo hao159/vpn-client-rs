@@ -15,7 +15,7 @@ and [other protocol families](research/protocol-landscape.md).
 | Fortinet IPsec | experimental options of `ipsec` | implemented, offline | no | certificate + EAP, optional appended OTP or push wait | no live FortiGate session | [ADR 0008](adr/0008-fortinet.md), [behavior report](reports/interop-behavior-2026-12.md); capture verification alone is not gateway interop |
 | Fortinet SSL VPN | experimental library feature `fortissl` | implemented, offline | no | password, OTP/push, browser login, cookie | scripted peer only, not FortiGate | [offline tests](../crates/vpn-client/tests/fortissl_offline.rs), [ADR 0008](adr/0008-fortinet.md) |
 | SSTP | experimental library feature `sstp` | IPv4, offline | no | mutual EAP-TLS 1.3 over verified HTTPS | scripted TLS peer only; no RRAS | [Binding, IPCP, TCP, UDP, DNS and liveness](research/sstp-transport.md) |
-| L2TP/IPsec | foundation | no | no | IKEv2 + protected PPP EAP-TLS fixtures | in memory only; no application payload or independent peer | [Authenticated ESP transport, call and PPP setup](reports/l2tp-transport-offline.md) |
+| L2TP/IPsec | foundation | no | no | IKEv2 + protected PPP EAP-TLS fixtures | bounded IPv4 in memory only; no live gateway | [Authenticated ESP, protected PPP and TCP/UDP echo](reports/l2tp-transport-offline.md) |
 | AnyConnect-compatible CSTP | experimental library feature `anyconnect` | IPv4 or opt-in dual stack, offline | no | caller-supplied cookie; no login | scripted TLS peer only; no ocserv or Cisco appliance | [Split policy and TLS](../crates/vpn-anyconnect/README.md), [public socket and DNS checks](../crates/vpn-client/tests/anyconnect_offline.rs) |
 
 ## Which client can open a session?
@@ -40,7 +40,8 @@ negotiated session configuration before using a route or address family.
 | WireGuard | [Lab](reports/interop-wireguard-m6-2026-12.md), [loopback](reports/interop-behavior-2026-12.md) | wireguard-go loopback | wireguard-go loopback |
 | OpenVPN / IKEv2 | [Lab: OpenVPN and strongSwan](reports/interop-openvpn-ipsec-m7-2026-12.md) | not run | not run |
 | Fortinet IPsec / SSL | licence pending | licence pending | licence pending |
-| SSTP / CSTP | not run | not run | not run |
+| SSTP | not run | not run | not run |
+| CSTP | [ocserv setup failed](reports/ci-matrix-2026-12.md#ocserv-preflight) before the Rust session | not run | not run |
 | L2TP/IPsec | no registered session | no registered session | no registered session |
 
 The peer table deliberately excludes [scripted adapters](reports/interop-adapters-2026-12.md)
@@ -57,7 +58,7 @@ WireGuard interop has been checked on Linux against two independent peer impleme
 | [Fortinet SSL](../crates/vpn-client/tests/fortissl_offline.rs) | Token login and TCP echo; browser event, SAML callback and PPP UDP; prompt cancellation and push denial | Licensed FortiGate tunnel mode and real login policy; a strongSwan tunnel cannot verify either Fortinet row |
 | [SSTP](../crates/vpn-client/tests/sstp.rs) | Two trust decisions, bound EAP-TLS, IPCP, IPv4 TCP/UDP, A/AAAA queries via IPv4, TCP fallback after a truncated UDP answer, unrouted DNS refusal; [driver tests](research/sstp-transport.md) cover idle probes and remote close | Independent server, RRAS, IPv6 payload, real-time idle soak; an AAAA answer is not IPv6 transport |
 | [CSTP](../crates/vpn-client/tests/anyconnect_offline.rs) | TLS split routes and exclusions, overlapping session isolation; `with_ipv6_routes` adds IPv6 DNS/TCP and simultaneous IPv4/IPv6 UDP. Disjoint IPv6 policy fails rather than downgrading. | Login acquisition, SSO, DTLS, IPv6-only and independent ocserv/Cisco results |
-| [L2TP/IPsec](reports/l2tp-transport-offline.md) | Narrow authenticated transport selectors, protected control, mutual EAP-TLS and address-only IPCP under test | No `VpnClient` variant, application data path, live rekey/NAT, tunnel DNS or gateway evidence |
+| [L2TP/IPsec](reports/l2tp-transport-offline.md) | IKEv2 → ESP → L2TP → mutual EAP-TLS → IPCP → bounded IPv4 TCP/UDP between two in-memory stacks | No `VpnClient` variant, production I/O, rekey/NAT, tunnel DNS or gateway evidence |
 
 ## Feature matrix (WireGuard)
 

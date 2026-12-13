@@ -4,7 +4,7 @@
 have CLI/profile support and independent peer results. Fortinet SSL, SSTP
 and CSTP are opt-in library paths with scripted evidence only. Fortinet
 IPsec is part of IKEv2, not a seventh engine. L2TP/IPsec has protected setup
-tests but no application session. See the [protocol matrix](PROTOCOL_MATRIX.md)
+and point-to-point IPv4 echo tests but no application session. See the [protocol matrix](PROTOCOL_MATRIX.md)
 and [hosted checks by revision](reports/ci-matrix-2026-12.md).
 
 Milestones are ordered; each starts only after the previous one meets its exit criteria. None has a date. Three exceptions, by user decision: M5 runs in parallel with M4 while M4's live steps wait for a FortiGate licence (2026-12-09), M6 starts while M4 waits for that licence and M5's `0.1.0` tag waits for M4 (2026-12-09), and M7 starts while both still wait (2026-12-11).
@@ -18,7 +18,7 @@ Milestones are ordered; each starts only after the previous one meets its exit c
    covers pause/resume. Next: full WireGuard peer restart, actual NAT,
    and independent OpenVPN/strongSwan tests with macOS and Windows clients.
 2. **Finish the application paths.** Follow the [expansion gates](PROTOCOL_EXPANSION.md)
-   for L2TP/IPsec payload, lifecycle and rekey; test SSTP and CSTP against
+   for L2TP/IPsec runtime I/O, lifecycle and rekey; test SSTP and CSTP against
    independent peers, including failure, DNS, cleanup and host invariants.
    A scripted connection does not prove RRAS or Cisco interoperability.
 3. **Keep vendor and release decisions separate.** M4 still needs licensed

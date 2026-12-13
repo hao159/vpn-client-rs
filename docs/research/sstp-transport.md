@@ -25,7 +25,7 @@ The standalone library still accepts a caller-supplied byte transport. The
   It verifies the HTTPS server and CA, requires a serverAuth EKU, and starts
   PPP only after an HTTP/1.1 duplex response. LCP negotiates EAP and MRU;
   no password, compression or no-auth fallback is implemented.
-  [EAP-TLS](../../crates/vpn-sstp/src/eap.rs) uses a fresh rustls TLS 1.3
+  [EAP-TLS](../../crates/vpn-ppp-eap/src/lib.rs) uses a fresh rustls TLS 1.3
   handshake with a client certificate and a separately configured server CA
   and name. Key export requires the protected success indication and matching
   EAP-Success. The first 32 MSK bytes bind the verified HTTPS leaf and nonce.

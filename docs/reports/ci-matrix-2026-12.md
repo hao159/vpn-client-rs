@@ -117,6 +117,16 @@ The earlier short login/echo tests did not exercise renewal. See the
 [OpenVPN report](openvpn-password-only.md) and [IPsec report](interop-ipsec-client-natt.md)
 for the independent controls and how to interpret them.
 
+For runner prerequisites and the exact isolated commands see the
+[Linux peer lab report](linux-peer-lab-2026-12.md).
+
+## ocserv preflight
+
+The [first dedicated job, `d3bb23e`](https://github.com/hao159/vpn-client-rs/actions/runs/49126014593/job/151117822006)
+failed during the stock OpenConnect login stage, **before** the Rust CSTP
+session. This is a fixture failure, neither a passing session nor a failure
+of the Rust engine. Do not infer compatibility with a Cisco appliance.
+
 ## Earlier evidence
 
 | Revision | Passing job | Scope |
