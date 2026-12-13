@@ -16,7 +16,7 @@ and [other protocol families](research/protocol-landscape.md).
 | Fortinet SSL VPN | experimental library feature `fortissl` | implemented, offline | no | password, OTP/push, browser login, cookie | scripted peer only, not FortiGate | [offline tests](../crates/vpn-client/tests/fortissl_offline.rs), [ADR 0008](adr/0008-fortinet.md) |
 | SSTP | experimental library feature `sstp` | IPv4, offline | no | mutual EAP-TLS 1.3 over verified HTTPS | scripted TLS peer only; no RRAS | [Binding, IPCP, TCP, UDP, DNS and liveness](research/sstp-transport.md) |
 | L2TP/IPsec | foundation | no | no | IKEv2 + protected PPP EAP-TLS fixtures | bounded IPv4 in memory only; no live gateway | [Authenticated ESP, protected PPP and TCP/UDP echo](reports/l2tp-transport-offline.md) |
-| AnyConnect-compatible CSTP | experimental library feature `anyconnect` | IPv4 or opt-in dual stack, offline | no | caller-supplied cookie; no login | scripted peer; partial ocserv IPv4 up to DNS; no Cisco appliance | [Split policy and TLS](../crates/vpn-anyconnect/README.md), [public socket and DNS checks](../crates/vpn-client/tests/anyconnect_offline.rs) |
+| AnyConnect-compatible CSTP | experimental library feature `anyconnect` | IPv4; opt-in dual stack offline only | no | caller-supplied cookie; no native login | scripted peer and [ocserv 1.3.0-2 IPv4](../scripts/interop/ocserv/README.md); no Cisco appliance | [Split policy and TLS](../crates/vpn-anyconnect/README.md), [public socket and DNS checks](../crates/vpn-client/tests/anyconnect_offline.rs) |
 
 ## Which client can open a session?
 
@@ -42,7 +42,7 @@ negotiated session configuration before using a route or address family.
 | OpenVPN / IKEv2 | [Lab: OpenVPN and strongSwan](reports/interop-openvpn-ipsec-m7-2026-12.md) | not run | not run |
 | Fortinet IPsec / SSL | licence pending | licence pending | licence pending |
 | SSTP | not run | not run | not run |
-| CSTP | [ocserv `cd9a33e`](https://github.com/hao159/vpn-client-rs/actions/runs/49126751351): OpenConnect login, Rust IPv4 lease, split policy and DNS; TCP/UDP echo and teardown unconfirmed | not run | not run |
+| CSTP | [ocserv `60495a4`](https://github.com/hao159/vpn-client-rs/actions/runs/49129730930/job/151129746197): OpenConnect login, Rust IPv4 lease, split policy, DNS, TCP/UDP echo and teardown | not run | not run |
 | L2TP/IPsec | no registered session | no registered session | no registered session |
 
 The peer table deliberately excludes [scripted adapters](reports/interop-adapters-2026-12.md)
@@ -58,7 +58,7 @@ WireGuard interop has been checked on Linux against two independent peer impleme
 | --- | --- | --- |
 | [Fortinet SSL](../crates/vpn-client/tests/fortissl_offline.rs) | Token login and TCP echo; browser event, SAML callback and PPP UDP; prompt cancellation and push denial | Licensed FortiGate tunnel mode and real login policy; a strongSwan tunnel cannot verify either Fortinet row |
 | [SSTP](../crates/vpn-client/tests/sstp.rs) | [Checked TOML profile round trip](../crates/vpn-client/tests/sstp/profile.rs), two trust decisions, bound EAP-TLS, IPCP, IPv4 TCP/UDP, A/AAAA queries via IPv4, TCP fallback after a truncated UDP answer, unrouted DNS refusal; [driver tests](research/sstp-transport.md) cover idle probes and remote close | Independent server, RRAS, IPv6 payload, real-time idle soak; an AAAA answer is not IPv6 transport |
-| [CSTP](../crates/vpn-client/tests/anyconnect_offline.rs) | TLS split routes and exclusions, overlapping session isolation; `with_ipv6_routes` adds IPv6 DNS/TCP and simultaneous IPv4/IPv6 UDP. Disjoint IPv6 policy fails rather than downgrading. | Native login acquisition, SSO, DTLS, IPv6-only, complete ocserv data path and independent Cisco results |
+| [CSTP](../crates/vpn-client/tests/anyconnect_offline.rs) | TLS split routes and exclusions, overlapping session isolation; `with_ipv6_routes` adds IPv6 DNS/TCP and simultaneous IPv4/IPv6 UDP. Disjoint IPv6 policy fails rather than downgrading. | Native login acquisition, SSO, DTLS, IPv6-only, stock IPv6, idle/rekey and independent Cisco results |
 | [L2TP/IPsec](reports/l2tp-transport-offline.md) | IKEv2 → ESP → L2TP → mutual EAP-TLS → IPCP → bounded IPv4 TCP/UDP between two in-memory stacks; [one client-initiated CHILD_SA renewal](reports/l2tp-transport-offline.md#one-private-client-initiated-transport-child-renewal) with a pause until old-child DELETE is acknowledged | No `VpnClient` variant, production I/O, scheduled or peer-driven renewal, IKE rekey, NAT, tunnel DNS or gateway evidence |
 
 ## Feature matrix (WireGuard)
