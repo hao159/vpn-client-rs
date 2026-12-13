@@ -1,10 +1,31 @@
 # Roadmap
 
-Current state: Mode A WireGuard plus experimental OpenVPN and IKEv2/IPsec (non-default library features, enabled in the default CLI). Fortinet compatibility remains unverified on a licensed appliance. See the [2026-12 behavior follow-up](reports/interop-behavior-2026-12.md) for new evidence and retest instructions. See [PROTOCOL_MATRIX.md](PROTOCOL_MATRIX.md) for feature verification and platform limits.
+**Current scope:** six Mode A network engines. WireGuard, OpenVPN and IKEv2
+have CLI/profile support and independent peer results. Fortinet SSL, SSTP
+and CSTP are opt-in library paths with scripted evidence only. Fortinet
+IPsec is part of IKEv2, not a seventh engine. L2TP/IPsec has protected setup
+tests but no application session. See the [protocol matrix](PROTOCOL_MATRIX.md)
+and [hosted checks by revision](reports/ci-matrix-2026-12.md).
 
 Milestones are ordered; each starts only after the previous one meets its exit criteria. None has a date. Three exceptions, by user decision: M5 runs in parallel with M4 while M4's live steps wait for a FortiGate licence (2026-12-09), M6 starts while M4 waits for that licence and M5's `0.1.0` tag waits for M4 (2026-12-09), and M7 starts while both still wait (2026-12-11).
 
-Parallel work beyond the existing engines: [protocol expansion and acceptance gates](PROTOCOL_EXPANSION.md). [Experimental SSTP and CSTP adapters](reports/interop-adapters-2026-12.md) exercise Mode A through scripted peers. L2TP/IPsec is still a standalone foundation. These results do not establish vendor compatibility or Mode B support, or change M4/M5 release prerequisites.
+## Remaining gates, in order
+
+1. **Close independent-peer gaps.** [Linux password-only OpenVPN](PROTOCOL_MATRIX.md#feature-matrix-openvpn)
+   now covers library and CLI login and echo, not token renegotiation.
+   [WireGuard desktop](reports/ci-matrix-2026-12.md#desktop-wireguard-loopback)
+   includes dual-stack loopback. Retest daemon recovery, client-requested
+   IKEv2 encapsulation and password-only rekey separately. OpenVPN and
+   strongSwan still need real macOS and Windows client runs.
+2. **Finish the application paths.** Follow the [expansion gates](PROTOCOL_EXPANSION.md)
+   for L2TP/IPsec payload, lifecycle and rekey; test SSTP and CSTP against
+   independent peers, including failure, DNS, cleanup and host invariants.
+   A scripted connection does not prove RRAS or Cisco interoperability.
+3. **Keep vendor and release decisions separate.** M4 still needs licensed
+   FortiGate tests for each tunnel type. For M5, record M4's disposition,
+   recheck any post-review changes and obtain explicit tag and release-note
+   approval per the [release plan](../plans/261209-0421-m5-hardening-and-release/phase-07-release-0-1-0.md).
+   Independent human review remains open, not a substitute for those gates.
 
 ## M1 — Multi-session hardening (master prompt Phase 3)
 

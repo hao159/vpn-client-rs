@@ -7,11 +7,22 @@ in that matrix, not every historic algorithm or every vendor appliance.
 
 ## Current implementation
 
-See the [adapter report](reports/interop-adapters-2026-12.md) for the later opt-in SSTP and CSTP
-library paths, the expanded L2TP/IPCP foundation, executed commands and remaining
-gates. The following earlier snapshot is retained for comparison.
+[CI by revision](reports/ci-matrix-2026-12.md) separates the pre-expansion
+baseline, guarded IKE work and independent desktop loopback. The following
+Linux fixture results extend the [first library adapters](reports/interop-adapters-2026-12.md).
+These are source checkpoints, not a single workspace count.
 
-## Offline checkpoint
+| Path | Exercised | Still required |
+| --- | --- | --- |
+| [SSTP](research/sstp-transport.md), `6e66d10` | 15 crate tests and 3 consumer tests, including IPv4 DNS with A/AAAA, TCP fallback, unrouted resolver refusal, idle probes and remote close | Independent SSTP server, RRAS, timed soak and host audit |
+| [CSTP](../crates/vpn-anyconnect/README.md), `f7dfb03` | 23 crate and 5 consumer tests, including explicit dual-stack policy, IPv6 DNS and TCP, simultaneous UDP and refusal of a disjoint IPv6 policy | Login, independent ocserv, distinct Cisco tests and host audit |
+| [L2TP/IPsec](reports/l2tp-transport-offline.md), `eec5c60` | Three combined cases within 274 IPsec + 19 L2TP tests. Private `vpn-ipsec/l2tp-eap-tls`: IKEv2-derived ESP, L2TP call, LCP, mutual EAP-TLS, address-only IPCP and protected teardown in memory. Missing ACK submission, invalid inner identity, missing mutual auth or expiry block completion. | Runtime I/O, IP packet delivery, DNS, rekey, NAT handling and independent gateway. Address diagnostics are not an application session. |
+
+Before release, account for the experimental `sstp` and `anyconnect` features
+and private L2TP flags in the [feature policy](adr/0009-versioning-and-releases.md#stability-promise).
+No new feature is enabled by default.
+
+## Earlier offline checkpoint
 
 Linux x86_64, Rust 1.100.1, 2026-12-13, code revision `81dc706`. These are
 standalone tests, not VPN client profiles. No independent or vendor gateway
@@ -35,7 +46,7 @@ With the [same workspace command](reports/interop-behavior-2026-12.md#workspace)
 the result was **942 passed, 21 failed, 41 ignored**: 41 additional passes and
 exactly the same Unix-socket failures as before. Formatting, workspace Clippy
 and rustdoc passed. No ignored test was counted as a pass.
-All independent checks below for these three protocols remain **NOT RUN**.
+No independent SSTP, CSTP or L2TP peer was tested at that checkpoint.
 Check compatibility with a named gateway only after a working flow exists;
 the references are acceptance criteria, not working lab scripts.
 
@@ -69,7 +80,7 @@ substitute a native client or host routing change to get a passing test.
 | Track | Baseline | Next independent check | Feature work beyond that check |
 | --- | --- | --- | --- |
 | WireGuard | [M6](reports/interop-wireguard-m6-2026-12.md); CLI and overlapping sessions on Linux | [Dual-stack and foreground CLI recovery passed on Linux loopback](reports/interop-behavior-2026-12.md) using peer pause/resume. Repeat with a working daemon and separately test a full peer restart. | Separate single-peer sessions from any future multi-peer configuration. Require deterministic destination and inbound source policy before adding the latter. |
-| OpenVPN | [M7](reports/interop-openvpn-ipsec-m7-2026-12.md); UDP, certificates and certificate plus password | Stock server configured for password-only clients, **no client certificate**; keep server identity verification, reauthenticate and verify echo after renegotiation. | Add TCP as a separate transport with stream framing, partial writes, loss/close semantics and profile import. Test IPv6 routes and each challenge mode separately, not as generic `.ovpn` compatibility. |
+| OpenVPN | [M7](reports/interop-openvpn-ipsec-m7-2026-12.md); UDP, certificates and certificate plus password | [Stock 2.6.14 password-only login and echo passed](PROTOCOL_MATRIX.md#feature-matrix-openvpn). Keep server identity verification and prove token renewal with echo after renegotiation **without a client certificate**. | Add TCP as a separate transport with stream framing, partial writes, loss/close semantics and profile import. Test IPv6 routes and each challenge mode separately, not as generic `.ovpn` compatibility. |
 | IKEv2/IPsec | [M7](reports/interop-openvpn-ipsec-m7-2026-12.md); EAP-MSCHAPv2, ESP tunnel mode and rekeys | Prove client-requested UDP encapsulation on a path with no actual NAT and a gateway that can use native ESP. First prove the control uses native ESP; then require the client SA to use UDP and carry an echo. | Add certificate-based client authentication and EAP-TLS as distinct rows; test selector narrowing, IPv6 and rekey per suite. Do not enable vendor compatibility globally. |
 | Fortinet IPsec and SSL VPN | [M4](adr/0008-fortinet.md); distinct IPsec options and legacy SSL engine | [Offline fixtures passed](reports/interop-behavior-2026-12.md) for interactive events, cancellation, login completion and cleanup. Actual FortiGate runs are **not run** pending a licensed isolated peer; record firmware, enabled services, auth policy and test each tunnel independently. | Confirm assigned subnets, per-session DNS, token/push and SAML policies where available. A strongSwan result cannot close the FortiGate IPsec row; SSL tunnel mode must actually be available on the tested firmware. |
 
@@ -82,9 +93,9 @@ hosted runner can reach a lab. For leak-test coverage use the exact scenarios in
 
 ## Next: three independent protocol tracks
 
-Start the framing and state-machine work in parallel. The first complete slice for
-each track should open one isolated IPv4 session from Rust; add profiles and CLI
-after the engine works. These are **gates**, not new advertised capabilities.
+These are acceptance criteria, not a list of missing codecs. Compare each
+step with the [implementation table](#current-implementation) above. Require
+an isolated Rust session and an independent peer before claiming interoperability.
 
 ### SSTP: PPP with a bound HTTPS session
 

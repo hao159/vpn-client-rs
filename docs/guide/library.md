@@ -205,9 +205,9 @@ Run it: `cargo run -p vpn-client-rs --features mock --example multi_session`. Ov
 
 ## Other protocols
 
-`ConnectConfig` also has `OpenVpn`, `Ipsec` and `FortiSsl` variants behind the non-default features of the same names. They are experimental and may change in any release. OpenVPN (UDP) and IKEv2/IPsec (EAP-MSCHAPv2, UDP-encapsulated ESP) have [profile](profiles.md) and [CLI](cli.md) support and [Linux evidence](../reports/interop-openvpn-ipsec-m7-2026-12.md) against one server each. The Fortinet SSL engine is library-only and has not been verified against a FortiGate. OpenVPN accepts a username and password (`UserAuth`, with or without a `ClientCert`) and tries up to eight remotes in turn. Password-only authentication without a client certificate is [verified against a scripted peer](../reports/openvpn-password-only.md), not a stock server. An OpenVPN configuration whose `UserAuth` has no password asks for it through `SessionOptions::prompter` on each connect attempt (`ConnectConfig::needs_prompter` says so). Read [PROTOCOL_MATRIX](../PROTOCOL_MATRIX.md) before you use them, and the rustdoc of `OpenVpnConfig`, `IpsecConfig` and `FortiSslConfig` for their fields. `vpn_client::protocols()` lists the capabilities of the compiled-in engines.
+`ConnectConfig` also has `OpenVpn`, `Ipsec` and `FortiSsl` variants behind the non-default features of the same names. They are experimental and may change in any release. OpenVPN (UDP) and IKEv2/IPsec (EAP-MSCHAPv2, UDP-encapsulated ESP) have [profile](profiles.md) and [CLI](cli.md) support and [Linux evidence](../reports/interop-openvpn-ipsec-m7-2026-12.md) against one server each. The Fortinet SSL engine is library-only and has not been verified against a FortiGate. OpenVPN accepts a username and password (`UserAuth`, with or without a `ClientCert`) and tries up to eight remotes in turn. Password-only login and echo passed against [stock OpenVPN 2.6.14](../PROTOCOL_MATRIX.md#feature-matrix-openvpn); token-based renegotiation without a certificate has [scripted evidence](../reports/openvpn-password-only.md). An OpenVPN configuration whose `UserAuth` has no password asks for it through `SessionOptions::prompter` on each connect attempt (`ConnectConfig::needs_prompter` says so). Read [PROTOCOL_MATRIX](../PROTOCOL_MATRIX.md) before you use them, and the rustdoc of `OpenVpnConfig`, `IpsecConfig` and `FortiSslConfig` for their fields. `vpn_client::protocols()` lists the capabilities of the compiled-in engines.
 
-### Experimental IPv4 adapters
+### Experimental library adapters
 
 These use `VpnClient::connect` and **one attempt only**, even with a retry policy.
 Pass a fresh configuration for each new connection. Neither adapter reads a
@@ -217,14 +217,20 @@ explicit trust anchors and an IPv4 route allowlist.
 - `ConnectConfig::AnyConnect` (feature `anyconnect`): build `AnyConnectConfig`
   with an already-authorized, single-use cookie, server identity, DER CA and
   local routes. Only the intersection of local routes and server includes,
-  minus all exclusions, is admitted. No interactive login or DTLS.
+  minus all exclusions, is admitted. IPv4 is the default. For dual stack,
+  call `config.with_ipv6_routes(allowed_ipv6_routes)?` **before** wrapping
+  the config. Both address families must then negotiate usable routes;
+  no silent IPv4 fallback. [CSTP limits](../../crates/vpn-anyconnect/README.md).
+  No interactive login or DTLS.
   [Synthetic client fixture](../../crates/vpn-client/tests/anyconnect_offline.rs).
 - `ConnectConfig::Sstp` (feature `sstp`): build `SstpConfig` with `SstpGateway`
   and `SstpEapTls`. Validate the HTTPS server and inner EAP server separately;
   the latter requires a client certificate. IPCP does not supply routes.
+  [SSTP](../research/sstp-transport.md) is IPv4 only, including the path
+  to its DNS servers. An AAAA result does not change that.
   [Synthetic client fixture](../../crates/vpn-client/tests/sstp.rs).
 
-[Verified scope and omissions](../reports/interop-adapters-2026-12.md).
+[Verified scope and omissions](../PROTOCOL_MATRIX.md#scripted-adapters-and-protected-setup).
 Neither scripted peer establishes compatibility with a real gateway.
 
 ## Errors
