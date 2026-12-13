@@ -147,7 +147,7 @@ async fn bridge(mut tls: TlsStream<TcpStream>, mut engine: EnginePackets) {
     }
 }
 
-fn reply(query: &[u8]) -> Vec<u8> {
+fn reply(query: &[u8], answer: Ipv4Addr) -> Vec<u8> {
     let request = Message::read(&mut BinDecoder::new(query)).unwrap();
     let q = &request.queries[0];
     assert_eq!(q.name().to_ascii().to_lowercase(), "echo.test.");
@@ -156,14 +156,18 @@ fn reply(query: &[u8]) -> Vec<u8> {
     response.metadata.recursion_available = true;
     response.add_query(q.clone());
     if q.query_type() == RecordType::A {
-        response.add_answer(Record::from_rdata(q.name().clone(), 60, RData::A(A(PEER))));
+        response.add_answer(Record::from_rdata(
+            q.name().clone(),
+            60,
+            RData::A(A(answer)),
+        ));
     }
     let mut out = Vec::new();
     response.emit(&mut BinEncoder::new(&mut out)).unwrap();
     out
 }
 
-async fn peer(listener: TcpListener, acceptor: TlsAcceptor) {
+async fn peer(listener: TcpListener, acceptor: TlsAcceptor, answer: Ipv4Addr) {
     let (packets, engine) = packet_channel(64);
     let stack = NetStack::spawn(
         NetStackConfig::from_tunnel(&TunnelConfig {
@@ -198,7 +202,9 @@ async fn peer(listener: TcpListener, acceptor: TlsAcceptor) {
         let mut buf = [0; 1024];
         loop {
             let (n, source) = dns.recv_from(&mut buf).await.unwrap();
-            dns.send_to(&reply(&buf[..n]), source).await.unwrap();
+            dns.send_to(&reply(&buf[..n], answer), source)
+                .await
+                .unwrap();
         }
     };
     tokio::select! {
@@ -266,7 +272,7 @@ async fn userspace_tcp_udp_dns_and_route_filter_over_verified_tls() {
         assert!(client.sessions().is_empty());
     };
     timeout(Duration::from_secs(15), async {
-        tokio::join!(exercise, peer(listener, acceptor))
+        tokio::join!(exercise, peer(listener, acceptor, PEER))
     })
     .await
     .unwrap();
@@ -307,6 +313,65 @@ async fn disjoint_routes_close_without_a_session_and_rebind_is_refused() {
     };
     timeout(Duration::from_secs(5), async {
         tokio::join!(exercise, peer)
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn overlapping_sessions_isolate_dns_and_udp_across_disconnect() {
+    let (ca_a, tls_a) = fixture();
+    let (ca_b, tls_b) = fixture();
+    let a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cfg_a = config(a.local_addr().unwrap(), ca_a, "192.0.2.0/25");
+    let cfg_b = config(b.local_addr().unwrap(), ca_b, "192.0.2.0/25");
+    let answer_a = Ipv4Addr::new(192, 0, 2, 11);
+    let answer_b = Ipv4Addr::new(192, 0, 2, 12);
+    let exercise = async {
+        let client = VpnClient::new();
+        let (left, right) = tokio::try_join!(
+            client.connect(cfg_a, ConnectOptions::default()),
+            client.connect(cfg_b, ConnectOptions::default())
+        )
+        .unwrap();
+        assert_ne!(left.id(), right.id());
+        assert_eq!(client.sessions().len(), 2);
+
+        // Same inner address, DNS server, name and route; different private answers.
+        let (one, two) =
+            tokio::try_join!(left.resolve("echo.test"), right.resolve("echo.test")).unwrap();
+        assert_eq!(one, [IpAddr::V4(answer_a)]);
+        assert_eq!(two, [IpAddr::V4(answer_b)]);
+
+        let local = "0.0.0.0:32768".parse().unwrap();
+        let (first, second) = (
+            left.udp_bind(local).unwrap(),
+            right.udp_bind(local).unwrap(),
+        );
+        assert_eq!(first.local_addr(), second.local_addr());
+        let target = SocketAddr::from((PEER, 7));
+        tokio::try_join!(
+            first.send_to(b"left", target),
+            second.send_to(b"right", target)
+        )
+        .unwrap();
+        let mut buf = [0; 32];
+        assert_eq!(second.recv_from(&mut buf).await.unwrap(), (5, target));
+        assert_eq!(&buf[..5], b"right");
+        assert_eq!(first.recv_from(&mut buf).await.unwrap(), (4, target));
+        assert_eq!(&buf[..4], b"left");
+
+        left.disconnect().await.unwrap();
+        assert_eq!(client.sessions(), [right.id()]);
+        second.send_to(b"survives", target).await.unwrap();
+        assert_eq!(second.recv_from(&mut buf).await.unwrap(), (8, target));
+        assert_eq!(&buf[..8], b"survives");
+        right.disconnect().await.unwrap();
+        assert!(client.sessions().is_empty());
+    };
+    timeout(Duration::from_secs(15), async {
+        tokio::join!(exercise, peer(a, tls_a, answer_a), peer(b, tls_b, answer_b))
     })
     .await
     .unwrap();
