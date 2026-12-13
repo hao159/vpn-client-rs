@@ -11,12 +11,12 @@ Milestones are ordered; each starts only after the previous one meets its exit c
 
 ## Remaining gates, in order
 
-1. **Close independent-peer gaps.** [Linux password-only OpenVPN](PROTOCOL_MATRIX.md#feature-matrix-openvpn)
-   now covers library and CLI login and echo, not token renegotiation.
-   [WireGuard desktop](reports/ci-matrix-2026-12.md#desktop-wireguard-loopback)
-   includes dual-stack loopback. Retest daemon recovery, client-requested
-   IKEv2 encapsulation and password-only rekey separately. OpenVPN and
-   strongSwan still need real macOS and Windows client runs.
+1. **Close independent-peer gaps.** [Linux stock peers](reports/ci-matrix-2026-12.md#stock-linux-peers)
+   now cover password-only OpenVPN login, echo and token renewal plus client-requested
+   IKEv2 encapsulation. [WireGuard desktop](reports/ci-matrix-2026-12.md#desktop-wireguard-loopback)
+   covers dual-stack loopback; [Linux daemon recovery](reports/ci-matrix-2026-12.md#linux-daemon-recovery)
+   covers pause/resume. Next: full WireGuard peer restart, actual NAT,
+   and independent OpenVPN/strongSwan tests with macOS and Windows clients.
 2. **Finish the application paths.** Follow the [expansion gates](PROTOCOL_EXPANSION.md)
    for L2TP/IPsec payload, lifecycle and rekey; test SSTP and CSTP against
    independent peers, including failure, DNS, cleanup and host invariants.

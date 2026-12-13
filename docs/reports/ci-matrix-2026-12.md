@@ -68,6 +68,55 @@ is independent but on the same host. **Outer transport is IPv4 loopback**,
 not IPv6, physical NAT, a routed path or a native driver. No manual native
 spike or wrong-key control was part of this run.
 
+At the same revision, all six [standard CI jobs](https://github.com/hao159/vpn-client-rs/actions/runs/49124863406)
+passed. Each of [Linux](https://github.com/hao159/vpn-client-rs/actions/runs/49124863406/job/151114246118),
+[macOS](https://github.com/hao159/vpn-client-rs/actions/runs/49124863406/job/151114246193)
+and [Windows](https://github.com/hao159/vpn-client-rs/actions/runs/49124863406/job/151114246074)
+built `vpn-client-rs` with `--locked --no-default-features` and exactly one
+of `wireguard`, `openvpn`, `ipsec`, `fortissl`, `sstp`, `anyconnect` or `mock`:
+**21/21 builds**, not 21 gateway tests. This predates the new SSTP resolver
+cases and opt-in CSTP dual stack.
+
+## Linux daemon recovery
+
+[`53ef176`, Ubuntu 24.04](https://github.com/hao159/vpn-client-rs/actions/runs/49125491830/job/151116175155)
+passed `scripts/interop/run-loopback.sh daemon` as a non-root user. The
+[fixture](../../scripts/interop/wg-cli-rebind.py) paused its own wireguard-go
+process. The stale relay closed after **94.9 s**; the daemon retained the
+session ID during recovery. After resume the peer reported a fresh handshake
+and a new IPv6 echo passed through the **original listener**. Explicit
+disconnect removed the session, and the runner's final process check passed.
+This resolves the earlier [local setup failure](interop-behavior-2026-12.md)
+on a host permitting Unix sockets. It is pause/resume, not a peer process
+restart or a new physical network.
+
+## Stock Linux peers
+
+[`8955dac`](https://github.com/hao159/vpn-client-rs/actions/runs/49125628473)
+passed three independent jobs. These are per-case results, not a repeat of
+every M2/M3/M7 case.
+
+| Case | Required observation and result |
+| --- | --- |
+| [Client-requested IKEv2 encapsulation](https://github.com/hao159/vpn-client-rs/actions/runs/49125628473/job/151116609278) | strongSwan 6.0.1-6+deb13u9: the control used native ESP. The gateway saw remote NAT and ESP-in-UDP for the Rust client on the direct path; the verified client endpoint matched the SA during a 58-byte echo, gateway packet count rose 12 → 19 and no client SA remained. |
+| [Password-only OpenVPN library](https://github.com/hao159/vpn-client-rs/actions/runs/49125628473/job/151116609679) | Stock 2.6.14, verified server, no client certificate, 19-byte TCP echo. |
+| [Password-only OpenVPN CLI](https://github.com/hao159/vpn-client-rs/actions/runs/49125628473/job/151116609596) | Stock 2.6.14, profile import, prompt, connection status, 30-byte proxy echo, disconnect and daemon audit. |
+
+Host snapshots passed. The IPsec result tests client-requested UDP
+encapsulation in **tunnel mode**, not a real address translator, L2TP
+transport mode or FortiGate. The [preceding run](https://github.com/hao159/vpn-client-rs/actions/runs/49125032586)
+had two successful OpenVPN jobs but a failed IPsec endpoint check; its echo
+alone was not counted as proof.
+
+[`718f5d8`](https://github.com/hao159/vpn-client-rs/actions/runs/49125829704)
+repeated the three jobs and passed a fourth, [password-only token renewal](https://github.com/hao159/vpn-client-rs/actions/runs/49125829704/job/151117244888).
+With no client certificate, the stock server verified the password once and
+issued two token updates. Both renegotiations completed; the 36-second
+ICMP stream returned **360 of 360** echoes with a maximum gap of 102 ms.
+The earlier short login/echo tests did not exercise renewal. See the
+[OpenVPN report](openvpn-password-only.md) and [IPsec report](interop-ipsec-client-natt.md)
+for the independent controls and how to interpret them.
+
 ## Earlier evidence
 
 | Revision | Passing job | Scope |
