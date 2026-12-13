@@ -68,6 +68,50 @@ IKE transcript. Offer and final-answer checks are separate fixtures. They do
 not run an end-to-end IKE exchange or provision the ESP fixtures above.
 The existing live tunnel profile and its rekey path do not use this code.
 
+## Shared IKE_AUTH review (not a live transport path)
+
+The [review adapter](../../crates/vpn-ipsec/src/handshake/transport.rs)
+is private and built only for tests or the `testing` feature. A caller must
+explicitly give it a fresh, non-legacy IKE session, a local L2TP endpoint and
+the IKE destination. It checks the latter against our own INIT request. This
+is a consistency check, not authentication or proof of socket ownership.
+The ordinary tunnel profile remains the only driver path. Both paths use
+the same identity prefix, certificate and signature verification, EAP peer,
+responder signed octets and MSK-based AUTH comparison.
+
+The [review tests](../../crates/vpn-ipsec/src/handshake/tests/transport_review.rs)
+carry one in-memory IKE_SA_INIT exchange through encrypted IKE_AUTH and the
+final child decision, rather than joining the two independent fixtures above.
+The responder is scripted and uses this crate's crypto and codec. No gateway
+or external credentials were used.
+
+- The normal first request retains its ordered identities, configuration
+  request, ESP proposals and wildcard IPv4 selectors with compatibility on/off.
+- Opt-in refuses an already started tunnel, legacy compatibility or another
+  IKE destination. Both EAP identity variants confirm only fixed UDP endpoints
+  and ESP parameters, not an installed SA.
+- An unverified identity receives neither EAP nor DELETE. On an authenticated
+  refusal (no mode confirmation, different port, or no final AUTH), the
+  fixture sends and acknowledges one protected IKE DELETE. It never retries
+  in tunnel mode. The cleanup exchange belongs to the harness, not a driver.
+
+Commands from the workspace root (cached dependencies, Linux, 2026-12-13):
+
+```sh
+cargo test --locked --offline -p vpn-ipsec --lib handshake::tests::
+cargo test --locked --offline --all-features --lib -p vpn-ipsec -p vpn-l2tp
+cargo check --locked --offline --no-default-features --lib -p vpn-ipsec
+cargo fmt -p vpn-ipsec --check
+cargo clippy --offline --locked -p vpn-ipsec --all-features --all-targets -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --offline --locked -p vpn-ipsec --all-features --no-deps
+```
+
+At `c184050`, the first two runs passed 22 handshake tests and 260 IPsec +
+11 L2TP tests. The review adds five: 27 handshake tests and 265 IPsec + 11
+L2TP tests passed with none ignored. The handshake subset is not additive.
+All four remaining checks passed. Final transport replies are unfragmented;
+there is no live address binding, NAT substitution, SA installation or rekey.
+
 **Not run:** any independent L2TP server or IPsec gateway. The driver does
 not yet negotiate IKE transport mode, install or refresh selectors, schedule retries,
 authenticate PPP, negotiate DNS, or deliver application IP. L2TP must stay out of

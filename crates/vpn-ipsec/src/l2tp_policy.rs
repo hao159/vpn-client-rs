@@ -91,10 +91,7 @@ impl FinalAnswer {
             return Err(Refusal::Authentication);
         };
         if proofs.next().is_some()
-            || !auth::auth_matches(
-                &auth::msk_auth(prf, msk.as_bytes(), gateway_octets),
-                received,
-            )
+            || !auth::msk_auth_matches(prf, msk.as_bytes(), gateway_octets, received)
         {
             return Err(Refusal::Authentication);
         }

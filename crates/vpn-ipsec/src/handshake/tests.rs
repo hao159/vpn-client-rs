@@ -22,6 +22,8 @@ use crate::testing::in_flight::Link;
 use crate::verifier::tests::{GATEWAY, Leaf, TestCa};
 use crate::wire::{Proposal, Transform, payload_type, protocol, transform_type};
 
+mod transport_review;
+
 pub(crate) const IDENTITY: &str = "user@example.test";
 pub(crate) const PASSWORD: &str = "not-a-real-password";
 pub(crate) const ASSIGNED: Ipv4Addr = Ipv4Addr::new(10, 209, 0, 2);
@@ -63,6 +65,8 @@ struct Fragmenting {
 /// How the in-test gateway behaves.
 #[derive(Clone, Default)]
 pub(crate) struct Behaviour {
+    /// Explicitly opt the in-memory responder into the review-only L2TP child.
+    transport: Option<transport_review::Reply>,
     /// Record IKE_SA_INIT datagrams with the actual UDP endpoints for NAT-D checks.
     observe_natd: bool,
     /// Demand a COOKIE before answering.
@@ -701,6 +705,9 @@ impl Gateway {
                         host(Ipv4Addr::new(10, 209, 0, 1))
                     }]),
                 ]);
+                if let Some(profile) = self.b.transport {
+                    profile.select(&mut reply);
+                }
                 self.established = true;
                 let keys =
                     derive_child_keys(sa.prf, sa.cipher, &sa.keys.sk_d, None, &sa.ni, &sa.nr)

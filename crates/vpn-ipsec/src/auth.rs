@@ -35,6 +35,11 @@ pub(crate) fn msk_auth(prf: Prf, msk: &[u8], octets: &[u8]) -> Secret {
     prf.prf(&key, octets)
 }
 
+/// Validate a final EAP-bound AUTH without exposing the expected value.
+pub(crate) fn msk_auth_matches(prf: Prf, msk: &[u8], octets: &[u8], received: &[u8]) -> bool {
+    auth_matches(&msk_auth(prf, msk, octets), received)
+}
+
 /// Constant-time comparison of a received shared-key AUTH value with the expected one.
 pub(crate) fn auth_matches(expected: &[u8], received: &[u8]) -> bool {
     // Lengths are public (both are PRF outputs); the contents are compared without an

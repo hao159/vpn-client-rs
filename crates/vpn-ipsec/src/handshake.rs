@@ -652,16 +652,8 @@ impl AuthSession {
         Ok(msg)
     }
 
-    /// The first `IKE_AUTH` request: identities, configuration request and child SA
-    /// proposal, without AUTH (EAP follows).
-    pub(crate) fn first_request(&mut self) -> Result<Vec<u8>, Failure> {
-        let any = TrafficSelector {
-            ip_protocol: 0,
-            start_port: 0,
-            end_port: 65535,
-            start: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-            end: IpAddr::V4(Ipv4Addr::BROADCAST),
-        };
+    /// The shared identity prefix, before any child-specific payloads.
+    fn identity_payloads(&self) -> Vec<Payload> {
         let mut payloads = vec![
             Payload::IdI(self.idi.clone()),
             Payload::IdR(self.gateway_id.idr()),
@@ -673,6 +665,20 @@ impl AuthSession {
                 data: hashes,
             });
         }
+        payloads
+    }
+
+    /// The first `IKE_AUTH` request: identities, configuration request and child SA
+    /// proposal, without AUTH (EAP follows).
+    pub(crate) fn first_request(&mut self) -> Result<Vec<u8>, Failure> {
+        let any = TrafficSelector {
+            ip_protocol: 0,
+            start_port: 0,
+            end_port: 65535,
+            start: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            end: IpAddr::V4(Ipv4Addr::BROADCAST),
+        };
+        let mut payloads = self.identity_payloads();
         payloads.extend([
             Payload::Cp(Configuration {
                 cfg_type: cfg::REQUEST,
@@ -771,6 +777,17 @@ impl AuthSession {
         })
     }
 
+    /// Both responder AUTH checks bind to the same IKE_SA_INIT transcript and IDr.
+    fn responder_octets(&self, idr: &Identification) -> Vec<u8> {
+        auth::signed_octets(
+            self.init.suite.prf,
+            &self.init.response,
+            &self.init.ni,
+            &self.init.keys.sk_pr,
+            idr,
+        )
+    }
+
     /// The gateway proves itself: certificate chain, identity, then AUTH signature. No
     /// EAP data is produced before all three pass.
     fn on_gateway_auth(&mut self, payloads: &[Payload]) -> Result<AuthStep, Failure> {
@@ -812,13 +829,7 @@ impl AuthSession {
                 let why = sanitize_text(e.to_string().as_bytes(), MAX_TEXT);
                 pre(rejected(format!("gateway certificate: {why}")))
             })?;
-        let octets = auth::signed_octets(
-            self.init.suite.prf,
-            &self.init.response,
-            &self.init.ni,
-            &self.init.keys.sk_pr,
-            &idr,
-        );
+        let octets = self.responder_octets(&idr);
         gateway
             .verify_auth(method, data, &octets, self.compat)
             .map_err(|e| pre(rejected(format!("gateway AUTH: {e}"))))?;
@@ -903,14 +914,8 @@ impl AuthSession {
                 "final IKE_AUTH response lacks the gateway's AUTH".into(),
             ));
         };
-        let octets = auth::signed_octets(
-            prf,
-            &self.init.response,
-            &self.init.ni,
-            &self.init.keys.sk_pr,
-            idr,
-        );
-        if !auth::auth_matches(&auth::msk_auth(prf, msk.as_bytes(), &octets), received) {
+        let octets = self.responder_octets(idr);
+        if !auth::msk_auth_matches(prf, msk.as_bytes(), &octets, received) {
             return Err(fail("gateway AUTH after EAP does not verify".into()));
         }
 
@@ -1278,3 +1283,7 @@ fn exchange_failure(e: ExchangeError, note: Option<String>, budget: Duration) ->
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+// Review-only, no socket driver or public configuration switch.
+#[cfg(any(test, feature = "testing"))]
+mod transport;
