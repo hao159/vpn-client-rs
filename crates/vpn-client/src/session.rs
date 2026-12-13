@@ -237,7 +237,8 @@ impl Session {
         self.tunnel().watch_state()
     }
 
-    /// Takes the event receiver; returns `None` after the first call.
+    /// Takes the event receiver; returns `None` after the first call, or if the
+    /// caller already owns it via [`crate::VpnClient::connect_with_events`].
     pub fn take_events(&mut self) -> Option<mpsc::Receiver<SessionEvent>> {
         self.tunnel
             .as_mut()
