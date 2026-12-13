@@ -42,8 +42,34 @@ The fixture starts directly at IPCP; a real driver must finish LCP and the
 configured PPP authentication first, send the last Ack successfully, enforce
 timeouts and discard all negotiation state on SA/link loss.
 
-**Not run:** any independent L2TP server or IPsec gateway. This does not yet
-negotiate IKE transport mode, install or refresh selectors, schedule retries,
+## Initial IKEv2 child policy (separate offline check)
+
+The [private policy](../../crates/vpn-ipsec/src/l2tp_policy.rs) offers
+`USE_TRANSPORT_MODE` (16391), an ESP AES-GCM proposal and two single-host
+UDP selectors. The caller supplies the actual IPv4 IKE endpoint addresses and
+the local L2TP port. The remote L2TP port is fixed at 1701. The caller must
+already have verified the gateway certificate and signature and completed
+EAP. The policy checks the protected final IKE_AUTH response against the
+outstanding request, verifies the responder's MSK-based AUTH and then checks
+the mode, ESP selection and selectors. It returns **parameters only**, not
+keys, an installed SA or a usable tunnel. See
+[RFC 7296 §1.3.1](https://www.rfc-editor.org/rfc/rfc7296.html#section-1.3.1)
+and [§2.16](https://www.rfc-editor.org/rfc/rfc7296.html#section-2.16).
+
+```sh
+cargo test --locked --offline --all-features -p vpn-ipsec --lib l2tp_policy::
+```
+
+Five [tests](../../crates/vpn-ipsec/src/l2tp_policy/tests.rs) passed on
+2026-12-13: local proposal inputs, encrypted offer shape, authenticated
+agreement, mode refusal or port change, and missing final AUTH. They use
+in-memory SK messages, a throwaway test CA, RFC EAP fixtures and a synthetic
+IKE transcript. Offer and final-answer checks are separate fixtures. They do
+not run an end-to-end IKE exchange or provision the ESP fixtures above.
+The existing live tunnel profile and its rekey path do not use this code.
+
+**Not run:** any independent L2TP server or IPsec gateway. The driver does
+not yet negotiate IKE transport mode, install or refresh selectors, schedule retries,
 authenticate PPP, negotiate DNS, or deliver application IP. L2TP must stay out of
 the public engine list until the [remaining gates](../PROTOCOL_EXPANSION.md)
 have a working implementation.
@@ -51,8 +77,9 @@ have a working implementation.
 **Next gate:** choose and record each peer's actual IKE and PPP policy. For
 IKEv2, require authenticated [USE_TRANSPORT_MODE agreement](https://www.rfc-editor.org/rfc/rfc7296.html#section-2.23)
 and narrow UDP address/port selectors at initial CHILD_SA creation and rekey.
-Stop on missing confirmation or loss of protection, before any unprotected
-L2TP could leave. Prove this first in an isolated strongSwan + xl2tpd lab.
+Delete a declined child and stop on loss of protection. For NAT, address
+substitution and UDP checksum handling require separate evidence; the
+fixed-address tests do not cover this. Prove this first in an isolated strongSwan + xl2tpd lab.
 Windows RRAS and strongSwan + xl2tpd compatibility with this profile are both
 unknown. A target requiring [deprecated IKEv1](https://www.rfc-editor.org/rfc/rfc9395.html)
 is unsupported, not an automatic downgrade or an IKEv2 test result.
