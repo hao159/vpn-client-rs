@@ -18,12 +18,18 @@ import time
 
 LAB = Path("/run/lab")
 SERVICE = "192.0.2.7"
+SERVICE6 = "2001:db8:7::7"
 LEASES = ipaddress.ip_network("10.217.0.0/24")
+LEASES6 = ipaddress.ip_network("fd6e:217:50::/48")
+DUAL = sys.argv[-1:] == ["--dual"]
+MODE = ["--dual"] if DUAL else []
 USER = "fixture"
-CASE = "stock_ocserv_ipv4_echo"
+CASE = "stock_ocserv_dual_stack_echo" if DUAL else "stock_ocserv_ipv4_echo"
 STAGES = ("configured", "connected", "policy", "dns", "tcp connected", "tcp written",
           "tcp read", "tcp", "udp bound", "udp sent", "udp", "disconnected")
-ERRORS = ("stack closed", "stack refused or reset", "stack connect timeout", "address family",
+if DUAL:
+    STAGES = STAGES[:-1] + ("ipv6",) + STAGES[4:-1] + ("after idle",) + STAGES[-4:]
+ERRORS = ("metadata", "split policy", "CONNECT refused", "stack closed", "stack refused or reset", "stack connect timeout", "address family",
           "address in use", "datagram truncated", "other stack error", "session unavailable",
           "connection reset", "not connected", "broken pipe", "short read", "other I/O error",
           "DNS timeout", "DNS no records", "DNS failure", "DNS mismatch", "TCP timeout",
@@ -79,9 +85,20 @@ def dns_reply(data):
     require(data[12:end].lower() == question and data[end+2:end+4] == b"\0\1")
     kind = int.from_bytes(data[end:end+2], "big")
     require(kind in (1, 28))
-    header = data[:2] + struct.pack("!5H", 0x8180, 1, int(kind == 1), 0, 0)
-    answer = b"\xc0\x0c\0\1\0\1\0\0\0\x1e\0\4" + socket.inet_aton(SERVICE)
-    return header + data[12:end+4] + (answer if kind == 1 else b"")
+    answer = b""
+    if kind == 1 or DUAL:
+        ip = ipaddress.ip_address(SERVICE if kind == 1 else SERVICE6).packed
+        answer = struct.pack("!HHHIH", 0xc00c, kind, 1, 30, len(ip)) + ip
+    header = data[:2] + struct.pack("!5H", 0x8180, 1, int(bool(answer)), 0, 0)
+    return header + data[12:end+4] + answer
+
+
+class Tcp6(socketserver.TCPServer):
+    address_family = socket.AF_INET6
+
+
+class Udp6(socketserver.UDPServer):
+    address_family = socket.AF_INET6
 
 
 class Handler(socketserver.BaseRequestHandler):
@@ -98,7 +115,8 @@ class Handler(socketserver.BaseRequestHandler):
     def respond(self):
         # A direct kernel connection cannot pass: only VPN lease sources count.
         source = self.client_address[0]
-        if ipaddress.ip_address(source) not in LEASES:
+        network = LEASES6 if self.server.address_family == socket.AF_INET6 else LEASES
+        if ipaddress.ip_address(source) not in network:
             self.server.counts["source rejected"] += 1
             return
         if isinstance(self.request, tuple):
@@ -122,7 +140,7 @@ class Handler(socketserver.BaseRequestHandler):
             self.server.counts["tcp read"] += 1
             self.request.sendall(payload)
             label = "tcp"
-        self.server.seen.add((label, source))
+        self.server.seen[label, source] += 1
         self.server.counts[label] += 1
 
 
@@ -166,6 +184,25 @@ def verify_result(result, emit=True):
     require(result.stdout.count(b"test result: ok. 1 passed; 0 failed; 0 ignored;") == 1)
 
 
+def verify_sources(result, seen, multicast):
+    # Nothing from the child except fixed markers and aggregate counts is
+    # printed. Compare sources privately with the exact negotiated leases.
+    lines = result.stderr.splitlines()
+    leases = [line.removeprefix(b"lab-lease: ").decode("ascii") for line in lines
+              if line.startswith(b"lab-lease: ")]
+    require(len(leases) == (2 if DUAL else 1))
+    require(ipaddress.ip_address(leases[0]) in LEASES)
+    expected = Counter({("tcp", leases[0]): 1, ("udp", leases[0]): 1,
+                        ("dns", leases[-1]): 2})
+    if DUAL:
+        require(ipaddress.ip_address(leases[1]) in LEASES6)
+        expected.update({("tcp", leases[1]): 1, ("udp", leases[1]): 2})
+    require(seen == expected)
+    drops = lines.count(b"lab-inbound-drop")
+    require(not drops or (DUAL and multicast is not None and drops <= multicast))
+    return drops
+
+
 def multicast_count():
     # Only the aggregate counter inside the one-session network namespace.
     # Never inspect individual IP packets or collect server traces.
@@ -187,7 +224,7 @@ def exercise():
     login = sp.run([
         "openconnect", "--protocol=anyconnect", "--cookieonly", "--non-inter",
         "--no-external-auth",
-        "--no-proxy", "--no-dtls", "--disable-ipv6", "--passwd-on-stdin",
+        "--no-proxy", "--no-dtls", *([] if DUAL else ["--disable-ipv6"]), "--passwd-on-stdin",
         "--user=" + USER, "--no-system-trust", "--cafile=/run/lab/ca.pem",
         "--resolve=ocserv.test:127.0.0.1", "https://ocserv.test:8443",
     ], input=password, stdout=sp.PIPE, stderr=sp.PIPE, timeout=15)
@@ -202,12 +239,16 @@ def exercise():
         raise
     del login
     stage("one-use cookie issued")
-    seen = set()
+    seen = Counter()
     counts = Counter()
+    services = [(socketserver.TCPServer, SERVICE, 18080), (socketserver.UDPServer, SERVICE, 18080)]
+    if DUAL:
+        services.extend([(Tcp6, SERVICE6, 18080), (Udp6, SERVICE6, 18080), (Udp6, SERVICE6, 53)])
+    else:
+        services.append((socketserver.UDPServer, SERVICE, 53))
     with contextlib.ExitStack() as stack:
-        for server, port in [(socketserver.TCPServer, 18080),
-                             (socketserver.UDPServer, 18080), (socketserver.UDPServer, 53)]:
-            sock = stack.enter_context(server((SERVICE, port), Handler))
+        for server, address, port in services:
+            sock = stack.enter_context(server((address, port), Handler))
             sock.seen = seen
             sock.counts = counts
             thread = threading.Thread(target=sock.serve_forever, args=(0.05,), daemon=True)
@@ -215,7 +256,7 @@ def exercise():
             stack.callback(sock.shutdown)
         before = multicast_count()
         result = sp.run(["/fixture/live_ocserv", "--exact", "--ignored", "--nocapture", CASE],
-                        input=cookie, stdout=sp.PIPE, stderr=sp.PIPE, timeout=25,
+                        input=cookie, stdout=sp.PIPE, stderr=sp.PIPE, timeout=55 if DUAL else 25,
                         env={"VPNRS_OCSERV_FIXTURE": "1"})
         del cookie
         after = multicast_count()
@@ -230,9 +271,10 @@ def exercise():
     stage("lease-source service counts: " + ", ".join(f"{key}={counts[key]}" for key in COUNTERS))
     verify_result(result)
     require(not any(counts[key] for key in ("source rejected", "peer timeout", "peer reset", "peer error")))
-    require({kind for kind, _ in seen} == {"tcp", "udp", "dns"})
-    require(len({ip for _, ip in seen}) == 1)
-    stage("three services verified the same VPN lease")
+    multicast = None if before is None or after is None else after - before
+    drops = verify_sources(result, seen, multicast)
+    stage(f"verified negotiated sources; inbound drops: {drops}")
+    stage("dual IPv4/IPv6 echoes and IPv6 DNS" if DUAL else "IPv4 echoes and IPv4 DNS")
 
 
 def listening():
@@ -247,7 +289,7 @@ def only_loopback():
 def fixture():
     require(os.getuid() == 0 and only_loopback() and not listening())
     require(Path("/dev/net/tun").is_char_device())
-    require(Path("/proc/sys/net/ipv6/conf/default/disable_ipv6").read_text().strip() == "1")
+    require(Path("/proc/sys/net/ipv6/conf/default/disable_ipv6").read_text().strip() == ("0" if DUAL else "1"))
     LAB.mkdir()
     LAB.chmod(0o755)
     stage("ephemeral TLS fixtures")
@@ -255,6 +297,9 @@ def fixture():
     password = secrets.token_hex(24).encode() + b"\n"
     quiet("ocpasswd", "-c", LAB / "users", USER, data=password)
     quiet("ip", "addr", "add", SERVICE + "/32", "dev", "lo")
+    if DUAL:
+        stage("isolated dual-stack service addresses")
+        quiet("ip", "-6", "addr", "add", SERVICE6 + "/128", "dev", "lo", "nodad")
     stage("stock server configuration")
     quiet("ocserv", "-t", "-c", "/fixture/ocserv.conf")
     server = sp.Popen(["ocserv", "-f", "-c", "/fixture/ocserv.conf"],
@@ -268,8 +313,8 @@ def fixture():
         require(listening())
         # OpenConnect, echo responders and the Rust test run without privileges
         # and as a user distinct from both root and the ocserv worker.
-        sp.run([sys.executable, "-I", "-B", __file__, "--exercise"], check=True,
-               user=33, group=33, extra_groups=[], input=password, timeout=45,
+        sp.run([sys.executable, "-I", "-B", __file__, "--exercise", *MODE], check=True,
+               user=33, group=33, extra_groups=[], input=password, timeout=80 if DUAL else 45,
                env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/tmp"})
         require(server.poll() is None)
     finally:
@@ -319,7 +364,7 @@ def preflight():
     # short echo, and must count only simulated lease sources.
     from types import SimpleNamespace
     from unittest.mock import Mock
-    peer = SimpleNamespace(counts=Counter(), seen=set())
+    peer = SimpleNamespace(counts=Counter(), seen=Counter(), address_family=socket.AF_INET)
     stream = Mock()
     stream.recv.side_effect = [b"x" * 12, b"y" * 20]
     Handler(stream, ("10.217.0.2", 1234), peer)
@@ -335,21 +380,39 @@ def preflight():
     for kind in (1, 28):
         query = b"\x12\x34\x01\x00\x00\x01" + bytes(6) + b"\x04echo\x04test\0" + struct.pack("!HH", kind, 1)
         reply = dns_reply(query)
-        require(reply[:2] == query[:2] and reply[7] == int(kind == 1))
-        require(reply.endswith(socket.inet_aton(SERVICE)) == (kind == 1))
+        require(reply[:2] == query[:2] and reply[7] == int(kind == 1 or DUAL))
+        if kind == 1 or DUAL:
+            require(reply.endswith(ipaddress.ip_address(SERVICE if kind == 1 else SERVICE6).packed))
+
+    v4, v6 = "10.217.0.2", "fd6e:217:50::17"
+    leases = f"lab-lease: {v4}\n"
+    seen = Counter({("tcp", v4): 1, ("udp", v4): 1, ("dns", v6 if DUAL else v4): 2})
+    if DUAL:
+        leases += f"lab-lease: {v6}\n"
+        seen.update({("tcp", v6): 1, ("udp", v6): 2})
+    result = sp.CompletedProcess([], 0, passed, leases.encode())
+    require(verify_sources(result, seen, 0) == 0)
+    for changed, source, drops in [(leases, seen - Counter({("udp", v4): 1}), 0),
+                                   (leases.replace(v4, "10.217.0.3"), seen, 0),
+                                   (leases + "lab-inbound-drop\n", seen, 0)]:
+        try:
+            verify_sources(sp.CompletedProcess([], 0, passed, changed.encode()), source, drops)
+        except RuntimeError:
+            continue
+        raise RuntimeError("invalid lease evidence accepted")
     stage("preflight PASS (no gateway run)")
 
 
 if __name__ == "__main__":
     os.umask(0o077)
     try:
-        if sys.argv[1:] == ["--preflight"]:
+        if sys.argv[1:] == ["--preflight", *MODE]:
             preflight()
         elif not Path("/.dockerenv").exists() or Path(__file__) != Path("/fixture/lab.py"):
             raise RuntimeError("only the isolated fixture can run live")
-        elif sys.argv[1:] == ["--exercise"]:
+        elif sys.argv[1:] == ["--exercise", *MODE]:
             exercise()
-        elif sys.argv[1:] == []:
+        elif sys.argv[1:] == MODE:
             fixture()
         else:
             raise RuntimeError("invalid fixture context")

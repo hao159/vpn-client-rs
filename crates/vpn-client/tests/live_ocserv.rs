@@ -4,7 +4,7 @@
 
 use std::{
     io::Read,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     time::Duration,
 };
 use tokio::{
@@ -12,13 +12,14 @@ use tokio::{
     time::timeout,
 };
 use vpn_client::{
-    AnyConnectConfig, ConnectConfig, ConnectOptions, DnsError, Error, Session, SessionEvent,
-    SessionState, VpnClient,
+    AnyConnectConfig, ConnectConfig, ConnectOptions, Direction, DnsError, Error, Session,
+    SessionEvent, SessionState, VpnClient,
 };
 use vpn_netstack::NetStackError;
 use zeroize::Zeroizing;
 
 const SERVICE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 7);
+const SERVICE6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 7, 0, 0, 0, 0, 7);
 const GATEWAY: Ipv4Addr = Ipv4Addr::LOCALHOST;
 
 // Keep diagnostics finite: never interpolate an error or packet.
@@ -155,8 +156,13 @@ async fn tcp_echo(session: &Session, service: SocketAddr) -> Result<(), ()> {
 }
 
 async fn udp_echo(session: &Session, service: SocketAddr) -> Result<(), ()> {
+    let bind = if service.is_ipv6() {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    };
     let udp = session
-        .udp_bind("0.0.0.0:0".parse().unwrap())
+        .udp_bind(bind.parse().unwrap())
         .map_err(client_error)?;
     eprintln!("fixture: udp bound");
     let msg = challenge()?;
@@ -178,6 +184,69 @@ async fn udp_echo(session: &Session, service: SocketAddr) -> Result<(), ()> {
 #[tokio::test]
 #[ignore = "requires the isolated local scripts/interop/ocserv/run.sh fixture"]
 async fn stock_ocserv_ipv4_echo() {
+    run(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the isolated dual-stack scripts/interop/ocserv/run.sh fixture"]
+async fn stock_ocserv_dual_stack_echo() {
+    run(true).await;
+}
+
+async fn echoes(session: &Session, service: SocketAddr) -> bool {
+    // Continue after ordinary socket errors to preserve both outcomes.
+    let tcp = timeout(Duration::from_secs(8), tcp_echo(session, service)).await;
+    if tcp.is_err() {
+        eprintln!("fixture error: TCP timeout");
+    }
+    let udp = timeout(Duration::from_secs(4), udp_echo(session, service)).await;
+    if udp.is_err() {
+        eprintln!("fixture error: UDP timeout");
+    }
+    matches!(tcp, Ok(Ok(()))) && matches!(udp, Ok(Ok(())))
+}
+
+// A dual-stack TUN may originate multicast. Count inbound policy drops
+// separately from payload checks; the supervisor cross-checks the bound
+// against the isolated namespace's multicast delta. Never hide a warning,
+// expiration, outbound drop, or drop on the IPv4 control.
+fn separate_drops(events: &mut Vec<SessionEvent>, dual: bool) {
+    if dual {
+        events.retain(|event| {
+            if matches!(
+                event,
+                SessionEvent::PacketsDropped {
+                    direction: Direction::Inbound,
+                    count: 1
+                }
+            ) {
+                eprintln!("lab-inbound-drop");
+                false
+            } else {
+                true
+            }
+        });
+    }
+}
+
+#[test]
+fn only_individual_dual_inbound_drops_are_counted_separately() {
+    use Direction::{Inbound, Outbound};
+    let drop_event = |direction, count| SessionEvent::PacketsDropped { direction, count };
+    let mut events = vec![
+        drop_event(Inbound, 1),
+        drop_event(Outbound, 1),
+        drop_event(Inbound, 2),
+        SessionEvent::ConnectionExpired,
+    ];
+    let all = events.clone();
+    separate_drops(&mut events, false);
+    assert_eq!(events, all);
+    separate_drops(&mut events, true);
+    assert_eq!(events, all[1..]);
+}
+
+async fn run(dual: bool) {
     assert_eq!(std::env::var("VPNRS_OCSERV_FIXTURE").as_deref(), Ok("1"));
     let status = std::fs::read_to_string("/proc/self/status").unwrap();
     assert!(
@@ -204,28 +273,67 @@ async fn stock_ocserv_ipv4_echo() {
         vec!["192.0.2.7/32".parse().unwrap()],
     )
     .unwrap();
+    let cfg = if dual {
+        cfg.with_ipv6_routes(vec!["2001:db8:7::7/128".parse().unwrap()])
+            .unwrap()
+    } else {
+        cfg
+    };
     eprintln!("fixture: configured");
     let client = VpnClient::new();
-    timeout(Duration::from_secs(20), async {
+    timeout(Duration::from_secs(if dual { 48 } else { 20 }), async {
         let mut session = client
             .connect(ConnectConfig::AnyConnect(cfg), ConnectOptions::default())
             .await
+            .inspect_err(|e| {
+                let label = match e {
+                    Error::Vpn(vpn_core::VpnError::Rejected(reason)) => match reason.as_str() {
+                        "invalid CSTP CONNECT metadata" => "metadata",
+                        "unsupported CSTP option or message" => "unsupported record",
+                        "no usable CSTP split policy within the local route limits" => {
+                            "split policy"
+                        }
+                        "CONNECT refused" => "CONNECT refused",
+                        _ => "session unavailable",
+                    },
+                    _ => "session unavailable",
+                };
+                eprintln!("fixture error: {label}");
+            })
             .unwrap();
         eprintln!("fixture: connected");
         let mut events = session.take_events().unwrap();
         let tunnel = session.tunnel_config();
-        assert_eq!(tunnel.addresses.len(), 1);
+        let families = if dual { 2 } else { 1 };
+        assert_eq!(tunnel.addresses.len(), families);
         let IpAddr::V4(local) = tunnel.addresses[0].addr() else {
             panic!("expected IPv4 lease")
         };
         assert_eq!(&local.octets()[..3], &[10, 217, 0]);
         assert!((576..=1406).contains(&tunnel.mtu));
-        assert_eq!(tunnel.routes.len(), 1);
+        assert_eq!(tunnel.routes.len(), families);
         assert_eq!(tunnel.routes[0].to_string(), "192.0.2.7/32");
-        assert_eq!(tunnel.dns, [IpAddr::V4(SERVICE)]);
+        // Test addresses only. The supervisor consumes these privately to
+        // compare every server-side source to the negotiated lease.
+        eprintln!("lab-lease: {local}");
+        let mut answers = vec![IpAddr::V4(SERVICE)];
+        if dual {
+            let IpAddr::V6(local6) = tunnel.addresses[1].addr() else {
+                panic!("expected IPv6 lease")
+            };
+            assert_eq!(&local6.segments()[..3], &[0xfd6e, 0x217, 0x50]);
+            assert_eq!(tunnel.addresses[1].prefix_len(), 128);
+            assert!(tunnel.mtu >= 1280);
+            assert_eq!(tunnel.routes[1].to_string(), "2001:db8:7::7/128");
+            assert_eq!(tunnel.dns, [IpAddr::V6(SERVICE6)]);
+            eprintln!("lab-lease: {local6}");
+            answers.push(IpAddr::V6(SERVICE6));
+        } else {
+            assert_eq!(tunnel.dns, [IpAddr::V4(SERVICE)]);
+        }
         eprintln!("fixture: policy");
         let dns_ok = match session.resolve("echo.test").await {
-            Ok(addresses) if addresses == [IpAddr::V4(SERVICE)] => {
+            Ok(addresses) if addresses == answers => {
                 eprintln!("fixture: dns");
                 true
             }
@@ -238,18 +346,24 @@ async fn stock_ocserv_ipv4_echo() {
                 false
             }
         };
-        let service = SocketAddr::from((SERVICE, 18080));
-        // Do not stop at the first socket error: keep the independent UDP
-        // and teardown evidence. Both exact payloads are still mandatory.
-        let tcp = timeout(Duration::from_secs(8), tcp_echo(&session, service)).await;
-        if tcp.is_err() {
-            eprintln!("fixture error: TCP timeout");
+        let mut echoed = echoes(&session, SocketAddr::from((SERVICE, 18080))).await;
+        if dual {
+            let service = SocketAddr::from((SERVICE6, 18080));
+            eprintln!("fixture: ipv6");
+            echoed &= echoes(&session, service).await;
+            // A fresh IPv6 datagram after more than two configured DPD periods.
+            // This proves session continuity, not the exact control frame count.
+            if echoed && dns_ok {
+                tokio::time::sleep(Duration::from_secs(12)).await;
+                eprintln!("fixture: after idle");
+                echoed &= matches!(
+                    timeout(Duration::from_secs(4), udp_echo(&session, service)).await,
+                    Ok(Ok(()))
+                );
+            }
         }
-        let udp = timeout(Duration::from_secs(4), udp_echo(&session, service)).await;
-        if udp.is_err() {
-            eprintln!("fixture error: UDP timeout");
-        }
-        let before: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        let mut before: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        separate_drops(&mut before, dual);
         let state = session.watch_state();
         let connected = session.state() == SessionState::Connected;
         if !connected {
@@ -258,8 +372,9 @@ async fn stock_ocserv_ipv4_echo() {
         session.disconnect().await.unwrap();
         assert_eq!(*state.borrow(), SessionState::Disconnected);
         assert!(client.sessions().is_empty());
-        let after: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
-        let data_ok = connected && dns_ok && matches!(tcp, Ok(Ok(()))) && matches!(udp, Ok(Ok(())));
+        let mut after: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        separate_drops(&mut after, dual);
+        let data_ok = connected && dns_ok && echoed;
         if !data_ok || !clean_events(&before, &after) {
             for event in before.iter().chain(&after) {
                 if let SessionEvent::Warning(message) = event {
