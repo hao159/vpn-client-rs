@@ -9,7 +9,20 @@ stop() {
     busybox poweroff -f
 }
 trap stop EXIT
-trap 'stage "failed at guest line $LINENO"' ERR
+failure() {
+    stage "failed at guest line $1"
+    # Never return logs or command arguments, only fixed diagnostic labels.
+    local file marker
+    for file in xfrm daemon load charon lns test peer data; do
+        [[ -f /run/$file.log ]] || continue
+        for marker in 'invalid' 'No such file' 'not supported' 'Operation not permitted' \
+                      'failed to load' 'not found' 'no socket' 'failed to bind' 'Unknown field' \
+                      'no private key' 'unknown option' 'connecting to' 'not available'; do
+            if grep -Fiq "$marker" "/run/$file.log"; then stage "$file: $marker"; fi
+        done
+    done
+}
+trap 'failure "$LINENO"' ERR
 stage boot
 mount -t devtmpfs devtmpfs /dev
 exec </dev/console >/dev/console 2>&1
@@ -37,8 +50,8 @@ ip -n client link set rust up
 [[ -z "$(ip route show default)" && -z "$(ip -n client route show default)" ]]
 # Keep plaintext L2TP blocked on the guest gateway before/after the
 # transport child; charon's exact negotiated policies take precedence.
-ip xfrm policy add dir in src 192.0.2.4 dst 192.0.2.5 proto udp dport 1701 priority 2147483647 action block
-ip xfrm policy add dir out src 192.0.2.5 dst 192.0.2.4 proto udp sport 1701 priority 2147483647 action block
+ip xfrm policy add dir in priority 2147483647 action block src 192.0.2.4/32 dst 192.0.2.5/32 proto 17 dport 1701 2>/run/xfrm.log
+ip xfrm policy add dir out priority 2147483647 action block src 192.0.2.5/32 dst 192.0.2.4/32 proto 17 sport 1701 2>/run/xfrm.log
 stage "private link ready"
 umask 077
 mkdir -p /run/xl2tpd /run/client /etc/swanctl/{x509ca,x509,private,conf.d}
@@ -73,6 +86,21 @@ for _ in {1..70}; do ss -lun | grep -q '192.0.2.5:1701' && break; sleep .15; don
 kill -0 "$lns_pid"
 ss -lun | grep -q '192.0.2.5:1701'
 stage "stock gateway ready"
+check_cleanup() {
+    # Allow netlink deletion to finish. Assert both IKE and kernel state
+    # have disappeared; never print addresses or keying material.
+    for _ in {1..30}; do
+        swanctl --list-sas >/run/sas.log 2>/dev/null || exit 1
+        ip xfrm state list nokeys >/run/state.log || exit 1
+        if [[ ! -s /run/sas.log && ! -s /run/state.log ]]; then
+            stage "IKE and kernel state removed"
+            return 0
+        fi
+        sleep .1
+    done
+    stage "teardown incomplete"
+    exit 1
+}
 result=0
 ip netns exec client setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs \
     env -i VPNRS_L2TP_GUEST=1 /client --exact --ignored --nocapture \
@@ -83,19 +111,61 @@ done
 if grep -Eq 'CHILD_SA l2tp\{[0-9]+\} established' /run/charon.log; then stage "peer installed child"; fi
 if grep -Fq 'Connection established' /run/lns.log; then stage "peer tunnel up"; fi
 if [[ "$result" != 0 ]]; then
-    for marker in 'IKE_SA_INIT' 'IKE_AUTH' 'L2TP child' 'L2TP control' 'DELETE' 'Timeout' 'invalid protected' 'Rejected'; do
+    for marker in 'Handshake' 'Config' 'Unsupported' 'SessionClosed' 'io error' 'L2TP' 'certificate' 'signature' 'EAP' 'IKE_SA_INIT' 'IKE_AUTH' 'L2TP child' 'L2TP control' 'DELETE' 'Timeout' 'invalid protected' 'Rejected'; do
         if grep -Fq "$marker" /run/test.log; then stage "client failed: $marker"; fi
     done
-    for marker in 'NO_PROPOSAL_CHOSEN' 'AUTHENTICATION_FAILED' 'TS_UNACCEPTABLE' 'failed to install' 'EAP method' 'unsupported' 'invalid' 'no matching'; do
+    for marker in 'selected proposal' 'EAP method EAP_MSCHAPV2 succeeded' 'established' 'no shared key' 'authentication of' 'received DELETE' 'NO_PROPOSAL_CHOSEN' 'AUTHENTICATION_FAILED' 'TS_UNACCEPTABLE' 'failed to install' 'EAP method' 'unsupported' 'invalid' 'no matching'; do
         if grep -Fq "$marker" /run/charon.log; then stage "peer saw: $marker"; fi
     done
+    if grep -q 'panicked at' /run/test.log; then
+        line="$(sed -nE 's/.*panicked at [^:]+:([0-9]+):[0-9]+:.*/\1/p' /run/test.log | head -1)"
+        stage "control test failed at line $line"
+    fi
     stage "test exit $result"
     exit 1
 fi
 grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored;' /run/test.log
 grep -Fq 'l2tp: control and delete acknowledged' /run/test.log
 grep -Eq 'CHILD_SA l2tp\{[0-9]+\} established' /run/charon.log
-swanctl --list-sas >/run/sas.log 2>/dev/null
-[[ ! -s /run/sas.log ]]
-ip xfrm state count | grep -Eq '^SAD count 0'
+check_cleanup
+# New IKE transcript with a scripted, mutually authenticated TLS 1.3
+# endpoint. Neither this LNS nor its data path is evidence about pppd.
+kill -TERM "$lns_pid"
+wait "$lns_pid" || true
+if ss -lun | grep -q '192.0.2.5:1701'; then exit 1; fi
+stage "stock control done. starting scripted PPP"
+mkdir -m 700 /run/lns
+chown 65533:65533 /run/lns
+setpriv --reuid=65533 --regid=65533 --clear-groups --no-new-privs \
+    env -i VPNRS_L2TP_GUEST=1 /client --exact --ignored --nocapture \
+    handshake::transport::socket::lab::scripted_lns >/run/peer.log 2>&1 &
+peer_pid=$!
+for _ in {1..80}; do [[ ! -f /run/lns/ready ]] || break; sleep .15; done
+[[ -f /run/lns/ready ]]
+for f in ca.der client.der key.der; do
+    install -m 600 -o 65534 -g 65534 "/run/lns/$f" "/run/client/$f"
+done
+result=0
+ip netns exec client setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs \
+    env -i VPNRS_L2TP_GUEST=1 /client --exact --ignored --nocapture \
+    handshake::transport::socket::lab::scripted_ppp >/run/data.log 2>&1 || result=$?
+for match in 'child confirmed' 'mutual PPP and IPCP' 'UDP and TCP echoed' 'protected StopCCN and IKE DELETE'; do
+    if grep -Fq "l2tp: $match" /run/data.log; then stage "$match"; else result=1; fi
+done
+if [[ "$result" != 0 ]]; then
+    for f in data peer; do
+        if grep -q 'panicked at' "/run/$f.log"; then
+            # A line number is sufficient; never display payloads, credentials or traces.
+            line="$(sed -nE 's/.*panicked at [^:]+:([0-9]+):[0-9]+:.*/\1/p' "/run/$f.log" | head -1)"
+            stage "$f test failed at line $line"
+        fi
+    done
+    exit 1
+fi
+wait "$peer_pid"
+for f in peer data; do
+    grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored;' "/run/$f.log"
+done
+[[ "$(grep -Ec 'CHILD_SA l2tp\{[0-9]+\} established' /run/charon.log)" == 2 ]]
+check_cleanup
 stage passed

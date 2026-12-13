@@ -1,5 +1,6 @@
 //! Explicit, socket-free first-child opt-in for review. Only the private
-//! protected control path can consume a confirmation. No tunnel or key export.
+//! protected control path can consume a confirmation. The optional socket
+//! adapter drives these steps without exporting a tunnel or key material.
 
 use super::*;
 use crate::l2tp_policy::{Agreement, FinalAnswer, Offer, Refusal};
@@ -10,7 +11,7 @@ use std::num::NonZeroU16;
 pub(super) mod control;
 
 #[cfg(feature = "l2tp-transport")]
-mod socket;
+pub(super) mod socket;
 
 pub(super) struct ReviewTransport {
     auth: AuthSession,

@@ -98,7 +98,10 @@ async fn establish_child(
     Ok(client)
 }
 
-async fn close(ex: &Exchanger, client: ReviewTransport) -> Result<(), VpnError> {
+pub(in crate::handshake) async fn close(
+    ex: &Exchanger,
+    client: ReviewTransport,
+) -> Result<(), VpnError> {
     let mut owner = client.into_cleanup().ok_or(VpnError::SessionClosed)?;
     let request = [Payload::Delete(Delete {
         protocol: protocol::IKE,
@@ -115,9 +118,21 @@ async fn close(ex: &Exchanger, client: ReviewTransport) -> Result<(), VpnError> 
     Ok(())
 }
 
+fn esp(bytes: &[u8]) -> Result<&[u8], VpnError> {
+    if bytes.starts_with(&crate::exchange::NON_ESP_MARKER) {
+        return Err(VpnError::TunnelLost(
+            "unexpected IKE during bounded L2TP control".into(),
+        ));
+    }
+    Ok(bytes)
+}
+
 // The LNS need not support our separate, strict mutual PPP method to prove
 // its transport selectors and call-control path. Cancel before starting PPP.
-async fn control_only(ex: &Exchanger, client: &mut ReviewTransport) -> Result<(), VpnError> {
+pub(in crate::handshake) async fn control_only(
+    ex: &Exchanger,
+    client: &mut ReviewTransport,
+) -> Result<(), VpnError> {
     let rng = SystemRandom::new();
     let id = || -> Result<NonZeroU16, VpnError> {
         loop {
@@ -142,11 +157,7 @@ async fn control_only(ex: &Exchanger, client: &mut ReviewTransport) -> Result<()
             biased;
             _ = timer.tick() => call.tick()?,
             n = ex.recv_raw(&mut buf) => {
-                let datagram = &buf[..n?];
-                if datagram.starts_with(&crate::exchange::NON_ESP_MARKER) {
-                    return Err(VpnError::TunnelLost("unexpected IKE during bounded L2TP control".into()));
-                }
-                call.receive(datagram)?
+                call.receive(esp(&buf[..n?])?)?
             }
         };
         match call.phase() {
@@ -169,11 +180,20 @@ async fn control_only(ex: &Exchanger, client: &mut ReviewTransport) -> Result<()
 }
 
 #[cfg(all(test, target_os = "linux"))]
-#[tokio::test]
-#[ignore = "isolated stock strongSwan/xl2tpd guest only"]
-async fn stock_transport_control() {
-    use std::os::unix::fs::PermissionsExt;
+fn require_guest() {
     assert_eq!(std::env::var("VPNRS_L2TP_GUEST").as_deref(), Ok("1"));
+    assert!(
+        std::fs::read_to_string("/proc/cmdline")
+            .unwrap()
+            .split_ascii_whitespace()
+            .any(|param| param == "vpnrs.lab=l2tp")
+    );
+}
+
+#[cfg(all(test, target_os = "linux"))]
+async fn connected() -> (Exchanger, ReviewTransport) {
+    use std::os::unix::fs::PermissionsExt;
+    require_guest();
     let gateway = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 5), 4500);
     let ex = Exchanger::connect(
         gateway.into(),
@@ -197,13 +217,27 @@ async fn stock_transport_control() {
         )),
         ..Default::default()
     };
-    let mut client = establish_child(&ex, &cfg, gateway, NonZeroU16::new(45020).unwrap())
+    let client = establish_child(&ex, &cfg, gateway, NonZeroU16::new(45020).unwrap())
         .await
         .unwrap();
     eprintln!("l2tp: child confirmed");
+    (ex, client)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+#[ignore = "isolated stock strongSwan/xl2tpd guest only"]
+async fn stock_transport_control() {
+    let (ex, mut client) = connected().await;
     let control = control_only(&ex, &mut client).await;
     let deletion = close(&ex, client).await;
     control.unwrap();
     deletion.unwrap();
     eprintln!("l2tp: control and delete acknowledged");
 }
+
+#[cfg(all(test, target_os = "linux", feature = "l2tp-ipv4"))]
+pub(in crate::handshake) mod lab;
+
+#[cfg(feature = "l2tp-ipv4")]
+mod data;
