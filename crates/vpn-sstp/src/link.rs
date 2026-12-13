@@ -13,6 +13,9 @@ use tokio::time::timeout;
 use tokio_rustls::client::TlsStream;
 use zeroize::Zeroizing;
 
+mod engine;
+pub use engine::{SstpConfig, SstpEngine};
+
 const BAD: ErrorKind = ErrorKind::InvalidData;
 const LCP: u16 = 0xc021;
 const EAP: u16 = 0xc227;
@@ -47,6 +50,50 @@ struct Channel<S> {
     call: Call,
 }
 
+enum Inbound<'a> {
+    Data(u16, &'a [u8]),
+    Reply(Zeroizing<Vec<u8>>, bool),
+    Echoed,
+}
+
+fn encapsulate(call: &Call, proto: u16, bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    let mut frame = Zeroizing::new(vec![0xff, 3]);
+    frame.extend_from_slice(&proto.to_be_bytes());
+    frame.extend_from_slice(bytes);
+    call.send_ppp(&frame).map_err(|_| Error::from(BAD))
+}
+
+// Both the serial link and the userspace driver enforce the same framing,
+// negotiated receive limit and control packet handling.
+fn inbound<'a>(call: &mut Call, frame: &'a [u8]) -> Result<Inbound<'a>> {
+    match call.receive(frame).map_err(|_| Error::from(BAD))? {
+        Event::Ppp(bytes) => {
+            let bytes = bytes.strip_prefix(&[0xff, 3]).unwrap_or(bytes);
+            if bytes.len() > LIMIT + 2 {
+                return Err(Error::from(BAD));
+            }
+            let proto = u16::from_be_bytes([bytes[0], bytes[1]]);
+            if proto == LCP && bytes[2] == 9 {
+                let (_, id, data) = parse(&bytes[2..])?;
+                if data.len() < 4 {
+                    return Err(Error::from(BAD));
+                }
+                let mut reply = data.to_vec();
+                reply[..4].fill(0); // No Magic-Number requested by the client.
+                let wire = encapsulate(call, LCP, &control(10, id, &reply))?;
+                return Ok(Inbound::Reply(wire, false));
+            }
+            Ok(Inbound::Data(proto, &bytes[2..]))
+        }
+        Event::Reply(packet) => Ok(Inbound::Reply(
+            Zeroizing::new(packet.to_vec()),
+            packet[5] == 7,
+        )),
+        Event::Echoed => Ok(Inbound::Echoed),
+        _ => Err(Error::from(BAD)),
+    }
+}
+
 impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
     async fn write(&mut self, bytes: &[u8]) -> Result<()> {
         self.io.write_all(bytes).await?;
@@ -54,43 +101,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
     }
 
     async fn send(&mut self, proto: u16, bytes: &[u8]) -> Result<()> {
-        let mut frame = Zeroizing::new(vec![0xff, 3]);
-        frame.extend_from_slice(&proto.to_be_bytes());
-        frame.extend_from_slice(bytes);
-        let wire = self.call.send_ppp(&frame).map_err(|_| Error::from(BAD))?;
-        self.write(&wire).await
+        self.write(&encapsulate(&self.call, proto, bytes)?).await
     }
 
     async fn next(&mut self) -> Result<(u16, Zeroizing<Vec<u8>>)> {
         loop {
             let frame = read_frame(&mut self.io).await?;
-            match self.call.receive(&frame).map_err(|_| Error::from(BAD))? {
-                Event::Ppp(bytes) => {
-                    let bytes = bytes.strip_prefix(&[0xff, 3]).unwrap_or(bytes);
-                    if bytes.len() > LIMIT + 2 {
-                        return Err(Error::from(BAD));
-                    }
-                    let proto = u16::from_be_bytes([bytes[0], bytes[1]]);
-                    if proto == LCP && bytes[2] == 9 {
-                        let (_, id, data) = parse(&bytes[2..])?;
-                        if data.len() < 4 {
-                            return Err(Error::from(BAD));
-                        }
-                        let mut reply = data.to_vec();
-                        reply[..4].fill(0); // No Magic-Number requested by the client.
-                        self.send(LCP, &control(10, id, &reply)).await?;
-                        continue;
-                    }
-                    return Ok((proto, Zeroizing::new(bytes[2..].to_vec())));
+            match inbound(&mut self.call, &frame)? {
+                Inbound::Data(proto, payload) => {
+                    return Ok((proto, Zeroizing::new(payload.to_vec())));
                 }
-                Event::Reply(packet) => {
+                Inbound::Reply(packet, closing) => {
                     self.write(&packet).await?;
-                    if packet[5] == 7 {
+                    if closing {
                         return Err(Error::from(ErrorKind::ConnectionAborted));
                     }
                 }
-                Event::Echoed => {}
-                _ => return Err(Error::from(BAD)),
+                Inbound::Echoed => {}
             }
         }
     }
@@ -301,9 +328,17 @@ pub async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
     gateway: Gateway,
     auth: EapTls,
 ) -> Result<Session<S>> {
+    negotiate(stream, gateway, 443, Peer::new(auth)?).await
+}
+
+async fn negotiate<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    gateway: Gateway,
+    port: u16,
+    peer: Peer,
+) -> Result<Session<S>> {
     timeout(Duration::from_secs(60), async move {
-        let peer = Peer::new(auth)?;
-        let (io, call) = open(stream, gateway.ca, &gateway.name).await?;
+        let (io, call) = open(stream, gateway.ca, &gateway.name, port).await?;
         let mut channel = Channel { io, call };
         let mtu = channel.lcp().await?;
         channel.authenticate(peer).await?;

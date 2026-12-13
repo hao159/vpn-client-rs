@@ -1,6 +1,6 @@
 [package]
 name = "vpn-sstp"
-description = "SSTP v1 transport prototype with EAP-TLS and IPCP"
+description = "SSTP v1 userspace engine with EAP-TLS and IPCP"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,6 +11,9 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+vpn-core.workspace = true
+async-trait.workspace = true
+ipnet.workspace = true
 getrandom.workspace = true
 httparse.workspace = true
 ring.workspace = true

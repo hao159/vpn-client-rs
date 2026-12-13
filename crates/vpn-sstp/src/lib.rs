@@ -1,8 +1,9 @@
 //! MS-SSTP v1, client-side call state for a verified bidirectional HTTPS channel.
 //!
 //! [`connect`] establishes a bounded IPv4 link over a caller-provided transport,
-//! including TLS, EAP-TLS with a client certificate, binding and IPCP. No system
-//! socket, host route, profile, or `VpnClient` backend is installed by this crate.
+//! including TLS, EAP-TLS with a client certificate, binding and IPCP. The optional
+//! [`SstpEngine`] uses a caller-selected numeric TCP endpoint and explicit IPv4
+//! networks. Neither path installs a host route or touches the system resolver.
 //! See `docs/research/sstp-transport.md` for the supported subset and evidence.
 
 use ring::hmac;
@@ -12,7 +13,7 @@ use zeroize::Zeroizing;
 mod eap;
 mod https;
 mod link;
-pub use link::{EapTls, Gateway, Session, connect};
+pub use link::{EapTls, Gateway, Session, SstpConfig, SstpEngine, connect};
 
 /// The largest SSTP message (12-bit length including the four-byte header).
 pub const MAX_PACKET: usize = 0xfff;

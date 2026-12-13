@@ -24,6 +24,8 @@ pub enum ProtocolKind {
     FortiSsl,
     /// Experimental AnyConnect-compatible CSTP v1 over TLS.
     AnyConnect,
+    /// Experimental SSTP v1 with EAP-TLS and IPCP.
+    Sstp,
     /// In-process mock engine for tests.
     #[cfg(feature = "mock")]
     Mock,

@@ -84,6 +84,7 @@ pub(crate) async fn open<S: AsyncRead + AsyncWrite + Unpin>(
     channel: S,
     ca: CertificateDer<'static>,
     host: &str,
+    port: u16,
 ) -> Result<(BufReader<TlsStream<S>>, Call)> {
     let mut roots = RootCertStore::empty();
     roots.add(ca).map_err(|_| Error::from(BAD))?;
@@ -120,11 +121,14 @@ pub(crate) async fn open<S: AsyncRead + AsyncWrite + Unpin>(
         .try_into()
         .map_err(|_| Error::from(BAD))?;
     let mut io = BufReader::new(tls);
-    let authority = if host.contains(':') {
+    let mut authority = if host.contains(':') {
         format!("[{host}]")
     } else {
         host.to_owned()
     };
+    if port != 443 {
+        authority.push_str(&format!(":{port}"));
+    }
     io.write_all(request(&authority)?.as_bytes()).await?;
     io.flush().await?;
     let response = timeout(Duration::from_secs(60), read_head(&mut io)).await??;
@@ -204,7 +208,7 @@ mod tests {
             io.flush().await.unwrap();
         };
         let user = async {
-            let (mut io, mut call) = open(client, ca, SERVER).await.unwrap();
+            let (mut io, mut call) = open(client, ca, SERVER, 443).await.unwrap();
             let lcp = read_frame(&mut io).await.unwrap();
             assert!(matches!(call.receive(&lcp), Ok(Event::Ppp(p)) if p == &lcp[4..]));
             // A synthetic, local PPP success event. NOT a live PPP authenticator.
@@ -240,7 +244,7 @@ mod tests {
                 }
             };
             timeout(Duration::from_secs(5), async {
-                let (_, result) = tokio::join!(peer, open(client, roots, host));
+                let (_, result) = tokio::join!(peer, open(client, roots, host, 443));
                 assert!(result.is_err());
             })
             .await

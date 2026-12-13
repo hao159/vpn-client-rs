@@ -2431,8 +2431,10 @@ dependencies = [
 name = "vpn-sstp"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "getrandom 0.4.4",
  "httparse",
+ "ipnet",
  "rcgen",
  "ring",
  "rustls",
@@ -2441,6 +2443,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-rustls",
+ "vpn-core",
  "zeroize",
 ]
 
