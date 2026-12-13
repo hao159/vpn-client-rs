@@ -65,6 +65,60 @@ fn driver_warning(message: &str) {
     eprintln!("fixture error: {category}");
 }
 
+// During Session::disconnect the userspace stack retires first. The raw
+// monitor can observe Ok(Ok(())) from its driver before cancellation reaches
+// the tunnel. No warning is acceptable before we explicitly start teardown.
+fn clean_events(before: &[SessionEvent], after: &[SessionEvent]) -> bool {
+    use SessionEvent::{HandshakeCompleted, RemoteSelected, StateChanged, Warning};
+    use SessionState::{Connected, Connecting, Disconnected, Disconnecting, Failed};
+    if !before.iter().all(|event| {
+        matches!(
+            event,
+            StateChanged(Connecting | Connected) | HandshakeCompleted | RemoteSelected { .. }
+        )
+    }) {
+        return false;
+    }
+    match after {
+        [StateChanged(Disconnecting), StateChanged(Disconnected)] => true,
+        [
+            StateChanged(Failed),
+            Warning(reason),
+            StateChanged(Disconnected),
+        ] => reason == "tunnel driver stopped: driver exited",
+        _ => false,
+    }
+}
+
+#[test]
+fn explicit_teardown_does_not_excuse_early_or_failed_driver_exits() {
+    use SessionEvent::{StateChanged, Warning};
+    use SessionState::{Connected, Disconnected, Disconnecting, Failed};
+    let exit = Warning("tunnel driver stopped: driver exited".into());
+    let ordinary = [StateChanged(Disconnecting), StateChanged(Disconnected)];
+    let retired = [
+        StateChanged(Failed),
+        exit.clone(),
+        StateChanged(Disconnected),
+    ];
+    assert!(clean_events(&[StateChanged(Connected)], &ordinary));
+    assert!(clean_events(&[StateChanged(Connected)], &retired));
+    assert!(!clean_events(std::slice::from_ref(&exit), &ordinary));
+    assert!(!clean_events(&[StateChanged(Failed)], &retired));
+    assert!(!clean_events(&[], &retired[..2]));
+    assert!(!clean_events(&[], &retired[1..]));
+    assert!(!clean_events(&[], &[retired.to_vec(), vec![exit]].concat()));
+    for warning in [
+        "driver panicked",
+        "driver exited later",
+        "tunnel connection lost: invalid CSTP record",
+    ] {
+        let mut failed = retired.clone();
+        failed[1] = Warning(format!("tunnel driver stopped: {warning}"));
+        assert!(!clean_events(&[], &failed));
+    }
+}
+
 fn io_error(error: std::io::Error) {
     use std::io::ErrorKind;
     let category = match error.kind() {
@@ -195,19 +249,26 @@ async fn stock_ocserv_ipv4_echo() {
         if udp.is_err() {
             eprintln!("fixture error: UDP timeout");
         }
+        let before: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        let state = session.watch_state();
         let connected = session.state() == SessionState::Connected;
         if !connected {
             eprintln!("fixture error: session ended");
         }
         session.disconnect().await.unwrap();
-        while let Ok(event) = events.try_recv() {
-            if let SessionEvent::Warning(message) = event {
-                driver_warning(&message);
-            }
-        }
+        assert_eq!(*state.borrow(), SessionState::Disconnected);
         assert!(client.sessions().is_empty());
+        let after: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        let data_ok = connected && dns_ok && matches!(tcp, Ok(Ok(()))) && matches!(udp, Ok(Ok(())));
+        if !data_ok || !clean_events(&before, &after) {
+            for event in before.iter().chain(&after) {
+                if let SessionEvent::Warning(message) = event {
+                    driver_warning(message);
+                }
+            }
+            panic!("unexpected data or disconnect outcome");
+        }
         eprintln!("fixture: disconnected");
-        assert!(connected && dns_ok && matches!(tcp, Ok(Ok(()))) && matches!(udp, Ok(Ok(()))));
     })
     .await
     .unwrap();

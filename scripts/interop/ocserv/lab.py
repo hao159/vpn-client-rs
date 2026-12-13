@@ -155,7 +155,9 @@ def verify_result(result, emit=True):
     # subprocess output, Rust panic data or login diagnostics.
     allowed = {("fixture: " + s).encode(): s for s in STAGES}
     allowed.update({("fixture error: " + e).encode(): "error: " + e for e in ERRORS})
-    completed = [allowed[line] for line in result.stderr.splitlines() if line in allowed]
+    lines = result.stderr.splitlines()
+    require(all(line in allowed for line in lines if line.startswith((b"fixture:", b"fixture error:"))))
+    completed = [allowed[line] for line in lines if line in allowed]
     if emit:
         for marker in completed:
             stage(marker)
@@ -304,6 +306,9 @@ def preflight():
     verify_result(sp.CompletedProcess([], 0, passed, markers), emit=False)
     for rc, out, err in [(0, b"running 0 tests\n", markers),
                          (0, passed, b""), (1, passed, markers),
+                         (0, passed, markers.replace(b"fixture: disconnected\n", b"")),
+                         (0, passed, markers + b"fixture error: driver exited\n"),
+                         (0, passed, markers + b"fixture error: other unrecognized marker\n"),
                          (0, passed, markers + b"fixture error: invalid record\n")]:
         try:
             verify_result(sp.CompletedProcess([], rc, out, err), emit=False)
