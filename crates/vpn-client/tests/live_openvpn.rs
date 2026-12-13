@@ -1,9 +1,10 @@
 //! Live interop tests against a stock OpenVPN 2.6 server; run via
-//! `scripts/interop/run-m2.sh echo` and `run-m2.sh dns`.
+//! `scripts/interop/run-m2.sh echo`, `run-m2.sh auth-only` and `run-m2.sh dns`.
 //!
 //! Ignored by default. Reads `VPNRS_OVPN_REMOTE` (ip:port), `VPNRS_OVPN_CA`,
 //! `VPNRS_OVPN_CERT`, `VPNRS_OVPN_KEY` (paths; the key file must be mode 0600 on Unix),
-//! `VPNRS_OVPN_EXPECTED_ADDR` and optionally `VPNRS_OVPN_MARKER`.
+//! `VPNRS_OVPN_EXPECTED_ADDR` and optionally `VPNRS_OVPN_MARKER`. The auth-only case uses
+//! `VPNRS_OVPN_AUTH_FILE` and `VPNRS_OVPN_SERVER_NAME` instead of a client certificate and key.
 
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
@@ -12,8 +13,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::timeout;
 use vpn_client::{
     ClientCert, ClientKey, ConnectConfig, ConnectOptions, OpenVpnConfig, ReconnectPolicy,
-    SessionEvent, SessionState, VpnClient,
+    SessionEvent, SessionState, UserAuth, VpnClient,
 };
+use zeroize::Zeroizing;
 
 #[path = "support/audit.rs"]
 mod support;
@@ -35,36 +37,33 @@ fn read(path: &str) -> Vec<u8> {
     std::fs::read(path).unwrap_or_else(|e| panic!("cannot read {path}: {e}"))
 }
 
-/// Reads the client key, refusing a file readable by others.
-fn read_key(path: &str) -> ClientKey {
+/// Both the client key and the run-owned password file are private.
+fn read_secret(path: &str) -> Vec<u8> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = std::fs::metadata(path)
-            .expect("key file")
+            .expect("secret file")
             .permissions()
             .mode();
         assert_eq!(
             mode & 0o077,
             0,
-            "client key file must not be readable by others"
+            "secret file must not be readable by others"
         );
     }
-    ClientKey::from_pem(read(path))
+    read(path)
 }
 
-/// The lab server's remote and client settings.
-fn lab_config() -> (SocketAddr, OpenVpnConfig) {
+/// The lab server's remote and settings common to both forms of client authentication.
+fn lab_server() -> (SocketAddr, OpenVpnConfig) {
     let remote: SocketAddr = env("VPNRS_OVPN_REMOTE")
         .parse()
         .expect("VPNRS_OVPN_REMOTE is ip:port");
     let config = OpenVpnConfig {
         remotes: vec![remote.to_string()],
         ca_pem: String::from_utf8(read(&env("VPNRS_OVPN_CA"))).unwrap(),
-        client_cert: Some(ClientCert {
-            cert_chain_pem: String::from_utf8(read(&env("VPNRS_OVPN_CERT"))).unwrap(),
-            key: read_key(&env("VPNRS_OVPN_KEY")),
-        }),
+        client_cert: None,
         user_auth: None,
         verify_x509_name: None,
         insecure_any_server_name: false,
@@ -74,6 +73,15 @@ fn lab_config() -> (SocketAddr, OpenVpnConfig) {
         reneg_sec: Duration::from_secs(3600),
         control_auth: Default::default(),
     };
+    (remote, config)
+}
+
+fn lab_config() -> (SocketAddr, OpenVpnConfig) {
+    let (remote, mut config) = lab_server();
+    config.client_cert = Some(ClientCert {
+        cert_chain_pem: String::from_utf8(read(&env("VPNRS_OVPN_CERT"))).unwrap(),
+        key: ClientKey::from_pem(read_secret(&env("VPNRS_OVPN_KEY"))),
+    });
     (remote, config)
 }
 
@@ -90,11 +98,35 @@ fn lab_options() -> ConnectOptions {
 #[tokio::test]
 #[ignore = "needs a stock OpenVPN server; see scripts/interop/run-m2.sh echo"]
 async fn live_openvpn_echo() {
+    let (remote, config) = lab_config();
+    session_echo(remote, config).await;
+}
+
+/// No certificate or key files are generated for either client in this variant.
+/// The CA and exact server name remain mandatory before sending any credentials.
+#[tokio::test]
+#[ignore = "needs a stock OpenVPN server; see scripts/interop/run-m2.sh auth-only"]
+async fn live_openvpn_password_echo() {
+    assert_eq!(env("VPNRS_OVPN_VARIANT"), "auth-only");
+    let (remote, mut config) = lab_server();
+    let raw = Zeroizing::new(read_secret(&env("VPNRS_OVPN_AUTH_FILE")));
+    let mut lines = std::str::from_utf8(&raw).expect("UTF-8 auth file").lines();
+    config.user_auth = Some(UserAuth {
+        username: lines.next().expect("username line").into(),
+        password: Some(lines.next().expect("password line").into()),
+    });
+    assert!(lines.next().is_none(), "unexpected extra auth file lines");
+    drop(raw);
+    config.verify_x509_name = Some(env("VPNRS_OVPN_SERVER_NAME"));
+    assert!(config.client_cert.is_none());
+    session_echo(remote, config).await;
+}
+
+async fn session_echo(remote: SocketAddr, config: OpenVpnConfig) {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("vpn_openvpn=debug")
         .with_test_writer()
         .try_init();
-    let (remote, config) = lab_config();
     let options = lab_options();
 
     audit(&format!("endpoint/{remote}"));

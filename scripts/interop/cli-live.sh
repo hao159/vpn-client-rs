@@ -4,7 +4,7 @@
 # fixture's exports in the environment; it creates no VM resource of its own.
 #
 # usage: cli-live.sh <openvpn|ipsec> <work-dir>
-#   openvpn  (the m2 auth variant) writes a .ovpn whose auth-user-pass file holds the
+#   openvpn  (the m2 auth or auth-only variant) writes a .ovpn whose auth-user-pass file holds the
 #            run's username and password, and converts it with `vpn-client profiles
 #            import`: the profile must get the username and never the password
 #   ipsec    (the m3 lab fixture) writes a TOML profile without a password_file
@@ -40,7 +40,10 @@ protocol="$1"
 work="$2"
 case "$protocol" in
     openvpn)
-        : "${VPNRS_OVPN_REMOTE:?} ${VPNRS_OVPN_CA:?} ${VPNRS_OVPN_CERT:?} ${VPNRS_OVPN_KEY:?}"
+        : "${VPNRS_OVPN_REMOTE:?} ${VPNRS_OVPN_CA:?}"
+        if [ "${VPNRS_OVPN_VARIANT:-}" != auth-only ]; then
+            : "${VPNRS_OVPN_CERT:?} ${VPNRS_OVPN_KEY:?}"
+        fi
         : "${VPNRS_OVPN_AUTH_FILE:?the auth variant writes it} ${VPNRS_OVPN_SERVER_NAME:?}"
         server="$VPNRS_OVPN_REMOTE"
         pw_file="$VPNRS_OVPN_AUTH_FILE"
@@ -143,8 +146,10 @@ case "$protocol" in
         ovpn="$secret/ovpn"
         mkdir -m 700 "$ovpn"
         cp "$VPNRS_OVPN_CA" "$ovpn/ca.crt"
-        cp "$VPNRS_OVPN_CERT" "$ovpn/client.crt"
-        install -m 600 "$VPNRS_OVPN_KEY" "$ovpn/client.key"
+        if [ "${VPNRS_OVPN_VARIANT:-}" != auth-only ]; then
+            cp "$VPNRS_OVPN_CERT" "$ovpn/client.crt"
+            install -m 600 "$VPNRS_OVPN_KEY" "$ovpn/client.key"
+        fi
         # Username and password, as many .ovpn bundles ship them: the import must take
         # only the username.
         install -m 600 "$pw_file" "$ovpn/auth.txt"
@@ -155,8 +160,6 @@ proto udp
 remote ${VPNRS_OVPN_REMOTE%:*} ${VPNRS_OVPN_REMOTE##*:}
 nobind
 ca ca.crt
-cert client.crt
-key client.key
 remote-cert-tls server
 verify-x509-name ${VPNRS_OVPN_SERVER_NAME} name
 data-ciphers AES-256-GCM
@@ -165,6 +168,9 @@ keepalive 10 60
 explicit-exit-notify 1
 verb 3
 EOF
+        if [ "${VPNRS_OVPN_VARIANT:-}" != auth-only ]; then
+            printf 'cert client.crt\nkey client.key\n' >> "$ovpn/lab.ovpn"
+        fi
         "$exe" profiles import "$ovpn/lab.ovpn" --name "$name" --profiles-dir "$profiles" \
             >"$logs/import.out" 2>"$logs/import.err" \
             || { cat "$logs/import.err" >&2; die "profiles import failed"; }
@@ -173,6 +179,9 @@ EOF
         grep -q "^username = \"$(sed -n 1p "$pw_file")\"$" "$profiles/$name.toml" \
             || die "the imported profile does not carry the auth file's username"
         ! grep -q password_file "$profiles/$name.toml" || die "the imported profile has a password_file"
+        if [ "${VPNRS_OVPN_VARIANT:-}" = auth-only ]; then
+            ! grep -Eq '^(cert_file|key_file) =' "$profiles/$name.toml" || die "unexpected client identity"
+        fi
         no_password_in "$profiles" "$logs"
         note "import: PASS ($(grep -c . "$logs/import.err") stderr lines; username kept, password not copied; files: $(cd "$profiles" && ls | tr '\n' ' '))"
         ;;

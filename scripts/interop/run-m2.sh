@@ -4,11 +4,10 @@
 # snapshot, even on failure, preserving the original failing status and reporting
 # teardown and snapshot errors separately.
 #
-# usage: run-m2.sh [--leak-audit] <oracle|probe|smoke|data|echo|all|tls12|capture-compress|capture-kat|cli|check-exact-filter <name>>
+# usage: run-m2.sh [--leak-audit] <oracle|probe|smoke|data|echo|all|tls12|capture-compress|capture-kat|cli|cli-auth-only|auth-only|check-exact-filter <name>>
 #   --leak-audit      run the case's audited test under strace with scripts/leak/audit.sh
-#                     rules: echo (live_openvpn_echo), or reneg (live_reneg_soak, so every
-#                     renegotiation of the soak is inside one audited tunnel); traces stay in
-#                     the run directory
+#                     rules: echo, auth-only or reneg (for the entire renegotiation soak).
+#                     Traces stay in the run directory.
 #   oracle            stock openvpn client through the published VM port + TCP echo, then the probe
 #                     (VPNRS_M2_WRITE_FIXTURE=1 also refreshes tests/fixtures/push-reply-lab.txt)
 #   probe             runner-side HARD_RESET_CLIENT_V2 reachability probe only
@@ -17,7 +16,7 @@
 #   tls12             smoke and data against a server limited to TLS 1.2 (EKM over TLS 1.2 with EMS)
 #   capture-compress  one-time PUSH_REPLY capture from a server pushing "compress stub-v2"
 #   capture-kat       oracle run at verb 7 with tls-version-max 1.2 (artifacts stay in the run dir)
-#   reneg|reneg-client|auth|auth-token|tls-crypt|tls-auth|failover|failover-blackhole|dns
+#   reneg|reneg-client|auth|auth-only|auth-token|tls-crypt|tls-auth|failover|failover-blackhole|dns
 #                     the fixture variant of that name: a stock-client oracle with the
 #                     variant's own check, the probe (not for tls-crypt/tls-auth, whose
 #                     server drops an unauthenticated reset), the Cargo case and its
@@ -28,6 +27,9 @@
 #   tran-window       the oracle, then the same dropped renegotiation against a server with
 #                     tran-window 30, under a rebinding session: when the server retires the
 #                     old key, the session must reconnect on a fresh tunnel and echo again
+#   auth-only         no client certificates: stock oracle, pinned password-only
+#                     VpnClient connection, exact TCP echo and disconnect
+#   cli-auth-only     the same certless variant through the full cli case below
 #   cli               the auth variant through the vpn-client CLI (cli-live.sh openvpn):
 #                     profiles import of a .ovpn, connect with the password typed into the
 #                     relayed prompt on a pseudo-terminal, status --json, proxy, disconnect,
@@ -52,6 +54,7 @@ declare -A CARGO_CASES=(
     [tran-window]="vpn-client-rs|--features openvpn --test live_openvpn|live_openvpn_key_expiry_rebind"
     [reneg-client]="vpn-openvpn|--test live_openvpn_steps|live_reneg_client"
     [auth]="vpn-openvpn|--test live_openvpn_steps|live_auth"
+    [auth-only]="vpn-client-rs|--features openvpn --test live_openvpn|live_openvpn_password_echo"
     [auth-token]="vpn-openvpn|--test live_openvpn_steps|live_auth_token"
     [tls-crypt]="vpn-openvpn|--test live_openvpn_steps|live_tls_crypt"
     [tls-auth]="vpn-openvpn|--test live_openvpn_steps|live_tls_auth"
@@ -61,7 +64,7 @@ declare -A CARGO_CASES=(
 )
 # Run-id prefixes of the variant cases (run ids are at most 48 characters).
 declare -A VARIANT_PREFIX=(
-    [reneg]=m2rn [reneg-ignore]=m2ri [tran-window]=m2tw [reneg-client]=m2rc [auth]=m2au [auth-token]=m2at
+    [reneg]=m2rn [reneg-ignore]=m2ri [tran-window]=m2tw [reneg-client]=m2rc [auth]=m2au [auth-only]=m2ao [auth-token]=m2at
     [tls-crypt]=m2tc [tls-auth]=m2ta [failover]=m2fo [failover-blackhole]=m2fb [dns]=m2dns
 )
 
@@ -131,7 +134,7 @@ run_exact_live_test() {
 }
 
 # --leak-audit (first argument): run the case's audited test under the leak-audit rules.
-declare -A LEAK_AUDIT_CASES=([echo]=live_openvpn_echo [reneg]=live_reneg_soak)
+declare -A LEAK_AUDIT_CASES=([echo]=live_openvpn_echo [auth-only]=live_openvpn_password_echo [reneg]=live_reneg_soak)
 LEAK_AUDIT=0
 LEAK_AUDIT_TEST=""
 if [ "${1:-}" = "--leak-audit" ]; then
@@ -141,7 +144,7 @@ fi
 
 case_cmd="${1:-}"
 if [ -z "$case_cmd" ]; then
-    echo "usage: run-m2.sh [--leak-audit] <oracle|probe|smoke|data|echo|all|tls12|capture-compress|capture-kat|cli|reneg|reneg-ignore|tran-window|reneg-client|auth|auth-token|tls-crypt|tls-auth|failover|failover-blackhole|dns|check-exact-filter <test-name>>" >&2
+    echo "usage: run-m2.sh [--leak-audit] <oracle|probe|smoke|data|echo|all|tls12|capture-compress|capture-kat|cli|cli-auth-only|reneg|reneg-ignore|tran-window|reneg-client|auth|auth-only|auth-token|tls-crypt|tls-auth|failover|failover-blackhole|dns|check-exact-filter <test-name>>" >&2
     exit 2
 fi
 
@@ -166,12 +169,13 @@ case "$case_cmd" in
     tls12) variant="tls12"; run_prefix="m2t12"; cargo_cases=(smoke data) ;;
     capture-compress) variant="compress-stub-v2"; run_prefix="m2cmp" ;;
     capture-kat) variant="kat"; run_prefix="m2kat" ;;
-    reneg|reneg-client|auth|auth-token|tls-crypt|tls-auth|failover|failover-blackhole|dns)
+    reneg|reneg-client|auth|auth-only|auth-token|tls-crypt|tls-auth|failover|failover-blackhole|dns)
         variant="$case_cmd"; run_prefix="${VARIANT_PREFIX[$case_cmd]}"; cargo_cases=("$case_cmd")
         ;;
     reneg-ignore) variant="reneg"; run_prefix="${VARIANT_PREFIX[$case_cmd]}"; cargo_cases=(reneg-ignore) ;;
     tran-window) variant="tran-window"; run_prefix="${VARIANT_PREFIX[$case_cmd]}"; cargo_cases=(tran-window) ;;
     cli) variant="auth"; run_prefix="m2cli" ;;
+    cli-auth-only) variant="auth-only"; run_prefix="m2cliao" ;;
     *)
         echo "run-m2: unsupported case '$case_cmd'" >&2
         exit 2
@@ -182,7 +186,7 @@ if [ "$LEAK_AUDIT" = 1 ]; then
     for c in "${cargo_cases[@]}"; do
         LEAK_AUDIT_TEST="${LEAK_AUDIT_CASES[$c]:-$LEAK_AUDIT_TEST}"
     done
-    [ -n "$LEAK_AUDIT_TEST" ] || die "--leak-audit needs a case that runs echo or reneg"
+    [ -n "$LEAK_AUDIT_TEST" ] || die "--leak-audit needs a case that runs echo, auth-only or reneg"
 fi
 # The tunnel-DNS case proves that no lookup leaves through the host: always audited.
 if [ "$case_cmd" = dns ]; then
@@ -270,7 +274,7 @@ for c in "${cargo_cases[@]}"; do
     [ -n "$case_args" ] && read -r -a extra <<< "$case_args"
     "$CARGO_BIN" test -p "$case_pkg" "${extra[@]}" --no-run
 done
-if [ "$case_cmd" = cli ]; then
+if [ "$case_cmd" = cli ] || [ "$case_cmd" = cli-auth-only ]; then
     "$CARGO_BIN" build -p vpn-cli
 fi
 
@@ -310,6 +314,7 @@ server_log_count() {
 # Fixture counters are compared with their value before the test (case_evidence_before),
 # since the oracle moves them too.
 #   auth:         the verify script ran 3 times (right, wrong, longest wrong password)
+#   auth-only:    one new verifier call, plus an exit from the Rust session
 #   auth-token:   the verify script ran once in 150 s, >= 2 renegotiations completed
 #   tls-*:        >= 2 renegotiations completed under the static key
 #   failover*:    vpnrs-proto connected; blackhole: the dead remote's packets were dropped
@@ -340,6 +345,14 @@ check_server_log() {
             expect_count "$c" "$PROTO_SOFT_RESET" -eq 0
             expect_count "$c" "$PROTO_RENEG_DONE" -ge 3
             expect_count "$c" "$PROTO_TLS_ERROR" -eq 0
+            ;;
+        auth-only)
+            local delta
+            delta="$(( $("$here/m2-fixture.sh" evidence auth-count) - before ))"
+            [ "$delta" -eq 1 ] || die "auth-only: verify script ran $delta time(s), want 1"
+            [ "$(server_log_count 'OCC exit message received')" -gt "$exits_before" ] \
+                || die "auth-only: server did not receive the session exit"
+            echo "auth-only-evidence: one new password verification and a session exit" | tee -a "$SUMMARY"
             ;;
         auth|auth-token)
             local want=3 n
@@ -426,7 +439,7 @@ for qtype in (1, 28):
 # Fixture counter a case's check compares with after the test; empty for other cases.
 case_evidence_before() {
     case "$1" in
-        auth|auth-token) "$here/m2-fixture.sh" evidence auth-count ;;
+        auth|auth-only|auth-token) "$here/m2-fixture.sh" evidence auth-count ;;
         failover-blackhole) "$here/m2-fixture.sh" evidence blackhole-drops ;;
         dns) "$here/m2-fixture.sh" evidence dns-stats ;;
     esac
@@ -584,7 +597,7 @@ case "$case_cmd" in
             run_cargo_case "$c"
         done
         ;;
-    reneg|reneg-client|auth|auth-token|tls-crypt|tls-auth|failover|failover-blackhole|dns)
+    reneg|reneg-client|auth|auth-only|auth-token|tls-crypt|tls-auth|failover|failover-blackhole|dns)
         run_oracle
         case "$case_cmd" in
             tls-crypt|tls-auth) ;;
@@ -601,10 +614,13 @@ case "$case_cmd" in
         run_probe
         run_tran_window
         ;;
-    cli)
+    cli|cli-auth-only)
         run_oracle
         run_probe
         verified_before="$("$here/m2-fixture.sh" evidence auth-count)"
+        # Under username-as-common-name the oracle uses the same identity.
+        # Exclude its successful connection from the CLI's evidence.
+        connected_before="$(server_log_count '\[vpnrs-proto\] Peer Connection Initiated')"
         # The prompted connect and the daemon audit each connect once with the run's
         # password (the negative control never reaches the server): two vpnrs-proto
         # connections and two verify-script runs.
@@ -612,7 +628,7 @@ case "$case_cmd" in
         verified="$(( $("$here/m2-fixture.sh" evidence auth-count) - verified_before ))"
         echo "cli-evidence: the verify script ran $verified time(s) for the CLI (want 2)" | tee -a "$SUMMARY"
         [ "$verified" -eq 2 ] || die "cli: the verify script ran $verified time(s), want 2"
-        expect_count cli '\[vpnrs-proto\] Peer Connection Initiated' -ge 2
+        expect_count cli '\[vpnrs-proto\] Peer Connection Initiated' -ge "$((connected_before + 2))"
         [ "$(server_log_count 'Authenticate/Decrypt packet error|AEAD Decrypt error|bad packet ID|replay')" -eq 0 ] \
             || die "server log shows data-channel errors"
         echo "cli-server-log: PASS" | tee -a "$SUMMARY"

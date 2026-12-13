@@ -28,6 +28,7 @@
 #                      renegotiation that replaces it starts
 #   reneg-client       server reneg-sec 0: only the client renegotiates
 #   auth               auth-user-pass-verify via-file script (password from a run file)
+#   auth-only          password only; neither client has a certificate or private key
 #   auth-token         auth plus auth-gen-token, reneg-sec 60, hand-window 25
 #   tls-crypt, tls-auth
 #                      a static key from `openvpn --genkey` (tls-auth key direction 0)
@@ -347,6 +348,10 @@ EOF
             -subj "/CN=vpnrs-m2-ca-${RUN_ID}" -keyout ca.key -out ca.crt 2>/dev/null
         local name cn eku serial
         for name in server proto oracle; do
+            # No client certificate can be used accidentally in the auth-only run.
+            if [ "$variant" = auth-only ] && [ "$name" != server ]; then
+                continue
+            fi
             case "$name" in
                 server) cn="vpnrs-m2-server"; eku="serverAuth" ;;
                 proto)  cn="vpnrs-proto";     eku="clientAuth" ;;
@@ -389,7 +394,13 @@ inject_failure() {
 
 write_server_conf() {
     local out="$1" variant="$2"
-    cat "$here/m2-server.conf" > "$out"
+    if [ "$variant" = auth-only ]; then
+        # Only this disposable variant authenticates clients by password alone.
+        sed '/^remote-cert-tls client$/d' "$here/m2-server.conf" > "$out"
+        printf 'verify-client-cert none\nusername-as-common-name\n' >> "$out"
+    else
+        cat "$here/m2-server.conf" > "$out"
+    fi
     case "$variant" in
         lab) ;;
         compress-stub-v2)
@@ -412,7 +423,7 @@ write_server_conf() {
         reneg-client)
             printf '# variant: reneg-client (the server never starts a renegotiation)\nreneg-sec 0\n' >> "$out"
             ;;
-        auth|auth-token)
+        auth|auth-only|auth-token)
             {
                 printf '# variant: %s (username and password checked by a via-file script)\n' "$variant"
                 printf 'script-security 2\nauth-user-pass-verify /etc/openvpn/auth.sh via-file\n'
@@ -436,7 +447,7 @@ write_server_conf() {
         dns)
             printf '# variant: dns (DNS responder and UDP echo on the pushed DNS address)\n' >> "$out"
             ;;
-        *) die "unknown VPNRS_M2_VARIANT '$variant' (lab, compress-stub-v2, kat, tls12, reneg, tran-window, reneg-client, auth, auth-token, tls-crypt, tls-auth, failover, failover-blackhole, dns)" ;;
+        *) die "unknown VPNRS_M2_VARIANT '$variant' (lab, compress-stub-v2, kat, tls12, reneg, tran-window, reneg-client, auth, auth-only, auth-token, tls-crypt, tls-auth, failover, failover-blackhole, dns)" ;;
     esac
 }
 
@@ -472,8 +483,12 @@ write_ovpn_env() {
         printf 'export VPNRS_OVPN_RUN_ID=%q\n' "$RUN_ID"
         printf 'export VPNRS_OVPN_REMOTE=%q\n' "$(format_endpoint "$vm_ip" "$server_port")"
         printf 'export VPNRS_OVPN_CA=%q\n' "$PKI_DIR/ca.crt"
-        printf 'export VPNRS_OVPN_CERT=%q\n' "$PKI_DIR/proto.crt"
-        printf 'export VPNRS_OVPN_KEY=%q\n' "$PKI_DIR/proto.key"
+        if [ "$variant" = auth-only ]; then
+            echo 'unset VPNRS_OVPN_CERT VPNRS_OVPN_KEY'
+        else
+            printf 'export VPNRS_OVPN_CERT=%q\n' "$PKI_DIR/proto.crt"
+            printf 'export VPNRS_OVPN_KEY=%q\n' "$PKI_DIR/proto.key"
+        fi
         printf 'export VPNRS_OVPN_EXPECTED_ADDR=%q\n' "$PROTO_ADDR"
         printf 'export VPNRS_OVPN_SERVER_LOG=%q\n' "$RUN_DIR/server.log"
         printf 'export VPNRS_OVPN_SERVER_NAME=%q\n' "vpnrs-m2-server"
@@ -494,10 +509,14 @@ write_ovpn_env() {
 # Per-variant server state that must exist before openvpn starts.
 setup_variant() {
     case "$1" in
-        auth|auth-token)
+        auth|auth-only|auth-token)
+            # In auth-only the username supplies the CCD name. The stock oracle
+            # and Rust client use the same account sequentially, never concurrently.
+            local user="$AUTH_USER"
+            if [ "$1" = auth-only ]; then user=vpnrs-proto; fi
             (
                 umask 077
-                printf '%s\n%s\n' "$AUTH_USER" "$(head -c 18 /dev/urandom | base64 | tr '+/' '-_')" \
+                printf '%s\n%s\n' "$user" "$(head -c 18 /dev/urandom | base64 | tr '+/' '-_')" \
                     > "$RUN_DIR/auth.txt"
             ) || die "cannot write the run password file"
             feed_file "$SERVER" "$RUN_DIR/auth.txt" /etc/openvpn/auth-user
@@ -702,22 +721,28 @@ oracle_steps() {
         echo "remote ${vm_ip} ${server_port}"
         echo "nobind"
         echo "ca /etc/openvpn/pki/ca.crt"
-        echo "cert /etc/openvpn/pki/oracle.crt"
-        echo "key /etc/openvpn/pki/oracle.key"
+        if [ "$variant" = auth-only ]; then
+            echo "verify-x509-name vpnrs-m2-server name"
+        else
+            echo "cert /etc/openvpn/pki/oracle.crt"
+            echo "key /etc/openvpn/pki/oracle.key"
+        fi
         echo "remote-cert-tls server"
         echo "data-ciphers AES-256-GCM"
         echo "explicit-exit-notify 1"
         echo "verb ${verb}"
         case "$variant" in
-            auth|auth-token) echo "auth-user-pass /etc/openvpn/auth.txt" ;;
+            auth|auth-only|auth-token) echo "auth-user-pass /etc/openvpn/auth.txt" ;;
             tls-crypt) echo "tls-crypt /etc/openvpn/pki/static.key" ;;
             tls-auth) echo "tls-auth /etc/openvpn/pki/static.key 1" ;;
             reneg-client) echo "reneg-sec 15" ;;
         esac
     } > "$conf"
     feed_file "$ORACLE" "$PKI_DIR/ca.crt" /etc/openvpn/pki/ca.crt
-    feed_file "$ORACLE" "$PKI_DIR/oracle.crt" /etc/openvpn/pki/oracle.crt
-    feed_file "$ORACLE" "$PKI_DIR/oracle.key" /etc/openvpn/pki/oracle.key
+    if [ "$variant" != auth-only ]; then
+        feed_file "$ORACLE" "$PKI_DIR/oracle.crt" /etc/openvpn/pki/oracle.crt
+        feed_file "$ORACLE" "$PKI_DIR/oracle.key" /etc/openvpn/pki/oracle.key
+    fi
     feed_file "$ORACLE" "$conf" /etc/openvpn/client.conf
     if [ -f "$RUN_DIR/auth.txt" ]; then
         feed_file "$ORACLE" "$RUN_DIR/auth.txt" /etc/openvpn/auth.txt
@@ -820,10 +845,10 @@ oracle_variant_check() {
             [ "$n" -ge 2 ] || die "the oracle's own renegotiation did not complete (${n} TLS handshakes)"
             echo "oracle-variant: reneg-client PASS (${n} TLS handshakes with oracle reneg-sec 15, echo after renegotiation)"
             ;;
-        auth)
+        auth|auth-only)
             n="$(evidence_value auth-count)"
             [ "$n" -ge 1 ] || die "the verify script did not run for the oracle"
-            echo "oracle-variant: auth PASS (verify script ran ${n} time(s))"
+            echo "oracle-variant: ${variant} PASS (verify script ran ${n} time(s))"
             ;;
         auth-token)
             grep -q 'auth-token' "$RUN_DIR/push-reply.txt" || die "the server pushed no auth-token"
