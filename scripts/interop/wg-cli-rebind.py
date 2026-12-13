@@ -3,8 +3,9 @@
 
 POSIX only. The default is proxy --foreground. --daemon also verifies the
 reconnecting state, stable session id and explicit disconnect over the local
-control socket. The only host-facing listeners are on 127.0.0.1. Never uses
-an existing daemon, profile, peer, credentials, VPN VM or host network config.
+control socket. --restart starts a fresh peer process with the same disposable
+static identities rather than resuming the first. All host-facing listeners are
+on 127.0.0.1. Never uses an existing daemon, profile, credentials or lab VM.
 """
 import argparse
 import json
@@ -88,7 +89,29 @@ def run(args, tmp):
     def handshakes():
         return set(re.findall(r"last_handshake_time_sec=([1-9][0-9]*)", log.read_text()))
 
-    def exercise(peer, proxy):
+    # Keep the peer private key off disk and both seeds out of argv, logs
+    # and the environment. Each CLI key file is private and temporary.
+    seeds = os.urandom(64) if args.restart else None
+
+    def spawn_peer(profile_dir):
+        cmd = [args.peer, "-profile-dir", profile_dir, "-status-file", status_file]
+        if args.restart:
+            cmd.append("-restart-fixture")
+        with log.open("x") as output:
+            proc = subprocess.Popen(cmd, stdout=output, stderr=subprocess.STDOUT,
+                                    stdin=subprocess.PIPE if args.restart else subprocess.DEVNULL)
+        try:
+            if args.restart:
+                with proc.stdin:
+                    proc.stdin.write(seeds)
+            wait_for(lambda: live(proc, log, "^READY$"), 20, "peer not ready")
+        except BaseException:
+            stop(proc, signal.SIGTERM)
+            raise
+        return proc
+
+    def exercise(proxy):
+        nonlocal peer, log, status_file
         listening = wait_for(lambda: live(proxy, proxy_log, r"^listening on 127\.0\.0\.1:(\d+)$"),
                              30, "proxy did not start")
         local = ("127.0.0.1", int(listening.group(1)))
@@ -101,10 +124,13 @@ def run(args, tmp):
                 initial = session()
                 check(initial["state"] == "connected", "not connected before outage")
 
-            # Pause only the process this test spawned. Repeated writes activate
-            # WireGuard's ordinary failed-rekey timer (not the 540 s idle path).
+            # Repeated writes activate WireGuard's ordinary failed-rekey timer
+            # (not the 540 s idle path). Stop only our own child.
             started = time.monotonic()
-            peer.send_signal(signal.SIGSTOP)
+            if args.restart:
+                check(stop(peer, signal.SIGTERM) == 0, "old peer did not exit cleanly")
+            else:
+                peer.send_signal(signal.SIGSTOP)
             try:
                 old.settimeout(1.5)
                 while time.monotonic() - started < 180:
@@ -127,7 +153,19 @@ def run(args, tmp):
                           during["state"] in ("connecting", "reconnecting"),
                           "daemon did not retain a reconnecting session")
             finally:
-                peer.send_signal(signal.SIGCONT)
+                if not args.restart:
+                    peer.send_signal(signal.SIGCONT)
+
+        if args.restart:
+            old_pid = peer.pid
+            status_file = tmp / "new-handshake"
+            log = tmp / "new-peer.log"
+            peer = spawn_peer(tmp / "new-profiles")
+            check(peer.pid != old_pid, "expected a new peer process")
+            check((profiles / "desktop.toml").read_bytes() ==
+                  (tmp / "new-profiles" / "desktop.toml").read_bytes(),
+                  "replacement peer changed its advertised identity or endpoint")
+            print("old peer exited; replacement ready with unchanged profile")
 
         # The existing listener must work without restarting the listener,
         # reconnecting via CLI, or reloading the profile.
@@ -147,13 +185,14 @@ def run(args, tmp):
 
         wait_for(recovered, 45, "no new echo through original CLI listener")
         wait_for(lambda: handshakes() - before, 20, "no new peer handshake")
+        wait_for(lambda: status_file.is_file() and status_file.read_text() == "HANDSHAKE ok\n",
+                 5, "missing recovered peer handshake")
+        check(peer.poll() is None, "peer exited before recovery")
         print(f"old relay closed after {elapsed:.1f}s; new handshake and echo on original listener")
 
-    with log.open("w") as out, proxy_log.open("w") as err:
-        peer = subprocess.Popen([args.peer, "-profile-dir", profiles, "-status-file", status_file],
-                                stdout=out, stderr=subprocess.STDOUT)
+    with proxy_log.open("w") as err:
+        peer = spawn_peer(profiles)
         try:
-            wait_for(lambda: live(peer, log, "^READY$"), 20, "peer not ready")
             try:
                 if args.daemon:
                     command("connect", "--profile", name)
@@ -163,7 +202,7 @@ def run(args, tmp):
                     cmd.append("--foreground")
                 proxy = subprocess.Popen(cmd, env=env, stderr=err, stdout=subprocess.DEVNULL)
                 try:
-                    exercise(peer, proxy)
+                    exercise(proxy)
                 finally:
                     code = stop(proxy, signal.SIGINT)
                 check(code == 0, f"proxy exit {code}")
@@ -176,7 +215,8 @@ def run(args, tmp):
         finally:
             code = stop(peer, signal.SIGTERM)
         check(code == 0, f"peer exit {code}")
-    print("PASS", "daemon" if args.daemon else "foreground")
+    mode = "daemon" if args.daemon else "foreground"
+    print("PASS", f"{mode}-restart" if args.restart else mode)
 
 
 if __name__ == "__main__":
@@ -184,6 +224,7 @@ if __name__ == "__main__":
     parser.add_argument("--cli", type=Path, required=True)
     parser.add_argument("--peer", type=Path, required=True)
     parser.add_argument("--daemon", action="store_true")
+    parser.add_argument("--restart", action="store_true")
     opts = parser.parse_args()
     if os.name != "posix":
         parser.error("requires SIGSTOP/SIGCONT on a POSIX host")

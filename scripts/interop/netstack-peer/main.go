@@ -95,6 +95,7 @@ func run() error {
 	statusFile := fs.String("status-file", "", "file that receives \"HANDSHAKE ok\" after the first handshake (required)")
 	outer6 := fs.Bool("outer6", false, "bind the WireGuard UDP socket only to [::1]")
 	usePSK := fs.Bool("psk", false, "use a fresh ephemeral preshared key as well as both static keys")
+	restart := fs.Bool("restart-fixture", false, "read two disposable restart test seeds (32 bytes each) from a private stdin pipe")
 	wrongPeerKey := fs.Bool("wrong-peer-key", false, "negative control: write an unrelated peer public key into the profile, so no handshake can complete")
 	if err := fs.Parse(os.Args[1:]); err != nil {
 		return errUsage
@@ -112,17 +113,30 @@ func run() error {
 		return fmt.Errorf("remove stale status file: %w", err)
 	}
 
-	peerKeys, err := newKeyPair()
+	// The restart test uses an anonymous pipe so the replacement process
+	// has the same static identities but none of the old session state.
+	source := rand.Reader
+	if *restart {
+		if *usePSK || *wrongPeerKey {
+			return errors.New("restart fixture requires two unchanged key pairs")
+		}
+		info, err := os.Stdin.Stat()
+		if err != nil || info.Mode()&os.ModeNamedPipe == 0 {
+			return errors.New("restart fixture requires a private pipe")
+		}
+		source = os.Stdin
+	}
+	peerKeys, err := newKeyPair(source)
 	if err != nil {
 		return err
 	}
-	clientKeys, err := newKeyPair()
+	clientKeys, err := newKeyPair(source)
 	if err != nil {
 		return err
 	}
 	profilePeerKey := peerKeys.public
 	if *wrongPeerKey {
-		unrelated, err := newKeyPair()
+		unrelated, err := newKeyPair(rand.Reader)
 		if err != nil {
 			return err
 		}
@@ -201,9 +215,9 @@ type keyPair struct {
 	public  [32]byte
 }
 
-func newKeyPair() (keyPair, error) {
+func newKeyPair(source io.Reader) (keyPair, error) {
 	var kp keyPair
-	if _, err := rand.Read(kp.private[:]); err != nil {
+	if _, err := io.ReadFull(source, kp.private[:]); err != nil {
 		return kp, fmt.Errorf("generate key: %w", err)
 	}
 	kp.private[0] &= 248

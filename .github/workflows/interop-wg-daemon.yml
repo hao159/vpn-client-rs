@@ -1,10 +1,10 @@
 name: WireGuard daemon loopback
 
-# A dedicated review branch only. No VM, native driver, host changes,
+# Dedicated review branches only. No VM, native driver, host changes,
 # deployment credentials, or dependency on a developer's existing daemon.
 on:
   push:
-    branches: [test/wg-daemon-loopback]
+    branches: [test/wg-daemon-loopback, test/night-lab-standard-restart]
 
 permissions:
   contents: read
@@ -13,6 +13,10 @@ jobs:
   daemon:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [daemon, daemon-restart, foreground, foreground-restart]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -24,15 +28,20 @@ jobs:
         with:
           go-version-file: scripts/interop/netstack-peer/go.mod
           cache: false
-      - name: Check recovery over the original listener and session
+      - name: Check recovery over the original listener
         shell: bash
+        env:
+          MODE: ${{ matrix.mode }}
         run: |
           set -euo pipefail
           test "$EUID" -ne 0
-          result=$(scripts/interop/run-loopback.sh daemon)
+          result=$(scripts/interop/run-loopback.sh "$MODE")
           printf '%s\n' "$result"
           grep -Exq 'old relay closed after [0-9]+[.][0-9]s; new handshake and echo on original listener' <<<"$result"
-          grep -Fxq 'PASS daemon' <<<"$result"
+          grep -Fxq "PASS $MODE" <<<"$result"
+          if [[ "$MODE" = *-restart ]]; then
+            grep -Fxq 'old peer exited; replacement ready with unchanged profile' <<<"$result"
+          fi
       - name: Confirm daemon shutdown
         if: always()
         shell: bash

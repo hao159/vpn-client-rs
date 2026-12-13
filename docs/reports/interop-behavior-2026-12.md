@@ -109,3 +109,25 @@ capture nor a browser fixture proves FortiGate support.
   loopback coverage remain separate work.
 - This is not a fuzz campaign, human security review, release approval, tag or
   publication. [M4 and M5 gates](../ROADMAP.md) remain open.
+
+## Reproduce a full WireGuard peer process restart
+
+On a disposable unprivileged Linux runner, with the prerequisites for the
+existing loopback exercises, run:
+
+```sh
+scripts/interop/run-loopback.sh daemon-restart
+scripts/interop/run-loopback.sh foreground-restart
+```
+
+This is a separate check from `daemon` and `foreground` (pause/resume).
+The first wireguard-go process must exit cleanly. The test waits for the
+old relay to close and, in daemon mode, verifies it retains its session ID
+while reconnecting. The replacement is a **new process**, using the same
+two disposable static identities via an anonymous pipe, not transferred
+handshake or session state. The CLI continues to use its original private
+profile. Require a fresh peer handshake marker and an exact echo through
+the unchanged listener, then disconnect and stop the daemon. This checks
+recovery, **not** preservation of old TCP streams or kernel driver state.
+The [isolated workflow](../../.github/workflows/interop-wg-daemon.yml)
+runs the four cases on separate Ubuntu runners without a VM.
