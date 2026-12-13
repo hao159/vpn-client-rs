@@ -54,7 +54,12 @@ async fn request(acceptor: TlsAcceptor, io: DuplexStream) -> TlsStream<DuplexStr
     assert!(request.lines().any(|s| s == "Host: cstp.test:4443"));
     assert!(request.lines().any(|s| s == "X-CSTP-Address-Type: IPv4"));
     assert!(request.lines().any(|s| s == "X-CSTP-Version: 1"));
-    assert!(request.lines().any(|s| s == "X-CSTP-MTU: 1406"));
+    for name in ["X-CSTP-Base-MTU", "X-CSTP-MTU"] {
+        let prefix = format!("{name}: ");
+        let mut values = request.lines().filter_map(|s| s.strip_prefix(&prefix));
+        assert_eq!(values.next(), Some("1406"));
+        assert_eq!(values.next(), None);
+    }
     assert!(!request.contains("X-DTLS"));
     let mut cookies = request.lines().filter_map(|s| s.strip_prefix("Cookie: "));
     assert!(cookies.next() == Some("webvpn=synthetic@fixture-123="));
@@ -239,6 +244,25 @@ async fn the_gateway_cannot_raise_the_offered_mtu() {
         tls.write_all(reply.as_bytes()).await.unwrap();
         tls.flush().await.unwrap();
         tls
+    });
+    assert!(matches!(
+        result,
+        Err(TransportError::Protocol(Error::Limit))
+    ));
+}
+
+#[tokio::test]
+async fn link_hint_never_relaxes_the_inner_mtu_ceiling() {
+    let (root, peer) = fixture(&version::TLS13);
+    let (client, server) = duplex(8192);
+    let (result, ()) = tokio::join!(authorized().establish(client, &root), async {
+        let mut tls = request(peer, server).await;
+        let response = std::str::from_utf8(REPLY).unwrap().replace(
+            "X-CSTP-MTU: 1395",
+            "X-CSTP-Base-MTU: 1460\r\nX-CSTP-MTU: 1432",
+        );
+        tls.write_all(response.as_bytes()).await.unwrap();
+        tls.flush().await.unwrap();
     });
     assert!(matches!(
         result,

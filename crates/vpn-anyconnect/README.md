@@ -78,8 +78,11 @@ opaque cookie value for that origin. `establish` consumes it, a supplied byte
 transport and one DER trust root; rustls verifies the certificate chain and
 gateway name over TLS 1.2 or 1.3 before sending the HTTP/1.1 CONNECT. No
 ambient roots, automatic redirects, early data or reconnects. The request
-offers IPv4 by default or both families after `Connect::with_ipv6`, with an
-MTU ceiling of 1406 and no compression or DTLS. Both
+offers IPv4 by default or both families after `Connect::with_ipv6`. It sends
+a conservative `X-CSTP-Base-MTU` estimate of 1406 as well as the legacy
+`X-CSTP-MTU` ceiling of 1406. Peers may subtract overhead and negotiate a
+smaller inner MTU. This is not path MTU discovery; an offer above 1406 is
+still rejected. There is no compression or DTLS. Both
 application-owned copies of the secret are zeroized when no longer needed.
 Never provide a real cookie to the test fixture or print credentials.
 
@@ -138,10 +141,12 @@ cargo test --locked -p vpn-client-rs --no-default-features --features anyconnect
    to the repository's network-input testing pipeline before live trials. Compression,
    IPv6-only mode and DTLS are not implemented.
 3. The [isolated Linux ocserv 1.3.0-2 lab](../../scripts/interop/ocserv/README.md)
-   passed one IPv4 split session at `60495a4`: OpenConnect login, Rust TLS,
-   DNS, TCP/UDP echo and teardown. This does not cover native Rust login,
-   idle/rekey, independent IPv6 or DTLS. Cisco ASA and FTD are **NOT RUN**;
-   verify each firmware and login policy separately, including host invariants.
+   passed IPv4 and dual-stack sessions at `c9102e2`: OpenConnect login,
+   Rust TLS, tunnel DNS, TCP/UDP echo,
+   short idle continuity and teardown. A fresh disjoint IPv6 policy was
+   refused with no downgrade. This does not prove native Rust login,
+   rekey or DTLS. Cisco ASA and FTD are **NOT RUN**; verify each firmware
+   and login policy separately, including host invariants.
 
 ## Protocol references
 
