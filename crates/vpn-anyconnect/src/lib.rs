@@ -1,10 +1,14 @@
-//! In-memory CSTP v1 protocol foundation, **not** an AnyConnect client.
+//! CSTP v1 protocol foundation, **not** a complete AnyConnect client.
 //!
-//! Starts at the response to a hypothetical already-authenticated TLS CONNECT.
-//! No sockets, login, credential storage, DTLS, timers, netstack or engine.
+//! [`Connect`] consumes a one-shot caller-provided cookie and performs verified
+//! TLS over a supplied byte transport. [`Cstp`] is the in-memory codec only.
+//! No gateway login, socket creation, DTLS, netstack or engine.
 //! See the crate README for the supported subset and verification limits.
 
 mod metadata;
+mod transport;
+
+pub use transport::{Channel, Connect, TransportError};
 
 pub use metadata::Parameters;
 use zeroize::{Zeroize, Zeroizing};

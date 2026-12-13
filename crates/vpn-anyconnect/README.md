@@ -1,9 +1,23 @@
-# CSTP v1 offline foundation
+# CSTP v1 over TLS: offline interoperability foundation
 
-**Not a VPN engine.** The starting point is a synthetic response to CONNECT,
-not an authenticated connection. This workspace-only crate is deliberately
-absent from the engine registry, public facade, profiles and CLI. It has no
-network, TLS, authentication, credential or OS configuration code.
+**Not a VPN engine.** This workspace-only crate is deliberately absent from
+the engine registry, public facade, profiles and CLI. It never opens sockets,
+changes OS settings, drives a browser, or acquires a login token.
+
+`Connect::new` takes a gateway name, port and an already authorized caller's
+opaque cookie value for that origin. `establish` consumes it, a supplied byte
+transport and one DER trust root; rustls verifies the certificate chain and
+gateway name over TLS 1.2 or 1.3 before sending the HTTP/1.1 CONNECT. No
+ambient roots, automatic redirects, early data or reconnects. The request
+offers IPv4 with an MTU ceiling of 1406 and no compression or DTLS. Both
+application-owned copies of the secret are zeroized when no longer needed.
+Never provide a real cookie to the test fixture or print credentials.
+
+The returned `Channel` sends and receives bounded CSTP events. The caller
+decides when to probe or reply. Connection setup has a 20-second deadline,
+writes have a 15-second deadline, and the caller supplies a read budget.
+Interrupting a write is terminal. Cancelling an in-progress receive leaves
+any partial record buffered; a read timeout closes the channel.
 
 `Cstp::receive` takes one CONNECT response or one record at a time, returning
 the unconsumed suffix via its input argument. Only feed the next record when
@@ -22,17 +36,20 @@ a truncated stream is not a graceful disconnect. The in-memory checks cover:
 - Synthetic split reads at every chunk size, coalescing, independent parsers,
   partial inbound data during an outbound write, full MTU and clean shutdown.
 
-Run `cargo test --locked -p vpn-anyconnect --test stream` at the repository root.
-Fixtures are invented, not captures or proof of peer compatibility.
+Run `cargo test --locked -p vpn-anyconnect` at the repository root.
+`tests/verified_transport.rs` runs a rustls server with a disposable CA on an
+in-memory duplex stream. It checks TLS 1.2 and 1.3, wrong name or root,
+a CONNECT refusal, coalesced/fractured messages, a DPD reply, IPv4 roundtrip,
+timeouts, backpressure and close. It does not test independent implementations.
+All packets and cookies in the fixtures are synthetic.
 
 ## Before calling this a connection
 
-1. Add authenticated, identity-verified TLS and supported group/login flows
-   before sending CONNECT. Use per-session, in-memory credentials with
-   cancellation and logout. Require explicit handling of any mandatory policy,
+1. Add supported group/login flows to obtain per-session credentials before
+   CONNECT; provide cancellation and logout. Require explicit handling of any mandatory policy,
    XML or posture requests; never equate parsed metadata with authentication.
-2. Integrate per-session IPv4 policy (including exclusions), DNS, timeouts,
-   rekey/reconnect and bounded writes. Add parser checks to the repository's
+2. Integrate per-session IPv4 policy (including exclusions), DNS, idle timers,
+   rekey/reconnect and netstack backpressure. Add parser checks to the repository's
    network-input testing pipeline before handling live data. Compression,
    IPv6 and DTLS are not implemented.
 3. **NOT RUN:** a pinned isolated ocserv peer, then an authorized Cisco ASA
@@ -43,7 +60,10 @@ Fixtures are invented, not captures or proof of peer compatibility.
 ## Protocol references
 
 - [Cisco connection flow, CSTP CONNECT](https://www.cisco.com/c/en/us/support/docs/security/anyconnect-secure-mobility-client-v4x/222430-understanding-the-anyconnect-ssl-vpn-con.html):
-  stage ordering and distinction between CSTP and optional DTLS.
+  stage ordering and distinction between CSTP and optional DTLS; see also the
+  [CONNECT exchange](https://www.cisco.com/c/en/us/support/docs/security/anyconnect-secure-mobility-client-v4x/222430-understanding-the-anyconnect-ssl-vpn-con.pdf#page=13).
+- [RFC 6265 §4.1.1](https://www.rfc-editor.org/rfc/rfc6265#section-4.1.1):
+  unquoted cookie value syntax.
 - [OpenConnect protocol overview](https://www.infradead.org/openconnect/anyconnect.html)
   and [ocserv server behavior](https://gitlab.com/openconnect/ocserv/-/blob/master/src/worker-vpn.c):
   post-authentication metadata and control messages.

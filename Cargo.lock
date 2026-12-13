@@ -2237,7 +2237,11 @@ version = "0.1.0"
 dependencies = [
  "httparse",
  "ipnet",
+ "rcgen",
+ "rustls",
  "thiserror",
+ "tokio",
+ "tokio-rustls",
  "zeroize",
 ]
 

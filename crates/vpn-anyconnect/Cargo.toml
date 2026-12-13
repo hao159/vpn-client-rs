@@ -1,6 +1,6 @@
 [package]
 name = "vpn-anyconnect"
-description = "Offline IPv4 CSTP v1 negotiation and stream codec; not a VPN engine"
+description = "Experimental IPv4 CSTP v1 over verified TLS; not a VPN engine"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,5 +13,12 @@ workspace = true
 [dependencies]
 httparse.workspace = true
 ipnet.workspace = true
+rustls.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
 zeroize.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
