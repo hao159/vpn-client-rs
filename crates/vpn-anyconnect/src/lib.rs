@@ -2,12 +2,16 @@
 //!
 //! [`Connect`] consumes a one-shot caller-provided cookie and performs verified
 //! TLS over a supplied byte transport. [`Cstp`] is the in-memory codec only.
-//! No gateway login, socket creation, DTLS, netstack or engine.
+//! [`AnyConnectEngine`] adds a numeric TCP endpoint, negotiated route filtering and
+//! packet transport for an application-scoped session. No gateway login or DTLS.
 //! See the crate README for the supported subset and verification limits.
 
+mod engine;
 mod metadata;
+mod policy;
 mod transport;
 
+pub use engine::{AnyConnectConfig, AnyConnectEngine};
 pub use transport::{Channel, Connect, TransportError};
 
 pub use metadata::Parameters;

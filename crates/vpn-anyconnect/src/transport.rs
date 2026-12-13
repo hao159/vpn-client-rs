@@ -185,7 +185,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
         result
     }
 
-    async fn next_event(&mut self) -> Result<Event, TransportError> {
+    pub(crate) async fn next_event(&mut self) -> Result<Event, TransportError> {
         let tls = self.tls.as_mut().ok_or(Error::Closed)?;
         loop {
             if self.unread.is_empty() {

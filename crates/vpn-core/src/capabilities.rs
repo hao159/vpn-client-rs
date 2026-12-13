@@ -22,6 +22,8 @@ pub enum ProtocolKind {
     Ipsec,
     /// Fortinet SSL VPN tunnel mode (experimental).
     FortiSsl,
+    /// Experimental AnyConnect-compatible CSTP v1 over TLS.
+    AnyConnect,
     /// In-process mock engine for tests.
     #[cfg(feature = "mock")]
     Mock,

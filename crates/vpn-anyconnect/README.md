@@ -1,8 +1,19 @@
-# CSTP v1 over TLS: offline interoperability foundation
+# Experimental IPv4 CSTP v1 engine over TLS
 
-**Not a VPN engine.** This workspace-only crate is deliberately absent from
-the engine registry, public facade, profiles and CLI. It never opens sockets,
-changes OS settings, drives a browser, or acquires a login token.
+**Not verified against a vendor gateway.** The userspace `AnyConnectEngine`
+opens one TCP connection to a caller-selected numeric endpoint, never resolves
+the gateway through host DNS, and does not change OS settings, drive a browser,
+or acquire a login token. It has no profile or CLI support.
+
+A new `AnyConnectConfig` requires a fresh authorized cookie, TLS identity,
+DER CA and 1–64 explicit non-default local IPv4 routes. The engine intersects
+these routes with the peer's split includes, subtracts split exclusions and
+keeps only reachable DNS servers. It rejects an empty policy, a missing include
+list, or a result larger than 256 CIDRs. This is an intentionally narrow
+split-tunnel subset. It never infers a full tunnel. It checks source and
+destination in both directions and uses bounded packet queues. A peer probe
+gets a reply. Dead-peer detection and keepalives follow the negotiated timers.
+One engine consumes one login. Reconnection requires a new configuration.
 
 `Connect::new` takes a gateway name, port and an already authorized caller's
 opaque cookie value for that origin. `establish` consumes it, a supplied byte
@@ -43,14 +54,13 @@ a CONNECT refusal, coalesced/fractured messages, a DPD reply, IPv4 roundtrip,
 timeouts, backpressure and close. It does not test independent implementations.
 All packets and cookies in the fixtures are synthetic.
 
-## Before calling this a connection
+## Before claiming gateway compatibility
 
 1. Add supported group/login flows to obtain per-session credentials before
    CONNECT; provide cancellation and logout. Require explicit handling of any mandatory policy,
    XML or posture requests; never equate parsed metadata with authentication.
-2. Integrate per-session IPv4 policy (including exclusions), DNS, idle timers,
-   rekey/reconnect and netstack backpressure. Add parser checks to the repository's
-   network-input testing pipeline before handling live data. Compression,
+2. Add rekey and fresh-login reconnect, then further parser checks
+   to the repository's network-input testing pipeline before live trials. Compression,
    IPv6 and DTLS are not implemented.
 3. **NOT RUN:** a pinned isolated ocserv peer, then an authorized Cisco ASA
    or FTD lab with firmware and authentication mode recorded separately.

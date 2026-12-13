@@ -1,6 +1,6 @@
 [package]
 name = "vpn-anyconnect"
-description = "Experimental IPv4 CSTP v1 over verified TLS; not a VPN engine"
+description = "Experimental userspace IPv4 CSTP v1 engine over verified TLS"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,6 +11,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+vpn-core.workspace = true
+async-trait.workspace = true
 httparse.workspace = true
 ipnet.workspace = true
 rustls.workspace = true
