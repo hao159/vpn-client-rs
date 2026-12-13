@@ -1284,6 +1284,12 @@ fn exchange_failure(e: ExchangeError, note: Option<String>, budget: Duration) ->
 #[cfg(test)]
 pub(crate) mod tests;
 
-// Private sans-I/O opt-in; never selected by the regular socket driver.
+#[cfg(all(test, feature = "l2tp-eap-tls"))]
+use vpn_l2tp::{EapTls, Gateway};
+#[cfg(all(test, feature = "l2tp-eap-tls"))]
+#[path = "../../vpn-l2tp/tests/common/eap_tls.rs"]
+mod ppp_peer;
+
+// Private transport opt-in; never selected by the regular socket driver.
 #[cfg(any(test, feature = "testing", feature = "l2tp-transport"))]
 mod transport;
