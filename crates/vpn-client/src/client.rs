@@ -39,6 +39,9 @@ pub enum ConnectConfig {
     /// An experimental userspace Fortinet SSL VPN tunnel (tunnel mode, PPP over TLS).
     #[cfg(feature = "fortissl")]
     FortiSsl(vpn_fortissl::FortiSslConfig),
+    /// Experimental IPv4 CSTP over TLS, with a single-use cookie.
+    #[cfg(feature = "anyconnect")]
+    AnyConnect(vpn_anyconnect::AnyConnectConfig),
     /// An in-process mock tunnel for tests.
     #[cfg(feature = "mock")]
     Mock(vpn_core::mock::MockEngine),
@@ -106,6 +109,8 @@ impl fmt::Debug for ConnectConfig {
                 .field("client_certificate", &c.client_certificate.is_some())
                 .field("mru", &c.mru)
                 .finish(),
+            #[cfg(feature = "anyconnect")]
+            ConnectConfig::AnyConnect(_) => f.write_str("ConnectConfig::AnyConnect(<redacted>)"),
             #[cfg(feature = "mock")]
             ConnectConfig::Mock(_) => f.write_str("ConnectConfig::Mock"),
         }
@@ -125,6 +130,8 @@ impl ConnectConfig {
             ConnectConfig::Ipsec(ref c) => c.needs_prompter(),
             #[cfg(feature = "fortissl")]
             ConnectConfig::FortiSsl(ref c) => c.needs_prompter(),
+            #[cfg(feature = "anyconnect")]
+            ConnectConfig::AnyConnect(_) => false,
             #[cfg(feature = "mock")]
             ConnectConfig::Mock(ref engine) => engine.needs_prompter(),
         }
@@ -132,7 +139,7 @@ impl ConnectConfig {
 
     /// True when [`VpnClient::connect_rebinding`] accepts this configuration: WireGuard,
     /// OpenVPN, IPsec, and a mock engine built with `MockEngine::rebinding`. Fortinet SSL
-    /// VPN and other mock engines connect only through [`VpnClient::connect`].
+    /// VPN, AnyConnect and other mock engines connect only through [`VpnClient::connect`].
     pub fn supports_rebinding(&self) -> bool {
         match *self {
             #[cfg(feature = "wireguard")]
@@ -143,6 +150,8 @@ impl ConnectConfig {
             ConnectConfig::Ipsec(_) => true,
             #[cfg(feature = "fortissl")]
             ConnectConfig::FortiSsl(_) => false,
+            #[cfg(feature = "anyconnect")]
+            ConnectConfig::AnyConnect(_) => false,
             #[cfg(feature = "mock")]
             ConnectConfig::Mock(ref engine) => engine.rebinds(),
         }
@@ -164,6 +173,8 @@ fn rebinding_engine(config: ConnectConfig) -> Result<Arc<dyn VpnEngine>, Error> 
         ConnectConfig::Ipsec(c) => Ok(Arc::new(vpn_ipsec::IpsecEngine::new(c)?)),
         #[cfg(feature = "fortissl")]
         ConnectConfig::FortiSsl(_) => Err(rebinding_unsupported()),
+        #[cfg(feature = "anyconnect")]
+        ConnectConfig::AnyConnect(_) => Err(rebinding_unsupported()),
         #[cfg(feature = "mock")]
         ConnectConfig::Mock(engine) if engine.rebinds() => Ok(Arc::new(engine)),
         #[cfg(feature = "mock")]
@@ -171,7 +182,7 @@ fn rebinding_engine(config: ConnectConfig) -> Result<Arc<dyn VpnEngine>, Error> 
     }
 }
 
-#[cfg(any(feature = "fortissl", feature = "mock"))]
+#[cfg(any(feature = "fortissl", feature = "anyconnect", feature = "mock"))]
 fn rebinding_unsupported() -> Error {
     Error::Vpn(vpn_core::VpnError::Unsupported(
         "session rebinding is supported for WireGuard, OpenVPN and IPsec only",
@@ -250,6 +261,15 @@ impl VpnClient {
         events: Option<mpsc::Sender<SessionEvent>>,
     ) -> Result<Session, Error> {
         check_prompter(&config, &options)?;
+        // The caller's CSTP cookie is single-use, even across deadline failures.
+        #[cfg(feature = "anyconnect")]
+        let options = {
+            let mut options = options;
+            if matches!(&config, ConnectConfig::AnyConnect(_)) {
+                options.session.reconnect.max_attempts = 1;
+            }
+            options
+        };
         let engine: Arc<dyn VpnEngine> = match config {
             #[cfg(feature = "wireguard")]
             ConnectConfig::WireGuard(c) => Arc::new(vpn_wireguard::WireGuardEngine::new(c)?),
@@ -264,6 +284,8 @@ impl VpnClient {
                 vpn_fortissl::FortiSslEngine::new(c)?
                     .with_shutdown_timeout(options.session.shutdown_timeout),
             ),
+            #[cfg(feature = "anyconnect")]
+            ConnectConfig::AnyConnect(c) => Arc::new(vpn_anyconnect::AnyConnectEngine::new(c)),
             #[cfg(feature = "mock")]
             ConnectConfig::Mock(engine) => Arc::new(engine),
         };

@@ -15,6 +15,9 @@ fn protocols_lists_compiled_engines_in_order() {
     if cfg!(feature = "fortissl") {
         expected.push(ProtocolKind::FortiSsl);
     }
+    if cfg!(feature = "anyconnect") {
+        expected.push(ProtocolKind::AnyConnect);
+    }
     expected.push(ProtocolKind::Mock);
     assert_eq!(kinds, expected);
 }

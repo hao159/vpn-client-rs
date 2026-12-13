@@ -29,6 +29,8 @@ openvpn = ["dep:vpn-openvpn"]
 ipsec = ["dep:vpn-ipsec"]
 # Experimental Fortinet SSL VPN tunnel mode (PPP over TLS); not in `default`.
 fortissl = ["dep:vpn-fortissl"]
+# Library only: IPv4 split tunnel and caller-authorized CSTP cookie.
+anyconnect = ["dep:vpn-anyconnect"]
 mock = ["vpn-core/mock"]
 # Fuzz entry points, for the fuzz crate and benchmarks.
 testing = ["vpn-wireguard?/testing", "dep:rcgen"]
@@ -40,6 +42,7 @@ vpn-wireguard = { workspace = true, optional = true }
 vpn-openvpn = { workspace = true, optional = true }
 vpn-ipsec = { workspace = true, optional = true }
 vpn-fortissl = { workspace = true, optional = true }
+vpn-anyconnect = { path = "../vpn-anyconnect", version = "0.1.0", optional = true }
 # Throwaway certificates for the `testing` fixtures.
 rcgen = { workspace = true, optional = true }
 async-trait.workspace = true
@@ -62,6 +65,8 @@ rustix.workspace = true
 windows-sys.workspace = true
 
 [dev-dependencies]
+rustls.workspace = true
+tokio-rustls.workspace = true
 base64.workspace = true
 criterion.workspace = true
 dhat.workspace = true
