@@ -78,10 +78,6 @@ vpn-core = { workspace = true, features = ["mock"] }
 vpn-fortissl = { workspace = true, features = ["testing"] }
 
 [[test]]
-name = "registry"
-required-features = ["wireguard", "mock"]
-
-[[test]]
 name = "profile"
 required-features = ["wireguard"]
 
