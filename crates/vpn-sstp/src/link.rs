@@ -1,16 +1,16 @@
 //! Narrow, client-only PPP profile: EAP-TLS and negotiated uncompressed IPv4.
 use crate::{
     Call, Event,
-    eap::{Action, Peer},
     https::{open, read_frame},
 };
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use std::io::{Error, ErrorKind, Result};
 use std::net::Ipv4Addr;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::time::timeout;
 use tokio_rustls::client::TlsStream;
+use vpn_ppp_eap::{Action, Peer};
+pub use vpn_ppp_eap::{EapTls, Gateway};
 use zeroize::Zeroizing;
 
 mod engine;
@@ -22,28 +22,6 @@ const EAP: u16 = 0xc227;
 const IPCP: u16 = 0x8021;
 const IP: u16 = 0x0021;
 const LIMIT: usize = 1500;
-
-/// The expected TLS identity and its *only* trust anchor. No DNS lookup is
-/// performed. The caller supplies a connected byte transport to [`connect`].
-pub struct Gateway {
-    /// DNS name or IP used for certificate verification.
-    pub name: String,
-    /// Issuing CA in DER form.
-    pub ca: CertificateDer<'static>,
-}
-
-/// Client and server identities for the inner, mutually authenticated EAP-TLS
-/// handshake. This profile never falls back to password authentication.
-pub struct EapTls {
-    /// Outer EAP identity, normally a pseudonym or anonymous realm identity.
-    pub identity: String,
-    /// EAP authentication server, which may differ from the HTTPS gateway.
-    pub server: Gateway,
-    /// Client certificate chain in DER form, leaf first.
-    pub chain: Vec<CertificateDer<'static>>,
-    /// Private key matching the leaf.
-    pub private_key: PrivateKeyDer<'static>,
-}
 
 struct Channel<S> {
     io: BufReader<TlsStream<S>>,

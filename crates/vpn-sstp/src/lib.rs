@@ -10,7 +10,6 @@ use ring::hmac;
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
-mod eap;
 mod https;
 mod link;
 pub use link::{EapTls, Gateway, Session, SstpConfig, SstpEngine, connect};

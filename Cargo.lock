@@ -2430,6 +2430,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "vpn-ppp-eap"
+version = "0.1.0"
+dependencies = [
+ "rustls",
+ "zeroize",
+]
+
+[[package]]
 name = "vpn-sstp"
 version = "0.1.0"
 dependencies = [
@@ -2446,6 +2454,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "vpn-core",
+ "vpn-ppp-eap",
  "zeroize",
 ]
 

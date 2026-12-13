@@ -11,6 +11,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+vpn-ppp-eap = { path = "../vpn-ppp-eap", version = "0.1.0" }
 vpn-core.workspace = true
 async-trait.workspace = true
 ipnet.workspace = true

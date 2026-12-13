@@ -1,5 +1,6 @@
 //! EAP-TLS 1.3 peer, fresh mutually authenticated handshakes only (RFC 9190).
-use crate::link::EapTls;
+//! Internal to the workspace. The parent link owns timeouts and retransmissions.
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::{
     ClientConfig, ClientConnection, RootCertStore, SignatureScheme, client::ResolvesClientCert,
     pki_types::ServerName, sign::CertifiedKey,
@@ -10,6 +11,28 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use zeroize::Zeroizing;
+
+/// The expected TLS identity and its *only* trust anchor. No DNS lookup is
+/// performed.
+pub struct Gateway {
+    /// DNS name or IP used for certificate verification.
+    pub name: String,
+    /// Issuing CA in DER form.
+    pub ca: CertificateDer<'static>,
+}
+
+/// Client and server identities for the inner, mutually authenticated EAP-TLS
+/// handshake. This profile never falls back to password authentication.
+pub struct EapTls {
+    /// Outer EAP identity, normally a pseudonym or anonymous realm identity.
+    pub identity: String,
+    /// EAP authentication server, which may differ from the outer VPN peer.
+    pub server: Gateway,
+    /// Client certificate chain in DER form, leaf first.
+    pub chain: Vec<CertificateDer<'static>>,
+    /// Private key matching the leaf.
+    pub private_key: PrivateKeyDer<'static>,
+}
 
 const BAD: ErrorKind = ErrorKind::InvalidData;
 const L: u8 = 0x80;
@@ -45,12 +68,16 @@ impl ResolvesClientCert for Resolver {
     }
 }
 
-pub(crate) enum Action {
+/// Outcome of processing one EAP input.
+pub enum Action {
+    /// EAP response; return it over the same protected PPP link.
     Reply(Vec<u8>),
+    /// First 32 bytes of the MSK, for links requiring crypto binding (SSTP).
     Authenticated(Zeroizing<[u8; 32]>),
 }
 
-pub(crate) struct Peer {
+/// Single-use EAP state. Discard the peer on any error or after success.
+pub struct Peer {
     identity: String,
     tls: ClientConnection,
     resolver: Arc<Resolver>,
@@ -64,7 +91,8 @@ pub(crate) struct Peer {
 }
 
 impl Peer {
-    pub(crate) fn new(auth: EapTls) -> Result<Self> {
+    /// Validate identities and prepare a fresh TLS 1.3 session.
+    pub fn new(auth: EapTls) -> Result<Self> {
         if auth.identity.is_empty()
             || auth.identity.len() > 253
             || auth.identity.chars().any(char::is_control)
@@ -126,7 +154,8 @@ impl Peer {
         Ok(self.next_fragment(id))
     }
 
-    pub(crate) fn step(&mut self, request: &[u8]) -> Result<Action> {
+    /// Process an EAP packet, excluding the PPP protocol header.
+    pub fn step(&mut self, request: &[u8]) -> Result<Action> {
         if request.len() < 4
             || u16::from_be_bytes([request[2], request[3]]) as usize != request.len()
         {
