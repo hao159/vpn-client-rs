@@ -1,16 +1,18 @@
 //! MS-SSTP v1, client-side call state for a verified bidirectional HTTPS channel.
 //!
-//! No socket, VPN engine or profile is exposed. A future driver must verify TLS,
-//! authenticate PPP, implement deadlines and negotiate IPCP before routing any IP.
-//! This module only frames bytes and binds a negotiated PPP key to the TLS leaf.
+//! [`connect`] establishes a bounded IPv4 link over a caller-provided transport,
+//! including TLS, EAP-TLS with a client certificate, binding and IPCP. No system
+//! socket, host route, profile, or `VpnClient` backend is installed by this crate.
 //! See `docs/research/sstp-transport.md` for the supported subset and evidence.
 
 use ring::hmac;
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
-#[cfg(test)]
+mod eap;
 mod https;
+mod link;
+pub use link::{EapTls, Gateway, Session, connect};
 
 /// The largest SSTP message (12-bit length including the four-byte header).
 pub const MAX_PACKET: usize = 0xfff;

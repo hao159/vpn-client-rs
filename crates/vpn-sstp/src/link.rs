@@ -1,0 +1,395 @@
+//! Narrow, client-only PPP profile: EAP-TLS and negotiated uncompressed IPv4.
+use crate::{
+    Call, Event,
+    eap::{Action, Peer},
+    https::{open, read_frame},
+};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use std::io::{Error, ErrorKind, Result};
+use std::net::Ipv4Addr;
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::time::timeout;
+use tokio_rustls::client::TlsStream;
+use zeroize::Zeroizing;
+
+const BAD: ErrorKind = ErrorKind::InvalidData;
+const LCP: u16 = 0xc021;
+const EAP: u16 = 0xc227;
+const IPCP: u16 = 0x8021;
+const IP: u16 = 0x0021;
+const LIMIT: usize = 1500;
+
+/// The expected TLS identity and its *only* trust anchor. No DNS lookup is
+/// performed. The caller supplies a connected byte transport to [`connect`].
+pub struct Gateway {
+    /// DNS name or IP used for certificate verification.
+    pub name: String,
+    /// Issuing CA in DER form.
+    pub ca: CertificateDer<'static>,
+}
+
+/// Client and server identities for the inner, mutually authenticated EAP-TLS
+/// handshake. This profile never falls back to password authentication.
+pub struct EapTls {
+    /// Outer EAP identity, normally a pseudonym or anonymous realm identity.
+    pub identity: String,
+    /// EAP authentication server, which may differ from the HTTPS gateway.
+    pub server: Gateway,
+    /// Client certificate chain in DER form, leaf first.
+    pub chain: Vec<CertificateDer<'static>>,
+    /// Private key matching the leaf.
+    pub private_key: PrivateKeyDer<'static>,
+}
+
+struct Channel<S> {
+    io: BufReader<TlsStream<S>>,
+    call: Call,
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
+    async fn write(&mut self, bytes: &[u8]) -> Result<()> {
+        self.io.write_all(bytes).await?;
+        self.io.flush().await
+    }
+
+    async fn send(&mut self, proto: u16, bytes: &[u8]) -> Result<()> {
+        let mut frame = Zeroizing::new(vec![0xff, 3]);
+        frame.extend_from_slice(&proto.to_be_bytes());
+        frame.extend_from_slice(bytes);
+        let wire = self.call.send_ppp(&frame).map_err(|_| Error::from(BAD))?;
+        self.write(&wire).await
+    }
+
+    async fn next(&mut self) -> Result<(u16, Zeroizing<Vec<u8>>)> {
+        loop {
+            let frame = read_frame(&mut self.io).await?;
+            match self.call.receive(&frame).map_err(|_| Error::from(BAD))? {
+                Event::Ppp(bytes) => {
+                    let bytes = bytes.strip_prefix(&[0xff, 3]).unwrap_or(bytes);
+                    if bytes.len() > LIMIT + 2 {
+                        return Err(Error::from(BAD));
+                    }
+                    let proto = u16::from_be_bytes([bytes[0], bytes[1]]);
+                    if proto == LCP && bytes[2] == 9 {
+                        let (_, id, data) = parse(&bytes[2..])?;
+                        if data.len() < 4 {
+                            return Err(Error::from(BAD));
+                        }
+                        let mut reply = data.to_vec();
+                        reply[..4].fill(0); // No Magic-Number requested by the client.
+                        self.send(LCP, &control(10, id, &reply)).await?;
+                        continue;
+                    }
+                    return Ok((proto, Zeroizing::new(bytes[2..].to_vec())));
+                }
+                Event::Reply(packet) => {
+                    self.write(&packet).await?;
+                    if packet[5] == 7 {
+                        return Err(Error::from(ErrorKind::ConnectionAborted));
+                    }
+                }
+                Event::Echoed => {}
+                _ => return Err(Error::from(BAD)),
+            }
+        }
+    }
+
+    async fn lcp(&mut self) -> Result<usize> {
+        self.send(LCP, &control(1, 1, &[])).await?;
+        let mut local = false;
+        let mut remote = None;
+        for _ in 0..16 {
+            let (proto, packet) = self.next().await?;
+            if proto != LCP {
+                return Err(Error::from(BAD));
+            }
+            let (code, id, body) = parse(&packet)?;
+            match code {
+                1 => {
+                    remote = None;
+                    let mut mru = LIMIT;
+                    let mut auth = false;
+                    let mut reject = vec![];
+                    for option in options(body)? {
+                        match option {
+                            [1, 4, a, b] => {
+                                mru = usize::from(u16::from_be_bytes([*a, *b])).min(LIMIT);
+                                if mru < 576 {
+                                    return Err(Error::from(BAD));
+                                }
+                            }
+                            [3, 4, 0xc2, 0x27] => auth = true,
+                            [5, 6, _, _, _, _] => {}
+                            _ => reject.extend_from_slice(option),
+                        }
+                    }
+                    let response = if !reject.is_empty() {
+                        control(4, id, &reject)
+                    } else if !auth {
+                        // Never Ack a peer configuration lacking EAP.
+                        control(3, id, &[3, 4, 0xc2, 0x27])
+                    } else {
+                        remote = Some(mru);
+                        control(2, id, body)
+                    };
+                    self.send(LCP, &response).await?;
+                }
+                2 if id == 1 && body.is_empty() => local = true,
+                _ => return Err(Error::from(BAD)),
+            }
+            if local && let Some(mru) = remote {
+                return Ok(mru);
+            }
+        }
+        Err(Error::from(BAD))
+    }
+
+    async fn authenticate(&mut self, mut peer: Peer) -> Result<()> {
+        for _ in 0..256 {
+            let (proto, packet) = self.next().await?;
+            if proto != EAP {
+                return Err(Error::from(BAD));
+            }
+            match peer.step(&packet)? {
+                Action::Reply(bytes) => self.send(EAP, &bytes).await?,
+                Action::Authenticated(key) => {
+                    let binding = self.call.bind(&key).map_err(|_| Error::from(BAD))?;
+                    return self.write(&binding).await;
+                }
+            }
+        }
+        Err(Error::from(BAD))
+    }
+
+    async fn ipcp(&mut self) -> Result<(Ipv4Addr, Vec<Ipv4Addr>)> {
+        let mut client = Ipv4Addr::UNSPECIFIED;
+        let mut dns = [Some(Ipv4Addr::UNSPECIFIED); 2];
+        let mut id = 1;
+        let mut local = false;
+        let mut remote = false;
+        let mut wanted = config(client, dns);
+        self.send(IPCP, &control(1, id, &wanted)).await?;
+        for _ in 0..24 {
+            let (proto, packet) = self.next().await?;
+            if proto != IPCP {
+                return Err(Error::from(BAD));
+            }
+            let (code, received, body) = parse(&packet)?;
+            match code {
+                1 => {
+                    let mut reject = vec![];
+                    for option in options(body)? {
+                        if !matches!(option, [3, 6, _, _, _, _]) {
+                            reject.extend_from_slice(option);
+                        }
+                    }
+                    remote = reject.is_empty();
+                    let response = if remote {
+                        control(2, received, body)
+                    } else {
+                        control(4, received, &reject)
+                    };
+                    self.send(IPCP, &response).await?;
+                }
+                2 if received == id && body == wanted && usable(client) => {
+                    local = true;
+                }
+                3 | 4 if !local && received == id && !body.is_empty() => {
+                    for option in options(body)? {
+                        let [kind, 6, a, b, c, d] = *option else {
+                            return Err(Error::from(BAD));
+                        };
+                        let address = Ipv4Addr::new(a, b, c, d);
+                        match (code, kind) {
+                            (3, 3) if usable(address) => client = address,
+                            (_, 129 | 131) => {
+                                let entry = &mut dns[usize::from(kind == 131)];
+                                let current = entry.ok_or(Error::from(BAD))?;
+                                *entry = match code {
+                                    3 if usable(address) => Some(address),
+                                    4 if current == address => None,
+                                    _ => return Err(Error::from(BAD)),
+                                };
+                            }
+                            _ => return Err(Error::from(BAD)),
+                        }
+                    }
+                    id += 1;
+                    wanted = config(client, dns);
+                    self.send(IPCP, &control(1, id, &wanted)).await?;
+                }
+                _ => return Err(Error::from(BAD)),
+            }
+            if local && remote {
+                return Ok((
+                    client,
+                    dns.into_iter().flatten().filter(|ip| usable(*ip)).collect(),
+                ));
+            }
+        }
+        Err(Error::from(BAD))
+    }
+}
+
+fn usable(ip: Ipv4Addr) -> bool {
+    !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast() && !ip.is_loopback()
+}
+
+fn config(address: Ipv4Addr, dns: [Option<Ipv4Addr>; 2]) -> Vec<u8> {
+    let mut body = vec![3, 6];
+    body.extend_from_slice(&address.octets());
+    for (key, value) in [129, 131].into_iter().zip(dns) {
+        if let Some(ip) = value {
+            body.extend_from_slice(&[key, 6]);
+            body.extend_from_slice(&ip.octets());
+        }
+    }
+    body
+}
+
+fn control(code: u8, id: u8, body: &[u8]) -> Vec<u8> {
+    let mut packet = vec![code, id];
+    packet.extend_from_slice(&((4 + body.len()) as u16).to_be_bytes());
+    packet.extend_from_slice(body);
+    packet
+}
+
+fn parse(pkt: &[u8]) -> Result<(u8, u8, &[u8])> {
+    let [code, id, hi, lo, ..] = *pkt else {
+        return Err(Error::from(BAD));
+    };
+    let len = usize::from(u16::from_be_bytes([hi, lo]));
+    Ok((code, id, pkt.get(4..len).ok_or(Error::from(BAD))?))
+}
+
+fn options(mut body: &[u8]) -> Result<Vec<&[u8]>> {
+    let mut values = vec![];
+    let mut seen = [false; 256];
+    while let [kind, len, ..] = *body {
+        if len < 2 || std::mem::replace(&mut seen[kind as usize], true) {
+            return Err(Error::from(BAD));
+        }
+        let (value, rest) = body
+            .split_at_checked(usize::from(len))
+            .ok_or(Error::from(BAD))?;
+        values.push(value);
+        body = rest;
+    }
+    if !body.is_empty() {
+        return Err(Error::from(BAD));
+    }
+    Ok(values)
+}
+
+/// An authenticated SSTP link. The raw TLS stream cannot be detached.
+/// Operations are serial; dropping a pending read/write closes the link to
+/// prevent resuming with a partially consumed frame. No host routes are added.
+pub struct Session<S> {
+    channel: Option<Channel<S>>,
+    address: Ipv4Addr,
+    dns: Vec<Ipv4Addr>,
+    mtu: usize,
+}
+
+/// Run verified HTTPS, LCP, mutual EAP-TLS 1.3, SHA-256 crypto binding and IPCP.
+/// Uses no machine trust store or resolver. The caller supplies a connected,
+/// full-duplex transport and owns its deadline for opening that transport.
+/// The entire negotiation (after transport creation) has a 60 second bound.
+pub async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    gateway: Gateway,
+    auth: EapTls,
+) -> Result<Session<S>> {
+    timeout(Duration::from_secs(60), async move {
+        let peer = Peer::new(auth)?;
+        let (io, call) = open(stream, gateway.ca, &gateway.name).await?;
+        let mut channel = Channel { io, call };
+        let mtu = channel.lcp().await?;
+        channel.authenticate(peer).await?;
+        let (address, dns) = channel.ipcp().await?;
+        Ok(Session {
+            channel: Some(channel),
+            address,
+            dns,
+            mtu,
+        })
+    })
+    .await?
+}
+
+fn check_ip(packet: &[u8], limit: usize, address: Ipv4Addr, at: usize) -> Result<()> {
+    if packet.len() < 20
+        || packet.len() > limit
+        || packet[0] >> 4 != 4
+        || packet[0] & 15 < 5
+        || usize::from(packet[0] & 15) * 4 > packet.len()
+        || usize::from(u16::from_be_bytes([packet[2], packet[3]])) != packet.len()
+        || packet[at..at + 4] != address.octets()
+    {
+        return Err(Error::from(BAD));
+    }
+    Ok(())
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
+    /// Address assigned by the peer in IPCP.
+    pub fn address(&self) -> Ipv4Addr {
+        self.address
+    }
+
+    /// Non-empty DNS assignments, in primary then secondary order.
+    pub fn dns(&self) -> &[Ipv4Addr] {
+        &self.dns
+    }
+
+    /// Maximum outgoing IPv4 datagram length for this session.
+    pub fn mtu(&self) -> usize {
+        self.mtu
+    }
+
+    fn take(&mut self) -> Result<Channel<S>> {
+        self.channel
+            .take()
+            .ok_or(Error::from(ErrorKind::NotConnected))
+    }
+
+    /// Send a single IPv4 datagram from the IPCP-assigned address.
+    /// A write error or cancellation closes the link.
+    pub async fn send_ipv4(&mut self, packet: &[u8]) -> Result<()> {
+        check_ip(packet, self.mtu, self.address, 12)?;
+        let mut link = self.take()?;
+        link.send(IP, packet).await?;
+        self.channel = Some(link);
+        Ok(())
+    }
+
+    /// Read a single IPv4 datagram to the IPCP-assigned address and handle
+    /// peer echos until then. Apply a caller deadline; cancellation closes the link.
+    pub async fn recv_ipv4(&mut self) -> Result<Zeroizing<Vec<u8>>> {
+        let mut link = self.take()?;
+        let (proto, packet) = link.next().await?;
+        if proto != IP {
+            return Err(Error::from(BAD));
+        }
+        check_ip(&packet, LIMIT, self.address, 16)?;
+        self.channel = Some(link);
+        Ok(packet)
+    }
+
+    /// End the SSTP call and wait up to five seconds for a disconnect ACK.
+    pub async fn disconnect(mut self) -> Result<()> {
+        let mut link = self.take()?;
+        timeout(Duration::from_secs(5), async {
+            let close = link.call.disconnect().map_err(|_| Error::from(BAD))?;
+            link.write(&close).await?;
+            let reply = read_frame(&mut link.io).await?;
+            match link.call.receive(&reply).map_err(|_| Error::from(BAD))? {
+                Event::Disconnected => Ok(()),
+                Event::Reply(ack) if ack[5] == 7 => link.write(&ack).await,
+                _ => Err(Error::from(BAD)),
+            }
+        })
+        .await?
+    }
+}

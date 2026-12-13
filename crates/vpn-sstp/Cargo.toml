@@ -1,6 +1,6 @@
 [package]
 name = "vpn-sstp"
-description = "SSTP v1 wire and call-state foundation, not a VPN backend"
+description = "SSTP v1 transport prototype with EAP-TLS and IPCP"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,16 +11,17 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+getrandom.workspace = true
+httparse.workspace = true
 ring.workspace = true
+rustls-webpki.workspace = true
+rustls.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
+tokio-rustls.workspace = true
+tokio.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
-getrandom.workspace = true
-httparse.workspace = true
 rcgen.workspace = true
-rustls.workspace = true
-rustls-webpki.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
-tokio-rustls.workspace = true

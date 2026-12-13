@@ -1,8 +1,8 @@
-# SSTP v1: wire foundation, not a VPN backend
+# SSTP v1: standalone TLS / EAP-TLS IPv4 transport
 
-**Offline only.** This work does not enable a profile, command, or VPN client
-feature. No Windows RRAS server, other SSTP implementation, real PPP
-authenticator or routed traffic was used. The
+**Offline only.** This work does not enable a profile, command, or unified VPN client
+feature. No Windows RRAS server, independent SSTP implementation or routed
+traffic was used. The library accepts a caller-supplied byte transport. The
 [landscape](protocol-landscape.md#sstp) describes the earlier research snapshot.
 
 ## What runs
@@ -20,14 +20,25 @@ authenticator or routed traffic was used. The
   [MS-SSTP §4.7](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-sstp/251f37d7-0261-4086-92bc-30761c4ce8f7)
   SHA-256 vector end to end, including an exact 112-byte result. The key in
   that example is a published test value, not a client credential.
-- The [test-only handshake](../../crates/vpn-sstp/src/https.rs) uses two
-  rustls endpoints over a bounded in-memory Tokio pipe with a fresh CA and
-  server certificate. It requires the configured CA, a matching hostname,
-  explicit serverAuth EKU and HTTP/1.1 duplex response before sending the
-  connect request. It exercises fragmented and coalesced frames, LCP delivery,
-  a **synthetic** PPP key, the actual TLS leaf digest and disconnect. This is
-  not a production TLS driver. No TUN, network, machine credentials or VM
-  are needed.
+- [`vpn_sstp::connect`](../../crates/vpn-sstp/src/link.rs) is the managed path.
+  It verifies the HTTPS server and CA, requires a serverAuth EKU, and starts
+  PPP only after an HTTP/1.1 duplex response. LCP negotiates EAP and MRU;
+  no password, compression or no-auth fallback is implemented.
+  [EAP-TLS](../../crates/vpn-sstp/src/eap.rs) uses a fresh rustls TLS 1.3
+  handshake with a client certificate and a separately configured server CA
+  and name. Key export requires the protected success indication and matching
+  EAP-Success. The first 32 MSK bytes bind the verified HTTPS leaf and nonce.
+  The session is returned only once both directions of IPCP have completed
+  and an IPv4 address has been assigned.
+- [Authenticated peer fixture](../../crates/vpn-sstp/tests/eap_link.rs):
+  the two sides use fresh test certificates over a Tokio in-memory duplex.
+  The peer checks the client certificate, derives its own EAP exporter,
+  verifies the compound MAC, negotiates the IPv4 address and DNS and returns
+  a UDP datagram through the resulting link. Tests cover unprotected
+  success, absent mutual authentication and a silent server. A lower-level
+  [HTTPS test](../../crates/vpn-sstp/src/https.rs) separately checks
+  fragmented and coalesced frames, synthetic key binding and disconnect.
+  No TUN, network, machine credentials or VM are needed.
 
 Run after fetching dependencies:
 
@@ -36,18 +47,18 @@ cargo test --offline --locked -p vpn-sstp
 cargo clippy --offline --locked -p vpn-sstp --all-targets -- -D warnings
 ```
 
-## Before claiming a usable session
+## Limits and next checks
 
-Implement and verify a real PPP authenticator with key export; confirm the
-server's authentication result before supplying the key. Handle IPCP addresses,
-DNS, packet limits and traffic policy, then wire up a feature-gated engine and
-profiles. Implement a cancellable verified transport with bounded timers,
-keepalives, concurrent reads and writes, error cleanup and reconnect handling.
-A final integration must enforce the binding and PPP state in one owner; never
-accept a caller-supplied key in a user profile. Exercise it on an independently
-configured, isolated gateway with TCP/UDP, tunnel DNS, ordinary session
-recovery, teardown and a host-network leak check. **NOT RUN** until those
-components and an authorized gateway are available.
+The standalone API owns its verified stream and exposes IPv4 datagrams only.
+It is serial: echo replies are processed on reads; dropping a pending
+operation closes the link. No reconnect, active liveness timer, EAP
+retransmission cache, PPP reconfiguration, IPv6 or non-EAP-TLS method.
+Keep the HTTPS and EAP-TLS names and trust roots explicit. An application
+must enforce its route policy and callers must impose data-path deadlines.
+There is a 60-second overall negotiation timeout and a five-second disconnect
+timeout. A unified engine needs a cancellation-safe full-duplex packet driver,
+routing and tunnel-DNS integration. Independent gateway interoperability,
+TCP, DNS queries, reconnect, host leak checks and desktop runs: **NOT RUN**.
 
 ## Protocol references
 
@@ -57,3 +68,9 @@ components and an authorized gateway are available.
   and [HTTPS example, §4.1](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-sstp/7e5b2134-b4bf-435a-85bf-bfe0313fd889).
 - [Crypto binding, §3.2.5.2](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-sstp/89a68310-0b1e-451b-af9c-0c9ce500bb2e)
   and [SHA-256 key derivation, §3.2.5.2.4](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-sstp/75cb037c-caf5-4364-9897-a8638c1f74ac).
+
+- [PPP LCP, RFC 1661](https://www.rfc-editor.org/rfc/rfc1661),
+  [IPCP, RFC 1332](https://www.rfc-editor.org/rfc/rfc1332) and
+  [DNS options, RFC 1877](https://www.rfc-editor.org/rfc/rfc1877).
+- [EAP-TLS fragmentation and key ordering, RFC 5216](https://www.rfc-editor.org/rfc/rfc5216)
+  and [TLS 1.3 protected success and exporter, RFC 9190](https://www.rfc-editor.org/rfc/rfc9190).
