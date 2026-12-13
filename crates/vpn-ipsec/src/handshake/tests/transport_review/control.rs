@@ -169,3 +169,103 @@ fn authenticated_l2tp_is_not_authenticated_ppp() {
 
 #[cfg(feature = "l2tp-eap-tls")]
 mod ppp;
+
+#[test]
+fn cancelling_a_request_never_admits_ppp_and_requires_the_final_ack() {
+    let (mut review, mut gateway, mut peer) = confirmed();
+    let (mut call, first) = review.start_call(IDS, 1, 1500).unwrap();
+    assert!(peer.open(&first).unwrap().is_some());
+    assert!(call.stop_before_ppp().is_err());
+    for (reply, expected) in [(SCCRP, 3), (ack(1, 2).as_slice(), 10)] {
+        let packet = call.receive(&peer.seal(reply).unwrap()).unwrap().unwrap();
+        let frame = peer.open(&packet).unwrap().unwrap();
+        assert_eq!(&frame[18..20], &[0, expected]);
+    }
+    call.stop_before_ppp().unwrap();
+    assert_eq!(call.phase(), CallPhase::WaitCall);
+    let stop = call.receive(&peer.seal(ICRP).unwrap()).unwrap().unwrap();
+    let frame = peer.open(&stop).unwrap().unwrap();
+    assert_eq!(&frame[18..20], &[0, 4]);
+    assert_eq!(call.phase(), CallPhase::Stopping);
+    assert!(call.stop_before_ppp().is_err());
+    for stale in [ack(2, 3), ack(2, 4)] {
+        assert!(call.receive(&peer.seal(&stale).unwrap()).unwrap().is_none());
+        if stale[11] == 3 {
+            assert_eq!(call.phase(), CallPhase::Stopping);
+        }
+    }
+    assert_eq!(call.phase(), CallPhase::Closed);
+    cleanup(review, &mut gateway);
+    assert_eq!(gateway.deletes, 1);
+}
+
+// Only the outer UDP exchanges below use loopback. The two derived SAs
+// keep their original synthetic RFC 5737 selectors, never loopback selectors.
+#[cfg(feature = "l2tp-transport")]
+#[tokio::test]
+async fn connected_socket_carries_protected_control_then_marked_ike_delete() {
+    use crate::exchange::NON_ESP_MARKER;
+    use crate::handshake::transport::socket;
+    let (mut review, mut gateway, mut peer) = confirmed();
+    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let ex = Exchanger::connect(
+        udp.local_addr().unwrap(),
+        vpn_core::ConnectDeadline::new(Duration::from_secs(5), Duration::ZERO),
+    )
+    .await
+    .unwrap();
+    udp.connect(ex.local_addr().unwrap()).await.unwrap();
+    let client = async {
+        socket::control_only(&ex, &mut review).await.unwrap();
+        socket::close(&ex, review).await.unwrap();
+    };
+    let lns = async {
+        let mut buf = [0; 2048];
+        let mut tunnel = [0; 2];
+        for (seq, (kind, response)) in [
+            (1, SCCRP),
+            (3, ack(1, 2).as_slice()),
+            (10, ICRP),
+            (4, ack(2, 4).as_slice()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let n = udp.recv(&mut buf).await.unwrap();
+            assert_eq!(&buf[4..8], &((seq as u32) + 1).to_be_bytes());
+            let frame = peer.open(&buf[..n]).unwrap().unwrap();
+            assert_eq!(&frame[18..20], &[0, kind]);
+            let mut answer = response.to_vec();
+            if kind == 1 {
+                tunnel.copy_from_slice(&frame[60..62]);
+            }
+            if kind == 10 {
+                answer[6..8].copy_from_slice(&frame[26..28]);
+            }
+            answer[4..6].copy_from_slice(&tunnel);
+            let reply = peer.seal(&answer).unwrap();
+            udp.send(&reply).await.unwrap();
+        }
+        let n = udp.recv(&mut buf).await.unwrap();
+        let request = buf[..n].strip_prefix(&NON_ESP_MARKER).unwrap();
+        let reply = gateway.handle(request).pop().unwrap();
+        assert_eq!(gateway.deletes, 1);
+        udp.send(&[NON_ESP_MARKER.as_slice(), &reply].concat())
+            .await
+            .unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(client, lns);
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(all(target_os = "linux", feature = "l2tp-ipv4"))]
+#[tokio::test]
+async fn protected_udp_socket_mutual_tls_ipcp_udp_tcp_echo_and_stop() {
+    let (mut review, mut gateway, peer) = confirmed();
+    crate::handshake::transport::socket::lab::local_echo(&mut review, peer).await;
+    cleanup(review, &mut gateway);
+    assert_eq!(gateway.deletes, 1);
+}

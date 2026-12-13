@@ -76,6 +76,12 @@ impl Exchanger {
         self.socket.local_addr()
     }
 
+    /// The address to which the protected transport is bound.
+    #[cfg(feature = "l2tp-transport")]
+    pub(crate) fn peer_addr(&self) -> io::Result<SocketAddr> {
+        self.socket.peer_addr()
+    }
+
     /// The deadline every exchange observes, read anew on each call: an interactive wait
     /// or an extension moves it.
     pub(crate) fn deadline(&self) -> Instant {
