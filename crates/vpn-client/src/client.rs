@@ -39,7 +39,7 @@ pub enum ConnectConfig {
     /// An experimental userspace Fortinet SSL VPN tunnel (tunnel mode, PPP over TLS).
     #[cfg(feature = "fortissl")]
     FortiSsl(vpn_fortissl::FortiSslConfig),
-    /// Experimental IPv4 CSTP over TLS, with a single-use cookie.
+    /// Experimental IPv4 or dual-stack CSTP over TLS, with a single-use cookie.
     #[cfg(feature = "anyconnect")]
     AnyConnect(vpn_anyconnect::AnyConnectConfig),
     /// Experimental SSTP with EAP-TLS and IPv4 split routes, one attempt.

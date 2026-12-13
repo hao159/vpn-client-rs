@@ -1,4 +1,4 @@
-# Experimental IPv4 CSTP v1 engine over TLS
+# Experimental IPv4 and dual-stack CSTP v1 engine over TLS
 
 **Not verified against a vendor gateway.** The userspace `AnyConnectEngine`
 opens one TCP connection to a caller-selected numeric endpoint, never resolves
@@ -22,12 +22,37 @@ destination in both directions and uses bounded packet queues. A peer probe
 gets a reply. Dead-peer detection and keepalives follow the negotiated timers.
 One engine consumes one login. Reconnection requires a new configuration.
 
+## Optional inner IPv6
+
+IPv4 remains the default. For a dual-stack session, call
+`config.with_ipv6_routes(allowed_ipv6_routes)?` before wrapping the configuration.
+Supply 1–64 canonical, non-default IPv6 networks in addition to the IPv4 list.
+Both families must get an address and a nonempty route intersection after
+exclusions. The combined route limit is 256. Missing IPv6, an inner MTU below
+1280 or an unusable policy fails setup rather than downgrading to IPv4.
+The session lists authorized DNS servers in IPv4-then-IPv6 order, preserving
+peer order within each family. Check `session.tunnel_config().addresses`
+for the active families; the engine capability flag describes support.
+
+The dual-stack request advertises `IPv6,IPv4` and
+`X-CSTP-Full-IPv6-Capability: true`. Only the CIDR form of
+`X-CSTP-Address-IP6` with `X-CSTP-Split-Include-IP6` and optional
+`X-CSTP-Split-Exclude-IP6` is supported. IPv6 resolvers may use
+`X-CSTP-DNS-IP6` or `X-CSTP-DNS`. The engine checks the assigned IPv6
+address and routed unicast peer in both directions. No IPv6-only mode,
+legacy address/netmask pair for IPv6, mapped IPv4 or link-local endpoints.
+Some servers restrict IPv6 provisioning by client type; the client identifies
+itself as `vpn-client-rs` and does not claim to be a vendor client.
+
+## Lower-level transport and codec
+
 `Connect::new` takes a gateway name, port and an already authorized caller's
 opaque cookie value for that origin. `establish` consumes it, a supplied byte
 transport and one DER trust root; rustls verifies the certificate chain and
 gateway name over TLS 1.2 or 1.3 before sending the HTTP/1.1 CONNECT. No
 ambient roots, automatic redirects, early data or reconnects. The request
-offers IPv4 with an MTU ceiling of 1406 and no compression or DTLS. Both
+offers IPv4 by default or both families after `Connect::with_ipv6`, with an
+MTU ceiling of 1406 and no compression or DTLS. Both
 application-owned copies of the secret are zeroized when no longer needed.
 Never provide a real cookie to the test fixture or print credentials.
 
@@ -47,7 +72,9 @@ a truncated stream is not a graceful disconnect. The in-memory checks cover:
   keepalive and DPD intervals. A response head is limited to 16 KiB and
   96 headers. No routes are synthesized or installed. Unused headers,
   including DTLS attributes, are not included in the result.
-- One uncompressed IPv4 packet per data record; control messages for DPD
+- One uncompressed IP packet per data record. `Cstp::dual_stack()` accepts
+  IPv4 and IPv6 after both leases are negotiated, checking IPv6 version and
+  payload length against its fixed 40-byte header. Control messages for DPD
   requests/responses, keepalive, disconnect and server termination. Each
   payload is bounded by the negotiated MTU. IPv4 length, version and header
   size are checked; checksum and source/destination policy belong elsewhere.
@@ -64,7 +91,12 @@ All packets and cookies in the fixtures are synthetic.
 The facade smoke test uses a loopback TCP listener, ephemeral TLS CA, and
 a second in-process IP stack instead of a gateway. It exercises the public
 session's TCP and UDP echo, DNS, DPD response, route enforcement, disconnect,
-and rejection of disjoint policies and rebinding. Run it with:
+and rejection of disjoint policies and rebinding. The dual-stack case runs
+IPv6 TCP echo, IPv4 and IPv6 UDP echo on the same local port, and an AAAA
+lookup through an IPv6-only DNS resolver. It checks that excluded and
+out-of-policy IPv6 packets do not cross TLS and that a disjoint IPv6 policy
+closes the connection even if IPv4 would work. These tests use synthetic
+inner addresses, not a host IPv6 route. Run them with:
 
 ```sh
 cargo test --locked -p vpn-client-rs --no-default-features --features anyconnect --test anyconnect_offline
@@ -77,7 +109,7 @@ cargo test --locked -p vpn-client-rs --no-default-features --features anyconnect
    XML or posture requests; never equate parsed metadata with authentication.
 2. Add rekey and fresh-login reconnect, then further parser checks
    to the repository's network-input testing pipeline before live trials. Compression,
-   IPv6 and DTLS are not implemented.
+   IPv6-only mode and DTLS are not implemented.
 3. **NOT RUN:** a pinned isolated ocserv peer, then an authorized Cisco ASA
    or FTD lab with firmware and authentication mode recorded separately.
    Verify assignment, TCP/UDP echo and DNS through the session, idle detection,
@@ -88,6 +120,11 @@ cargo test --locked -p vpn-client-rs --no-default-features --features anyconnect
 - [Cisco connection flow, CSTP CONNECT](https://www.cisco.com/c/en/us/support/docs/security/anyconnect-secure-mobility-client-v4x/222430-understanding-the-anyconnect-ssl-vpn-con.html):
   stage ordering and distinction between CSTP and optional DTLS; see also the
   [CONNECT exchange](https://www.cisco.com/c/en/us/support/docs/security/anyconnect-secure-mobility-client-v4x/222430-understanding-the-anyconnect-ssl-vpn-con.pdf#page=13).
+- [OpenConnect protocol draft](https://github.com/openconnect/protocol/blob/master/draft-openconnect.xml)
+  and [ocserv IPv6 exchange](https://github.com/openconnect/ocserv/blob/master/src/worker-vpn.c):
+  full IPv6 assignment, route and DNS header forms.
+- [RFC 8200 §§3,5](https://www.rfc-editor.org/rfc/rfc8200#section-3):
+  IPv6 payload length and minimum link MTU.
 - [RFC 6265 §4.1.1](https://www.rfc-editor.org/rfc/rfc6265#section-4.1.1):
   unquoted cookie value syntax.
 - [OpenConnect protocol overview](https://www.infradead.org/openconnect/anyconnect.html)

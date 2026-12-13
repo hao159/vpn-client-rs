@@ -53,7 +53,7 @@
 //! | `openvpn` | no | OpenVPN over UDP, client certificates | experimental |
 //! | `ipsec` | no | IKEv2/IPsec, EAP-MSCHAPv2, UDP-encapsulated ESP | experimental |
 //! | `fortissl` | no | Fortinet SSL VPN tunnel mode | experimental |
-//! | `anyconnect` | no | IPv4 split CSTP over TLS, caller-authorized cookie | experimental |
+//! | `anyconnect` | no | IPv4 or dual-stack split CSTP over TLS, caller-authorized cookie | experimental |
 //! | `sstp` | no | SSTP over verified TLS, EAP-TLS 1.3 and IPv4 split routes | experimental |
 //! | `mock` | no | In-process mock engine for tests | test surface, no promise |
 //!
@@ -138,7 +138,7 @@ pub use vpn_wireguard::{PeerConfig, PresharedKey, PrivateKey, PublicKey, WireGua
 /// Capabilities of every compiled-in protocol, in this order: WireGuard (feature
 /// `wireguard`), OpenVPN (feature `openvpn`, experimental), IPsec (feature `ipsec`,
 /// experimental), Fortinet SSL VPN (feature `fortissl`, experimental),
-/// IPv4 CSTP (feature `anyconnect`, experimental), SSTP (feature `sstp`, experimental),
+/// IPv4 or dual-stack CSTP (feature `anyconnect`, experimental), SSTP (feature `sstp`, experimental),
 /// then Mock
 /// (feature `mock`).
 pub fn protocols() -> Vec<Capabilities> {
