@@ -13,8 +13,8 @@ m2_host() {
         *) die "VPNRS_DISPOSABLE_DOCKER must be 0 or 1" ;;
     esac
     case "$1" in
-        auth-only|auth-only-token) ;;
-        *) die "local M2 Docker requires an auth-only variant" ;;
+        auth-only|auth-only-token|dns) ;;
+        *) die "local M2 Docker requires an auth-only variant or dns" ;;
     esac
     [ -z "${VPNRS_VM:-}${VPNRS_VM_PEER_IP:-}${VPNRS_VM_KEY:-}${VPNRS_M2_IMAGE:-}" ] \
         || die "local M2 Docker refuses VM and image overrides"

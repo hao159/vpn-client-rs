@@ -30,13 +30,19 @@ permissions:
 
 jobs:
   netstack-peer:
-    name: netstack peer (${{ matrix.os }})
+    name: netstack peer (${{ matrix.os }}${{ matrix.outer == 'ipv6-psk' && ', ipv6-psk' || '' }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         os: [macos-26, windows-2025]
+        outer: [ipv4, ipv6-psk]
+        include:
+          - os: ubuntu-24.04
+            outer: ipv6-psk
+    env:
+      OUTER: ${{ matrix.outer }}
     defaults:
       run:
         shell: pwsh
@@ -68,7 +74,7 @@ jobs:
         run: cargo test --locked -p vpn-client-rs --test live_wireguard --no-run
 
       - name: Allow the peer's WireGuard port through the firewall
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && matrix.outer == 'ipv4'
         run: >
           New-NetFirewallRule -DisplayName vpnrs-netstack-peer -Direction Inbound
           -Protocol UDP -LocalPort 51820 -LocalAddress 127.0.0.1 -RemoteAddress 127.0.0.1
@@ -86,6 +92,7 @@ jobs:
             '-profile-dir', (Join-Path $env:PEER_DIR profiles),
             '-status-file', (Join-Path $env:PEER_DIR handshake.txt)
           )
+          if ($env:OUTER -eq 'ipv6-psk') { $peerArgs += @('-outer6', '-psk') }
           if ($env:NEGATIVE_CONTROL -eq 'true') { $peerArgs += '-wrong-peer-key' }
           $out = Join-Path $env:PEER_DIR peer.out
           $err = Join-Path $env:PEER_DIR peer.err
@@ -112,7 +119,15 @@ jobs:
             }
             Start-Sleep -Milliseconds 200
           }
-          Write-Output 'peer READY on 127.0.0.1:51820'
+          Write-Output "peer READY ($env:OUTER)"
+          if ($env:OUTER -eq 'ipv6-psk') {
+            $profilePath = Join-Path $env:PEER_DIR profiles desktop.toml
+            $profileLines = Get-Content -LiteralPath $profilePath
+            if ($profileLines -cnotcontains 'endpoint = "[::1]:51820"' -or
+                $profileLines -cnotcontains 'preshared_key_file = "desktop.psk"') {
+              throw 'Expected the IPv6 loopback endpoint and a separate PSK file'
+            }
+          }
 
           $env:VPNRS_LIVE_PROFILE_DIR = Join-Path $env:PEER_DIR profiles
           # A misspelled or removed test is not a passing interop case: libtest
@@ -140,6 +155,14 @@ jobs:
           }
           $text = Get-Content -Raw -LiteralPath $status
           if ($text -ne "HANDSHAKE ok`n") { throw "unexpected handshake status: $text" }
+          if ($env:OUTER -eq 'ipv6-psk') {
+            $log = Join-Path $env:PEER_DIR peer.err
+            foreach ($direction in 'from', 'to') {
+              if (-not (Select-String -Quiet -SimpleMatch -Pattern "first datagram $direction [::1]:" -Path $log)) {
+                throw "Missing IPv6 UDP evidence $direction the loopback peer"
+              }
+            }
+          }
           Write-Output 'peer reports HANDSHAKE ok'
 
       - name: Stop the peer
@@ -152,7 +175,7 @@ jobs:
               Write-Output 'the peer had already exited'
             }
           }
-          if ($IsWindows) {
+          if ($IsWindows -and $env:OUTER -eq 'ipv4') {
             Remove-NetFirewallRule -DisplayName vpnrs-netstack-peer -ErrorAction SilentlyContinue
           }
           # The peer logs no keys.

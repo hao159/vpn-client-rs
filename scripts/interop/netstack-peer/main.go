@@ -3,8 +3,9 @@
 //
 // It runs wireguard-go on a userspace network stack, so it needs no TUN device, driver,
 // root or administrator rights, and it shares no code with the client's boringtun
-// engine. It listens for WireGuard on 127.0.0.1:51820 only and fails when that port is
-// taken. Inside the tunnel, at 10.99.0.1 and fd99::1, it serves:
+// engine. It binds only 127.0.0.1:51820 or, with -outer6, [::1]:51820.
+// With -psk the two peers also share a fresh random key, written in a separate
+// private file. Inside the tunnel, at 10.99.0.1 and fd99::1, it serves:
 //
 //   - a TCP echo on port 7,
 //   - a UDP echo on port 7,
@@ -64,7 +65,6 @@ const (
 )
 
 var (
-	loopback   = netip.MustParseAddr("127.0.0.1")
 	peerIP     = netip.MustParseAddr("10.99.0.1")
 	peerIP6    = netip.MustParseAddr("fd99::1")
 	clientIP6  = netip.MustParseAddr("fd99::2")
@@ -93,6 +93,8 @@ func run() error {
 	profileDir := fs.String("profile-dir", "", "directory that receives the client profile and key file (required)")
 	profileName := fs.String("profile", "desktop", "client profile name, [A-Za-z0-9_-]{1,64}")
 	statusFile := fs.String("status-file", "", "file that receives \"HANDSHAKE ok\" after the first handshake (required)")
+	outer6 := fs.Bool("outer6", false, "bind the WireGuard UDP socket only to [::1]")
+	usePSK := fs.Bool("psk", false, "use a fresh ephemeral preshared key as well as both static keys")
 	wrongPeerKey := fs.Bool("wrong-peer-key", false, "negative control: write an unrelated peer public key into the profile, so no handshake can complete")
 	if err := fs.Parse(os.Args[1:]); err != nil {
 		return errUsage
@@ -132,12 +134,24 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("create netstack: %w", err)
 	}
-	dev := device.NewDevice(tun, &loopbackBind{}, device.NewLogger(device.LogLevelError, "wireguard: "))
+	loopback := netip.MustParseAddr("127.0.0.1")
+	if *outer6 {
+		loopback = netip.IPv6Loopback()
+	}
+	dev := device.NewDevice(tun, &loopbackBind{addr: loopback}, device.NewLogger(device.LogLevelError, "wireguard: "))
 	defer dev.Close()
 	// The peer has no endpoint: it learns the client's address from the handshake.
 	uapi := fmt.Sprintf("private_key=%s\nlisten_port=%d\nreplace_peers=true\npublic_key=%s\nallowed_ip=%s\nallowed_ip=%s\n",
 		hex.EncodeToString(peerKeys.private[:]), listenPort,
 		hex.EncodeToString(clientKeys.public[:]), netip.PrefixFrom(clientIP, 32), netip.PrefixFrom(clientIP6, 128))
+	var psk *[32]byte
+	if *usePSK {
+		psk = new([32]byte)
+		if _, err := rand.Read(psk[:]); err != nil {
+			return fmt.Errorf("generate PSK: %w", err)
+		}
+		uapi += "preshared_key=" + hex.EncodeToString(psk[:]) + "\n"
+	}
 	if err := dev.IpcSet(uapi); err != nil {
 		return fmt.Errorf("configure device: %w", err)
 	}
@@ -167,7 +181,7 @@ func run() error {
 		go serveDNS(dns)
 	}
 
-	if err := writeProfile(*profileDir, *profileName, clientKeys.private, profilePeerKey); err != nil {
+	if err := writeProfile(*profileDir, *profileName, clientKeys.private, profilePeerKey, loopback, psk); err != nil {
 		return err
 	}
 
@@ -203,9 +217,9 @@ func newKeyPair() (keyPair, error) {
 }
 
 // writeProfile creates dir and writes <name>.key and <name>.toml into it. The directory
-// and both files are created fresh, so an existing one (or a symlink planted in its
+// and all files are created fresh, so an existing one (or a symlink planted in its
 // place) makes it fail instead of being followed or overwritten.
-func writeProfile(dir, name string, clientPrivate, peerPublic [32]byte) error {
+func writeProfile(dir, name string, clientPrivate, peerPublic [32]byte, loopback netip.Addr, psk *[32]byte) error {
 	if err := os.MkdirAll(filepath.Dir(dir), 0o700); err != nil {
 		return fmt.Errorf("create parent of the profile directory: %w", err)
 	}
@@ -232,6 +246,13 @@ persistent_keepalive = %d
 `, keyFile, netip.PrefixFrom(clientIP, 32), netip.PrefixFrom(clientIP6, 128), peerIP, tunnelMTU,
 		base64.StdEncoding.EncodeToString(peerPublic[:]), netip.AddrPortFrom(loopback, listenPort),
 		tunnelNet, tunnelNet6, keepaliveSecs)
+	if psk != nil {
+		pskFile := name + ".psk"
+		if err := createFile(filepath.Join(dir, pskFile), base64.StdEncoding.EncodeToString(psk[:])+"\n"); err != nil {
+			return fmt.Errorf("write client PSK file: %w", err)
+		}
+		profile += fmt.Sprintf("preshared_key_file = %q\n", pskFile)
+	}
 	if err := createFile(filepath.Join(dir, name+".toml"), profile); err != nil {
 		return fmt.Errorf("write client profile: %w", err)
 	}
@@ -416,11 +437,12 @@ func answerDNS(query []byte) ([]byte, error) {
 	return b.Finish()
 }
 
-// loopbackBind is a conn.Bind on one IPv4 UDP socket bound to 127.0.0.1, so the peer
+// loopbackBind is a conn.Bind on one family-specific loopback socket, so the peer
 // is reachable from this host only. wireguard-go's default bind listens on every
 // interface. It logs the first datagram in each direction and socket errors, which
 // wireguard-go itself reports only at its verbose level.
 type loopbackBind struct {
+	addr       netip.Addr
 	mu         sync.Mutex
 	c          *net.UDPConn
 	received   atomic.Bool
@@ -447,10 +469,28 @@ func (b *loopbackBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 	if b.c != nil {
 		return nil, 0, conn.ErrBindAlreadyOpen
 	}
-	c, err := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(netip.AddrPortFrom(loopback, port)))
+	network := "udp4"
+	switch b.addr {
+	case netip.MustParseAddr("127.0.0.1"):
+	case netip.IPv6Loopback():
+		network = "udp6"
+	default:
+		return nil, 0, errors.New("the test peer requires a loopback bind")
+	}
+	c, err := net.ListenUDP(network, net.UDPAddrFromAddrPort(netip.AddrPortFrom(b.addr, port)))
 	if err != nil {
 		return nil, 0, err
 	}
+	// Our loopback bind bypasses wireguard-go's standard conn/controlfns.go.
+	// Match its per-socket queue requests before starting traffic. Otherwise
+	// bursts arriving while the consumer is descheduled can overflow the
+	// small default UDP queue. The OS may clamp either value; do not adjust
+	// host limits or request any privileged override.
+	const socketBuffer = 7 << 20
+	readErr := c.SetReadBuffer(socketBuffer)
+	writeErr := c.SetWriteBuffer(socketBuffer)
+	log.Printf("udp buffer requests: %d bytes each, read error=%v, write error=%v",
+		socketBuffer, readErr, writeErr)
 	b.c = c
 	receive := func(packets [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
 		n, from, err := c.ReadFromUDPAddrPort(packets[0])

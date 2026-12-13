@@ -76,16 +76,26 @@ async fn an_unresolvable_first_remote_gives_way_to_the_second() {
 #[tokio::test]
 async fn eight_remotes_with_only_the_last_alive_connect_in_one_attempt() {
     let pki = Pki::new();
-    let mut remotes = Vec::new();
-    let mut closed = Vec::new();
+    // Keep every port bound until the live server has its own address.
+    // Binding and immediately dropping each socket lets the kernel reuse
+    // one of those addresses for the server, making an earlier remote live.
+    let mut reserved = Vec::with_capacity(7);
     for _ in 0..7 {
-        let a = closed_port().await;
-        closed.push(a);
-        remotes.push(a.to_string());
+        reserved.push(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
     }
     let (addr, _) = spawn_server(&pki, PUSH_REPLY.into(), Behavior::default()).await;
-    remotes.push(addr.to_string());
+    let mut expected: Vec<_> = reserved.iter().map(|s| s.local_addr().unwrap()).collect();
+    expected.push(addr);
+    assert_eq!(
+        expected
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        8
+    );
+    let remotes = expected.iter().map(ToString::to_string).collect();
     let (ctx, cancel, mut events) = ctx(Duration::from_secs(15));
+    drop(reserved); // The first seven must be closed, not silent listeners.
     let started = std::time::Instant::now();
     let t = failover_engine(&pki, remotes).connect(ctx).await.unwrap();
     assert!(
@@ -93,8 +103,7 @@ async fn eight_remotes_with_only_the_last_alive_connect_in_one_attempt() {
         "{:?}",
         started.elapsed()
     );
-    closed.push(addr);
-    assert_eq!(selected(&mut events), (closed, true));
+    assert_eq!(selected(&mut events), (expected, true));
     cancel.cancel();
     t.driver.await.unwrap().unwrap();
 }

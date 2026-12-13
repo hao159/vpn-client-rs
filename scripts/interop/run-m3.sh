@@ -5,7 +5,7 @@
 # teardown and snapshot errors separately. The fixture compares the VM's IPsec kernel
 # modules before up, after charon starts, and after down.
 #
-# usage: run-m3.sh [--leak-audit] <oracle|probe|kat|kat-rekey|rollback <step>|<cargo case>|all|all-lab|all-long|client-natt|cli|check-exact-filter <name>>
+# usage: run-m3.sh [--leak-audit] <oracle|probe|kat|kat-rekey|rollback <step>|<cargo case>|all|all-lab|all-long|client-natt|client-fragment|cli|check-exact-filter <name>>
 #   --leak-audit     run the case's audited test under strace with scripts/leak/audit.sh
 #                    rules: echo (live_ipsec_echo), or ike-rekey (live_ike_rekey, so its IKE
 #                    and CHILD SA rekeys are inside one audited tunnel); traces stay in the
@@ -29,6 +29,7 @@
 #   client-natt      opt-in ONLY on a disposable native Linux Docker runner; no VM, no SSH.
 #                    Compare raw ESP (strongSwan control) to ESP-in-UDP (Rust client); always audits.
 #                    See docs/reports/interop-ipsec-client-natt.md. Not included in all.
+#   client-fragment  same isolated controls plus real RFC 7383 server fragmentation.
 #   all              all-lab and all-long, then retry on a second (retry-variant) fixture
 #   all-lab          oracle, probe, smoke, data, echo on one lab fixture
 #   all-long         probe, then the rekey, reauthentication and UDP/DNS cases (60-105 s
@@ -88,7 +89,7 @@ fi
 
 case_cmd="${1:-}"
 if [ -z "$case_cmd" ]; then
-    echo "usage: run-m3.sh [--leak-audit] <oracle|probe|kat|kat-rekey|rollback <step>|<cargo case>|all|all-lab|all-long|client-natt|cli|check-exact-filter <test-name>>" >&2
+    echo "usage: run-m3.sh [--leak-audit] <oracle|probe|kat|kat-rekey|rollback <step>|<cargo case>|all|all-lab|all-long|client-natt|client-fragment|cli|check-exact-filter <test-name>>" >&2
     exit 2
 fi
 
@@ -122,7 +123,14 @@ case "$case_cmd" in
     smoke|data|echo|child-rekey|ike-rekey|rekey-pfs|client-rekey|client-rekey-pfs|reauth|udp-dns)
         cargo_cases=("$case_cmd")
         ;;
-    client-natt) variant="client-natt"; run_prefix="m3natt"; cargo_cases=(echo); LEAK_AUDIT=1 ;;
+    client-natt|client-fragment)
+        variant="client-natt"; run_prefix="m3natt"; cargo_cases=(echo); LEAK_AUDIT=1
+        export VPNRS_M3_TEST_FRAGMENT=0
+        if [ "$case_cmd" = client-fragment ]; then
+            run_prefix="m3frag"
+            export VPNRS_M3_TEST_FRAGMENT=1
+        fi
+        ;;
     retry) variant="retry"; run_prefix="m3rt"; cargo_cases=(retry) ;;
     all) ;;
     all-lab) cargo_cases=(smoke data echo) ;;
@@ -157,7 +165,7 @@ for c in "${cargo_cases[@]}"; do
     fi
 done
 
-if [ "$case_cmd" = client-natt ]; then
+if [ "$variant" = client-natt ]; then
     [ "${VPNRS_DISPOSABLE_DOCKER:-}" = 1 ] || fx_die "client-natt needs VPNRS_DISPOSABLE_DOCKER=1 on a disposable local Linux Docker lab"
     [ "$(uname -s)" = Linux ] && [ -S /var/run/docker.sock ] && [ -c /dev/net/tun ] \
         || fx_die "client-natt needs native Linux, a local Docker socket and /dev/net/tun"
@@ -442,9 +450,14 @@ case "$case_cmd" in
         run_probe
         run_cargo_case "$case_cmd"
         ;;
-    client-natt)
+    client-natt|client-fragment)
         run_oracle
         run_cargo_case echo
+        if [ "$case_cmd" = client-fragment ]; then
+            # The case log starts AFTER the stock control disconnected. Require
+            # the gateway itself to show the complete RFC 7383 response.
+            python3 -I "$here/m3-fragment-check.py" "$RUN_DIR/echo-server.log" | tee -a "$SUMMARY"
+        fi
         "$here/m3-fixture.sh" natt-evidence | tee -a "$SUMMARY"
         ;;
     all-lab)

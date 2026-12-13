@@ -1,6 +1,6 @@
 # Linux peer lab • 2026-12-13
 
-The [dedicated GitHub workflow](../../.github/workflows/linux-peer-lab.yml) runs only on pushes to `ci/linux-peer-lab` in this repository. Each matrix member gets a fresh GitHub-hosted Ubuntu 24.04 runner; it never targets the developer's VM or another VPN. A test failure, unavailable fixture or failed teardown fails that job. The workflow does not publish ports, require user-provided secrets or upload artifacts. The lab is independent of normal CI, which leaves live cases ignored.
+The [dedicated GitHub workflow](../../.github/workflows/linux-peer-lab.yml) runs only on pushes to `ci/linux-peer-lab` or `ci/night-lab-standard` in this repository. Each matrix member gets a fresh GitHub-hosted Ubuntu 24.04 runner; it never targets the developer's VM or another VPN. A test failure, unavailable fixture or failed teardown fails that job. The workflow does not publish ports, require user-provided secrets or upload artifacts. The lab is independent of normal CI, which leaves live cases ignored.
 
 ## Reproduction
 
@@ -11,17 +11,42 @@ set -euo pipefail
 umask 077
 bash scripts/interop/m2-host-test.sh
 python3 -I scripts/interop/m3-natt-check.py selftest
+python3 -I scripts/interop/m3-fragment-check.py selftest
 cargo fetch --locked --quiet
 export CARGO_NET_OFFLINE=true VPNRS_DISPOSABLE_DOCKER=1
-# Run each of these four commands on a fresh runner:
+# Run each of these six commands on a fresh runner:
 scripts/interop/run-m2.sh --leak-audit auth-only
 scripts/interop/run-m2.sh cli-auth-only
 scripts/interop/run-m2.sh --leak-audit auth-only-token
 scripts/interop/run-m3.sh client-natt
+scripts/interop/run-m3.sh client-fragment
+scripts/interop/run-m2.sh dns
 git diff --exit-code -- Cargo.lock
 ```
 
 Keep traces, logs and generated keys under the ignored per-run folder. Check the exact result in `target/interop-m{2,3}/<run-id>/summary.txt`, including `teardown: PASS` and `host-snapshot: PASS`. A synthetic self-test, a passing stock client alone, a compiled ignored test or a successful ordinary CI build does **not** count as Rust client interoperability.
+
+## New independent cases
+
+- `client-fragment` uses the same direct native-ESP control, same Rust client,
+  leak audit, TCP echo, NAT-T evidence, DELETE and teardown as `client-natt`.
+  The only peer change is strongSwan's [fragment_size_v4](https://docs.strongswan.org/docs/latest/config/strongswanConf.html)
+  set to 576 bytes. The gateway log **after** the control must show a split and
+  every encrypted fragment of its first IKE_AUTH response. This is IKEv2
+  receive-side fragmentation, not IP fragmentation, packet loss, or outbound support.
+- `dns` runs the stock OpenVPN certificate client first. The Rust client must
+  echo a UDP datagram and resolve A/AAAA over the pushed tunnel DNS server.
+  For a separate name, both UDP answers carry TC=1. The test checks the
+  subsequent TCP-only answer, and the responder must see **new** UDP and TCP
+  requests for both record types. Transport is IPv4, not IPv6.
+- Separately, `scripts/interop/run-loopback.sh ipv6-psk` runs the five WireGuard
+  tests against wireguard-go bound exclusively to `[::1]:51820` with a fresh
+  PSK in addition to the two static key pairs. The desktop workflow runs the
+  same case on hosted Linux, macOS and Windows, retaining both IPv4 desktop jobs.
+  Require peer-confirmed handshake and UDP activity in both directions over
+  IPv6 loopback; this does not establish off-host reachability or native driver support.
+
+These are test criteria. The historical runs below predate these cases.
 
 ## Evidence
 
