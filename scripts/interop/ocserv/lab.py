@@ -26,6 +26,9 @@ STAGES = ("configured", "connected", "policy", "dns", "tcp connected", "tcp writ
 ERRORS = ("stack closed", "stack refused or reset", "stack connect timeout", "address family",
           "address in use", "datagram truncated", "other stack error", "session unavailable",
           "connection reset", "not connected", "broken pipe", "short read", "other I/O error",
+          "DNS timeout", "DNS no records", "DNS failure", "DNS mismatch", "TCP timeout",
+          "driver panic", "driver exited", "invalid record", "unsupported record", "record limit",
+          "transport interrupted", "peer closed", "other warning", "session ended",
           "RNG", "TCP payload mismatch", "short UDP send", "UDP reply mismatch", "UDP timeout")
 COUNTERS = ("source rejected", "dns", "tcp accepted", "tcp read", "tcp", "udp",
             "peer timeout", "peer reset", "peer error")
@@ -161,6 +164,16 @@ def verify_result(result, emit=True):
     require(result.stdout.count(b"test result: ok. 1 passed; 0 failed; 0 ignored;") == 1)
 
 
+def multicast_count():
+    # Only the aggregate counter inside the one-session network namespace.
+    # Never inspect individual IP packets or collect server traces.
+    try:
+        data = Path("/proc/net/snmp6").read_text().splitlines()
+        return int(dict(line.split() for line in data)["Ip6OutMcastPkts"])
+    except (OSError, KeyError, ValueError):
+        return None
+
+
 def exercise():
     require(os.getuid() == 33 and os.getgid() == 33)
     password = sys.stdin.buffer.read(128)
@@ -198,10 +211,20 @@ def exercise():
             thread = threading.Thread(target=sock.serve_forever, args=(0.05,), daemon=True)
             thread.start()
             stack.callback(sock.shutdown)
+        before = multicast_count()
         result = sp.run(["/fixture/live_ocserv", "--exact", "--ignored", "--nocapture", CASE],
                         input=cookie, stdout=sp.PIPE, stderr=sp.PIPE, timeout=25,
                         env={"VPNRS_OCSERV_FIXTURE": "1"})
         del cookie
+        after = multicast_count()
+        if before is None or after is None:
+            stage("IPv6 multicast counter unavailable")
+        else:
+            stage("IPv6 multicast observed" if after > before else "no IPv6 multicast observed")
+        if result.returncode < 0:
+            stage("Rust terminated by signal")
+        elif b"panicked at" in result.stderr:
+            stage("Rust panic or failed assertion")
     stage("lease-source service counts: " + ", ".join(f"{key}={counts[key]}" for key in COUNTERS))
     verify_result(result)
     require(not any(counts[key] for key in ("source rejected", "peer timeout", "peer reset", "peer error")))
@@ -279,7 +302,8 @@ def preflight():
     markers = b"".join(("fixture: " + s + "\n").encode() for s in STAGES)
     verify_result(sp.CompletedProcess([], 0, passed, markers), emit=False)
     for rc, out, err in [(0, b"running 0 tests\n", markers),
-                         (0, passed, b""), (1, passed, markers)]:
+                         (0, passed, b""), (1, passed, markers),
+                         (0, passed, markers + b"fixture error: invalid record\n")]:
         try:
             verify_result(sp.CompletedProcess([], rc, out, err), emit=False)
         except RuntimeError:

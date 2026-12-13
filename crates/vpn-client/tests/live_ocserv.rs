@@ -11,7 +11,10 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     time::timeout,
 };
-use vpn_client::{AnyConnectConfig, ConnectConfig, ConnectOptions, Error, Session, VpnClient};
+use vpn_client::{
+    AnyConnectConfig, ConnectConfig, ConnectOptions, DnsError, Error, Session, SessionEvent,
+    SessionState, VpnClient,
+};
 use vpn_netstack::NetStackError;
 use zeroize::Zeroizing;
 
@@ -34,10 +37,32 @@ fn net_error(error: NetStackError) {
 
 fn client_error(error: Error) {
     match error {
-        Error::Net(error) => net_error(error),
-        Error::Io(error) => io_error(error),
+        Error::Net(error) | Error::Dns(DnsError::Net(error)) => net_error(error),
+        Error::Io(error) | Error::Dns(DnsError::Io(error)) => io_error(error),
+        Error::Dns(DnsError::Timeout) => eprintln!("fixture error: DNS timeout"),
+        Error::Dns(DnsError::NoRecords(_)) => eprintln!("fixture error: DNS no records"),
+        Error::Dns(_) => eprintln!("fixture error: DNS failure"),
         _ => eprintln!("fixture error: session unavailable"),
     }
+}
+
+// The session monitor reports an asynchronous exit through its event queue.
+// Never forward arbitrary warning strings to the test harness.
+fn driver_warning(message: &str) {
+    let category = match message
+        .strip_prefix("tunnel driver stopped: ")
+        .unwrap_or_default()
+    {
+        "driver panicked" => "driver panic",
+        "driver exited" => "driver exited",
+        "tunnel connection lost: invalid CSTP record" => "invalid record",
+        "tunnel connection lost: unsupported CSTP option or message" => "unsupported record",
+        "tunnel connection lost: CSTP limit exceeded" => "record limit",
+        "tunnel connection lost: CSTP transport interrupted" => "transport interrupted",
+        "tunnel connection lost: CSTP peer closed" => "peer closed",
+        _ => "other warning",
+    };
+    eprintln!("fixture error: {category}");
 }
 
 fn io_error(error: std::io::Error) {
@@ -128,11 +153,12 @@ async fn stock_ocserv_ipv4_echo() {
     eprintln!("fixture: configured");
     let client = VpnClient::new();
     timeout(Duration::from_secs(20), async {
-        let session = client
+        let mut session = client
             .connect(ConnectConfig::AnyConnect(cfg), ConnectOptions::default())
             .await
             .unwrap();
         eprintln!("fixture: connected");
+        let mut events = session.take_events().unwrap();
         let tunnel = session.tunnel_config();
         assert_eq!(tunnel.addresses.len(), 1);
         let IpAddr::V4(local) = tunnel.addresses[0].addr() else {
@@ -144,23 +170,44 @@ async fn stock_ocserv_ipv4_echo() {
         assert_eq!(tunnel.routes[0].to_string(), "192.0.2.7/32");
         assert_eq!(tunnel.dns, [IpAddr::V4(SERVICE)]);
         eprintln!("fixture: policy");
-        assert_eq!(
-            session.resolve("echo.test").await.unwrap(),
-            [IpAddr::V4(SERVICE)]
-        );
-        eprintln!("fixture: dns");
+        let dns_ok = match session.resolve("echo.test").await {
+            Ok(addresses) if addresses == [IpAddr::V4(SERVICE)] => {
+                eprintln!("fixture: dns");
+                true
+            }
+            Ok(_) => {
+                eprintln!("fixture error: DNS mismatch");
+                false
+            }
+            Err(error) => {
+                client_error(error);
+                false
+            }
+        };
         let service = SocketAddr::from((SERVICE, 18080));
         // Do not stop at the first socket error: keep the independent UDP
         // and teardown evidence. Both exact payloads are still mandatory.
-        let tcp = tcp_echo(&session, service).await;
+        let tcp = timeout(Duration::from_secs(8), tcp_echo(&session, service)).await;
+        if tcp.is_err() {
+            eprintln!("fixture error: TCP timeout");
+        }
         let udp = timeout(Duration::from_secs(4), udp_echo(&session, service)).await;
         if udp.is_err() {
             eprintln!("fixture error: UDP timeout");
         }
+        let connected = session.state() == SessionState::Connected;
+        if !connected {
+            eprintln!("fixture error: session ended");
+        }
         session.disconnect().await.unwrap();
+        while let Ok(event) = events.try_recv() {
+            if let SessionEvent::Warning(message) = event {
+                driver_warning(&message);
+            }
+        }
         assert!(client.sessions().is_empty());
         eprintln!("fixture: disconnected");
-        assert!(tcp.is_ok() && matches!(udp, Ok(Ok(()))));
+        assert!(connected && dns_ok && matches!(tcp, Ok(Ok(()))) && matches!(udp, Ok(Ok(()))));
     })
     .await
     .unwrap();
