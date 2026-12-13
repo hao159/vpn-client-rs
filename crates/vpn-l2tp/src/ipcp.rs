@@ -58,6 +58,11 @@ impl Ipcp {
         }
     }
 
+    #[cfg(feature = "eap-tls")]
+    pub(super) fn local_acked(&self) -> bool {
+        self.acked
+    }
+
     /// Process one PPP IPCP frame, returning any PPP reply. A stale identifier
     /// or mismatched Ack cannot advance the exchange. Stop after completion;
     /// unsupported negotiation, errors or more than 24 attempts end this run.

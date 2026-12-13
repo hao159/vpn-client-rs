@@ -1,8 +1,9 @@
 //! L2TPv2 foundation for one incoming call (RFC 2661 §§3–7), **not** a VPN engine.
 //!
-//! This crate has no sockets, credentials, IP routing, PPP authentication or crypto.
-//! Frames are plaintext in memory. A future driver must carry both control and data
-//! over an authenticated ESP transport SA (RFC 3193), never a bare UDP socket.
+//! No sockets, IKE or IP routing. The low-level codecs handle plaintext in memory.
+//! The optional `eap-tls` feature adds mutual TLS 1.3 PPP setup exclusively on
+//! [ProtectedCall]. The caller must supply an authenticated ESP transport SA
+//! (RFC 3193) for both control and data, never a bare UDP socket.
 //! The caller owns clocks, deadlines and retry scheduling. The narrow profile here
 //! assumes synchronous framing, no tunnel secret and no hidden AVPs.
 
@@ -243,3 +244,10 @@ pub use protected::{EspTransport, Incoming, ProtectedCall, ProtectedError};
 
 mod ipcp;
 pub use ipcp::Ipcp;
+
+#[cfg(feature = "eap-tls")]
+mod ppp;
+#[cfg(feature = "eap-tls")]
+pub use ppp::{PppError, PppLink, PppSetup};
+#[cfg(feature = "eap-tls")]
+pub use vpn_ppp_eap::{EapTls, Gateway};

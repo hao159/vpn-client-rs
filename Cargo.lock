@@ -2383,6 +2383,12 @@ dependencies = [
 [[package]]
 name = "vpn-l2tp"
 version = "0.1.0"
+dependencies = [
+ "rcgen",
+ "rustls",
+ "vpn-ppp-eap",
+ "zeroize",
+]
 
 [[package]]
 name = "vpn-netstack"

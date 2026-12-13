@@ -9,3 +9,14 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[features]
+eap-tls = ["dep:vpn-ppp-eap", "dep:zeroize"]
+
+[dependencies]
+vpn-ppp-eap = { path = "../vpn-ppp-eap", version = "0.1.0", optional = true }
+zeroize = { workspace = true, optional = true }
+
+[dev-dependencies]
+rcgen.workspace = true
+rustls.workspace = true
