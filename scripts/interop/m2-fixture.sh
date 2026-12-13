@@ -36,14 +36,15 @@
 #   failover-blackhole a second published port whose packets are dropped, no reply
 #   dns                a DNS responder (m1-dns-peer.py) and a UDP echo on 10.208.0.1
 #
-# Environment: VPNRS_VM (required), VPNRS_M2_RUN_ID, VPNRS_M2_RUN_DIR,
+# Environment: VPNRS_VM (except local auth-only), VPNRS_DISPOSABLE_DOCKER=1
+# (auth-only on disposable native Linux Docker, no SSH or published ports), VPNRS_M2_RUN_ID, VPNRS_M2_RUN_DIR,
 # VPNRS_M2_VARIANT (above), VPNRS_M2_IMAGE
 # (default alpine:3.23, falls back to debian:trixie-slim when the pull fails),
 # VPNRS_M2_FAIL_AFTER_STEP=pki|network|server|keys (failure injection for rollback tests).
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
-source "$here/env.sh"
+source "$here/m2-host.sh"
 
 die() {
     echo "m2-fixture: $*" >&2
@@ -54,6 +55,7 @@ if [ "$(id -u)" -eq 0 ]; then
     die "refusing to run as root"
 fi
 
+m2_host "${VPNRS_M2_VARIANT:-lab}"
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 cmd="${1:-}"
 
@@ -376,11 +378,12 @@ EOF
 
 select_image() {
     local image="${VPNRS_M2_IMAGE:-$DEFAULT_IMAGE}"
+    if [ "$m2_local" = 1 ]; then image="$m2_local_image"; fi
     if vm "docker pull -q '${image}' >/dev/null"; then
         printf '%s\n' "$image"
         return 0
     fi
-    [ -z "${VPNRS_M2_IMAGE:-}" ] || die "cannot pull ${image}"
+    [ "$m2_local" = 0 ] && [ -z "${VPNRS_M2_IMAGE:-}" ] || die "cannot pull ${image}"
     echo "m2-fixture: cannot pull ${DEFAULT_IMAGE}; falling back to ${FALLBACK_IMAGE}" >&2
     vm "docker pull -q '${FALLBACK_IMAGE}' >/dev/null" || die "cannot pull ${FALLBACK_IMAGE}"
     printf '%s\n' "$FALLBACK_IMAGE"
@@ -577,12 +580,14 @@ cmd_up() {
     vm "test -c /dev/net/tun" || die "/dev/net/tun missing on VM"
 
     local vm_ip
-    vm_ip="$(resolve_vm_ip)"
-    python3 -I -c '
+    if [ "$m2_local" = 0 ]; then
+        vm_ip="$(resolve_vm_ip)"
+        python3 -I -c '
 import ipaddress, sys
 if ipaddress.ip_address(sys.argv[1]) in ipaddress.ip_network(sys.argv[2]):
     sys.exit(1)
 ' "$vm_ip" "$TUN_NET" || die "VM address ${vm_ip} lies inside the tunnel subnet ${TUN_NET}"
+    fi
 
     check_no_conflicts
 
@@ -613,15 +618,22 @@ for s in sys.argv[2].split():
 ' "$TUN_NET" "$subnets" || die "run bridge subnet collides with the tunnel subnet"
     inject_failure network
 
-    local dead_cport publish
-    dead_cport="$(dead_container_port "$variant")"
-    publish="-p '$(publish_spec "$vm_ip" 1194)'"
-    [ -n "$dead_cport" ] && publish="$publish -p '$(publish_spec "$vm_ip" "$dead_cport")'"
+    local dead_cport="" publish=""
+    if [ "$m2_local" = 0 ]; then
+        dead_cport="$(dead_container_port "$variant")"
+        publish="-p '$(publish_spec "$vm_ip" 1194)'"
+        [ -n "$dead_cport" ] && publish="$publish -p '$(publish_spec "$vm_ip" "$dead_cport")'"
+    fi
     vm "docker run -d --name '${SERVER}' --label vpnrs.m2=1 --label '${RUN_LABEL}' --label vpnrs.m2.role=server --label 'vpnrs.m2.variant=${variant}' --network '${NET_NAME}' --cap-add NET_ADMIN --device /dev/net/tun ${publish} '${image}' sleep infinity >/dev/null" \
         || die "cannot start server container ${SERVER}"
     local server_port dead_port=""
-    server_port="$(published_port 1194)"
-    [ -n "$dead_cport" ] && dead_port="$(published_port "$dead_cport")"
+    if [ "$m2_local" = 1 ]; then
+        vm_ip="$(m2_direct_ip "$SERVER" "$NET_NAME")"
+        server_port=1194
+    else
+        server_port="$(published_port 1194)"
+        [ -n "$dead_cport" ] && dead_port="$(published_port "$dead_cport")"
+    fi
     inject_failure server
 
     local pkgs="openvpn socat"

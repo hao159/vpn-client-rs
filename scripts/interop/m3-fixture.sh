@@ -150,8 +150,14 @@ render_strongswan_conf() {
     local out="$1" levels="$2" charon_extra="$3"
     python3 -I -c '
 import sys
-tpl = open(sys.argv[1]).read()
-sys.stdout.write(tpl.replace("@LOG_LEVELS@", sys.argv[2]).replace("@CHARON_EXTRA@", sys.argv[3]))
+# Expand whole placeholder lines only. Both names also occur in the
+# header comment, where a multiline replacement escapes the comment.
+lines = open(sys.argv[1]).read().splitlines()
+fields = {"@LOG_LEVELS@": sys.argv[2], "@CHARON_EXTRA@": sys.argv[3]}
+if any(lines.count(key) != 1 for key in fields):
+    sys.exit("invalid strongswan.conf template")
+for line in lines:
+    print(fields.get(line, line))
 ' "$here/m3-strongswan.conf" "$levels" "$charon_extra" > "$out"
 }
 
@@ -161,7 +167,12 @@ start_charon() {
     vm "docker exec -d '${cname}' /usr/lib/ipsec/charon" || fx_die "cannot start charon in ${cname}"
     vm "i=0; until docker exec '${cname}' test -S /var/run/charon.vici; do
             i=\$((i + 1)); [ \$i -lt 50 ] || exit 1; sleep 0.2
-        done" || fx_die "charon in ${cname} did not open its vici socket"
+        done" || {
+            # VICI has not loaded any credentials yet. Keep only sanitized
+            # startup diagnostics so a fixture failure is distinguishable.
+            vm "docker exec '${cname}' tail -n 15 /var/log/charon.log" 2>/dev/null | sanitize >&2 || true
+            fx_die "charon in ${cname} did not open its vici socket"
+        }
     vm "docker exec '${cname}' swanctl --load-all --noprompt" > "$RUN_DIR/${cname##*-}-load.txt" 2>&1 \
         || { sanitize < "$RUN_DIR/${cname##*-}-load.txt" >&2; fx_die "swanctl --load-all failed in ${cname}"; }
 }

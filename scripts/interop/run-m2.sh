@@ -34,6 +34,8 @@
 #                     profiles import of a .ovpn, connect with the password typed into the
 #                     relayed prompt on a pseudo-terminal, status --json, proxy, disconnect,
 #                     then audit.sh --daemon and its negative control
+# VPNRS_DISPOSABLE_DOCKER=1 opts only auth-only / cli-auth-only into the
+# local native Linux bridge, with no SSH fallback or published host ports.
 # For manual Cargo runs, use m2-fixture.sh up / down instead.
 set -euo pipefail
 
@@ -200,7 +202,12 @@ for c in "${cargo_cases[@]}"; do
     fi
 done
 
-source "$here/env.sh"
+source "$here/m2-host.sh"
+m2_host "$variant"
+if [ "$m2_local" = 1 ] && [ "$case_cmd" = auth-only ]; then
+    # No unaudited library run in disposable mode. The CLI has its own audit.
+    LEAK_AUDIT_TEST=live_openvpn_password_echo
+fi
 
 BASE_DIR="$REPO_ROOT/target/interop-m2"
 rand_hex="$(head -c 4 /dev/urandom | od -An -tx1 | tr -d ' \n')"
@@ -283,7 +290,7 @@ before_taken=1
 echo "host-snapshot-before: PASS" | tee -a "$SUMMARY"
 
 fixture_armed=1
-"$here/m2-fixture.sh" up | tee -a "$RUN_DIR/fixture-up.log" | grep -v '^export ' || true
+"$here/m2-fixture.sh" up | tee -a "$RUN_DIR/fixture-up.log" | sed '/^export /d'
 [ -f "$RUN_DIR/ovpn-exports.sh" ] || die "fixture bring-up failed"
 echo "fixture-up: PASS ($(source "$RUN_DIR/fixture-state.sh"; printf '%s, %s' "$image" "${openvpn_version% x86_64*}"))" | tee -a "$SUMMARY"
 # shellcheck disable=SC1091
