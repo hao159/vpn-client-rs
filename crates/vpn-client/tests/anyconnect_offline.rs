@@ -102,6 +102,7 @@ async fn accept(listener: TcpListener, acceptor: TlsAcceptor, dual: bool) -> Tls
             .lines()
             .any(|s| s == "Cookie: webvpn=synthetic-cookie")
     );
+    assert!(request.lines().any(|s| s == "X-CSTP-Base-MTU: 1406"));
     let family = if dual { "IPv6,IPv4" } else { "IPv4" };
     assert!(
         request

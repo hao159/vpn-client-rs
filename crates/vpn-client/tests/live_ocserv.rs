@@ -184,13 +184,25 @@ async fn udp_echo(session: &Session, service: SocketAddr) -> Result<(), ()> {
 #[tokio::test]
 #[ignore = "requires the isolated local scripts/interop/ocserv/run.sh fixture"]
 async fn stock_ocserv_ipv4_echo() {
-    run(false).await;
+    run(Mode::Ipv4).await;
 }
 
 #[tokio::test]
 #[ignore = "requires the isolated dual-stack scripts/interop/ocserv/run.sh fixture"]
 async fn stock_ocserv_dual_stack_echo() {
-    run(true).await;
+    run(Mode::Dual).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the isolated dual-stack scripts/interop/ocserv/run.sh refusal fixture"]
+async fn stock_ocserv_disjoint_ipv6() {
+    run(Mode::Disjoint).await;
+}
+
+enum Mode {
+    Ipv4,
+    Dual,
+    Disjoint,
 }
 
 async fn echoes(session: &Session, service: SocketAddr) -> bool {
@@ -246,7 +258,9 @@ fn only_individual_dual_inbound_drops_are_counted_separately() {
     assert_eq!(events, all[1..]);
 }
 
-async fn run(dual: bool) {
+async fn run(mode: Mode) {
+    let dual = !matches!(mode, Mode::Ipv4);
+    let disjoint = matches!(mode, Mode::Disjoint);
     assert_eq!(std::env::var("VPNRS_OCSERV_FIXTURE").as_deref(), Ok("1"));
     let status = std::fs::read_to_string("/proc/self/status").unwrap();
     assert!(
@@ -274,17 +288,30 @@ async fn run(dual: bool) {
     )
     .unwrap();
     let cfg = if dual {
-        cfg.with_ipv6_routes(vec!["2001:db8:7::7/128".parse().unwrap()])
-            .unwrap()
+        let route = if disjoint {
+            "2001:db8:8::7/128"
+        } else {
+            "2001:db8:7::7/128"
+        };
+        cfg.with_ipv6_routes(vec![route.parse().unwrap()]).unwrap()
     } else {
         cfg
     };
     eprintln!("fixture: configured");
     let client = VpnClient::new();
     timeout(Duration::from_secs(if dual { 48 } else { 20 }), async {
-        let mut session = client
+        let result = client
             .connect(ConnectConfig::AnyConnect(cfg), ConnectOptions::default())
-            .await
+            .await;
+        if disjoint {
+            assert!(matches!(result,
+                Err(Error::Vpn(vpn_core::VpnError::Rejected(reason)))
+                if reason == "no usable CSTP split policy within the local route limits"));
+            assert!(client.sessions().is_empty());
+            eprintln!("fixture: disjoint ipv6 refused");
+            return;
+        }
+        let mut session = result
             .inspect_err(|e| {
                 let label = match e {
                     Error::Vpn(vpn_core::VpnError::Rejected(reason)) => match reason.as_str() {
@@ -294,8 +321,13 @@ async fn run(dual: bool) {
                             "split policy"
                         }
                         "CONNECT refused" => "CONNECT refused",
+                        "CSTP limit exceeded" => "record limit",
+                        "CSTP transport interrupted" => "transport interrupted",
+                        "CSTP TLS handshake failed" => "TLS handshake",
+                        "CSTP stream ended unexpectedly" => "peer closed",
                         _ => "session unavailable",
                     },
+                    Error::Net(_) => "other stack error",
                     _ => "session unavailable",
                 };
                 eprintln!("fixture error: {label}");

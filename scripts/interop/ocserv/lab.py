@@ -21,15 +21,20 @@ SERVICE = "192.0.2.7"
 SERVICE6 = "2001:db8:7::7"
 LEASES = ipaddress.ip_network("10.217.0.0/24")
 LEASES6 = ipaddress.ip_network("fd6e:217:50::/48")
-DUAL = sys.argv[-1:] == ["--dual"]
-MODE = ["--dual"] if DUAL else []
+DISJOINT = sys.argv[-1:] == ["--disjoint"]
+DUAL = DISJOINT or sys.argv[-1:] == ["--dual"]
+MODE = sys.argv[-1:] if DUAL else []
 USER = "fixture"
 CASE = "stock_ocserv_dual_stack_echo" if DUAL else "stock_ocserv_ipv4_echo"
 STAGES = ("configured", "connected", "policy", "dns", "tcp connected", "tcp written",
           "tcp read", "tcp", "udp bound", "udp sent", "udp", "disconnected")
 if DUAL:
     STAGES = STAGES[:-1] + ("ipv6",) + STAGES[4:-1] + ("after idle",) + STAGES[-4:]
-ERRORS = ("metadata", "split policy", "CONNECT refused", "stack closed", "stack refused or reset", "stack connect timeout", "address family",
+if DISJOINT:
+    CASE = "stock_ocserv_disjoint_ipv6"
+    STAGES = ("configured", "disjoint ipv6 refused")
+ERRORS = ("metadata", "split policy", "CONNECT refused", "TLS handshake",
+          "stack closed", "stack refused or reset", "stack connect timeout", "address family",
           "address in use", "datagram truncated", "other stack error", "session unavailable",
           "connection reset", "not connected", "broken pipe", "short read", "other I/O error",
           "DNS timeout", "DNS no records", "DNS failure", "DNS mismatch", "TCP timeout",
@@ -271,6 +276,12 @@ def exercise():
     stage("lease-source service counts: " + ", ".join(f"{key}={counts[key]}" for key in COUNTERS))
     verify_result(result)
     require(not any(counts[key] for key in ("source rejected", "peer timeout", "peer reset", "peer error")))
+    if DISJOINT:
+        require(not seen and not counts.total())
+        require(not any(line.startswith((b"lab-lease:", b"lab-inbound-drop"))
+                        for line in result.stderr.splitlines()))
+        stage("disjoint IPv6 policy refused with no application requests")
+        return
     multicast = None if before is None or after is None else after - before
     drops = verify_sources(result, seen, multicast)
     stage(f"verified negotiated sources; inbound drops: {drops}")
@@ -351,7 +362,7 @@ def preflight():
     verify_result(sp.CompletedProcess([], 0, passed, markers), emit=False)
     for rc, out, err in [(0, b"running 0 tests\n", markers),
                          (0, passed, b""), (1, passed, markers),
-                         (0, passed, markers.replace(b"fixture: disconnected\n", b"")),
+                         (0, passed, markers.replace(("fixture: " + STAGES[-1] + "\n").encode(), b"")),
                          (0, passed, markers + b"fixture error: driver exited\n"),
                          (0, passed, markers + b"fixture error: other unrecognized marker\n"),
                          (0, passed, markers + b"fixture error: invalid record\n")]:
