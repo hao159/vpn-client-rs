@@ -21,8 +21,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 const REQUEST: &[u8] = b"CONNECT /CSCOSSLC/tunnel HTTP/1.1\r\nHost: ";
 const FIELDS: &[u8] = b"\r\nUser-Agent: vpn-client-rs\r\n\
-    X-CSTP-Version: 1\r\nX-CSTP-Address-Type: IPv4\r\n\
-    X-CSTP-MTU: 1406\r\nCookie: webvpn=";
+    X-CSTP-Version: 1\r\nX-CSTP-Address-Type: ";
+const V4: &[u8] = b"IPv4\r\n";
+const DUAL: &[u8] = b"IPv6,IPv4\r\nX-CSTP-Full-IPv6-Capability: true\r\n";
+const SUFFIX: &[u8] = b"X-CSTP-MTU: 1406\r\nCookie: webvpn=";
 
 /// Bounded, sanitized errors. No underlying TLS/IO error, request or response
 /// bytes are retained.
@@ -57,6 +59,7 @@ fn provider() -> Arc<rustls::crypto::CryptoProvider> {
 pub struct Connect {
     server: ServerName<'static>,
     authority: String,
+    dual_stack: bool,
     cookie: Zeroizing<Vec<u8>>,
 }
 
@@ -90,8 +93,17 @@ impl Connect {
         Ok(Self {
             server,
             authority,
+            dual_stack: false,
             cookie,
         })
+    }
+
+    /// Request and require both IPv4 and IPv6. This low-level transport
+    /// does not authorize any routes. Use AnyConnectConfig for policy checks.
+    #[must_use]
+    pub fn with_ipv6(mut self) -> Self {
+        self.dual_stack = true;
+        self
     }
 
     /// Authenticate the peer with the supplied DER CA certificate as the
@@ -129,12 +141,21 @@ impl Connect {
             .map_err(|_| TransportError::Tls)?;
         {
             // Allocate once. Drop both our copies before reading the reply.
+            let families = if self.dual_stack { DUAL } else { V4 };
             let mut request = Zeroizing::new(Vec::with_capacity(
-                REQUEST.len() + self.authority.len() + FIELDS.len() + self.cookie.len() + 4,
+                REQUEST.len()
+                    + self.authority.len()
+                    + FIELDS.len()
+                    + families.len()
+                    + SUFFIX.len()
+                    + self.cookie.len()
+                    + 4,
             ));
             request.extend_from_slice(REQUEST);
             request.extend_from_slice(self.authority.as_bytes());
             request.extend_from_slice(FIELDS);
+            request.extend_from_slice(families);
+            request.extend_from_slice(SUFFIX);
             request.extend_from_slice(&self.cookie);
             request.extend_from_slice(b"\r\n\r\n");
             drop(self.cookie);
@@ -146,7 +167,11 @@ impl Connect {
 
         let mut channel = Channel {
             tls: Some(tls),
-            codec: Cstp::default(),
+            codec: if self.dual_stack {
+                Cstp::dual_stack()
+            } else {
+                Cstp::default()
+            },
             input: Zeroizing::new([0; 4096]),
             unread: 0..0,
         };

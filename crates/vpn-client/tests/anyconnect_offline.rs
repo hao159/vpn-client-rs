@@ -3,12 +3,15 @@
 #![cfg(feature = "anyconnect")]
 
 use hickory_proto::op::{Message, MessageType, OpCode};
-use hickory_proto::rr::{RData, Record, RecordType, rdata::A};
+use hickory_proto::rr::{
+    RData, Record, RecordType,
+    rdata::{A, AAAA},
+};
 use hickory_proto::serialize::binary::{BinDecodable, BinDecoder, BinEncodable, BinEncoder};
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, KeyUsagePurpose};
 use rustls::{ServerConfig, pki_types::PrivateKeyDer, version};
 use std::{
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
     time::Duration,
 };
@@ -28,6 +31,17 @@ use vpn_netstack::{NetStack, NetStackConfig};
 const HOST: &str = "cstp.test";
 const PEER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
 const EXCLUDED: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 70);
+const PEER6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 1);
+const DUAL_REPLY: &[u8] = b"HTTP/1.1 200 CONNECTED\r\n\
+    X-CSTP-Version: 1\r\nX-CSTP-Address: 192.0.2.14\r\n\
+    X-CSTP-Netmask: 255.255.255.0\r\nX-CSTP-MTU: 1395\r\n\
+    X-CSTP-Split-Include: 192.0.2.0/255.255.255.0\r\n\
+    X-CSTP-Address-IP6: 2001:db8:1::e/64\r\n\
+    X-CSTP-Split-Include-IP6: 2001:db8:1::/64\r\n\
+    X-CSTP-Split-Exclude-IP6: 2001:db8:1::46/128\r\n\
+    X-CSTP-DNS-IP6: 2001:db8:1::1\r\n\
+    X-CSTP-DNS: 2001:db8:1::46\r\n\
+    X-CSTP-DNS: 2001:db8:1::c8\r\n\r\n";
 const REPLY: &[u8] = b"HTTP/1.1 200 CONNECTED\r\n\
     X-CSTP-Version: 1\r\nX-CSTP-Address: 192.0.2.14\r\n\
     X-CSTP-Netmask: 255.255.255.0\r\nX-CSTP-DNS: 192.0.2.1\r\n\
@@ -72,7 +86,7 @@ fn config(addr: SocketAddr, ca: Vec<u8>, route: &str) -> ConnectConfig {
     )
 }
 
-async fn accept(listener: TcpListener, acceptor: TlsAcceptor) -> TlsStream<TcpStream> {
+async fn accept(listener: TcpListener, acceptor: TlsAcceptor, dual: bool) -> TlsStream<TcpStream> {
     let (io, _) = listener.accept().await.unwrap();
     let mut tls = acceptor.accept(io).await.unwrap();
     assert_eq!(tls.get_ref().1.server_name(), Some(HOST));
@@ -88,7 +102,21 @@ async fn accept(listener: TcpListener, acceptor: TlsAcceptor) -> TlsStream<TcpSt
             .lines()
             .any(|s| s == "Cookie: webvpn=synthetic-cookie")
     );
-    tls.write_all(REPLY).await.unwrap();
+    let family = if dual { "IPv6,IPv4" } else { "IPv4" };
+    assert!(
+        request
+            .lines()
+            .any(|s| s == format!("X-CSTP-Address-Type: {family}"))
+    );
+    assert_eq!(
+        request
+            .lines()
+            .any(|s| s == "X-CSTP-Full-IPv6-Capability: true"),
+        dual
+    );
+    tls.write_all(if dual { DUAL_REPLY } else { REPLY })
+        .await
+        .unwrap();
     tls.flush().await.unwrap();
     tls
 }
@@ -110,11 +138,21 @@ async fn bridge(mut tls: TlsStream<TcpStream>, mut engine: EnginePackets) {
             read.read_exact(&mut data).await.unwrap();
             match head[6] {
                 0 => {
-                    assert_eq!(
-                        &data[16..20],
-                        &PEER.octets(),
-                        "only permitted destinations cross TLS"
-                    );
+                    // Check both endpoints on the decrypted wire independently of
+                    // the client codec. Neither excluded nor out-of-policy packets
+                    // may reach the peer.
+                    match data[0] >> 4 {
+                        4 => {
+                            assert_eq!(&data[12..16], &[192, 0, 2, 14]);
+                            assert_eq!(&data[16..20], &PEER.octets());
+                        }
+                        6 => {
+                            let local = "2001:db8:1::e".parse::<Ipv6Addr>().unwrap();
+                            assert_eq!(&data[8..24], &local.octets());
+                            assert_eq!(&data[24..40], &PEER6.octets());
+                        }
+                        _ => panic!("unexpected family"),
+                    }
                     engine.to_netstack.send(data.into()).await.unwrap();
                 }
                 4 => {
@@ -147,7 +185,7 @@ async fn bridge(mut tls: TlsStream<TcpStream>, mut engine: EnginePackets) {
     }
 }
 
-fn reply(query: &[u8], answer: Ipv4Addr) -> Vec<u8> {
+fn reply(query: &[u8], answer: IpAddr) -> Vec<u8> {
     let request = Message::read(&mut BinDecoder::new(query)).unwrap();
     let q = &request.queries[0];
     assert_eq!(q.name().to_ascii().to_lowercase(), "echo.test.");
@@ -155,23 +193,29 @@ fn reply(query: &[u8], answer: Ipv4Addr) -> Vec<u8> {
     response.metadata.recursion_desired = true;
     response.metadata.recursion_available = true;
     response.add_query(q.clone());
-    if q.query_type() == RecordType::A {
-        response.add_answer(Record::from_rdata(
-            q.name().clone(),
-            60,
-            RData::A(A(answer)),
-        ));
+    let data = match (q.query_type(), answer) {
+        (RecordType::A, IpAddr::V4(ip)) => Some(RData::A(A(ip))),
+        (RecordType::AAAA, IpAddr::V6(ip)) => Some(RData::AAAA(AAAA(ip))),
+        _ => None,
+    };
+    if let Some(data) = data {
+        response.add_answer(Record::from_rdata(q.name().clone(), 60, data));
     }
     let mut out = Vec::new();
     response.emit(&mut BinEncoder::new(&mut out)).unwrap();
     out
 }
 
-async fn peer(listener: TcpListener, acceptor: TlsAcceptor, answer: Ipv4Addr) {
+async fn peer(listener: TcpListener, acceptor: TlsAcceptor, answer: IpAddr) {
+    let dual = answer.is_ipv6();
+    let mut addresses = vec!["192.0.2.1/24".parse().unwrap()];
+    if dual {
+        addresses.push("2001:db8:1::1/64".parse().unwrap());
+    }
     let (packets, engine) = packet_channel(64);
     let stack = NetStack::spawn(
         NetStackConfig::from_tunnel(&TunnelConfig {
-            addresses: vec!["192.0.2.1/24".parse().unwrap()],
+            addresses,
             routes: vec![],
             dns: vec![],
             mtu: 1395,
@@ -181,8 +225,13 @@ async fn peer(listener: TcpListener, acceptor: TlsAcceptor, answer: Ipv4Addr) {
     .unwrap();
     let mut tcp = stack.tcp_listen(7).await.unwrap();
     let udp = stack.udp_bind((PEER, 7).into()).unwrap();
-    let dns = stack.udp_bind((PEER, 53).into()).unwrap();
-    let tls = accept(listener, acceptor).await;
+    let dns_server = if dual {
+        IpAddr::V6(PEER6)
+    } else {
+        IpAddr::V4(PEER)
+    };
+    let dns = stack.udp_bind((dns_server, 53).into()).unwrap();
+    let tls = accept(listener, acceptor, dual).await;
     let echo_tcp = async {
         let (mut stream, _) = tcp.accept().await.unwrap();
         let mut buf = [0; 4];
@@ -198,6 +247,17 @@ async fn peer(listener: TcpListener, acceptor: TlsAcceptor, answer: Ipv4Addr) {
             udp.send_to(&buf[..n], source).await.unwrap();
         }
     };
+    let echo_udp6 = async {
+        if !dual {
+            std::future::pending::<()>().await;
+        }
+        let udp6 = stack.udp_bind((PEER6, 7).into()).unwrap();
+        let mut buf = [0; 256];
+        loop {
+            let (n, source) = udp6.recv_from(&mut buf).await.unwrap();
+            udp6.send_to(&buf[..n], source).await.unwrap();
+        }
+    };
     let resolve = async {
         let mut buf = [0; 1024];
         loop {
@@ -211,6 +271,7 @@ async fn peer(listener: TcpListener, acceptor: TlsAcceptor, answer: Ipv4Addr) {
         ()=bridge(tls,engine)=>{},
         ()=echo_tcp=>unreachable!(),
         ()=echo_udp=>unreachable!(),
+        ()=echo_udp6=>unreachable!(),
         ()=resolve=>unreachable!(),
     }
 }
@@ -231,7 +292,7 @@ async fn userspace_tcp_udp_dns_and_route_filter_over_verified_tls() {
             .unwrap();
         let cap = session.capabilities();
         assert_eq!(cap.protocol, ProtocolKind::AnyConnect);
-        assert!(cap.ipv4 && !cap.ipv6 && !cap.interactive_auth);
+        assert!(cap.ipv4 && cap.ipv6 && !cap.interactive_auth);
         let tunnel = session.tunnel_config();
         assert_eq!(tunnel.mtu, 1395);
         assert_eq!(tunnel.dns, [IpAddr::V4(PEER)]);
@@ -272,7 +333,7 @@ async fn userspace_tcp_udp_dns_and_route_filter_over_verified_tls() {
         assert!(client.sessions().is_empty());
     };
     timeout(Duration::from_secs(15), async {
-        tokio::join!(exercise, peer(listener, acceptor, PEER))
+        tokio::join!(exercise, peer(listener, acceptor, PEER.into()))
     })
     .await
     .unwrap();
@@ -306,7 +367,7 @@ async fn disjoint_routes_close_without_a_session_and_rebind_is_refused() {
         assert!(client.sessions().is_empty());
     };
     let peer = async {
-        let mut tls = accept(listener, acceptor).await;
+        let mut tls = accept(listener, acceptor, false).await;
         let mut bye = [0; 9];
         tls.read_exact(&mut bye).await.unwrap();
         assert_eq!(&bye, b"STF\x01\0\x01\x05\0\xb0");
@@ -371,7 +432,105 @@ async fn overlapping_sessions_isolate_dns_and_udp_across_disconnect() {
         assert!(client.sessions().is_empty());
     };
     timeout(Duration::from_secs(15), async {
-        tokio::join!(exercise, peer(a, tls_a, answer_a), peer(b, tls_b, answer_b))
+        tokio::join!(
+            exercise,
+            peer(a, tls_a, answer_a.into()),
+            peer(b, tls_b, answer_b.into())
+        )
+    })
+    .await
+    .unwrap();
+}
+
+fn dual_config(addr: SocketAddr, ca: Vec<u8>, route: &str) -> ConnectConfig {
+    let ConnectConfig::AnyConnect(cfg) = config(addr, ca, "192.0.2.0/25") else {
+        unreachable!()
+    };
+    ConnectConfig::AnyConnect(cfg.with_ipv6_routes(vec![route.parse().unwrap()]).unwrap())
+}
+
+#[tokio::test]
+async fn dual_stack_ipv6_tcp_dns_and_same_port_udp_enforce_split_policy() {
+    let (ca, acceptor) = fixture();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = dual_config(listener.local_addr().unwrap(), ca, "2001:db8:1::/121");
+    let exercise = async {
+        let client = VpnClient::new();
+        let mut session = client
+            .connect(config, ConnectOptions::default())
+            .await
+            .unwrap();
+        let tunnel = session.tunnel_config();
+        assert_eq!(tunnel.addresses.len(), 2);
+        assert_eq!(tunnel.addresses[1].to_string(), "2001:db8:1::e/64");
+        assert_eq!(tunnel.dns, [IpAddr::V6(PEER6)]);
+        let mut events = session.take_events().unwrap();
+        assert_eq!(
+            session.resolve("echo.test").await.unwrap(),
+            [IpAddr::V6(PEER6)]
+        );
+
+        let six = SocketAddr::from((PEER6, 7));
+        let four = SocketAddr::from((PEER, 7));
+        let mut tcp = session.tcp_connect(six).await.unwrap();
+        tcp.write_all(b"ping").await.unwrap();
+        let mut buf = [0; 4];
+        tcp.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping");
+
+        let v4 = session.udp_bind("0.0.0.0:32768".parse().unwrap()).unwrap();
+        let v6 = session.udp_bind("[::]:32768".parse().unwrap()).unwrap();
+        tokio::try_join!(v4.send_to(b"four", four), v6.send_to(b"six!", six)).unwrap();
+        assert_eq!(v6.recv_from(&mut buf).await.unwrap(), (4, six));
+        assert_eq!(&buf, b"six!");
+        assert_eq!(v4.recv_from(&mut buf).await.unwrap(), (4, four));
+        assert_eq!(&buf, b"four");
+
+        for blocked in ["[2001:db8:1::46]:7", "[2001:db8:1::c8]:7"] {
+            v6.send_to(b"no", blocked.parse().unwrap()).await.unwrap();
+            loop {
+                if matches!(
+                    events.recv().await.unwrap(),
+                    SessionEvent::PacketsDropped {
+                        direction: Direction::Outbound,
+                        count: 1
+                    }
+                ) {
+                    break;
+                }
+            }
+        }
+        session.disconnect().await.unwrap();
+        assert!(client.sessions().is_empty());
+    };
+    timeout(Duration::from_secs(15), async {
+        tokio::join!(exercise, peer(listener, acceptor, PEER6.into()))
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn disjoint_ipv6_policy_cannot_downgrade_to_ipv4_only() {
+    let (ca, acceptor) = fixture();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = dual_config(listener.local_addr().unwrap(), ca, "2001:db8:2::/64");
+    let exercise = async {
+        let client = VpnClient::new();
+        assert!(matches!(
+            client.connect(config, ConnectOptions::default()).await,
+            Err(Error::Vpn(VpnError::Rejected(_)))
+        ));
+        assert!(client.sessions().is_empty());
+    };
+    let server = async {
+        let mut tls = accept(listener, acceptor, true).await;
+        let mut bye = [0; 9];
+        tls.read_exact(&mut bye).await.unwrap();
+        assert_eq!(&bye, b"STF\x01\0\x01\x05\0\xb0");
+    };
+    timeout(Duration::from_secs(5), async {
+        tokio::join!(exercise, server)
     })
     .await
     .unwrap();

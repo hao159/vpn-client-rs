@@ -14,7 +14,7 @@ mod transport;
 pub use engine::{AnyConnectConfig, AnyConnectEngine};
 pub use transport::{Channel, Connect, TransportError};
 
-pub use metadata::Parameters;
+pub use metadata::{Ipv6Parameters, Parameters};
 use zeroize::{Zeroize, Zeroizing};
 
 const RESPONSE_LIMIT: usize = 16 * 1024;
@@ -36,7 +36,7 @@ pub enum Error {
     /// HTTP head or record exceeds the supported size.
     #[error("CSTP limit exceeded")]
     Limit,
-    /// Invalid header, control message or IPv4 shape.
+    /// Invalid header, control message or IP shape.
     #[error("invalid CSTP record")]
     Record,
     /// Writing before the negotiated parameters are available.
@@ -57,6 +57,8 @@ pub enum Event {
     Configured(Parameters),
     /// One uncompressed IPv4 packet. No checksum or address policy here.
     Ipv4(Vec<u8>),
+    /// One uncompressed IPv6 packet on a dual-stack channel.
+    Ipv6(Vec<u8>),
     /// Peer detection request. Send a reply with the same payload.
     Probe(Vec<u8>),
     /// Peer detection response.
@@ -73,6 +75,8 @@ pub enum Event {
 pub enum Outbound<'a> {
     /// One inner IPv4 packet.
     Ipv4(&'a [u8]),
+    /// One inner IPv6 packet on a dual-stack channel.
+    Ipv6(&'a [u8]),
     /// Dead peer detection request.
     Probe(&'a [u8]),
     /// Dead peer detection response.
@@ -94,6 +98,7 @@ enum Phase {
 /// Stateful parser with backpressure: input beyond one event remains with the caller.
 pub struct Cstp {
     phase: Phase,
+    dual_stack: bool,
     pending: Zeroizing<Vec<u8>>,
 }
 
@@ -101,6 +106,7 @@ impl Default for Cstp {
     fn default() -> Self {
         Self {
             phase: Phase::Negotiating,
+            dual_stack: false,
             // No reallocation while buffering a CONNECT response or one frame.
             pending: Zeroizing::new(Vec::with_capacity(RESPONSE_LIMIT)),
         }
@@ -108,6 +114,14 @@ impl Default for Cstp {
 }
 
 impl Cstp {
+    /// Require a dual-stack lease. The default codec remains IPv4-only.
+    pub fn dual_stack() -> Self {
+        Self {
+            dual_stack: true,
+            ..Self::default()
+        }
+    }
+
     /// Consume bytes through at most one event. Keep passing the unconsumed
     /// suffix back until empty. None means more input is needed. Any decoding
     /// error is terminal; the stream never attempts to resynchronize.
@@ -132,7 +146,7 @@ impl Cstp {
             *bytes = rest;
             self.pending.push(byte);
             if self.pending.ends_with(b"\r\n\r\n") {
-                let params = metadata::parse(&self.pending)?;
+                let params = metadata::parse(&self.pending, self.dual_stack)?;
                 self.phase = Phase::Data(params.mtu);
                 return Ok(Some(Event::Configured(params)));
             }
@@ -166,6 +180,10 @@ impl Cstp {
         }
         let body = &self.pending[HEADER..];
         let event = match self.pending[6] {
+            0 if self.dual_stack && body.first().is_some_and(|b| b >> 4 == 6) => {
+                check_ipv6(body)?;
+                Event::Ipv6(body.to_vec())
+            }
             0 => {
                 check_ipv4(body)?;
                 Event::Ipv4(body.to_vec())
@@ -195,6 +213,13 @@ impl Cstp {
         let (kind, body): (u8, &[u8]) = match record {
             Outbound::Ipv4(ip) => {
                 check_ipv4(ip)?;
+                (0, ip)
+            }
+            Outbound::Ipv6(ip) => {
+                if !self.dual_stack {
+                    return Err(Error::Unsupported);
+                }
+                check_ipv6(ip)?;
                 (0, ip)
             }
             Outbound::Probe(data) => (3, data),
@@ -235,6 +260,16 @@ fn check_ipv4(bytes: &[u8]) -> Result<(), Error> {
     let header_len = usize::from(bytes[0] & 0x0f) * 4;
     let len = usize::from(u16::from_be_bytes([bytes[2], bytes[3]]));
     if !(20..=bytes.len()).contains(&header_len) || len != bytes.len() {
+        return Err(Error::Record);
+    }
+    Ok(())
+}
+
+fn check_ipv6(bytes: &[u8]) -> Result<(), Error> {
+    if bytes.len() < 40
+        || bytes[0] >> 4 != 6
+        || 40 + usize::from(u16::from_be_bytes([bytes[4], bytes[5]])) != bytes.len()
+    {
         return Err(Error::Record);
     }
     Ok(())

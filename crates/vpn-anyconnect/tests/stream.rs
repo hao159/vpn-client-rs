@@ -190,3 +190,96 @@ fn a_probe_can_be_sent_while_an_incoming_frame_is_partial() {
         Ok(Some(Event::Reply(data))) if data == b"abc"
     ));
 }
+
+fn dual_head(extra: &str) -> Vec<u8> {
+    [
+        &HEAD[..HEAD.len() - 2],
+        b"X-CSTP-Address-IP6: 2001:db8::14/64\r\n",
+        extra.as_bytes(),
+        b"\r\n",
+    ]
+    .concat()
+}
+
+#[test]
+fn dual_stack_metadata_requires_explicit_agreement_and_valid_ipv6() {
+    let head = dual_head(
+        "X-CSTP-DNS-IP6: 2001:db8::1\r\nX-CSTP-DNS: 2001:db8::2\r\n\
+         X-CSTP-Split-Include-IP6: 2001:db8::/64\r\n\
+         X-CSTP-Split-Exclude-IP6: 2001:db8::3/128\r\n",
+    );
+    assert!(matches!(
+        Cstp::default().receive(&mut head.as_slice()),
+        Err(Error::Unsupported)
+    ));
+    let mut channel = Cstp::dual_stack();
+    let Some(Event::Configured(params)) = channel.receive(&mut head.as_slice()).unwrap() else {
+        panic!("configuration missing")
+    };
+    let v6 = params.ipv6.unwrap();
+    assert_eq!(v6.address.to_string(), "2001:db8::14/64");
+    assert_eq!(
+        v6.dns.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        ["2001:db8::1", "2001:db8::2"]
+    );
+    assert_eq!(v6.includes[0].to_string(), "2001:db8::/64");
+    assert_eq!(v6.excludes[0].to_string(), "2001:db8::3/128");
+
+    let valid = String::from_utf8(dual_head("")).unwrap();
+    for invalid in [
+        HEAD.to_vec(),
+        dual_head("X-CSTP-Address-IP6: 2001:db8::2/64\r\n"),
+        dual_head("X-CSTP-DNS-IP6: 192.0.2.1\r\n"),
+        dual_head("X-CSTP-DNS: ::ffff:192.0.2.1\r\n"),
+        dual_head("X-CSTP-Split-Exclude-IP6: 2001:db8::1/64\r\n"),
+        dual_head("X-CSTP-Netmask-IP6: 64\r\n"),
+        valid.replace("1395", "1279").into_bytes(),
+        valid.replace("2001:db8::14", "fe80::1").into_bytes(),
+        valid.replace("2001:db8::14", "::").into_bytes(),
+    ] {
+        let mut channel = Cstp::dual_stack();
+        assert!(channel.receive(&mut invalid.as_slice()).is_err());
+        assert_eq!(channel.encode(Outbound::Keepalive), Err(Error::Closed));
+    }
+}
+
+#[test]
+fn both_families_share_one_codec_and_mtu_but_not_length_fields() {
+    let mut channel = Cstp::dual_stack();
+    channel.receive(&mut dual_head("").as_slice()).unwrap();
+    let mut ip = vec![0; 1395];
+    ip[0] = 0x60;
+    ip[4..6].copy_from_slice(&1355u16.to_be_bytes());
+    let frame = channel.encode(Outbound::Ipv6(&ip)).unwrap();
+    assert_eq!(&frame[..8], b"STF\x01\x05\x73\0\0");
+    let mut v4 = negotiated();
+    assert_eq!(v4.encode(Outbound::Ipv6(&ip)), Err(Error::Unsupported));
+    assert!(v4.receive(&mut frame.as_slice()).is_err());
+
+    for &byte in &frame[..frame.len() - 1] {
+        assert!(channel.receive(&mut &[byte][..]).unwrap().is_none());
+    }
+    assert!(
+        matches!(channel.receive(&mut &frame[frame.len()-1..]), Ok(Some(Event::Ipv6(data))) if data == ip)
+    );
+    let frame4 = channel.encode(Outbound::Ipv4(IP)).unwrap();
+    assert!(
+        matches!(channel.receive(&mut frame4.as_slice()), Ok(Some(Event::Ipv4(data))) if data == IP)
+    );
+
+    assert_eq!(channel.encode(Outbound::Ipv6(IP)), Err(Error::Record));
+    assert_eq!(
+        channel.encode(Outbound::Ipv6(&ip[..39])),
+        Err(Error::Record)
+    );
+    ip.push(0);
+    assert_eq!(channel.encode(Outbound::Ipv6(&ip)), Err(Error::Record));
+    ip[4..6].copy_from_slice(&1356u16.to_be_bytes());
+    assert_eq!(channel.encode(Outbound::Ipv6(&ip)), Err(Error::Limit));
+    let mut invalid = frame;
+    invalid[12..14].copy_from_slice(&0u16.to_be_bytes());
+    assert!(matches!(
+        channel.receive(&mut invalid.as_slice()),
+        Err(Error::Record)
+    ));
+}

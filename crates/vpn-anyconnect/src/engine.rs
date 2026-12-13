@@ -2,7 +2,7 @@
 
 use std::{net::SocketAddr, sync::Mutex, time::Duration};
 
-use ipnet::Ipv4Net;
+use ipnet::{Ipv4Net, Ipv6Net};
 use rustls::{RootCertStore, pki_types::CertificateDer};
 use tokio::{
     net::TcpStream,
@@ -24,6 +24,7 @@ pub struct AnyConnectConfig {
     request: Connect,
     ca_der: Vec<u8>,
     allow: Vec<Ipv4Net>,
+    allow6: Vec<Ipv6Net>,
 }
 
 impl AnyConnectConfig {
@@ -52,7 +53,18 @@ impl AnyConnectConfig {
             request,
             ca_der,
             allow: allowed_routes,
+            allow6: Vec::new(),
         })
+    }
+
+    /// Opt into a dual-stack tunnel. Require an IPv6 assignment, an MTU
+    /// of at least 1280 and a usable split policy for each address family.
+    /// No fallback to IPv4-only if the peer omits IPv6.
+    pub fn with_ipv6_routes(mut self, allowed_routes: Vec<Ipv6Net>) -> Result<Self, VpnError> {
+        policy::validate(&allowed_routes)?;
+        self.allow6 = allowed_routes;
+        self.request = self.request.with_ipv6();
+        Ok(self)
     }
 }
 
@@ -69,13 +81,13 @@ impl AnyConnectEngine {
         }
     }
 
-    /// Library-only IPv4, opaque-cookie authentication and TLS data transport.
+    /// Library-only IPv4 or dual-stack, opaque-cookie authentication and TLS data transport.
     pub fn static_capabilities() -> Capabilities {
         Capabilities {
             protocol: ProtocolKind::AnyConnect,
             modes: vec![OperatingMode::Userspace],
             ipv4: true,
-            ipv6: false,
+            ipv6: true,
             interactive_auth: false,
         }
     }
@@ -113,7 +125,7 @@ impl VpnEngine for AnyConnectEngine {
                     .map_err(|e| VpnError::Rejected(e.to_string()))
             } => result?,
         };
-        let config = match policy::tunnel(&params, &attempt.allow) {
+        let config = match policy::tunnel(&params, &attempt.allow, &attempt.allow6) {
             Ok(config) => config,
             Err(error) => {
                 let _ = timeout(
@@ -202,8 +214,13 @@ async fn pump(
                 waiting = false;
                 match event {
                     Event::Probe(token) => channel.send(Outbound::Reply(&token)).await.map_err(lost)?,
-                    Event::Ipv4(ip) => {
-                        if !inbound_allowed(&ip, mtu, &config.routes, local) {
+                    Event::Ipv4(ip) | Event::Ipv6(ip) => {
+                        let allowed = if ip[0] >> 4 == 6 {
+                            policy::allowed6(&ip, config, Direction::Inbound)
+                        } else {
+                            inbound_allowed(&ip, mtu, &config.routes, local)
+                        };
+                        if !allowed {
                             dropped(Direction::Inbound);
                             continue;
                         }
@@ -221,11 +238,15 @@ async fn pump(
             }
             packet = packets.from_netstack.recv() => {
                 let Some(packet) = packet else { return Ok(()) };
-                if ipv4_source(&packet) != Some(local) || !outbound_allowed(&packet, mtu, &config.routes) {
+                let record = if ipv4_source(&packet) == Some(local) && outbound_allowed(&packet, mtu, &config.routes) {
+                    Outbound::Ipv4(&packet)
+                } else if policy::allowed6(&packet, config, Direction::Outbound) {
+                    Outbound::Ipv6(&packet)
+                } else {
                     dropped(Direction::Outbound);
                     continue;
-                }
-                channel.send(Outbound::Ipv4(&packet)).await.map_err(lost)?;
+                };
+                channel.send(record).await.map_err(lost)?;
             }
         }
         // Only a successful write moves the outbound keepalive deadline.

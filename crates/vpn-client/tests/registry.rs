@@ -15,7 +15,7 @@ fn protocols_lists_compiled_engines_in_order() {
         #[cfg(feature = "fortissl")]
         (ProtocolKind::FortiSsl, false, true),
         #[cfg(feature = "anyconnect")]
-        (ProtocolKind::AnyConnect, false, false),
+        (ProtocolKind::AnyConnect, true, false),
         #[cfg(feature = "sstp")]
         (ProtocolKind::Sstp, false, false),
         #[cfg(feature = "mock")]
