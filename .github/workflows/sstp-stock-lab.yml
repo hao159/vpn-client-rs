@@ -1,12 +1,18 @@
-name: SSTP stock peer trial
+name: SSTP stock peer lab
 on:
   push:
     branches: [ci/night-lab-sstp-stock]
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
   softether:
-    if: github.repository == 'hao159/vpn-client-rs' && github.ref == 'refs/heads/ci/night-lab-sstp-stock'
+    # No pull_request or pull_request_target trigger. Do not consume an
+    # arbitrary ref, endpoint, secret or prebuilt artifact from a PR.
+    if: >-
+      github.repository == 'hao159/vpn-client-rs' &&
+      ((github.event_name == 'push' && github.ref == 'refs/heads/ci/night-lab-sstp-stock') ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
