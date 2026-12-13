@@ -1,5 +1,6 @@
 """One local stock ocserv session. No remote address, user or credential inputs."""
 
+from collections import Counter
 import contextlib
 import ipaddress
 import os
@@ -20,7 +21,14 @@ SERVICE = "192.0.2.7"
 LEASES = ipaddress.ip_network("10.217.0.0/24")
 USER = "fixture"
 CASE = "stock_ocserv_ipv4_echo"
-STAGES = ("configured", "connected", "policy", "dns", "tcp", "udp", "disconnected")
+STAGES = ("configured", "connected", "policy", "dns", "tcp connected", "tcp written",
+          "tcp read", "tcp", "udp bound", "udp sent", "udp", "disconnected")
+ERRORS = ("stack closed", "stack refused or reset", "stack connect timeout", "address family",
+          "address in use", "datagram truncated", "other stack error", "session unavailable",
+          "connection reset", "not connected", "broken pipe", "short read", "other I/O error",
+          "RNG", "TCP payload mismatch", "short UDP send", "UDP reply mismatch", "UDP timeout")
+COUNTERS = ("source rejected", "dns", "tcp accepted", "tcp read", "tcp", "udp",
+            "peer timeout", "peer reset", "peer error")
 
 
 def require(condition):
@@ -75,9 +83,21 @@ def dns_reply(data):
 
 class Handler(socketserver.BaseRequestHandler):
     def handle(self):
+        try:
+            self.respond()
+        except TimeoutError:
+            self.server.counts["peer timeout"] += 1
+        except (ConnectionResetError, BrokenPipeError):
+            self.server.counts["peer reset"] += 1
+        except Exception:
+            self.server.counts["peer error"] += 1
+
+    def respond(self):
         # A direct kernel connection cannot pass: only VPN lease sources count.
         source = self.client_address[0]
-        require(ipaddress.ip_address(source) in LEASES)
+        if ipaddress.ip_address(source) not in LEASES:
+            self.server.counts["source rejected"] += 1
+            return
         if isinstance(self.request, tuple):
             data, sock = self.request
             if self.server.server_address[1] == 53:
@@ -85,14 +105,22 @@ class Handler(socketserver.BaseRequestHandler):
             else:
                 require(len(data) == 32)
                 payload, label = data, "udp"
-            self.server.seen.add((label, source))
-            sock.sendto(payload, self.client_address)
+            require(sock.sendto(payload, self.client_address) == len(payload))
         else:
+            self.server.counts["tcp accepted"] += 1
             self.request.settimeout(5)
-            payload = self.request.recv(32, socket.MSG_WAITALL)
-            require(len(payload) == 32)
-            self.server.seen.add(("tcp", source))
+            # A stream read can be short even with MSG_WAITALL (in particular
+            # Python timeout mode uses a nonblocking socket).
+            payload = bytearray()
+            while len(payload) < 32:
+                part = self.request.recv(32 - len(payload))
+                require(part)
+                payload.extend(part)
+            self.server.counts["tcp read"] += 1
             self.request.sendall(payload)
+            label = "tcp"
+        self.server.seen.add((label, source))
+        self.server.counts[label] += 1
 
 
 def single_cookie(raw):
@@ -122,7 +150,9 @@ def login_failure(stderr):
 def verify_result(result, emit=True):
     # Retain only markers from our fixed allowlist. Never print arbitrary
     # subprocess output, Rust panic data or login diagnostics.
-    completed = [s for s in STAGES if ("fixture: " + s).encode() in result.stderr.splitlines()]
+    allowed = {("fixture: " + s).encode(): s for s in STAGES}
+    allowed.update({("fixture error: " + e).encode(): "error: " + e for e in ERRORS})
+    completed = [allowed[line] for line in result.stderr.splitlines() if line in allowed]
     if emit:
         for marker in completed:
             stage(marker)
@@ -158,11 +188,13 @@ def exercise():
     del login
     stage("one-use cookie issued")
     seen = set()
+    counts = Counter()
     with contextlib.ExitStack() as stack:
         for server, port in [(socketserver.TCPServer, 18080),
                              (socketserver.UDPServer, 18080), (socketserver.UDPServer, 53)]:
             sock = stack.enter_context(server((SERVICE, port), Handler))
             sock.seen = seen
+            sock.counts = counts
             thread = threading.Thread(target=sock.serve_forever, args=(0.05,), daemon=True)
             thread.start()
             stack.callback(sock.shutdown)
@@ -170,7 +202,9 @@ def exercise():
                         input=cookie, stdout=sp.PIPE, stderr=sp.PIPE, timeout=25,
                         env={"VPNRS_OCSERV_FIXTURE": "1"})
         del cookie
-        verify_result(result)
+    stage("lease-source service counts: " + ", ".join(f"{key}={counts[key]}" for key in COUNTERS))
+    verify_result(result)
+    require(not any(counts[key] for key in ("source rejected", "peer timeout", "peer reset", "peer error")))
     require({kind for kind, _ in seen} == {"tcp", "udp", "dns"})
     require(len({ip for _, ip in seen}) == 1)
     stage("three services verified the same VPN lease")
@@ -251,6 +285,23 @@ def preflight():
         except RuntimeError:
             continue
         raise RuntimeError("incomplete Rust evidence accepted")
+    # The TCP peer must collect segmented requests without accepting a
+    # short echo, and must count only simulated lease sources.
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    peer = SimpleNamespace(counts=Counter(), seen=set())
+    stream = Mock()
+    stream.recv.side_effect = [b"x" * 12, b"y" * 20]
+    Handler(stream, ("10.217.0.2", 1234), peer)
+    stream.sendall.assert_called_once_with(b"x" * 12 + b"y" * 20)
+    require(peer.counts["tcp"] == 1)
+    short = Mock()
+    short.recv.side_effect = [b"x", b""]
+    Handler(short, ("10.217.0.2", 1234), peer)
+    short.sendall.assert_not_called()
+    require(peer.counts["peer error"] == 1 and peer.counts["tcp"] == 1)
+    Handler(short, ("127.0.0.1", 1234), peer)
+    require(peer.counts["source rejected"] == 1 and peer.counts["tcp accepted"] == 2)
     for kind in (1, 28):
         query = b"\x12\x34\x01\x00\x00\x01" + bytes(6) + b"\x04echo\x04test\0" + struct.pack("!HH", kind, 1)
         reply = dns_reply(query)

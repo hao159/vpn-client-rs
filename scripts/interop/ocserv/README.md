@@ -2,8 +2,14 @@
 
 **Live gate pending.** The [first hosted run](https://github.com/hao159/vpn-client-rs/actions/runs/49126014593)
 stopped during the stock login step before Rust ran. That version did not
-distinguish a login failure from an unsupported output format. Local
-preflight alone is not interoperability.
+distinguish a login failure from an unsupported output format. The
+[second run](https://github.com/hao159/vpn-client-rs/actions/runs/49126751351)
+completed the stock login, Rust TLS/CSTP connection, IPv4 route and DNS
+assertions, but not the TCP echo assertion. UDP echo and disconnect were
+not reached. The next test separates connect, write, read and payload checks,
+records only fixed counters and error categories, and still requires both
+exact echoes and teardown even when one transport fails. Local preflight
+alone is not interoperability.
 This is a dedicated Linux CI fixture, not a tool to connect to a VPN.
 
 ## Local preflight
