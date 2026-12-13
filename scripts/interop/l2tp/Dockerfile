@@ -12,11 +12,12 @@ COPY strongswan.conf /etc/strongswan.conf
 COPY swanctl.conf /etc/swanctl/swanctl.conf
 COPY xl2tpd.conf /etc/xl2tpd/xl2tpd.conf
 RUN chmod 755 /init /client && mkdir -p /out && \
-    find bin sbin lib lib64 dev proc run sys tmp etc usr var -xdev \
+    find bin sbin lib lib64 etc usr var -xdev \
         \( -path 'usr/lib/modules/*/kernel/drivers' -o -path 'usr/share/doc' -o -path 'var/lib/apt' \) -prune \
         -o -print0 > /tmp/files && \
+    find usr/lib/modules/*/kernel/drivers usr/lib/modules/*/kernel/drivers/net -maxdepth 0 -print0 >> /tmp/files && \
     find usr/lib/modules/*/kernel/drivers/net -name 'veth.ko*' -print0 >> /tmp/files && \
-    printf 'init\0client\0' >> /tmp/files && \
+    printf 'dev\0proc\0sys\0tmp\0run\0init\0client\0' >> /tmp/files && \
     cpio -o -0 --format=newc < /tmp/files > /out/ramfs && chmod 644 /out/ramfs /kernel
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends qemu-system-x86

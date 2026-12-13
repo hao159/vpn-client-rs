@@ -35,6 +35,10 @@ ip -n client link set lo up
 ip -n client addr add 192.0.2.4/24 dev rust
 ip -n client link set rust up
 [[ -z "$(ip route show default)" && -z "$(ip -n client route show default)" ]]
+# Keep plaintext L2TP blocked on the guest gateway before/after the
+# transport child; charon's exact negotiated policies take precedence.
+ip xfrm policy add dir in src 192.0.2.4 dst 192.0.2.5 proto udp dport 1701 priority 2147483647 action block
+ip xfrm policy add dir out src 192.0.2.5 dst 192.0.2.4 proto udp sport 1701 priority 2147483647 action block
 stage "private link ready"
 umask 077
 mkdir -p /run/xl2tpd /run/client /etc/swanctl/{x509ca,x509,private,conf.d}
