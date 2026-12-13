@@ -481,6 +481,16 @@ func (b *loopbackBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 	if err != nil {
 		return nil, 0, err
 	}
+	// Our loopback bind bypasses wireguard-go's standard conn/controlfns.go.
+	// Match its per-socket queue requests before starting traffic. Otherwise
+	// bursts arriving while the consumer is descheduled can overflow the
+	// small default UDP queue. The OS may clamp either value; do not adjust
+	// host limits or request any privileged override.
+	const socketBuffer = 7 << 20
+	readErr := c.SetReadBuffer(socketBuffer)
+	writeErr := c.SetWriteBuffer(socketBuffer)
+	log.Printf("udp buffer requests: %d bytes each, read error=%v, write error=%v",
+		socketBuffer, readErr, writeErr)
 	b.c = c
 	receive := func(packets [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
 		n, from, err := c.ReadFromUDPAddrPort(packets[0])
