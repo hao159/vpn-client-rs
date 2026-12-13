@@ -36,15 +36,19 @@ def certs():
 
     openssl("req", "-new", "-x509", "-days", "1", "-newkey", "rsa:2048", "-noenc",
             "-subj", "/CN=Ephemeral CA", "-keyout", "issuer.key", "-out", "issuer.crt",
-            "-addext", "basicConstraints=critical,CA:TRUE")
+            "-addext", "basicConstraints=critical,CA:TRUE",
+            "-addext", "keyUsage=critical,keyCertSign,cRLSign")
     for serial, name in enumerate(["server", "one", "two"], 2):
         openssl("req", "-new", "-newkey", "rsa:2048", "-noenc", "-subj", f"/CN={name}.test",
                 "-keyout", f"{name}.key", "-out", "tmp.csr")
         eku = "serverAuth" if name == "server" else "clientAuth"
-        Path("leaf.ext").write_text(f"basicConstraints=CA:FALSE\nextendedKeyUsage={eku}\n"
+        Path("leaf.ext").write_text("basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n"
+                                    f"extendedKeyUsage={eku}\n"
                                     f"subjectAltName=DNS:{name}.test\n")
         openssl("x509", "-req", "-in", "tmp.csr", "-CA", "issuer.crt", "-CAkey", "issuer.key",
                 "-days", "1", "-set_serial", str(serial), "-extfile", "leaf.ext", "-out", f"{name}.crt")
+        openssl("verify", "-x509_strict", "-purpose", "sslserver" if name == "server" else "sslclient",
+                "-verify_hostname", f"{name}.test", "-CAfile", "issuer.crt", f"{name}.crt")
     Path("issuer.key").unlink()
 
 
