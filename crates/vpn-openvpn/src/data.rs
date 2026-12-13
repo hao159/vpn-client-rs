@@ -107,13 +107,14 @@ pub(crate) struct DataChannel {
 }
 
 impl DataChannel {
-    /// Splits the TLS-EKM block of key id 0: client→server keys first. `client` selects
-    /// our side.
+    /// Convenience constructor for fixtures with the initial key.
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn new(keys: &KeyMaterial, peer_id: u32, client: bool) -> Self {
         Self::for_key(0, keys, peer_id, client)
     }
 
-    /// [`DataChannel::new`] for key id `key_id` (0..=7).
+    /// Splits the TLS-EKM block for key id `key_id` (0..=7): client→server
+    /// keys first. `client` selects our side.
     pub(crate) fn for_key(key_id: u8, keys: &KeyMaterial, peer_id: u32, client: bool) -> Self {
         debug_assert!(key_id < 8, "key ids are three bits");
         let half = KEY_MATERIAL_LEN / 2;
