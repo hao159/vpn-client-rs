@@ -4,8 +4,9 @@ set -euo pipefail
 umask 077
 here="$(cd "$(dirname "$0")" && pwd)"
 cd "$here/../../.."
-if [[ $# != 1 && ( $# != 2 || "${2:-}" != --dual ) || ! "${1:-}" =~ ^--(preflight|prepare|run)$ ]]; then
-    echo "Usage: bash scripts/interop/ocserv/run.sh --preflight|--prepare|--run [--dual]" >&2
+if [[ ! "${1:-}" =~ ^--(preflight|prepare|run)$ ||
+      ( $# != 1 && ( $# != 2 || ! "$2" =~ ^--(dual|disjoint)$ ) ) ]]; then
+    echo "Usage: bash scripts/interop/ocserv/run.sh --preflight|--prepare|--run [--dual|--disjoint]" >&2
     exit 2
 fi
 if [[ $(id -u) == 0 || $(uname -sm) != 'Linux x86_64' ]]; then
@@ -33,10 +34,13 @@ fi
 mode=()
 ipv6=(--sysctl net.ipv6.conf.default.disable_ipv6=1)
 synthetic=userspace_tcp_udp_dns_and_route_filter_over_verified_tls
-if [[ "${2:-}" == --dual ]]; then
-    mode=(--dual)
+if [[ $# == 2 ]]; then
+    mode=("$2")
     ipv6=(--sysctl net.ipv6.conf.all.disable_ipv6=0 --sysctl net.ipv6.conf.default.disable_ipv6=0)
     synthetic=dual_stack_ipv6_tcp_dns_and_same_port_udp_enforce_split_policy
+    if [[ "$2" == --disjoint ]]; then
+        synthetic=disjoint_ipv6_policy_cannot_downgrade_to_ipv4_only
+    fi
 fi
 unset DOCKER_CONTEXT DOCKER_HOST DOCKER_TLS_VERIFY DOCKER_CERT_PATH BUILDX_BUILDER BUILDKIT_HOST
 docker_local() { docker --host unix:///var/run/docker.sock "$@"; }
@@ -50,6 +54,14 @@ cleanup() {
         docker_local rm --force "$cid" >/dev/null || rc=1
         remaining="$(docker_local ps --all --quiet --filter "id=$cid")" || rc=1
         [[ -z "$remaining" ]] || rc=1
+    fi
+    if [[ -f "$work/before.txt" ]]; then
+        if "$here/../host-snapshot.sh" "$work/after.txt" && cmp -s "$work/before.txt" "$work/after.txt"; then
+            echo "host-snapshot: PASS"
+        else
+            echo "host-snapshot: FAILED" >&2
+            rc=1
+        fi
     fi
     rm -rf -- "$work" || rc=1
     exit "$rc"
@@ -70,7 +82,7 @@ if len(paths) != 1:
 shutil.copyfile(paths[0], sys.argv[1])
 os.chmod(sys.argv[1], 0o755)
 ' "$work/live_ocserv"
-[[ "$("$work/live_ocserv" --ignored --list --format terse)" == $'stock_ocserv_dual_stack_echo: test\nstock_ocserv_ipv4_echo: test' ]]
+[[ "$("$work/live_ocserv" --ignored --list --format terse)" == $'stock_ocserv_disjoint_ipv6: test\nstock_ocserv_dual_stack_echo: test\nstock_ocserv_ipv4_echo: test' ]]
 if [[ "$1" == --preflight ]]; then
     # One local simulated peer. Reject a renamed, skipped or filtered-out case.
     cargo test --offline --locked -p vpn-client-rs --no-default-features --features anyconnect \
@@ -84,7 +96,7 @@ fi
 
 # Minimal build context. Install stock packages before creating credentials.
 cp "$here/"{Dockerfile,lab.py,ocserv.conf} "$work/"
-if [[ "${2:-}" == --dual ]]; then
+if [[ $# == 2 ]]; then
     # The only DNS resolver is on the IPv6 route. Provide one host lease
     # per family, never a default route; MTU includes the tunnel overhead.
     sed -i -e '/^dns = /d' -e 's/^mtu = .*/mtu = 1460/' \
@@ -113,6 +125,9 @@ image="$(docker_local image inspect --format '{{.Id}}' "$tag")" || {
     exit 1
 }
 [[ "$image" =~ ^sha256:[a-f0-9]{64}$ ]]
+# No build after this point. Host snapshots stay private and are discarded
+# by the exit trap, including after a failed session.
+"$here/../host-snapshot.sh" "$work/before.txt"
 # Private namespace: no host mounts, network, port publishing or host routes.
 # Only the local server and setup need privileges. No NEWNET/SYS_ADMIN,
 # disabled seccomp, privileged mode or host Docker access inside the fixture.

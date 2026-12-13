@@ -39,5 +39,9 @@ jobs:
           bash scripts/interop/ocserv/run.sh --preflight "${mode[@]}"
           bash scripts/interop/ocserv/run.sh --prepare "${mode[@]}"
           bash scripts/interop/ocserv/run.sh --run "${mode[@]}"
+          if [[ "$STACK" == dual ]]; then
+            bash scripts/interop/ocserv/run.sh --preflight --disjoint
+            bash scripts/interop/ocserv/run.sh --run --disjoint
+          fi
           git diff --exit-code -- Cargo.lock
       # No caches, artifacts, credential inputs or persistent daemon.

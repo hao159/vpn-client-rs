@@ -24,7 +24,10 @@ const FIELDS: &[u8] = b"\r\nUser-Agent: vpn-client-rs\r\n\
     X-CSTP-Version: 1\r\nX-CSTP-Address-Type: ";
 const V4: &[u8] = b"IPv4\r\n";
 const DUAL: &[u8] = b"IPv6,IPv4\r\nX-CSTP-Full-IPv6-Capability: true\r\n";
-const SUFFIX: &[u8] = b"X-CSTP-MTU: 1406\r\nCookie: webvpn=";
+// Supply both the link budget and the legacy data ceiling. A peer that
+// infers a link from the legacy hint alone can otherwise offer a payload
+// larger than we accept. This is a conservative estimate, not path probing.
+const SUFFIX: &[u8] = b"X-CSTP-Base-MTU: 1406\r\nX-CSTP-MTU: 1406\r\nCookie: webvpn=";
 
 /// Bounded, sanitized errors. No underlying TLS/IO error, request or response
 /// bytes are retained.
