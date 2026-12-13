@@ -219,3 +219,49 @@ fn address_only_ipcp_negotiates_both_endpoints_over_protected_ppp() {
         Some(([192, 0, 2, 42].into(), [192, 0, 2, 1].into()))
     );
 }
+
+// Test-only observation, after successful ESP authentication, replay,
+// length and both port checks. No packet content leaves this thread.
+// The guest test runs alone on a single-thread Tokio runtime.
+thread_local! {
+    static NO_CHECKSUM_SCCRP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn observe_missing_checksum(frame: &[u8]) {
+    // RFC 2661 control header, exact recipient, Ns=0, Nr=1, Message
+    // Type AVP SCCRP. This identifies a refusal, not a parsed agreement.
+    if frame.len() >= 20
+        && frame[..2] == [0xc8, 2]
+        && usize::from(u16::from_be_bytes([frame[2], frame[3]])) == frame.len()
+        && frame[4..6] == IDS.tunnel.get().to_be_bytes()
+        && frame[6..20] == [0, 0, 0, 0, 0, 1, 0x80, 8, 0, 0, 0, 0, 0, 2]
+    {
+        NO_CHECKSUM_SCCRP.set(true);
+    }
+}
+
+pub(crate) fn take_missing_checksum_sccrp() -> bool {
+    NO_CHECKSUM_SCCRP.replace(false)
+}
+
+#[test]
+fn authenticated_sccrp_without_udp_checksum_is_identified_but_not_delivered() {
+    use super::Payload;
+    let (mut client, mut peer) = pair();
+    let mut udp = smoltcp::wire::UdpPacket::new_unchecked(vec![0; SCCRP.len() + 8]);
+    udp.set_src_port(PEER.port());
+    udp.set_dst_port(LOCAL.port());
+    udp.set_len((8 + SCCRP.len()) as u16);
+    udp.payload_mut().copy_from_slice(SCCRP);
+    let mut packet = vec![];
+    peer.esp
+        .seal_as(Payload::TransportUdp, udp.as_ref(), &mut packet)
+        .unwrap();
+    assert!(!take_missing_checksum_sccrp());
+    assert!(client.open(&packet).unwrap().is_none());
+    assert!(take_missing_checksum_sccrp());
+    assert!(client.open(&packet).unwrap().is_none());
+    assert!(!take_missing_checksum_sccrp());
+    assert!(client.open(&peer.seal(SCCRP).unwrap()).unwrap().is_some());
+    assert!(!take_missing_checksum_sccrp());
+}

@@ -1,0 +1,159 @@
+#!/bin/bash
+# PID 1, only within the isolated guest created in Dockerfile.
+set -euo pipefail
+[[ $$ == 1 ]] || exit 2
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+stage() { echo "LAB: $*"; }
+stop() {
+    trap - EXIT
+    busybox poweroff -f
+}
+trap stop EXIT
+failure() {
+    stage "failed at guest line $1"
+    # Never return logs or command arguments, only fixed diagnostic labels.
+    if [[ -r /proc/net/xfrm_stat ]]; then
+        awk '$1 ~ /^Xfrm[A-Za-z]+$/ && $2 ~ /^[1-9][0-9]*$/ {print "LAB: " $1, $2}' /proc/net/xfrm_stat
+    fi
+    local file marker
+    for file in xfrm daemon load charon lns test peer data; do
+        [[ -f /run/$file.log ]] || continue
+        for marker in 'invalid' 'No such file' 'not supported' 'Operation not permitted' \
+                      'failed to load' 'not found' 'no socket' 'failed to bind' 'Unknown field' \
+                      'no private key' 'unknown option' 'connecting to' 'not available'; do
+            if grep -Fiq "$marker" "/run/$file.log"; then stage "$file: $marker"; fi
+        done
+    done
+}
+trap 'failure "$LINENO"' ERR
+stage boot
+mount -t devtmpfs devtmpfs /dev
+exec </dev/console >/dev/console 2>&1
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t tmpfs tmpfs /run
+[[ $(ls /sys/class/net) == lo ]]
+stage "kernel $(uname -r)"
+for p in strongswan-charon xl2tpd; do
+    stage "$p $(dpkg-query -W -f='${Version}' "$p")"
+done
+modprobe veth
+modprobe xfrm_user
+modprobe esp4
+modprobe aesni_intel || true
+ip link set lo up
+ip netns add client
+ip link add gateway type veth peer name rust
+ip link set rust netns client
+ip addr add 192.0.2.5/24 dev gateway
+ip link set gateway up
+ip -n client link set lo up
+ip -n client addr add 192.0.2.4/24 dev rust
+ip -n client link set rust up
+[[ -z "$(ip route show default)" && -z "$(ip -n client route show default)" ]]
+# Keep plaintext L2TP blocked on the guest gateway before/after the
+# transport child; charon's exact negotiated policies take precedence.
+ip xfrm policy add dir in priority 2147483647 action block src 192.0.2.4/32 dst 192.0.2.5/32 proto 17 dport 1701 2>/run/xfrm.log
+ip xfrm policy add dir out priority 2147483647 action block src 192.0.2.5/32 dst 192.0.2.4/32 proto 17 sport 1701 2>/run/xfrm.log
+stage "private link ready"
+umask 077
+mkdir -p /run/xl2tpd /run/client /etc/swanctl/{x509ca,x509,private,conf.d}
+cd /run
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 \
+    -subj /CN=temporary.lab.test -addext basicConstraints=critical,CA:TRUE \
+    -addext keyUsage=critical,keyCertSign,cRLSign -keyout ca.key -out client/ca.crt 2>/dev/null
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=gateway.lab.test \
+    -keyout /etc/swanctl/private/gw.key -out gw.csr 2>/dev/null
+cat > gw.ext <<'EXT'
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature
+extendedKeyUsage=serverAuth,1.3.6.1.5.5.7.3.17
+subjectAltName=DNS:gateway.lab.test
+subjectKeyIdentifier=hash
+authorityKeyIdentifier=keyid
+EXT
+openssl x509 -req -in gw.csr -CA client/ca.crt -CAkey ca.key -days 2 -extfile gw.ext \
+    -out /etc/swanctl/x509/gw.crt 2>/dev/null
+cp client/ca.crt /etc/swanctl/x509ca/ca.crt
+openssl rand -hex 16 | tr -d '\n' > client/pass
+printf 'secrets {\n eap-lab {\n id = vpnrs@lab.test\n secret = "%s"\n }\n}\n' \
+    "$(cat client/pass)" > /etc/swanctl/conf.d/lab.conf
+chown -R 65534:65534 /run/client
+stage "PKI ready"
+/usr/lib/ipsec/charon > /run/daemon.log 2>&1 &
+for _ in {1..70}; do [[ ! -S /run/charon.vici ]] || break; sleep .15; done
+swanctl --load-all --noprompt > /run/load.log 2>&1
+check_cleanup() {
+    # Allow netlink deletion to finish. Assert both IKE and kernel state
+    # have disappeared; never print addresses or keying material.
+    for _ in {1..30}; do
+        swanctl --list-sas >/run/sas.log 2>/dev/null || exit 1
+        ip xfrm state list nokeys >/run/state.log || exit 1
+        if [[ ! -s /run/sas.log && ! -s /run/state.log ]]; then
+            stage "IKE and kernel state removed"
+            return 0
+        fi
+        sleep .1
+    done
+    stage "teardown incomplete"
+    exit 1
+}
+# First test does not start or require xl2tpd. Stock charon and kernel
+# transport-mode XFRM carry a scripted, mutually authenticated LNS.
+stage "stock IPsec ready. starting scripted PPP"
+mkdir -m 700 /run/lns
+chown 65533:65533 /run/lns
+setpriv --reuid=65533 --regid=65533 --clear-groups --no-new-privs \
+    env -i VPNRS_L2TP_GUEST=1 /client --exact --ignored --nocapture \
+    handshake::transport::socket::lab::scripted_lns >/run/peer.log 2>&1 &
+peer_pid=$!
+for _ in {1..80}; do [[ ! -f /run/lns/ready ]] || break; sleep .15; done
+[[ -f /run/lns/ready ]]
+for f in ca.der client.der key.der; do
+    install -m 600 -o 65534 -g 65534 "/run/lns/$f" "/run/client/$f"
+done
+result=0
+ip netns exec client setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs \
+    env -i VPNRS_L2TP_GUEST=1 /client --exact --ignored --nocapture \
+    handshake::transport::socket::lab::scripted_ppp >/run/data.log 2>&1 || result=$?
+for match in 'child confirmed' 'mutual PPP and IPCP' 'UDP and TCP echoed' 'protected StopCCN and IKE DELETE'; do
+    if grep -Fq "l2tp: $match" /run/data.log; then stage "$match"; else result=1; fi
+done
+if [[ "$result" != 0 ]]; then
+    for f in data peer; do
+        if grep -q 'panicked at' "/run/$f.log"; then
+            # A line number is sufficient; never display payloads, credentials or traces.
+            line="$(sed -nE 's/.*panicked at [^:]+:([0-9]+):[0-9]+:.*/\1/p' "/run/$f.log" | head -1)"
+            stage "$f test failed at line $line"
+        fi
+    done
+    for marker in Timeout Rejected Unsupported Handshake SessionClosed; do
+        if grep -Fq "$marker" /run/data.log; then stage "data error: $marker"; fi
+    done
+    failure "$LINENO"
+    exit 1
+fi
+wait "$peer_pid"
+for f in peer data; do
+    grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored;' "/run/$f.log"
+done
+[[ "$(grep -Ec 'CHILD_SA l2tp\{[0-9]+\} established' /run/charon.log)" == 1 ]]
+check_cleanup
+stage "stock IPsec and scripted PPP passed"
+# A new IKE/ESP association with unmodified xl2tpd. This independent
+# diagnostic requires a specific authenticated policy refusal, not a timeout.
+xl2tpd -D > /run/lns.log 2>&1 &
+lns_pid=$!
+for _ in {1..70}; do ss -lun | grep -q '192.0.2.5:1701' && break; sleep .15; done
+kill -0 "$lns_pid"
+ss -lun | grep -q '192.0.2.5:1701'
+stage "stock gateway ready"
+ip netns exec client setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs \
+    env -i VPNRS_L2TP_GUEST=1 /client --exact --ignored --nocapture \
+    handshake::transport::socket::stock_checksum_policy >/run/test.log 2>&1
+grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored;' /run/test.log
+grep -Fq 'l2tp: authenticated SCCRP missing checksum refused and IKE DELETE acknowledged' /run/test.log
+[[ "$(grep -Ec 'CHILD_SA l2tp\{[0-9]+\} established' /run/charon.log)" == 2 ]]
+check_cleanup
+stage "stock xl2tpd authenticated SCCRP refused: missing UDP checksum"
+stage passed

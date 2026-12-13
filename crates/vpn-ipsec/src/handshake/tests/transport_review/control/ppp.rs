@@ -5,10 +5,9 @@ use crate::handshake::transport::control::ppp::Ppp;
 use std::time::Duration;
 use tokio::time::advance;
 use vpn_core::VpnError;
-use vpn_l2tp::{EapTls, EspTransport, Gateway, Phase};
+use vpn_l2tp::{EapTls, EspTransport, Phase};
 
-#[path = "../../../../../../vpn-l2tp/tests/common/eap_tls.rs"]
-mod peer;
+use crate::handshake::ppp_peer as peer;
 
 const ADDRESS: &[u8] = &[0x80, 0x21, 1, 9, 0, 10, 3, 6, 192, 0, 2, 1];
 
