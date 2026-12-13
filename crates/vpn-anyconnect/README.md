@@ -5,6 +5,13 @@ opens one TCP connection to a caller-selected numeric endpoint, never resolves
 the gateway through host DNS, and does not change OS settings, drive a browser,
 or acquire a login token. It has no profile or CLI support.
 
+To use the library, enable feature `anyconnect` on `vpn-client-rs`. Wrap
+`AnyConnectConfig::new(endpoint, tls_name, ca_der, cookie, allowed_routes)?`
+in `ConnectConfig::AnyConnect` and pass it to `VpnClient::connect`. The
+resulting `Session` exposes `tcp_connect`, `udp_bind`, `resolve`, events and
+`disconnect`. Rebinding is not supported. Supply the unquoted cookie value,
+not a cookie header, and obtain a new one for each connection.
+
 A new `AnyConnectConfig` requires a fresh authorized cookie, TLS identity,
 DER CA and 1–64 explicit non-default local IPv4 routes. The engine intersects
 these routes with the peer's split includes, subtracts split exclusions and
@@ -53,6 +60,15 @@ in-memory duplex stream. It checks TLS 1.2 and 1.3, wrong name or root,
 a CONNECT refusal, coalesced/fractured messages, a DPD reply, IPv4 roundtrip,
 timeouts, backpressure and close. It does not test independent implementations.
 All packets and cookies in the fixtures are synthetic.
+
+The facade smoke test uses a loopback TCP listener, ephemeral TLS CA, and
+a second in-process IP stack instead of a gateway. It exercises the public
+session's TCP and UDP echo, DNS, DPD response, route enforcement, disconnect,
+and rejection of disjoint policies and rebinding. Run it with:
+
+```sh
+cargo test --locked -p vpn-client-rs --no-default-features --features anyconnect --test anyconnect_offline
+```
 
 ## Before claiming gateway compatibility
 
