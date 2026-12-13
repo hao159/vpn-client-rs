@@ -5,7 +5,7 @@
 # teardown and snapshot errors separately. The fixture compares the VM's IPsec kernel
 # modules before up, after charon starts, and after down.
 #
-# usage: run-m3.sh [--leak-audit] <oracle|probe|kat|kat-rekey|rollback <step>|<cargo case>|all|all-lab|all-long|cli|check-exact-filter <name>>
+# usage: run-m3.sh [--leak-audit] <oracle|probe|kat|kat-rekey|rollback <step>|<cargo case>|all|all-lab|all-long|client-natt|cli|check-exact-filter <name>>
 #   --leak-audit     run the case's audited test under strace with scripts/leak/audit.sh
 #                    rules: echo (live_ipsec_echo), or ike-rekey (live_ike_rekey, so its IKE
 #                    and CHILD SA rekeys are inside one audited tunnel); traces stay in the
@@ -26,6 +26,9 @@
 #   <cargo case>     probe, then one exact Cargo test as the case's own EAP user (see
 #                    CARGO_CASES): smoke, retry, data, echo, child-rekey, ike-rekey,
 #                    rekey-pfs, client-rekey, client-rekey-pfs, reauth, udp-dns
+#   client-natt      opt-in ONLY on a disposable native Linux Docker runner; no VM, no SSH.
+#                    Compare raw ESP (strongSwan control) to ESP-in-UDP (Rust client); always audits.
+#                    See docs/reports/interop-ipsec-client-natt.md. Not included in all.
 #   all              all-lab and all-long, then retry on a second (retry-variant) fixture
 #   all-lab          oracle, probe, smoke, data, echo on one lab fixture
 #   all-long         probe, then the rekey, reauthentication and UDP/DNS cases (60-105 s
@@ -85,7 +88,7 @@ fi
 
 case_cmd="${1:-}"
 if [ -z "$case_cmd" ]; then
-    echo "usage: run-m3.sh [--leak-audit] <oracle|probe|kat|kat-rekey|rollback <step>|<cargo case>|all|all-lab|all-long|cli|check-exact-filter <test-name>>" >&2
+    echo "usage: run-m3.sh [--leak-audit] <oracle|probe|kat|kat-rekey|rollback <step>|<cargo case>|all|all-lab|all-long|client-natt|cli|check-exact-filter <test-name>>" >&2
     exit 2
 fi
 
@@ -119,6 +122,7 @@ case "$case_cmd" in
     smoke|data|echo|child-rekey|ike-rekey|rekey-pfs|client-rekey|client-rekey-pfs|reauth|udp-dns)
         cargo_cases=("$case_cmd")
         ;;
+    client-natt) variant="client-natt"; run_prefix="m3natt"; cargo_cases=(echo); LEAK_AUDIT=1 ;;
     retry) variant="retry"; run_prefix="m3rt"; cargo_cases=(retry) ;;
     all) ;;
     all-lab) cargo_cases=(smoke data echo) ;;
@@ -153,8 +157,15 @@ for c in "${cargo_cases[@]}"; do
     fi
 done
 
-[ -n "${VPNRS_VM:-}" ] || fx_die "set VPNRS_VM (user@host of the Docker test VM)"
-source "$here/env.sh"
+if [ "$case_cmd" = client-natt ]; then
+    [ "${VPNRS_DISPOSABLE_DOCKER:-}" = 1 ] || fx_die "client-natt needs VPNRS_DISPOSABLE_DOCKER=1 on a disposable local Linux Docker lab"
+    [ "$(uname -s)" = Linux ] && [ -S /var/run/docker.sock ] && [ -c /dev/net/tun ] \
+        || fx_die "client-natt needs native Linux, a local Docker socket and /dev/net/tun"
+    command -v strace >/dev/null || fx_die "client-natt needs strace to compare both UDP endpoints"
+else
+    [ -n "${VPNRS_VM:-}" ] || fx_die "set VPNRS_VM (user@host of the Docker test VM)"
+    source "$here/env.sh"
+fi
 
 BASE_DIR="$REPO_ROOT/target/interop-m3"
 RUN_ID="${run_prefix}-$(date -u +%Y%m%d%H%M%S)-$$-$(fx_rand_hex 4)"
@@ -430,6 +441,11 @@ case "$case_cmd" in
     smoke|data|echo|retry|child-rekey|ike-rekey|rekey-pfs|client-rekey|client-rekey-pfs|reauth|udp-dns)
         run_probe
         run_cargo_case "$case_cmd"
+        ;;
+    client-natt)
+        run_oracle
+        run_cargo_case echo
+        "$here/m3-fixture.sh" natt-evidence | tee -a "$SUMMARY"
         ;;
     all-lab)
         run_oracle
