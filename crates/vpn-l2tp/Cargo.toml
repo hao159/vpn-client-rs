@@ -1,0 +1,11 @@
+[package]
+name = "vpn-l2tp"
+description = "In-memory L2TPv2 framing and single-call negotiation; not a VPN engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
