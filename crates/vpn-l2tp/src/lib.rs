@@ -68,6 +68,7 @@ pub struct Call {
     ns: u16,
     nr: u16,
     pending: Option<Vec<u8>>,
+    stop_before_ppp: bool,
 }
 
 impl Call {
@@ -84,6 +85,7 @@ impl Call {
             ns: 0,
             nr: 0,
             pending: None,
+            stop_before_ppp: false,
         };
         let start = call.send(0, Message::Start(local.tunnel));
         (call, start)
@@ -176,8 +178,15 @@ impl Call {
             }
             Message::ReplyCall(session) if self.phase == Phase::WaitCall && acked => {
                 self.peer_session = session.get();
-                self.phase = Phase::Ppp;
-                Some((self.peer_session, Message::ConfirmCall(self.speed)))
+                if self.stop_before_ppp {
+                    // An ICRQ was already sent. Finish its reliable flight,
+                    // then close the one-call tunnel without admitting PPP.
+                    self.phase = Phase::Stopping;
+                    Some((0, Message::Stop(self.local.tunnel)))
+                } else {
+                    self.phase = Phase::Ppp;
+                    Some((self.peer_session, Message::ConfirmCall(self.speed)))
+                }
             }
             Message::Stop(tunnel) if tunnel.get() == self.peer_tunnel => {
                 self.phase = Phase::Draining;

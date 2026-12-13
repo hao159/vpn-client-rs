@@ -68,12 +68,18 @@ impl EspTransport for Transport {
         if usize::from(udp.len()) != bytes.len()
             || udp.src_port() != self.remote.port()
             || udp.dst_port() != self.local.port()
-            || udp.checksum() == 0
-            || !udp.verify_checksum(
-                &IpAddress::Ipv4(*self.remote.ip()),
-                &IpAddress::Ipv4(*self.local.ip()),
-            )
         {
+            return Ok(None);
+        }
+        if udp.checksum() == 0 {
+            #[cfg(test)]
+            super::l2tp::observe_missing_checksum(udp.payload());
+            return Ok(None);
+        }
+        if !udp.verify_checksum(
+            &IpAddress::Ipv4(*self.remote.ip()),
+            &IpAddress::Ipv4(*self.local.ip()),
+        ) {
             return Ok(None);
         }
         Ok(Some(udp.payload().to_vec()))

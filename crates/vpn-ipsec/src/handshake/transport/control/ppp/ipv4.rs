@@ -112,6 +112,10 @@ impl PointToPoint<'_> {
         }
     }
 
+    pub(in crate::handshake) fn closed(&self) -> bool {
+        self.control.phase() == Phase::Closed
+    }
+
     pub(in crate::handshake) fn stop(&mut self) -> Result<Vec<u8>, VpnError> {
         self.control.stop()
     }
