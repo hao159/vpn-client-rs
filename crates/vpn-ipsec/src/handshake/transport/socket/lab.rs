@@ -282,10 +282,10 @@ async fn traffic(
     let mut link = data::setup(ex, client, IDS, auth, LOCAL, REMOTE).await?;
     assert_eq!(link.mtu(), 1024);
     eprintln!("l2tp: mutual PPP and IPCP");
-    let (net, chan) = stack(LOCAL);
+    let (net, mut chan) = stack(LOCAL);
     tokio::select! {
         _ = exercise(&net) => {},
-        result = data::relay(ex, &mut link, chan) => return result,
+        result = data::relay(ex, &mut link, &mut chan) => return result,
     }
     net.shutdown().await;
     data::stop(ex, link).await

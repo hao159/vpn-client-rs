@@ -84,10 +84,15 @@ stage "PKI ready"
 for _ in {1..70}; do [[ ! -S /run/charon.vici ]] || break; sleep .15; done
 swanctl --load-all --noprompt > /run/load.log 2>&1
 initial_policy="$(ip xfrm policy list)"
+child_count() {
+    # A responder may log the inbound and outbound halves of the same
+    # rekey separately. Count unique installed child IDs, not messages.
+    grep -Eo 'CHILD_SA l2tp\{[0-9]+\} established' /run/charon.log | sort -u | wc -l
+}
 check_cleanup() {
     # Allow netlink deletion to finish. Assert both IKE and kernel state
     # have disappeared; never print addresses or keying material.
-    for _ in {1..30}; do
+    for _ in {1..80}; do
         swanctl --list-sas >/run/sas.log 2>/dev/null || exit 1
         ip xfrm state list nokeys >/run/state.log || exit 1
         if [[ ! -s /run/sas.log && ! -s /run/state.log && "$(ip xfrm policy list)" == "$initial_policy" ]]; then
@@ -142,11 +147,13 @@ scripted_pass() {
     for f in peer data; do
         grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored;' "/run/$f.log"
     done
-    [[ "$(grep -Ec 'CHILD_SA l2tp\{[0-9]+\} established' /run/charon.log)" == "$pass" ]]
     if [[ "$pass" == 2 ]]; then
+        grep -Fq 'l2tp: PFS child and old DELETE acknowledged' /run/data.log
+        stage "PFS child rekey and old DELETE passed"
         grep -Fq 'l2tp: cancelled session fenced' /run/data.log
         stage "cancel fenced sockets and DNS"
     fi
+    [[ "$(child_count)" == "$((pass * 2 - 1))" ]]
     check_cleanup
     stage "public session and bidirectional LCP probes passed"
 }
@@ -166,7 +173,7 @@ ip netns exec client setpriv --reuid=65534 --regid=65534 --clear-groups --no-new
     handshake::transport::socket::stock_checksum_policy >/run/test.log 2>&1
 grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored;' /run/test.log
 grep -Fq 'l2tp: authenticated SCCRP missing checksum refused and IKE DELETE acknowledged' /run/test.log
-[[ "$(grep -Ec 'CHILD_SA l2tp\{[0-9]+\} established' /run/charon.log)" == 3 ]]
+[[ "$(child_count)" == 4 ]]
 check_cleanup
 stage "stock xl2tpd authenticated SCCRP refused: missing UDP checksum"
 stage passed

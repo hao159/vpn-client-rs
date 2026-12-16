@@ -101,6 +101,15 @@ async fn public_l2tp_lab_session() {
         let mut received = [0; 1024];
         assert_eq!(udp.recv_from(&mut received).await.unwrap(), (996, endpoint));
         assert_eq!(received[..996], bytes);
+        if std::env::var("VPNRS_L2TP_TEST_CANCEL").as_deref() == Ok("2") {
+            lab.rekey_child().await.unwrap();
+            assert!(matches!(
+                lab.rekey_child().await,
+                Err(Error::Vpn(vpn_core::VpnError::Unsupported(_)))
+            ));
+            assert_eq!(session.state(), SessionState::Connected);
+            eprintln!("l2tp: PFS child and old DELETE acknowledged");
+        }
         // The guest LNS rejects teardown unless both LCP directions were exercised.
         tokio::time::sleep(Duration::from_millis(6500)).await;
         let records = session.resolve("echo.test").await.unwrap();

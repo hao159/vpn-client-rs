@@ -270,9 +270,9 @@ async fn stock_checksum_policy() {
 pub(in crate::handshake) mod lab;
 
 #[cfg(feature = "l2tp-ipv4")]
-mod data;
+pub(in crate::handshake) mod data;
 
 #[cfg(feature = "l2tp-lab")]
 mod engine;
 #[cfg(feature = "l2tp-lab")]
-pub use engine::L2tpLabEngine;
+pub use engine::{L2tpLabControl, L2tpLabEngine};

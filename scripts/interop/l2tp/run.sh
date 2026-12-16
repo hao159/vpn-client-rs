@@ -29,7 +29,7 @@ shutil.copyfile(tests[0], sys.argv[1])
 os.chmod(sys.argv[1], 0o755)
 ' "$work/$1" "$2"
 }
-cargo test --locked --offline --lib -p vpn-ipsec --features l2tp-ipv4 --no-run --message-format=json |
+cargo test --locked --offline --lib -p vpn-ipsec --features l2tp-rekey --no-run --message-format=json |
     copy_binary client vpn_ipsec
 cargo test --locked --offline -p vpn-client-rs --no-default-features --features l2tp-lab \
     --test l2tp_lab --no-run --message-format=json | copy_binary consumer l2tp_lab
@@ -43,6 +43,7 @@ for test in cancelling_a_request_never_admits_ppp_and_requires_the_final_ack \
             protected_udp_socket_mutual_tls_ipcp_udp_tcp_echo_and_stop \
             ppp::ipv4::protected_echo_survives_ipcp_and_does_not_reset_the_parent_deadline \
             ppp::ipv4::silent_peer_stale_replies_and_busy_outbound_cannot_keep_the_child_alive \
+            ppp::ipv4::renewal::pfs_rekey_socket_retries_exact_marked_request_and_ignores_stale_esp \
             ppp::ipv4::post_ipcp_echo_budget_and_renegotiation_stay_fail_closed; do
     "$work/client" --exact "handshake::tests::transport_review::control::$test" |
         grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;'

@@ -72,7 +72,7 @@ fn full_inbound_queue_drops_one_packet_but_closed_stack_ends_the_call() {
 pub(super) async fn relay(
     ex: &Exchanger,
     link: &mut PointToPoint<'_>,
-    mut chan: EnginePackets,
+    chan: &mut EnginePackets,
 ) -> Result<(), VpnError> {
     let mut buf = vec![0; 65536];
     let mut timer = tokio::time::interval(Duration::from_millis(100));
@@ -83,7 +83,7 @@ pub(super) async fn relay(
                 ex.send_raw(&bytes).await?;
             },
             n = ex.recv_raw(&mut buf) => match link.receive(esp(&buf[..n?])?)? {
-                Received::Packet(ip) => deliver(&chan, &ip)?,
+                Received::Packet(ip) => deliver(chan, &ip)?,
                 Received::Reply(bytes) => ex.send_raw(&bytes).await?,
                 Received::Dropped => {},
             },
@@ -112,4 +112,35 @@ pub(super) async fn stop(ex: &Exchanger, mut link: PointToPoint<'_>) -> Result<(
         }
     }
     Ok(())
+}
+
+// Pause the data-plane owner during this single PFS renewal. No clear socket,
+// reauthentication or overlapping sequence spaces. Unmarked ESP datagrams
+// are not an IKE answer and cannot implicitly complete the handover.
+#[cfg(feature = "l2tp-rekey")]
+pub(in crate::handshake) async fn renew<'a>(
+    ex: &Exchanger,
+    link: PointToPoint<'a>,
+) -> Result<PointToPoint<'a>, VpnError> {
+    let (mut rotation, request) = link.renew()?;
+    ex.send(&request).await?;
+    let mut timer = tokio::time::interval(Duration::from_millis(100));
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut buf = vec![0; 65536];
+    while !rotation.complete() {
+        let message = tokio::select! {
+            biased;
+            _ = timer.tick() => rotation.tick()?,
+            n = ex.recv_raw(&mut buf) => {
+                let Some(ike) = buf[..n?].strip_prefix(&crate::exchange::NON_ESP_MARKER) else {
+                    continue;
+                };
+                rotation.receive(ike)?
+            }
+        };
+        if let Some(bytes) = message {
+            ex.send(&bytes).await?;
+        }
+    }
+    rotation.resume()
 }

@@ -8,7 +8,9 @@ change the ordinary IPsec tunnel. Three levels of evidence remain separate:
 
 1. **Loopback:** a synthetic authenticated IKE exchange derives both ESP
    associations. Real connected UDP sockets carry protected L2TP, mutual
-   PPP EAP-TLS, IPCP, IPv4 UDP/TCP, DNS and stop. No third-party implementation.
+   PPP EAP-TLS, IPCP, IPv4 UDP/TCP, DNS and stop. A separate socket test deliberately loses the
+   first marked IKE renewal, checks byte-identical retry, ignores delayed
+   old ESP and confirms traffic on fresh keys. No third-party implementation.
 2. **Stock IPsec + scripted LNS:** a Linux guest runs the distribution
    strongSwan and a test peer behind kernel XFRM, without xl2tpd. It confirms
    ICCN and negotiates mutual EAP-TLS 1.3 and IPCP. Two userspace stacks
@@ -21,7 +23,12 @@ change the ordinary IPsec tunnel. Three levels of evidence remain separate:
    Two fresh calls test explicit disconnect and parent cancellation
    respectively, including admission fencing, protected StopCCN and IKE
    DELETE acknowledgements. This is manual re-establishment, not automatic
-   rebinding. Selectors are exact UDP/45020 to UDP/1701.
+   rebinding. In the second call, after UDP and before the idle interval,
+   the caller explicitly requests one PFS (ECP-256) CHILD_SA rotation.
+   Data is paused until the original selectors, explicit transport mode,
+   fresh SPIs and acknowledged old-child DELETE have been verified.
+   The guest must then carry DNS and TCP under the replacement child.
+   Selectors are exact UDP/45020 to UDP/1701.
 3. **Negative diagnostic with unmodified xl2tpd:** a new authenticated
    transport child carries SCCRQ and the initial reply. The client must
    reject an authenticated SCCRP with the right ports and tunnel ID but
@@ -52,7 +59,7 @@ bash scripts/interop/l2tp/run.sh --guest      # includes all three guest passes
 
 Fetching crates and building the image require network access; the guest
 does not. A successful guest run requires all exact preflights,
-three independent child installations, three cleanup checks, the final guest
+four distinct child installations (one replacement), three cleanup checks, the final guest
 marker and unchanged host routes/addresses/resolver/TUN snapshot.
 
 The guest uses kernel XFRM because [strongSwan's userspace IPsec backend](https://github.com/strongswan/strongswan/blob/6.0.1/src/libipsec/ipsec_sa.c#L300-L304)
@@ -63,11 +70,13 @@ response ([RFC 3748 §4.2](https://www.rfc-editor.org/rfc/rfc3748#section-4.2));
 increments it. There is no fallback to a weaker PPP method.
 
 Explicit limits: IPv4 with two exact endpoints, single short exchange
-(30 seconds, 1024 packets), no live rekey or DPD scheduling, no IP address
+(30 seconds, 1024 packets), no automatic rekey or IKE DPD scheduling, no IP address
 translation, no host route/DNS installation, no IKEv1, no vendor VM.
 This guest session is not production L2TP. [LCP echo](https://www.rfc-editor.org/rfc/rfc1661#section-5.8)
 has a separate 64-frame send cap. An idle link uses a 5 s probe interval;
 three unanswered probes fail closed. Neither echo nor data extends the
-parent deadline. No long soak, live rekey, RRAS or vendor result is implied.
+parent deadline. Only one caller-initiated rotation is supported. There is no
+overlapping SA window, collision arbitration, gateway-initiated renewal,
+IKE rotation, automatic resumption, long soak, RRAS or vendor proof.
 See the exact **L2TP transport lab** workflow for a given commit; a green
 preflight alone does not establish guest success.

@@ -1,5 +1,5 @@
 //! Disposable responder: use its own SK_d, KE and new child, never the
-//! client's derived keys. All traffic stays in memory.
+//! client's derived keys. Memory tests plus an isolated UDP loopback.
 use super::*;
 use crate::esp::{EspSa, l2tp::responder};
 use crate::handshake::tests::{
@@ -227,4 +227,75 @@ async fn rotation_cannot_extend_deadline_or_reuse_the_one_shot_slot() {
         cleanup(review, &mut gateway);
         assert_eq!(gateway.deletes, 1);
     }
+}
+
+// Exercise the actual UDP framing around the existing strict state machine.
+// The responder and IKE setup are synthetic; no stock gateway claim here.
+#[tokio::test]
+async fn pfs_rekey_socket_retries_exact_marked_request_and_ignores_stale_esp() {
+    use crate::{
+        exchange::{Exchanger, NON_ESP_MARKER},
+        handshake::transport::socket::data,
+    };
+    use vpn_core::ConnectDeadline;
+    let (mut review, mut gateway, mut old) = confirmed();
+    let link = established(&mut review, &mut old);
+    let incoming = datagram(REMOTE, LOCAL, 40);
+    let delayed = from_remote(&mut old, &incoming);
+    let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let ex = Exchanger::connect(
+        peer.local_addr().unwrap(),
+        ConnectDeadline::new(Duration::from_secs(6), Duration::ZERO),
+    )
+    .await
+    .unwrap();
+    peer.connect(ex.local_addr().unwrap()).await.unwrap();
+    let responder = async {
+        let mut buf = [0; 4096];
+        let n = peer.recv(&mut buf).await.unwrap();
+        let request = buf[..n].to_vec();
+        let (header, reply, new) =
+            answer(&mut gateway, request.strip_prefix(&NON_ESP_MARKER).unwrap());
+        peer.send(&delayed).await.unwrap();
+        // First request is lost. Retransmit the same marked ciphertext, not
+        // another IKE message or an ESP payload using a new sequence number.
+        let n = peer.recv(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], request);
+        let response = gateway
+            .sa
+            .as_mut()
+            .unwrap()
+            .crypto
+            .seal(&header, &reply)
+            .unwrap();
+        peer.send(&[NON_ESP_MARKER.as_slice(), &response].concat())
+            .await
+            .unwrap();
+        let n = peer.recv(&mut buf).await.unwrap();
+        let ack = deletion(
+            &mut gateway,
+            buf[..n].strip_prefix(&NON_ESP_MARKER).unwrap(),
+            OLD_PEER,
+        );
+        peer.send(&[NON_ESP_MARKER.as_slice(), &ack].concat())
+            .await
+            .unwrap();
+        new
+    };
+    let (result, mut new) = tokio::time::timeout(Duration::from_secs(6), async {
+        tokio::join!(data::renew(&ex, link), responder)
+    })
+    .await
+    .unwrap();
+    let mut link = result.unwrap();
+    assert!(matches!(link.receive(&delayed), Ok(Received::Dropped)));
+    let fresh = from_remote(&mut new, &incoming);
+    assert!(matches!(link.receive(&fresh), Ok(Received::Packet(ip)) if *ip == incoming));
+    let outgoing = datagram(LOCAL, REMOTE, 40);
+    let next = link.send(&outgoing).unwrap().unwrap();
+    assert!(old.open(&next).unwrap().is_none());
+    assert_eq!(&open(&mut new, &next)[4..], &outgoing);
+    drop(link);
+    cleanup(review, &mut gateway);
+    assert_eq!(gateway.deletes, 1);
 }

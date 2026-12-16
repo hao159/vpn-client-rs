@@ -155,4 +155,4 @@ impl SaContextOwner {
 }
 
 #[cfg(feature = "l2tp-lab")]
-pub use socket::L2tpLabEngine;
+pub use socket::{L2tpLabControl, L2tpLabEngine};

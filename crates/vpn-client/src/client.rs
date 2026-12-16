@@ -16,7 +16,7 @@ use crate::session::{Session, SessionSlot};
 #[cfg(feature = "l2tp-lab")]
 pub struct L2tpLabSession {
     session: Session,
-    receipt: tokio::sync::oneshot::Receiver<Result<(), vpn_core::VpnError>>,
+    control: vpn_ipsec::L2tpLabControl,
 }
 
 #[cfg(feature = "l2tp-lab")]
@@ -26,12 +26,16 @@ impl L2tpLabSession {
         &self.session
     }
 
+    /// Rotate the guest transport CHILD_SA once, retaining the same IPCP
+    /// endpoints. Requires PFS and acknowledged deletion of the old child.
+    pub async fn rekey_child(&self) -> Result<(), Error> {
+        Ok(self.control.rekey_child().await?)
+    }
+
     /// Retire userspace sockets and require both remote shutdown acknowledgements.
     pub async fn disconnect(self) -> Result<(), Error> {
         self.session.disconnect().await?;
-        self.receipt
-            .await
-            .map_err(|_| vpn_core::VpnError::SessionClosed)??;
+        self.control.shutdown_acknowledged().await?;
         Ok(())
     }
 }
@@ -47,12 +51,12 @@ impl VpnClient {
         ppp: crate::L2tpLabAuth,
         mut options: ConnectOptions,
     ) -> Result<L2tpLabSession, Error> {
-        let (engine, receipt) = vpn_ipsec::L2tpLabEngine::new(config, ppp);
+        let (engine, control) = vpn_ipsec::L2tpLabEngine::new(config, ppp);
         options.session.reconnect.max_attempts = 1;
         let session = self
             .connect_engine_inner(Arc::new(engine), options, None)
             .await?;
-        Ok(L2tpLabSession { session, receipt })
+        Ok(L2tpLabSession { session, control })
     }
 }
 

@@ -1295,4 +1295,4 @@ mod ppp_peer;
 mod transport;
 
 #[cfg(feature = "l2tp-lab")]
-pub use transport::L2tpLabEngine;
+pub use transport::{L2tpLabControl, L2tpLabEngine};
