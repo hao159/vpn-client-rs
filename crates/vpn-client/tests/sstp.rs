@@ -51,7 +51,7 @@ async fn with_session(
         SstpConfig::new(endpoint, gateway, auth, vec![route.parse().unwrap()]).unwrap(),
     );
     assert_eq!(format!("{cfg:?}"), "ConnectConfig::Sstp(<redacted>)");
-    assert!(!cfg.supports_rebinding());
+    assert!(cfg.supports_rebinding());
     assert!(!cfg.needs_prompter());
     let peer = async {
         let (socket, addr) = listener.accept().await.unwrap();
@@ -278,4 +278,79 @@ async fn negotiated_dns_outside_split_routes_returns_no_servers_without_sending_
         },
     )
     .await;
+}
+
+#[tokio::test]
+async fn managed_sstp_renegotiates_eap_after_loss_but_honors_peer_disconnect() {
+    use vpn_client::{ConnectOptions, SessionState};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let (
+        Fixture {
+            gateway,
+            auth,
+            tls,
+            digest,
+            ..
+        },
+        inner_config,
+    ) = peer::repeatable(true);
+    let cfg = ConnectConfig::Sstp(
+        SstpConfig::new(
+            endpoint,
+            gateway,
+            auth,
+            vec!["10.0.1.0/24".parse().unwrap()],
+        )
+        .unwrap(),
+    );
+    let server = async {
+        for generation in 0..3u8 {
+            let (socket, _) = listener.accept().await.unwrap();
+            socket.set_nodelay(true).unwrap();
+            let mut io = tls.accept(socket).await.unwrap();
+            let mut inner = rustls::ServerConnection::new(inner_config.clone()).unwrap();
+            establish(&mut io, &mut inner, digest, endpoint.port()).await;
+            let ip = read(&mut io, 0x21).await;
+            assert_eq!(&ip[28..], &[generation]);
+            if generation == 2 {
+                io.write_all(&[16, 1, 0, 8, 0, 6, 0, 0]).await.unwrap();
+                io.flush().await.unwrap();
+                assert_eq!(frame(&mut io).await, [16, 1, 0, 8, 0, 7, 0, 0]);
+            }
+            // Otherwise drop the TCP stream without an SSTP disconnect.
+        }
+    };
+    let exercise = async {
+        let client = VpnClient::new();
+        let mut options = ConnectOptions::default();
+        options.session.reconnect.initial_backoff = Duration::from_millis(40);
+        let session = client.connect_rebinding(cfg, options).await.unwrap();
+        let mut states = session.watch_state();
+        for generation in 0..3u8 {
+            let target = SocketAddr::new(PEER, 9000);
+            let udp = session.udp_bind(SocketAddr::new(CLIENT, 9010)).unwrap();
+            udp.send_to(&[generation], target).await.unwrap();
+            assert!(udp.recv_from(&mut [0; 8]).await.is_err());
+            if generation != 2 {
+                states
+                    .wait_for(|s| *s == SessionState::Connected)
+                    .await
+                    .unwrap();
+                assert!(udp.send_to(b"stale", target).await.is_err());
+                assert_eq!(session.tunnel_config().dns, [PEER]);
+            }
+        }
+        states
+            .wait_for(|s| *s == SessionState::Failed)
+            .await
+            .unwrap();
+        session.disconnect().await.unwrap();
+        assert!(client.sessions().is_empty());
+    };
+    timeout(Duration::from_secs(10), async {
+        tokio::join!(server, exercise);
+    })
+    .await
+    .unwrap();
 }

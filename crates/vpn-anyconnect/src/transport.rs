@@ -50,6 +50,16 @@ pub enum TransportError {
     Protocol(#[from] Error),
 }
 
+// A TLS alert, bad record or invalid certificate is not a transient network
+// outage. Only allow managed recovery for a broken/expired transport.
+fn io_error(err: std::io::Error) -> TransportError {
+    if err.kind() == std::io::ErrorKind::InvalidData {
+        TransportError::Tls
+    } else {
+        TransportError::Interrupted
+    }
+}
+
 // Consistent with the repo's other engines: ring lacks post-quantum groups;
 // avoid changing cryptography providers globally in a library.
 #[expect(deprecated, reason = "workspace uses the ring provider; see ADR 0006")]
@@ -141,7 +151,14 @@ impl Connect {
         let mut tls = connector
             .connect(self.server, transport)
             .await
-            .map_err(|_| TransportError::Tls)?;
+            .map_err(|err| match err.kind() {
+                std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::TimedOut
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::BrokenPipe => TransportError::Interrupted,
+                _ => TransportError::Tls,
+            })?;
         {
             // Allocate once. Drop both our copies before reading the reply.
             let families = if self.dual_stack { DUAL } else { V4 };
@@ -162,10 +179,8 @@ impl Connect {
             request.extend_from_slice(&self.cookie);
             request.extend_from_slice(b"\r\n\r\n");
             drop(self.cookie);
-            tls.write_all(&request)
-                .await
-                .map_err(|_| TransportError::Interrupted)?;
-            tls.flush().await.map_err(|_| TransportError::Interrupted)?;
+            tls.write_all(&request).await.map_err(io_error)?;
+            tls.flush().await.map_err(io_error)?;
         }
 
         let mut channel = Channel {
@@ -217,10 +232,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
         let tls = self.tls.as_mut().ok_or(Error::Closed)?;
         loop {
             if self.unread.is_empty() {
-                let n = tls
-                    .read(&mut self.input[..])
-                    .await
-                    .map_err(|_| TransportError::Interrupted)?;
+                let n = tls.read(&mut self.input[..]).await.map_err(io_error)?;
                 if n == 0 {
                     return Err(TransportError::Interrupted);
                 }
@@ -257,7 +269,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
         })
         .await
         .map_err(|_| TransportError::Timeout)?
-        .map_err(|_| TransportError::Interrupted)?;
+        .map_err(io_error)?;
         if !closing {
             self.tls = Some(tls);
         }

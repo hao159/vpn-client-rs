@@ -37,7 +37,8 @@
 //! - [`Profile`] loads a WireGuard, OpenVPN, IPsec or SSTP profile and its checked files into a
 //!   [`ConnectConfig`]; other protocols build their `ConnectConfig` variant directly.
 //! - [`VpnClient::connect`] establishes the tunnel and returns a [`Session`];
-//!   [`VpnClient::connect_rebinding`] also replaces a lost WireGuard, OpenVPN or IPsec
+//!   [`VpnClient::connect_rebinding`] also replaces a lost WireGuard, OpenVPN, IPsec,
+//!   certificate-based SSTP or fresh-cookie-enabled CSTP
 //!   tunnel on the same session. [`ConnectOptions`] carries timeouts, retries, cancellation and the
 //!   [`Prompter`] for interactive authentication.
 //! - A [`Session`] opens [`TcpStream`]s and [`UdpSocket`]s through its tunnel, resolves

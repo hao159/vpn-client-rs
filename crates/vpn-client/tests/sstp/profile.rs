@@ -97,7 +97,7 @@ async fn checked_profile_authenticates_on_loopback_without_password_or_rebinding
     let dir = files(endpoint, &fixture);
     let config = convert(&dir).unwrap();
     assert_eq!(format!("{config:?}"), "ConnectConfig::Sstp(<redacted>)");
-    assert!(!config.supports_rebinding());
+    assert!(config.supports_rebinding());
     assert!(!config.needs_prompter());
     // No lazy access to these files once the per-attempt configuration exists.
     dir.close().unwrap();

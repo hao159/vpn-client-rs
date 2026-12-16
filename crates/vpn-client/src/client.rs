@@ -42,7 +42,7 @@ pub enum ConnectConfig {
     /// Experimental IPv4 or dual-stack CSTP over TLS, with a single-use cookie.
     #[cfg(feature = "anyconnect")]
     AnyConnect(vpn_anyconnect::AnyConnectConfig),
-    /// Experimental SSTP with EAP-TLS and IPv4 split routes, one attempt.
+    /// Experimental SSTP with EAP-TLS and IPv4 split routes.
     #[cfg(feature = "sstp")]
     Sstp(vpn_sstp::SstpConfig),
     /// An in-process mock tunnel for tests.
@@ -144,9 +144,8 @@ impl ConnectConfig {
         }
     }
 
-    /// True when [`VpnClient::connect_rebinding`] accepts this configuration: WireGuard,
-    /// OpenVPN, IPsec, and a mock engine built with `MockEngine::rebinding`. Fortinet SSL
-    /// VPN, AnyConnect, SSTP and other mock engines connect only through [`VpnClient::connect`].
+    /// True when [`VpnClient::connect_rebinding`] accepts this configuration.
+    /// CSTP requires a fresh-cookie provider; a single cookie is never replayed.
     pub fn supports_rebinding(&self) -> bool {
         match *self {
             #[cfg(feature = "wireguard")]
@@ -158,9 +157,9 @@ impl ConnectConfig {
             #[cfg(feature = "fortissl")]
             ConnectConfig::FortiSsl(_) => false,
             #[cfg(feature = "anyconnect")]
-            ConnectConfig::AnyConnect(_) => false,
+            ConnectConfig::AnyConnect(ref c) => c.supports_rebinding(),
             #[cfg(feature = "sstp")]
-            ConnectConfig::Sstp(_) => false,
+            ConnectConfig::Sstp(_) => true,
             #[cfg(feature = "mock")]
             ConnectConfig::Mock(ref engine) => engine.rebinds(),
         }
@@ -183,9 +182,11 @@ fn rebinding_engine(config: ConnectConfig) -> Result<Arc<dyn VpnEngine>, Error> 
         #[cfg(feature = "fortissl")]
         ConnectConfig::FortiSsl(_) => Err(rebinding_unsupported()),
         #[cfg(feature = "anyconnect")]
-        ConnectConfig::AnyConnect(_) => Err(rebinding_unsupported()),
+        ConnectConfig::AnyConnect(c) => Ok(Arc::new(
+            vpn_anyconnect::AnyConnectEngine::new_rebinding(c)?,
+        )),
         #[cfg(feature = "sstp")]
-        ConnectConfig::Sstp(_) => Err(rebinding_unsupported()),
+        ConnectConfig::Sstp(c) => Ok(Arc::new(vpn_sstp::SstpEngine::new_rebinding(c))),
         #[cfg(feature = "mock")]
         ConnectConfig::Mock(engine) if engine.rebinds() => Ok(Arc::new(engine)),
         #[cfg(feature = "mock")]
@@ -193,15 +194,10 @@ fn rebinding_engine(config: ConnectConfig) -> Result<Arc<dyn VpnEngine>, Error> 
     }
 }
 
-#[cfg(any(
-    feature = "fortissl",
-    feature = "anyconnect",
-    feature = "sstp",
-    feature = "mock"
-))]
+#[cfg(any(feature = "fortissl", feature = "mock"))]
 fn rebinding_unsupported() -> Error {
     Error::Vpn(vpn_core::VpnError::Unsupported(
-        "session rebinding is supported for WireGuard, OpenVPN and IPsec only",
+        "this configuration does not support managed rebinding",
     ))
 }
 
@@ -277,8 +273,8 @@ impl VpnClient {
         events: Option<mpsc::Sender<SessionEvent>>,
     ) -> Result<Session, Error> {
         check_prompter(&config, &options)?;
-        // Both the CSTP cookie and the prepared EAP-TLS state are single-use,
-        // even across deadline failures.
+        // Retain one-shot SSTP/CSTP semantics outside connect_rebinding,
+        // even if the caller provided credentials for managed recovery.
         #[cfg(any(feature = "anyconnect", feature = "sstp"))]
         let options = {
             let mut options = options;
@@ -341,13 +337,15 @@ impl VpnClient {
     }
 
     /// Establishes a tunnel with automatic bounded session rebinding on the same
-    /// [`Session`]. Accepts WireGuard, OpenVPN and IPsec configurations
+    /// [`Session`]. Accepts WireGuard, OpenVPN, IPsec, certificate-based SSTP,
+    /// and CSTP with an asynchronous fresh-cookie provider
     /// ([`ConnectConfig::supports_rebinding`]); others fail with
     /// [`VpnError::Unsupported`](vpn_core::VpnError::Unsupported).
     ///
     /// When the established tunnel is lost (WireGuard connection expiry; OpenVPN
     /// `ping-restart` or a server exit notification; IPsec liveness failure or a gateway
-    /// that deletes the IKE or child SA), old sockets and in-flight DNS lookups fail
+    /// that deletes the IKE or child SA; SSTP/CSTP transport loss or dead-peer timeout),
+    /// old sockets and in-flight DNS lookups fail
     /// closed, the old stack is retired, and the session reconnects through
     /// [`SessionState::Reconnecting`](vpn_core::SessionState::Reconnecting) under the
     /// same retry policy as the first connect. The new tunnel and stack are published

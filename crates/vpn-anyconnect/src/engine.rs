@@ -1,6 +1,11 @@
-//! Mode A engine: one caller-authorized login per engine, with no credential replay.
+//! Mode A engine: one caller-authorized login per attempt, with no cookie replay.
 
-use std::{net::SocketAddr, sync::Mutex, time::Duration};
+use std::{
+    net::SocketAddr,
+    pin::Pin,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use ipnet::{Ipv4Net, Ipv6Net};
 use rustls::{RootCertStore, pki_types::CertificateDer};
@@ -17,11 +22,15 @@ use vpn_core::{
 
 use crate::{Channel, Connect, Event, Outbound, TransportError, policy};
 
+type Refresh = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Option<Vec<u8>>> + Send>> + Send + Sync>;
+
 /// An explicit destination, verified identity and single-use, application-provided
 /// session cookie. No host name resolution, automatic login, or system routing.
 pub struct AnyConnectConfig {
     endpoint: SocketAddr,
-    request: Connect,
+    server_name: String,
+    request: Mutex<Option<Connect>>,
+    refresh: Option<Refresh>,
     ca_der: Vec<u8>,
     allow: Vec<Ipv4Net>,
     allow6: Vec<Ipv6Net>,
@@ -50,7 +59,9 @@ impl AnyConnectConfig {
         policy::validate(&allowed_routes)?;
         Ok(Self {
             endpoint,
-            request,
+            server_name: server_name.to_owned(),
+            request: Mutex::new(Some(request)),
+            refresh: None,
             ca_der,
             allow: allowed_routes,
             allow6: Vec::new(),
@@ -63,22 +74,84 @@ impl AnyConnectConfig {
     pub fn with_ipv6_routes(mut self, allowed_routes: Vec<Ipv6Net>) -> Result<Self, VpnError> {
         policy::validate(&allowed_routes)?;
         self.allow6 = allowed_routes;
-        self.request = self.request.with_ipv6();
+        let req = self
+            .request
+            .get_mut()
+            .map_err(|_| VpnError::Config("invalid CSTP request".into()))?;
+        *req = req.take().map(Connect::with_ipv6);
         Ok(self)
+    }
+
+    /// Opt into managed recovery with a caller-supplied, asynchronous source of
+    /// **fresh** authorized cookies for this exact endpoint and TLS identity.
+    ///
+    /// The first attempt still consumes the cookie passed to [`Self::new`].
+    /// Every subsequent attempt asks for a new cookie. Never return a previous
+    /// cookie. Returning `None` stops recovery. The callback must not block, must
+    /// be cancellation-safe, and shares the connection attempt's timeout.
+    /// `VpnClient::connect` is still single-use and never calls this provider.
+    #[must_use]
+    pub fn with_cookie_refresh<F, Fut>(mut self, provider: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Option<Vec<u8>>> + Send + 'static,
+    {
+        self.refresh = Some(Arc::new(move || Box::pin(provider())));
+        self
+    }
+
+    /// Whether caller-authorized, fresh credentials are available for rebinding.
+    pub fn supports_rebinding(&self) -> bool {
+        self.refresh.is_some()
+    }
+
+    async fn take_request(&self) -> Result<Connect, VpnError> {
+        let first = self
+            .request
+            .lock()
+            .map_err(|_| VpnError::Rejected("CSTP unavailable".into()))?
+            .take();
+        if let Some(request) = first {
+            return Ok(request);
+        }
+        let provider = self
+            .refresh
+            .as_ref()
+            .ok_or_else(|| VpnError::Rejected("CSTP requires a fresh login".into()))?;
+        let cookie = provider()
+            .await
+            .ok_or_else(|| VpnError::Rejected("CSTP fresh login declined".into()))?;
+        let request = Connect::new(&self.server_name, self.endpoint.port(), cookie)
+            .map_err(|_| VpnError::Rejected("invalid refreshed CSTP credential".into()))?;
+        Ok(if self.allow6.is_empty() {
+            request
+        } else {
+            request.with_ipv6()
+        })
     }
 }
 
-/// Single-attempt CSTP engine. A new session requires a fresh caller configuration.
+/// CSTP engine. Each connection uses a separate credential and TLS session.
 pub struct AnyConnectEngine {
-    pending: Mutex<Option<AnyConnectConfig>>,
+    config: AnyConnectConfig,
 }
 
 impl AnyConnectEngine {
     /// Consume the configuration. The engine can make only one connection attempt.
-    pub fn new(config: AnyConnectConfig) -> Self {
-        Self {
-            pending: Mutex::new(Some(config)),
+    pub fn new(mut config: AnyConnectConfig) -> Self {
+        config.refresh = None;
+        Self { config }
+    }
+
+    /// Retain only the authorized origin, policy and fresh-cookie provider
+    /// after the initial single-use credential has been consumed.
+    pub fn new_rebinding(config: AnyConnectConfig) -> Result<Self, VpnError> {
+        if !config.supports_rebinding() {
+            return Err(VpnError::Unsupported(
+                "CSTP recovery requires a fresh-cookie provider",
+            ));
         }
+        Ok(Self { config })
     }
 
     /// Library-only IPv4 or dual-stack, opaque-cookie authentication and TLS data transport.
@@ -103,12 +176,7 @@ impl VpnEngine for AnyConnectEngine {
         if ctx.packet_capacity == 0 {
             return Err(VpnError::Config("empty CSTP packet queue".into()));
         }
-        let attempt = self
-            .pending
-            .lock()
-            .map_err(|_| VpnError::Rejected("CSTP unavailable".into()))?
-            .take()
-            .ok_or_else(|| VpnError::Rejected("CSTP requires a fresh login".into()))?;
+        let attempt = &self.config;
         let _ = ctx.events.try_send(SessionEvent::RemoteSelected {
             remote: attempt.endpoint,
         });
@@ -119,10 +187,11 @@ impl VpnEngine for AnyConnectEngine {
                 operation: "CSTP connect", after: ctx.deadline.timeout(),
             }),
             result = async {
+                let request = attempt.take_request().await?;
                 let tcp = TcpStream::connect(attempt.endpoint).await
-                    .map_err(|_| VpnError::Rejected("CSTP endpoint unavailable".into()))?;
-                attempt.request.establish(tcp, &attempt.ca_der).await
-                    .map_err(|e| VpnError::Rejected(e.to_string()))
+                    .map_err(|_| VpnError::Handshake("CSTP endpoint unavailable".into()))?;
+                request.establish(tcp, &attempt.ca_der).await
+                    .map_err(lost)
             } => result?,
         };
         let config = match policy::tunnel(&params, &attempt.allow, &attempt.allow6) {
@@ -165,7 +234,12 @@ impl VpnEngine for AnyConnectEngine {
 }
 
 fn lost(error: TransportError) -> VpnError {
-    VpnError::TunnelLost(error.to_string())
+    match error {
+        TransportError::Interrupted | TransportError::Timeout => {
+            VpnError::TunnelLost(error.to_string())
+        }
+        _ => VpnError::Rejected(error.to_string()),
+    }
 }
 
 async fn wait(deadline: Option<Instant>) {
@@ -232,7 +306,7 @@ async fn pump(
                         continue;
                     }
                     Event::Reply(_) | Event::Keepalive => continue,
-                    Event::Terminated | Event::Disconnect => return Err(VpnError::TunnelLost("CSTP peer closed".into())),
+                    Event::Terminated | Event::Disconnect => return Err(VpnError::Rejected("CSTP peer closed".into())),
                     Event::Configured(_) => return Err(VpnError::Engine("unexpected CSTP configuration".into())),
                 }
             }
