@@ -19,26 +19,36 @@ cleanup() {
 }
 trap cleanup EXIT
 case_name=handshake::transport::socket::stock_checksum_policy
-cargo test --locked --offline --lib -p vpn-ipsec --features l2tp-ipv4 --no-run --message-format=json |
+copy_binary() {
     python3 -I -c '
 import json, sys, shutil, os
 tests = [v["executable"] for v in map(json.loads, sys.stdin)
-         if v.get("executable") and v["target"]["name"] == "vpn_ipsec"]
+         if v.get("executable") and v["target"]["name"] == sys.argv[2]]
 if len(tests) != 1: raise SystemExit("missing L2TP test executable")
 shutil.copyfile(tests[0], sys.argv[1])
 os.chmod(sys.argv[1], 0o755)
-' "$work/client"
+' "$work/$1" "$2"
+}
+cargo test --locked --offline --lib -p vpn-ipsec --features l2tp-ipv4 --no-run --message-format=json |
+    copy_binary client vpn_ipsec
+cargo test --locked --offline -p vpn-client-rs --no-default-features --features l2tp-lab \
+    --test l2tp_lab --no-run --message-format=json | copy_binary consumer l2tp_lab
+"$work/consumer" --exact --list --ignored --format terse public_l2tp_lab_session |
+    grep -Fx "public_l2tp_lab_session: test"
+"$work/consumer" --exact public_l2tp_refuses_ordinary_hosts |
+    grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;'
 "$work/client" --exact --list --ignored --format terse "$case_name" | grep -Fx "$case_name: test"
 for test in cancelling_a_request_never_admits_ppp_and_requires_the_final_ack \
             connected_socket_carries_protected_control_then_marked_ike_delete \
-            protected_udp_socket_mutual_tls_ipcp_udp_tcp_echo_and_stop; do
+            protected_udp_socket_mutual_tls_ipcp_udp_tcp_echo_and_stop \
+            ppp::ipv4::protected_echo_survives_ipcp_and_does_not_reset_the_parent_deadline \
+            ppp::ipv4::silent_peer_stale_replies_and_busy_outbound_cannot_keep_the_child_alive \
+            ppp::ipv4::post_ipcp_echo_budget_and_renegotiation_stay_fail_closed; do
     "$work/client" --exact "handshake::tests::transport_review::control::$test" |
         grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;'
 done
-for role in scripted_ppp scripted_lns; do
-    name="handshake::transport::socket::lab::$role"
-    "$work/client" --exact --list --ignored --format terse "$name" | grep -Fx "$name: test"
-done
+name="handshake::transport::socket::lab::scripted_lns"
+"$work/client" --exact --list --ignored --format terse "$name" | grep -Fx "$name: test"
 bash -n "$here/init"
 if [[ "$1" == --preflight ]]; then
     echo 'Preflight only; guest NOT RUN.'

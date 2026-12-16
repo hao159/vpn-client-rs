@@ -121,3 +121,9 @@ pub mod live {
         Ok(report)
     }
 }
+
+#[cfg(feature = "l2tp-lab")]
+pub use handshake::L2tpLabEngine;
+
+#[cfg(feature = "l2tp-lab")]
+pub use vpn_l2tp::{EapTls as L2tpLabAuth, Gateway as L2tpLabGateway};

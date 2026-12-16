@@ -83,14 +83,15 @@ stage "PKI ready"
 /usr/lib/ipsec/charon > /run/daemon.log 2>&1 &
 for _ in {1..70}; do [[ ! -S /run/charon.vici ]] || break; sleep .15; done
 swanctl --load-all --noprompt > /run/load.log 2>&1
+initial_policy="$(ip xfrm policy list)"
 check_cleanup() {
     # Allow netlink deletion to finish. Assert both IKE and kernel state
     # have disappeared; never print addresses or keying material.
     for _ in {1..30}; do
         swanctl --list-sas >/run/sas.log 2>/dev/null || exit 1
         ip xfrm state list nokeys >/run/state.log || exit 1
-        if [[ ! -s /run/sas.log && ! -s /run/state.log ]]; then
-            stage "IKE and kernel state removed"
+        if [[ ! -s /run/sas.log && ! -s /run/state.log && "$(ip xfrm policy list)" == "$initial_policy" ]]; then
+            stage "IKE and kernel state removed. policy restored"
             return 0
         fi
         sleep .1
@@ -103,42 +104,54 @@ check_cleanup() {
 stage "stock IPsec ready. starting scripted PPP"
 mkdir -m 700 /run/lns
 chown 65533:65533 /run/lns
-setpriv --reuid=65533 --regid=65533 --clear-groups --no-new-privs \
-    env -i VPNRS_L2TP_GUEST=1 /client --exact --ignored --nocapture \
-    handshake::transport::socket::lab::scripted_lns >/run/peer.log 2>&1 &
-peer_pid=$!
-for _ in {1..80}; do [[ ! -f /run/lns/ready ]] || break; sleep .15; done
-[[ -f /run/lns/ready ]]
-for f in ca.der client.der key.der; do
-    install -m 600 -o 65534 -g 65534 "/run/lns/$f" "/run/client/$f"
-done
-result=0
-ip netns exec client setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs \
-    env -i VPNRS_L2TP_GUEST=1 /client --exact --ignored --nocapture \
-    handshake::transport::socket::lab::scripted_ppp >/run/data.log 2>&1 || result=$?
-for match in 'child confirmed' 'mutual PPP and IPCP' 'UDP and TCP echoed' 'protected StopCCN and IKE DELETE'; do
-    if grep -Fq "l2tp: $match" /run/data.log; then stage "$match"; else result=1; fi
-done
-if [[ "$result" != 0 ]]; then
-    for f in data peer; do
-        if grep -q 'panicked at' "/run/$f.log"; then
-            # A line number is sufficient; never display payloads, credentials or traces.
-            line="$(sed -nE 's/.*panicked at [^:]+:([0-9]+):[0-9]+:.*/\1/p' "/run/$f.log" | head -1)"
-            stage "$f test failed at line $line"
-        fi
+scripted_pass() {
+    local pass="$1"
+    # A fresh peer, certificate pair, IKE SA and child for each attempt.
+    rm -f /run/lns/ready
+    setpriv --reuid=65533 --regid=65533 --clear-groups --no-new-privs \
+        env -i VPNRS_L2TP_GUEST=1 /client --exact --ignored --nocapture \
+        handshake::transport::socket::lab::scripted_lns >/run/peer.log 2>&1 &
+    peer_pid=$!
+    for _ in {1..80}; do [[ ! -f /run/lns/ready ]] || break; sleep .15; done
+    [[ -f /run/lns/ready ]]
+    for f in ca.der client.der key.der; do
+        install -m 600 -o 65534 -g 65534 "/run/lns/$f" "/run/client/$f"
     done
-    for marker in Timeout Rejected Unsupported Handshake SessionClosed; do
-        if grep -Fq "$marker" /run/data.log; then stage "data error: $marker"; fi
+    result=0
+    ip netns exec client setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs \
+        env -i VPNRS_L2TP_GUEST=1 VPNRS_L2TP_TEST_CANCEL="$pass" /consumer --exact --ignored --nocapture \
+        public_l2tp_lab_session >/run/data.log 2>&1 || result=$?
+    for match in 'child confirmed' 'mutual PPP and IPCP' 'DNS after idle' 'UDP and TCP echoed' 'protected StopCCN and IKE DELETE'; do
+        if grep -Fq "l2tp: $match" /run/data.log; then stage "$match"; else result=1; fi
     done
-    failure "$LINENO"
-    exit 1
-fi
-wait "$peer_pid"
-for f in peer data; do
-    grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored;' "/run/$f.log"
-done
-[[ "$(grep -Ec 'CHILD_SA l2tp\{[0-9]+\} established' /run/charon.log)" == 1 ]]
-check_cleanup
+    if [[ "$result" != 0 ]]; then
+        for f in data peer; do
+            if grep -q 'panicked at' "/run/$f.log"; then
+                # A line number is sufficient; never display payloads, credentials or traces.
+                line="$(sed -nE 's/.*panicked at [^:]+:([0-9]+):[0-9]+:.*/\1/p' "/run/$f.log" | head -1)"
+                stage "$f test failed at line $line"
+            fi
+        done
+        for marker in Timeout Rejected Unsupported Handshake SessionClosed; do
+            if grep -Fq "$marker" /run/data.log; then stage "data error: $marker"; fi
+        done
+        failure "$LINENO"
+        exit 1
+    fi
+    wait "$peer_pid"
+    for f in peer data; do
+        grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored;' "/run/$f.log"
+    done
+    [[ "$(grep -Ec 'CHILD_SA l2tp\{[0-9]+\} established' /run/charon.log)" == "$pass" ]]
+    if [[ "$pass" == 2 ]]; then
+        grep -Fq 'l2tp: cancelled session fenced' /run/data.log
+        stage "cancel fenced sockets and DNS"
+    fi
+    check_cleanup
+    stage "public session and bidirectional LCP probes passed"
+}
+scripted_pass 1
+scripted_pass 2
 stage "stock IPsec and scripted PPP passed"
 # A new IKE/ESP association with unmodified xl2tpd. This independent
 # diagnostic requires a specific authenticated policy refusal, not a timeout.
@@ -153,7 +166,7 @@ ip netns exec client setpriv --reuid=65534 --regid=65534 --clear-groups --no-new
     handshake::transport::socket::stock_checksum_policy >/run/test.log 2>&1
 grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored;' /run/test.log
 grep -Fq 'l2tp: authenticated SCCRP missing checksum refused and IKE DELETE acknowledged' /run/test.log
-[[ "$(grep -Ec 'CHILD_SA l2tp\{[0-9]+\} established' /run/charon.log)" == 2 ]]
+[[ "$(grep -Ec 'CHILD_SA l2tp\{[0-9]+\} established' /run/charon.log)" == 3 ]]
 check_cleanup
 stage "stock xl2tpd authenticated SCCRP refused: missing UDP checksum"
 stage passed

@@ -47,6 +47,7 @@ struct Exchange {
 struct Setup {
     local_acked: bool,
     peer_request: Option<Vec<u8>>,
+    peer_magic: [u8; 4],
     peer_mru: usize,
     peer: Option<Peer>,
     last: Option<Exchange>,
@@ -83,6 +84,7 @@ impl<T: EspTransport> PppSetup<T> {
         let setup = Setup {
             local_acked: false,
             peer_request: None,
+            peer_magic: [0; 4],
             peer_mru: LIMIT,
             peer: Some(peer),
             last: None,
@@ -123,6 +125,13 @@ impl<T: EspTransport> PppSetup<T> {
             remote,
             peer_mru: setup.peer_mru,
         })
+    }
+
+    /// Magic-Number agreed for incoming LCP echoes (RFC 1661 §6.4).
+    /// Available only after full setup. Zero means no peer magic was negotiated.
+    pub fn peer_magic(&self) -> Option<[u8; 4]> {
+        self.link()?;
+        Some(self.setup.as_ref()?.peer_magic)
     }
 
     /// Take back the same protected transport only after successful setup.
@@ -265,7 +274,7 @@ impl Setup {
         let mut reject = Zeroizing::new(vec![255, 3, 0xc0, 0x21, 4, id, 0, 0]);
         let mut mru = None;
         let mut auth = false;
-        let mut magic = false;
+        let mut magic = None;
         let mut rest = options;
         while !rest.is_empty() {
             let size = *rest.get(1).ok_or(PppError::Link)? as usize;
@@ -279,7 +288,7 @@ impl Setup {
                     mru = Some(limit.min(LIMIT));
                 }
                 [3, 4, 0xc2, 0x27] if !auth => auth = true,
-                [5, 6, _, _, _, _] if !magic => magic = true,
+                [5, 6, a, b, c, d] if magic.is_none() => magic = Some([*a, *b, *c, *d]),
                 // Never negotiate down to another authentication protocol or
                 // accept malformed/duplicate options. Reject compression etc.
                 [1 | 3 | 5, ..] | [] | [_] => return Err(PppError::Link),
@@ -299,6 +308,7 @@ impl Setup {
             return Ok(Some(reject));
         }
         self.peer_request = Some(packet.to_vec());
+        self.peer_magic = magic.unwrap_or_default();
         self.peer_mru = mru.unwrap_or(LIMIT);
         let mut ack = Zeroizing::new(vec![255, 3, 0xc0, 0x21, 2]);
         ack.extend_from_slice(&packet[1..]);

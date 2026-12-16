@@ -37,6 +37,7 @@ async fn establish_child(
     config: &IpsecConfig,
     gateway: SocketAddrV4,
     port: NonZeroU16,
+    cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<ReviewTransport, VpnError> {
     config.validate()?;
     let SocketAddr::V4(local) = ex.local_addr()? else {
@@ -63,13 +64,14 @@ async fn establish_child(
     let mut init = InitExchange::new(gateway.into(), false, &rng)?;
     let reply = loop {
         let request = init.request().to_vec();
-        let result = ex
-            .round_trip(&request, |msg| match init.on_message(msg, &rng) {
+        let result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(VpnError::Cancelled),
+            res = ex.round_trip(&request, |msg| match init.on_message(msg, &rng) {
                 InitEvent::Ignore(_) => Verdict::Ignore,
                 other => Verdict::Done(other),
-            })
-            .await
-            .map_err(|_| VpnError::Handshake("L2TP IKE_SA_INIT exchange failed".into()))?;
+            }) => res.map_err(|_| VpnError::Handshake("L2TP IKE_SA_INIT exchange failed".into()))?,
+        };
         match result {
             InitEvent::Reply(r) => break r,
             InitEvent::Failed(e) => return Err(e),
@@ -89,7 +91,12 @@ async fn establish_child(
     )?;
     let local = SocketAddrV4::new(*local.ip(), port.get());
     let (mut client, first) = ReviewTransport::start(auth, local, gateway).map_err(failed)?;
-    if let Err(error) = authenticate(ex, &mut client, first).await {
+    let auth_result = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(VpnError::Cancelled),
+        r = authenticate(ex, &mut client, first) => r,
+    };
+    if let Err(error) = auth_result {
         if client.auth.gateway_authenticated() {
             delete_after_failure(ex, &mut client.auth).await;
         }
@@ -179,15 +186,17 @@ pub(in crate::handshake) async fn control_only(
     }
 }
 
+#[cfg(any(feature = "l2tp-lab", all(test, target_os = "linux")))]
+fn inside_guest() -> bool {
+    cfg!(target_os = "linux")
+        && std::env::var("VPNRS_L2TP_GUEST").as_deref() == Ok("1")
+        && std::fs::read_to_string("/proc/cmdline")
+            .is_ok_and(|s| s.split_ascii_whitespace().any(|p| p == "vpnrs.lab=l2tp"))
+}
+
 #[cfg(all(test, target_os = "linux"))]
 fn require_guest() {
-    assert_eq!(std::env::var("VPNRS_L2TP_GUEST").as_deref(), Ok("1"));
-    assert!(
-        std::fs::read_to_string("/proc/cmdline")
-            .unwrap()
-            .split_ascii_whitespace()
-            .any(|param| param == "vpnrs.lab=l2tp")
-    );
+    assert!(inside_guest());
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -217,9 +226,15 @@ async fn connected() -> (Exchanger, ReviewTransport) {
         )),
         ..Default::default()
     };
-    let client = establish_child(&ex, &cfg, gateway, NonZeroU16::new(45020).unwrap())
-        .await
-        .unwrap();
+    let client = establish_child(
+        &ex,
+        &cfg,
+        gateway,
+        NonZeroU16::new(45020).unwrap(),
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .unwrap();
     eprintln!("l2tp: child confirmed");
     (ex, client)
 }
@@ -256,3 +271,8 @@ pub(in crate::handshake) mod lab;
 
 #[cfg(feature = "l2tp-ipv4")]
 mod data;
+
+#[cfg(feature = "l2tp-lab")]
+mod engine;
+#[cfg(feature = "l2tp-lab")]
+pub use engine::L2tpLabEngine;

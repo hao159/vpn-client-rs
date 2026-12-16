@@ -247,3 +247,116 @@ async fn deadline_and_packet_bounds_survive_the_data_handoff() {
 
 #[cfg(feature = "l2tp-rekey")]
 mod renewal;
+
+fn lcp(peer: &mut Transport, body: &[u8]) -> Vec<u8> {
+    let header = [0, 2, 0x12, 0x34, 0, 0x56, 255, 3, 0xc0, 0x21];
+    peer.seal(&[header.as_slice(), body].concat()).unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn protected_echo_survives_ipcp_and_does_not_reset_the_parent_deadline() {
+    let (mut review, mut gateway, mut peer) = confirmed();
+    let mut link = established(&mut review, &mut peer);
+    for bad in [
+        &[9, 73, 0, 7, 0, 0, 0][..],
+        &[9, 73, 0, 8, 0, 0, 0, 0, 1],
+        &[9, 73, 0, 8, 1, 2, 3, 4],
+    ] {
+        let wire = lcp(&mut peer, bad);
+        assert!(matches!(link.receive(&wire), Ok(Received::Dropped)));
+    }
+    let wire = lcp(&mut peer, &[9, 73, 0, 9, 0, 0, 0, 0, 42]);
+    let Received::Reply(answer) = link.receive(&wire).unwrap() else {
+        panic!("missing protected LCP reply");
+    };
+    assert_eq!(
+        open(&mut peer, &answer),
+        [255, 3, 0xc0, 0x21, 10, 73, 0, 9, 0, 0, 0, 0, 42]
+    );
+    assert!(matches!(link.receive(&wire), Ok(Received::Dropped)));
+
+    // A legitimate request may be larger than the peer can receive.
+    let mut body = vec![9, 1, 4, 1, 0, 0, 0, 0];
+    body.resize(1025, 1);
+    let wire = lcp(&mut peer, &body);
+    let Received::Reply(answer) = link.receive(&wire).unwrap() else {
+        panic!("missing MRU-limited LCP reply");
+    };
+    let ppp = open(&mut peer, &answer);
+    assert_eq!(ppp.len(), 1024 + 4);
+    assert_eq!(&ppp[4..8], &[10, 1, 4, 0]);
+    for id in 1..=5 {
+        advance(Duration::from_secs(5)).await;
+        let request = link.tick().unwrap().unwrap();
+        assert_eq!(
+            open(&mut peer, &request),
+            [255, 3, 0xc0, 0x21, 9, id, 0, 8, 0, 0, 0, 0]
+        );
+        let answer = lcp(&mut peer, &[10, id, 0, 8, 0, 0, 0, 0]);
+        assert!(matches!(link.receive(&answer), Ok(Received::Dropped)));
+        assert!(link.tick().unwrap().is_none());
+    }
+    assert!(link.send(&datagram(LOCAL, REMOTE, 32)).unwrap().is_some());
+    advance(Duration::from_secs(5)).await;
+    assert!(matches!(link.tick(), Err(VpnError::Timeout { .. })));
+    assert!(link.closed());
+    cleanup(review, &mut gateway);
+    assert_eq!(gateway.deletes, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn silent_peer_stale_replies_and_busy_outbound_cannot_keep_the_child_alive() {
+    let (mut review, mut gateway, mut peer) = confirmed();
+    let mut link = established(&mut review, &mut peer);
+    for id in 1..=3 {
+        // A late timer must not cause a burst.
+        advance(Duration::from_secs(if id == 1 { 8 } else { 5 })).await;
+        let request = link.tick().unwrap().unwrap();
+        assert_eq!(open(&mut peer, &request)[5], id);
+        assert!(link.tick().unwrap().is_none());
+        let wrong_id = lcp(&mut peer, &[10, id - 1, 0, 8, 0, 0, 0, 0]);
+        let wrong_magic = lcp(&mut peer, &[10, id, 0, 8, 0, 0, 0, 1]);
+        for wire in [wrong_id, wrong_magic] {
+            assert!(matches!(link.receive(&wire), Ok(Received::Dropped)));
+        }
+        let invalid = from_remote(&mut peer, &datagram(OTHER, LOCAL, 32));
+        assert!(matches!(link.receive(&invalid), Ok(Received::Dropped)));
+        assert!(link.send(&datagram(LOCAL, REMOTE, 32)).unwrap().is_some());
+    }
+    advance(Duration::from_secs(5)).await;
+    assert!(matches!(link.tick(), Err(VpnError::TunnelLost(_))));
+    assert!(matches!(
+        link.send(&datagram(LOCAL, REMOTE, 32)),
+        Err(VpnError::SessionClosed)
+    ));
+    cleanup(review, &mut gateway);
+    assert_eq!(gateway.deletes, 1);
+}
+
+#[test]
+fn post_ipcp_echo_budget_and_renegotiation_stay_fail_closed() {
+    for renegotiate in [false, true] {
+        let (mut review, mut gateway, mut peer) = confirmed();
+        let mut link = established(&mut review, &mut peer);
+        if renegotiate {
+            let request = lcp(&mut peer, &[1, 77, 0, 4]);
+            assert!(matches!(
+                link.receive(&request),
+                Err(VpnError::Unsupported(_))
+            ));
+        } else {
+            for id in 0..64 {
+                let request = lcp(&mut peer, &[9, id, 0, 8, 0, 0, 0, 0]);
+                assert!(matches!(link.receive(&request), Ok(Received::Reply(_))));
+            }
+            let request = lcp(&mut peer, &[9, 64, 0, 8, 0, 0, 0, 0]);
+            assert!(matches!(
+                link.receive(&request),
+                Err(VpnError::TunnelLost(_))
+            ));
+        }
+        assert!(link.closed());
+        cleanup(review, &mut gateway);
+        assert_eq!(gateway.deletes, 1);
+    }
+}

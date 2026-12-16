@@ -4,6 +4,7 @@
 //! the borrowed link and close the parent, never restart an inner session.
 use super::control::ppp::ipv4::{PointToPoint, Received};
 use super::*;
+use tokio::sync::mpsc::error::TrySendError;
 use vpn_core::EnginePackets;
 use vpn_l2tp::EapTls;
 
@@ -45,6 +46,29 @@ pub(super) async fn setup<'a>(
     setup.into_ipv4(local, remote)
 }
 
+// Never let a slow stack block liveness or protected teardown. A full
+// bounded queue means packet loss, not loss of the security association.
+fn deliver(chan: &EnginePackets, ip: &[u8]) -> Result<(), VpnError> {
+    match chan.to_netstack.try_reserve() {
+        Ok(permit) => permit.send(ip.to_vec().into()),
+        Err(TrySendError::Full(_)) => {}
+        Err(TrySendError::Closed(_)) => return Err(VpnError::SessionClosed),
+    }
+    Ok(())
+}
+
+#[test]
+fn full_inbound_queue_drops_one_packet_but_closed_stack_ends_the_call() {
+    let (mut net, chan) = vpn_core::packet_channel(1);
+    deliver(&chan, &[1]).unwrap();
+    deliver(&chan, &[2]).unwrap();
+    assert_eq!(net.rx.try_recv().unwrap().as_ref(), &[1]);
+    deliver(&chan, &[3]).unwrap();
+    assert_eq!(net.rx.try_recv().unwrap().as_ref(), &[3]);
+    drop(net);
+    assert!(matches!(deliver(&chan, &[4]), Err(VpnError::SessionClosed)));
+}
+
 pub(super) async fn relay(
     ex: &Exchanger,
     link: &mut PointToPoint<'_>,
@@ -59,8 +83,7 @@ pub(super) async fn relay(
                 ex.send_raw(&bytes).await?;
             },
             n = ex.recv_raw(&mut buf) => match link.receive(esp(&buf[..n?])?)? {
-                Received::Packet(ip) => chan.to_netstack.try_send(ip.to_vec().into())
-                    .map_err(|_| VpnError::TunnelLost("L2TP stack unavailable".into()))?,
+                Received::Packet(ip) => deliver(&chan, &ip)?,
                 Received::Reply(bytes) => ex.send_raw(&bytes).await?,
                 Received::Dropped => {},
             },

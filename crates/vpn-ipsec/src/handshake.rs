@@ -1293,3 +1293,6 @@ mod ppp_peer;
 // Private transport opt-in; never selected by the regular socket driver.
 #[cfg(any(test, feature = "testing", feature = "l2tp-transport"))]
 mod transport;
+
+#[cfg(feature = "l2tp-lab")]
+pub use transport::L2tpLabEngine;

@@ -11,6 +11,51 @@ use vpn_netstack::{NetStack, NetStackConfig};
 use crate::Error;
 use crate::session::{Session, SessionSlot};
 
+/// A bounded, single-use session in the offline L2TP interoperability guest.
+/// Explicit shutdown checks both protected StopCCN and IKE DELETE acknowledgements.
+#[cfg(feature = "l2tp-lab")]
+pub struct L2tpLabSession {
+    session: Session,
+    receipt: tokio::sync::oneshot::Receiver<Result<(), vpn_core::VpnError>>,
+}
+
+#[cfg(feature = "l2tp-lab")]
+impl L2tpLabSession {
+    /// The same userspace networking API used by ordinary VPN sessions.
+    pub fn session(&self) -> &Session {
+        &self.session
+    }
+
+    /// Retire userspace sockets and require both remote shutdown acknowledgements.
+    pub async fn disconnect(self) -> Result<(), Error> {
+        self.session.disconnect().await?;
+        self.receipt
+            .await
+            .map_err(|_| vpn_core::VpnError::SessionClosed)??;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "l2tp-lab")]
+impl VpnClient {
+    /// Open a protected L2TP session **only** in the project's isolated Linux
+    /// guest, with its disposable identities and pinned peer. Not a general
+    /// L2TP profile: IPv4 host pair only, 30 seconds, no resume or fallback.
+    pub async fn connect_l2tp_lab(
+        &self,
+        config: crate::IpsecConfig,
+        ppp: crate::L2tpLabAuth,
+        mut options: ConnectOptions,
+    ) -> Result<L2tpLabSession, Error> {
+        let (engine, receipt) = vpn_ipsec::L2tpLabEngine::new(config, ppp);
+        options.session.reconnect.max_attempts = 1;
+        let session = self
+            .connect_engine_inner(Arc::new(engine), options, None)
+            .await?;
+        Ok(L2tpLabSession { session, receipt })
+    }
+}
+
 /// Live sessions of one [`VpnClient`], shared with each [`Session`] so it can remove itself.
 pub(crate) type Registry = Arc<Mutex<BTreeMap<SessionId, SessionSummary>>>;
 
@@ -313,6 +358,15 @@ impl VpnClient {
             #[cfg(feature = "mock")]
             ConnectConfig::Mock(engine) => Arc::new(engine),
         };
+        self.connect_engine_inner(engine, options, events).await
+    }
+
+    async fn connect_engine_inner(
+        &self,
+        engine: Arc<dyn VpnEngine>,
+        options: ConnectOptions,
+        events: Option<mpsc::Sender<SessionEvent>>,
+    ) -> Result<Session, Error> {
         let parent_cancel = options.session.cancel.clone();
         let mut tunnel =
             TunnelSession::connect_with_events(engine, options.session, events).await?;
