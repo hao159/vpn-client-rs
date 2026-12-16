@@ -67,6 +67,7 @@ pub(crate) struct Endpoint {
     /// `Host` header value: the server name, with the port unless it is 443.
     pub(crate) authority: String,
     pub(crate) tls: Arc<ClientConfig>,
+    strict: bool,
 }
 
 impl std::fmt::Debug for Endpoint {
@@ -108,7 +109,13 @@ impl Endpoint {
             server_name,
             authority,
             tls: client_config(&ca, client)?,
+            strict: false,
         })
+    }
+
+    pub(crate) fn require_fresh_tls(&mut self) {
+        Arc::make_mut(&mut self.tls).resumption = rustls::client::Resumption::disabled();
+        self.strict = true;
     }
 
     /// Opens a TCP connection and completes a verified TLS handshake. A refused
@@ -119,8 +126,24 @@ impl Endpoint {
         TlsConnector::from(self.tls.clone())
             .connect(self.server_name.clone(), tcp)
             .await
-            .map_err(classify_tls_error)
+            .map_err(|e| {
+                if self.strict && !is_transport_loss(&e) {
+                    VpnError::Rejected(format!("gateway TLS refused: {e}"))
+                } else {
+                    classify_tls_error(e)
+                }
+            })
     }
+}
+
+/// A restricted set of transport errors is eligible for managed recovery. TLS alerts,
+/// unexpected protocol data and policy failures are not transport loss.
+pub(crate) fn is_transport_loss(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::*;
+    matches!(
+        e.kind(),
+        UnexpectedEof | ConnectionReset | ConnectionAborted | BrokenPipe | TimedOut | NotConnected
+    )
 }
 
 /// A certificate failure is a policy refusal that a retry cannot fix; everything else

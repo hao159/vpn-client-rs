@@ -124,7 +124,7 @@ pub use vpn_core::{
 #[cfg(feature = "fortissl")]
 pub use vpn_fortissl::{
     Auth as FortiSslAuth, ClientCertificate as FortiSslClientCertificate, FortiSslConfig,
-    Gateway as FortiSslGateway,
+    FortiSslCookie, Gateway as FortiSslGateway,
 };
 #[cfg(feature = "ipsec")]
 pub use vpn_ipsec::{EapPassword, IpsecConfig};

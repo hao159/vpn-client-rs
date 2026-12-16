@@ -382,6 +382,7 @@ async fn piped(gw: &Gateway, idle: Duration, timeouts: Timeouts, guard: SessionG
         idle,
         idle_timeout: timeouts.idle_timeout,
         auth_expires: timeouts.auth_timeout.map(|t| Instant::now() + t),
+        managed: false,
         shutdown_timeout: SHUTDOWN,
         guard,
         events: ctx.events.clone(),

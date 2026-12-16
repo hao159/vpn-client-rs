@@ -382,7 +382,7 @@ async fn an_injected_cookie_skips_the_login() {
     };
     let login = portal.login().await.unwrap();
     assert!(login.injected);
-    let xml = portal.tunnel_xml(&login).await.unwrap();
+    let xml = portal.tunnel_xml(&login, false).await.unwrap();
     assert_eq!(xml.address, crate::testing::ASSIGNED);
     let c = gw.counters();
     assert_eq!((c.login_posts, c.xml_fetches), (0, 1));
@@ -401,7 +401,7 @@ async fn an_expired_injected_cookie_is_rejected() {
         deadline: ctx.deadline.clone(),
     };
     let login = portal.login().await.unwrap();
-    let err = portal.tunnel_xml(&login).await.unwrap_err();
+    let err = portal.tunnel_xml(&login, false).await.unwrap_err();
     assert!(matches!(err, VpnError::Rejected(_)), "{err}");
     assert!(!err.to_string().contains("expired0"));
 }
@@ -420,7 +420,7 @@ async fn an_unreachable_gateway_with_an_injected_cookie_stays_retryable() {
     };
     let login = portal.login().await.unwrap();
     gw.blackhole();
-    let err = portal.tunnel_xml(&login).await.unwrap_err();
+    let err = portal.tunnel_xml(&login, false).await.unwrap_err();
     // Only a refused cookie is final; the same cookie may work on the next attempt.
     assert!(!matches!(err, VpnError::Rejected(_)), "{err}");
 }
@@ -442,7 +442,7 @@ async fn malformed_configuration_is_a_retryable_error_for_a_fresh_session() {
         deadline: ctx.deadline.clone(),
     };
     let login = portal.login().await.unwrap();
-    let err = portal.tunnel_xml(&login).await.unwrap_err();
+    let err = portal.tunnel_xml(&login, false).await.unwrap_err();
     assert!(matches!(err, VpnError::Handshake(_)), "{err}");
 }
 

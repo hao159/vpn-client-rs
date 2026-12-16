@@ -107,7 +107,11 @@ impl Portal<'_> {
     /// step was used; a fresh cookie refused once may be retried. Other failures are
     /// final only after a one-time step: a network fault with an injected cookie is
     /// retried with the same cookie.
-    pub(crate) async fn tunnel_xml(&self, login: &Login) -> Result<TunnelXml, VpnError> {
+    pub(crate) async fn tunnel_xml(
+        &self,
+        login: &Login,
+        managed: bool,
+    ) -> Result<TunnelXml, VpnError> {
         let classify = |e: VpnError| {
             if login.one_time_used {
                 after_one_time(e)
@@ -130,11 +134,20 @@ impl Portal<'_> {
         .await
         .map_err(classify)?;
         match response.status {
-            200 => crate::xml::parse(&response.body)
-                .map_err(VpnError::from)
-                .map_err(classify),
+            200 => crate::xml::parse(&response.body).map_err(|e| {
+                if managed {
+                    VpnError::Rejected(
+                        "gateway returned an unsupported tunnel configuration".into(),
+                    )
+                } else {
+                    classify(VpnError::from(e))
+                }
+            }),
             301..=303 | 307 | 308 | 401 | 403 => Err(refused(VpnError::Handshake(
                 "the gateway refused the session cookie (expired?)".into(),
+            ))),
+            status if managed => Err(VpnError::Rejected(format!(
+                "the gateway refused the managed tunnel configuration: HTTP {status}"
             ))),
             status => Err(classify(VpnError::Handshake(format!(
                 "tunnel configuration: HTTP {status}"

@@ -12,7 +12,7 @@ use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
-use super::gateway::Shared;
+use super::gateway::{Shared, TunnelEnd};
 use super::{ASSIGNED, DNS};
 
 /// The gateway's own IPCP address.
@@ -357,6 +357,7 @@ pub(super) async fn run<S: AsyncRead + AsyncWrite + Unpin>(
     initial: Vec<u8>,
     shared: Arc<Shared>,
 ) {
+    let mut tunnel_end = shared.tunnel_end.subscribe();
     let script = shared.script.ppp.clone();
     let inner = if script.forward_inner {
         shared.take_inner()
@@ -432,6 +433,14 @@ pub(super) async fn run<S: AsyncRead + AsyncWrite + Unpin>(
             return;
         }
         tokio::select! {
+            event = tunnel_end.recv() => {
+                match event {
+                    Ok(TunnelEnd::Terminate) => { let _ = write_batch(&mut wr, &[ctl(LCP, 5, 42, &[])]).await; }
+                    Ok(TunnelEnd::TlsClose) => { let _ = wr.shutdown().await; }
+                    Ok(TunnelEnd::TransportLoss) | Err(_) => {}
+                }
+                return;
+            }
             r = rd.read(&mut chunk) => match r {
                 Ok(0) | Err(_) => return,
                 Ok(n) => buf.extend_from_slice(&chunk[..n]),
