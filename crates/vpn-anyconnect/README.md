@@ -1,7 +1,7 @@
 # Experimental IPv4 and dual-stack CSTP v1 engine over TLS
 
 **Not verified against a vendor gateway.** The userspace `AnyConnectEngine`
-opens one TCP connection to a caller-selected numeric endpoint, never resolves
+opens one TCP connection per attempt to a caller-selected numeric endpoint, never resolves
 the gateway through host DNS, and does not change OS settings, drive a browser,
 or acquire a login token. It has no CLI, profile writer or automatic login.
 
@@ -9,7 +9,7 @@ To use the library, enable feature `anyconnect` on `vpn-client-rs`. Wrap
 `AnyConnectConfig::new(endpoint, tls_name, ca_der, cookie, allowed_routes)?`
 in `ConnectConfig::AnyConnect` and pass it to `VpnClient::connect`. The
 resulting `Session` exposes `tcp_connect`, `udp_bind`, `resolve`, events and
-`disconnect`. Rebinding is not supported. Supply the unquoted cookie value,
+`disconnect`. Supply the unquoted cookie value,
 not a cookie header, and obtain a new one for each connection.
 
 A new `AnyConnectConfig` requires a fresh authorized cookie, TLS identity,
@@ -20,7 +20,22 @@ list, or a result larger than 256 CIDRs. This is an intentionally narrow
 split-tunnel subset. It never infers a full tunnel. It checks source and
 destination in both directions and uses bounded packet queues. A peer probe
 gets a reply. Dead-peer detection and keepalives follow the negotiated timers.
-One engine consumes one login. Reconnection requires a new configuration.
+One attempt consumes one login. A single-use configuration alone cannot rebind.
+
+### Optional managed recovery
+
+Use `VpnClient::connect_rebinding` only if the application can supply **fresh**
+credentials. Pass a cancellation-safe asynchronous callback before wrapping the
+config: `let cfg = cfg.with_cookie_refresh(provider);`. The callback implements
+`Fn() -> Fut` with `Fut: Future<Output = Option<Vec<u8>>> + Send + 'static`.
+Each retry asks for another authorized cookie value. Return `None` to stop;
+do not cache, replay or log old values. An in-progress request is dropped
+on cancellation or attempt deadline. Origin, trust and split policy stay fixed.
+A received disconnect/terminate or refused login ends the session. An interrupted
+transport or a missed negotiated DPD probe can initiate recovery. Without a
+negotiated DPD interval an idle black hole may go unnoticed until socket I/O.
+After recovery reopen application sockets. Different tunnel parameters fail
+closed. This is not TLS renegotiation, a vendor login or a transparent TCP resume.
 
 ## Nonsecret named policy (library only)
 
@@ -121,7 +136,7 @@ All packets and cookies in the fixtures are synthetic.
 The facade smoke test uses a loopback TCP listener, ephemeral TLS CA, and
 a second in-process IP stack instead of a gateway. It exercises the public
 session's TCP and UDP echo, DNS, DPD response, route enforcement, disconnect,
-and rejection of disjoint policies and rebinding. The dual-stack case runs
+and rejection of disjoint policies and credential-less rebinding. Managed tests cover fresh cookies, cancellation, DPD expiry, refused login and changed leases. The dual-stack case runs
 IPv6 TCP echo, IPv4 and IPv6 UDP echo on the same local port, and an AAAA
 lookup through an IPv6-only DNS resolver. It checks that excluded and
 out-of-policy IPv6 packets do not cross TLS and that a disjoint IPv6 policy
@@ -137,7 +152,7 @@ cargo test --locked -p vpn-client-rs --no-default-features --features anyconnect
 1. Add supported group/login flows to obtain per-session credentials before
    CONNECT; provide cancellation and logout. Require explicit handling of any mandatory policy,
    XML or posture requests; never equate parsed metadata with authentication.
-2. Add rekey and fresh-login reconnect, then further parser checks
+2. Verify managed recovery against independent peers, add rekey and further parser checks
    to the repository's network-input testing pipeline before live trials. Compression,
    IPv6-only mode and DTLS are not implemented.
 3. The [isolated Linux ocserv 1.3.0-2 lab](../../scripts/interop/ocserv/README.md)

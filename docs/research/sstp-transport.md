@@ -51,7 +51,9 @@ auth, routes)` with a numeric TCP address, `SstpGateway` (HTTPS server name
 and DER CA), `SstpEapTls` (identity, separate authentication server name and
 CA, client chain and key) and explicit IPv4 split networks. Pass it through
 `VpnClient::connect(ConnectConfig::Sstp(config), options)`. Supply a fresh
-configuration for each attempt. No automatic retry or rebinding. IPCP
+configuration for each new session. For opt-in recovery use
+`VpnClient::connect_rebinding` instead. Each fresh authentication uses its own
+certificate-selection state, outer TLS, inner EAP-TLS, binding and IPCP. IPCP
 DNS servers are exposed only if covered by the client's routes.
 
 Alternatively, `Profile::load(dir, "office")?.into_connect_config()?` reads
@@ -120,7 +122,7 @@ There is a 60-second overall negotiation timeout and a five-second disconnect
 timeout for the serial API. Independent evidence is limited to the
 [SoftEther virtual hub run](https://github.com/hao159/vpn-client-rs/actions/runs/49139704011/job/151161537357):
 two distinct IPv4 leases, UDP exchange and teardown. TCP or DNS through
-a stock gateway, reconnect, stock gateway idle soak, RRAS, host leak checks
+a stock gateway, stock reconnect, stock gateway idle soak, RRAS, host leak checks
 and live desktop runs: **NOT RUN**.
 
 ## Protocol references

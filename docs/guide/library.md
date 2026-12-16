@@ -138,11 +138,11 @@ Run it: `cargo run -p vpn-client-rs --example session_events -- <profiles-dir> <
 - `watch_state` follows `SessionState`: `Connecting`, `Reconnecting { attempt }`, `Connected`, `Disconnecting`, `Disconnected` (ended cleanly) and `Failed`. The allowed transitions are drawn in [ARCHITECTURE](../ARCHITECTURE.md#control-path).
 - On `connect` and `connect_rebinding`, `take_events` hands out the event receiver once. `SessionEvent` reports state changes, `HandshakeCompleted`, `ConnectionExpired`, `PacketsDropped`, warnings, and, for engines that need them, `OpenBrowser { url }` and `PushPending`. The channel is bounded; events are dropped when you do not read them.
 - With plain `connect`, WireGuard handles idle expiry and re-handshakes inside the same tunnel; a tunnel that fails after `Connected` ends the session as `Failed`.
-- `connect_rebinding` (WireGuard, OpenVPN and IPsec; Fortinet SSL VPN, SSTP, CSTP and ordinary mock engines return `Unsupported`; check `ConnectConfig::supports_rebinding()`) replaces a lost tunnel with a freshly authenticated one on the same `Session`. A tunnel is lost on WireGuard connection expiry, on OpenVPN `ping-restart` or a server exit notification, and on an IPsec liveness failure, a gateway DELETE of the IKE or child SA, an SA that expires without a successful rekey, or 90 % of a gateway `AUTH_LIFETIME`, which needs a fresh authentication (rekeys in either direction keep the tunnel). The session goes `Reconnecting`, then `Connecting`, and retries under `ReconnectPolicy`. A tunnel lost less than `max_backoff` after it came up counts as a failed attempt: the reconnect first waits the backoff for the number of such tunnels in a row (0.5 s, 1 s, 2 s, ... up to 8 s by default), so a server that ends every tunnel at once cannot make the session reconnect in a tight loop. A tunnel that stayed up longer reconnects at once and resets the count. Sockets and lookups from before the replacement fail closed; open new ones.
+- `connect_rebinding` (WireGuard, OpenVPN, IPsec, SSTP and CSTP with a fresh-cookie provider; Fortinet SSL VPN, one-shot CSTP and ordinary mock engines return `Unsupported`; check `ConnectConfig::supports_rebinding()`) replaces a lost tunnel with a freshly authenticated one on the same `Session`. A tunnel is lost on WireGuard connection expiry, on OpenVPN `ping-restart` or a server exit notification, and on an IPsec liveness failure, a gateway DELETE of the IKE or child SA, an SA that expires without a successful rekey, or 90 % of a gateway `AUTH_LIFETIME`, which needs a fresh authentication (rekeys in either direction keep the tunnel). For SSTP and CSTP a lost transport or unanswered liveness probe can trigger recovery; an explicit gateway disconnect or failed trust check cannot. The session goes `Reconnecting`, then `Connecting`, and retries under `ReconnectPolicy`. A tunnel lost less than `max_backoff` after it came up counts as a failed attempt: the reconnect first waits the backoff for the number of such tunnels in a row (0.5 s, 1 s, 2 s, ... up to 8 s by default), so a server that ends every tunnel at once cannot make the session reconnect in a tight loop. A tunnel that stayed up longer reconnects at once and resets the count. Sockets and lookups from before the replacement fail closed; open new ones.
   - A reconnect that negotiates a different address, routes, DNS servers or MTU ends the session as `Failed`, with a warning that the negotiated configuration changed.
   - A reconnect that needs a prompt the user dismisses ends as `Failed` with a warning naming the dismissed prompt; disconnecting during the reconnect still ends as `Disconnected`.
   - WireGuard rebinding is verified live on Linux (`live_session_rebind`, [M1 interop](../reports/interop-wireguard-m1-2026-12.md)); OpenVPN and IPsec have [Linux rebind results](../reports/interop-openvpn-ipsec-m7-2026-12.md) for ping restart and authentication lifetime, respectively.
-- The CLI daemon and `vpn-client proxy --foreground` connect with `connect_rebinding` for every protocol that supports it.
+- The CLI daemon and `vpn-client proxy --foreground` use `connect_rebinding` for the three CLI protocols: WireGuard, OpenVPN and IPsec.
 
 ## Interactive authentication
 
@@ -209,9 +209,9 @@ Run it: `cargo run -p vpn-client-rs --features mock --example multi_session`. Ov
 
 ### Experimental library adapters
 
-These use `VpnClient::connect` and **one attempt only**, even with a retry policy.
-Pass a fresh configuration for each new connection. Neither supports
-`connect_rebinding`. Both require a numeric endpoint,
+`VpnClient::connect` and `connect_with_events` make **one attempt only** for
+these two adapters, even with a retry policy. Use `connect_rebinding` to
+explicitly allow recovery under the session retry policy. Both require a numeric endpoint,
 explicit trust anchors and an IPv4 route allowlist.
 
 - `ConnectConfig::AnyConnect` (feature `anyconnect`): build `AnyConnectConfig`
@@ -221,12 +221,20 @@ explicit trust anchors and an IPv4 route allowlist.
   call `config.with_ipv6_routes(allowed_ipv6_routes)?` **before** wrapping
   the config. Both address families must then negotiate usable routes;
   no silent IPv4 fallback. [CSTP limits](../../crates/vpn-anyconnect/README.md).
-  No interactive login or DTLS.
+  No interactive login or DTLS. For managed recovery, configure
+  `cfg.with_cookie_refresh(provider)` before wrapping `cfg`. The initial
+  credential is consumed once; each further attempt calls the application's
+  asynchronous, cancellation-safe provider for a newly authorized value at the
+  same origin. Return `None` to stop. Do not cache or replay a previous cookie.
+  Probe-based silent outage detection requires a nonzero negotiated DPD timer.
   [Synthetic client fixture](../../crates/vpn-client/tests/anyconnect_offline.rs).
 - `ConnectConfig::Sstp` (feature `sstp`): build `SstpConfig` with `SstpGateway`
   and `SstpEapTls`, or use a [checked TOML profile](profiles.md#sstp).
   Validate the HTTPS server and inner EAP server separately;
   the latter requires a client certificate. IPCP does not supply routes.
+  Managed recovery retains the validated signing configuration, not a TLS
+  connection. Every attempt creates new HTTPS, EAP-TLS, binding and IPCP state.
+  To rotate the key or trust anchors, disconnect and load a new configuration.
   [SSTP](../research/sstp-transport.md) is IPv4 only, including the path
   to its DNS servers. An AAAA result does not change that.
   [Synthetic client fixture](../../crates/vpn-client/tests/sstp.rs).

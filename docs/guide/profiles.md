@@ -155,8 +155,9 @@ Field rules come from [`profile/ipsec.rs`](../../crates/vpn-client/src/profile/i
 Experimental library feature `sstp`, **not a CLI profile**. For a profile
 called `office.toml`, load
 `Profile::load(dir, "office")?.into_connect_config()?` and pass that
-configuration to `VpnClient::connect`. Load it again for each attempt.
-There is no password fallback or automatic reconnect.
+configuration to `VpnClient::connect` for one attempt or `connect_rebinding`
+for [managed certificate-based recovery](library.md#events-state-and-rebinding).
+No password fallback. Reload explicitly after changing key files.
 
 ```toml
 protocol = "sstp"
