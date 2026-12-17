@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed, 2026-12-08.
+Accepted with the live tests blocked, 2026-12-16 (Proposed 2026-12-08). See the [2026-12-16 amendment](#amendment-2026-12-16-live-tests-blocked-milestone-closed).
 
 The status moves to Accepted when one `VpnClient` session completes certificate-authenticated IKEv2 with EAP-MSCHAPv2 against a FortiOS 8.0.x FortiGate-VM and runs one verified TCP echo, or this ADR records the stop reason. The SSL VPN live test is recorded as blocked (see Consequences). Either result is added to this ADR as an amendment; the decision and its alternatives are not rewritten.
 
@@ -116,3 +116,13 @@ SSL VPN decisions taken the same day, without a capture:
 
 - **Push wait.** When the gateway answers the login with an `ftm_push` challenge, the connect deadline is extended once by `FortiSslConfig::push_wait` (default 60 s, 5–120 s). Unlike IPsec, where a push cannot be told apart from a slow gateway and `push_wait` is opt-in, the portal announces the push, so a default is safe.
 - **An unsent code.** A failure to reach the gateway before the login form is sent stays retryable even with an appended OTP: the code never left the client, and the next attempt prompts for a fresh one. Once the form is being sent, any failure after a code is final, as before.
+
+## Amendment, 2026-12-16: live tests blocked, milestone closed
+
+Decided by the user on 2026-12-16: M4 closes with its live steps recorded as blocked, so that `0.1.0` can be tagged without them. This uses the exit clause in this ADR's Status ("or this ADR records the stop reason") and in the [roadmap](../ROADMAP.md#m4--fortinet).
+
+- **Stop reason.** No full-encryption FortiGate licence is available. The only gateway at hand is the FortiOS 7.4.14 permanent trial described in the 2026-12-09 amendment: DES-only IKE and ESP, an EAP proxy that cannot start, no SSL VPN daemon and a CA store that refuses RSA chains. The client refuses DES, so no `VpnClient` session can run against it. The stop condition "the trial does not negotiate AES with this client" therefore holds for both tunnel types.
+- **What stands.** The IPsec deltas (legacy AUTH methods 1, 9 and 10 behind `fortigate_compat`, the `ID_DER_ASN1_DN` IDr rule, IKE_AUTH fragment reassembly, CP subnets intersected with TSr, appended OTP and push tolerance) and the SSL VPN engine (password, OTP and push, browser and SAML login, cookie login and fresh-cookie recovery) are implemented and pass their offline tests and the capture known answers. Nothing here is gateway interoperability.
+- **What stays unproven.** A live IPsec session through `VpnClient` with one verified TCP echo; the `INTERNAL_IP4_SUBNET` reply from a real gateway; any SSL VPN tunnel on a real gateway; token, push and SAML policies on real firmware. A strongSwan result cannot close any of these rows.
+- **Release status.** `fortissl` and the Fortinet IPsec options stay experimental and off by default in `0.1.0`. The [protocol matrix](../PROTOCOL_MATRIX.md) keeps both rows at "no live FortiGate session".
+- **Reopening.** A licensed, isolated FortiGate reopens the live track as new work: run phase 8 of the [M4 plan](../../plans/261208-1742-m4-fortinet/plan.md) and add a Result amendment here. This decision is not rewritten.

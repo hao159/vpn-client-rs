@@ -1,7 +1,7 @@
 ---
 title: "M4 — Fortinet"
 description: "Reach FortiGate gateways: FortiGate deltas in the IKEv2/IPsec engine proven live against a FortiOS 8.0.x FortiGate-VM, a Rust-native SSL VPN tunnel-mode engine with password, OTP and SAML login, and an interactive-auth contract shared by both, with SSL VPN live interop recorded as blocked."
-status: in-progress
+status: blocked
 priority: P1
 effort: 156h
 branch: feat/fortinet
@@ -57,18 +57,22 @@ flowchart LR
     FS -.->|"offline fixture only (live blocked)"| FX["in-repo SSL VPN fixture"]
 ```
 
+## Closure, 2026-12-16
+
+Closed as blocked by user decision, so that M5 can tag `0.1.0`. The stop reason, what stands and what stays unproven are recorded in the [ADR 0008 amendment of 2026-12-16](../../docs/adr/0008-fortinet.md#amendment-2026-12-16-live-tests-blocked-milestone-closed). A licensed FortiGate reopens phases 3, 5 and 8 as new work.
+
 ## Phases
 
 | # | Phase | Status |
 |---|-------|--------|
 | 1 | [macOS timing tests](./phase-01-macos-timing-tests.md) | Done |
 | 2 | [ADR and protocol notes](./phase-02-adr-and-protocol-notes.md) | Done |
-| 3 | [FortiGate lab fixture](./phase-03-fortigate-lab-fixture.md) | Partial: capture on the user's FortiOS 7.4.14 trial done; live client runs need a full-encryption licence |
+| 3 | [FortiGate lab fixture](./phase-03-fortigate-lab-fixture.md) | Blocked: capture on the user's FortiOS 7.4.14 trial done; live client runs need a full-encryption licence |
 | 4 | [Interactive-auth contract](./phase-04-interactive-auth-contract.md) | Done |
-| 5 | [IPsec FortiGate deltas](./phase-05-ipsec-fortigate-deltas.md) | In progress (offline, capture, IDr DN and fragmentation done; `INTERNAL_IP4_SUBNET` reply and live smoke open) |
+| 5 | [IPsec FortiGate deltas](./phase-05-ipsec-fortigate-deltas.md) | Blocked: offline, capture, IDr DN and fragmentation done; the `INTERNAL_IP4_SUBNET` reply and the live smoke need a licensed gateway |
 | 6 | [SSL VPN login and config](./phase-06-sslvpn-login-and-config.md) | Done (offline fixture) |
 | 7 | [SSL VPN tunnel and engine](./phase-07-sslvpn-tunnel-and-engine.md) | Done (offline fixture) |
-| 8 | [Live interop and docs](./phase-08-live-interop-and-docs.md) | Pending |
+| 8 | [Live interop and docs](./phase-08-live-interop-and-docs.md) | Blocked: no full-encryption FortiGate licence |
 
 Branches: phase 1 lands on `feat/ipsec-prototype`, so M3's PR goes green and merges. Phases 2–8 go on `feat/fortinet`, branched from `main` after that merge.
 
