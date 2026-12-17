@@ -925,3 +925,112 @@ async fn cstp_server_login_refusal_never_prompts_or_retries() {
     .await
     .unwrap();
 }
+
+/// One TLS application-data record that no key decrypts, written below TLS as an
+/// on-path attacker would inject it.
+async fn inject_corrupt_record(tls: &mut TlsStream<TcpStream>) {
+    let mut record = vec![0x17, 0x03, 0x03, 0x00, 0x20];
+    record.resize(5 + 32, 0xa5);
+    tls.get_mut().0.write_all(&record).await.unwrap();
+}
+
+#[tokio::test]
+async fn managed_cstp_reconnects_with_a_fresh_cookie_after_an_injected_tls_record() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use vpn_client::SessionState;
+    let (ca, acceptor) = fixture();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ConnectConfig::AnyConnect(cfg) = config(listener.local_addr().unwrap(), ca, "192.0.2.0/25")
+    else {
+        unreachable!()
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let requested = Arc::new(tokio::sync::Notify::new());
+    let cfg = ConnectConfig::AnyConnect(cfg.with_cookie_refresh({
+        let (calls, requested) = (calls.clone(), requested.clone());
+        move || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            requested.notify_one();
+            async { Some(b"second".to_vec()) }
+        }
+    }));
+    let server = async {
+        let mut first = accept_cookie(&listener, &acceptor, false, "synthetic-cookie", REPLY).await;
+        // Traffic shows the client's tunnel is up before the record is injected.
+        let mut wire = [0; 8 + 20 + 8 + 1];
+        first.read_exact(&mut wire).await.unwrap();
+        inject_corrupt_record(&mut first).await;
+        // The first connection stays open: only the injected record ends it.
+        let mut tls = accept_cookie(&listener, &acceptor, false, "second", REPLY).await;
+        let mut bye = [0; 9];
+        tls.read_exact(&mut bye).await.unwrap();
+        assert_eq!(&bye, b"STF\x01\0\x01\x05\0\xb0");
+        drop(first);
+    };
+    let exercise = async {
+        let client = VpnClient::new();
+        let mut options = ConnectOptions::default();
+        options.session.reconnect.initial_backoff = Duration::from_millis(10);
+        let session = client.connect_rebinding(cfg, options).await.unwrap();
+        let mut states = session.watch_state();
+        let udp = session.udp_bind("0.0.0.0:0".parse().unwrap()).unwrap();
+        udp.send_to(b"1", (PEER, 7).into()).await.unwrap();
+        requested.notified().await;
+        states
+            .wait_for(|s| *s == SessionState::Connected)
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        session.disconnect().await.unwrap();
+        assert!(client.sessions().is_empty());
+    };
+    timeout(Duration::from_secs(10), async {
+        tokio::join!(exercise, server);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn managed_cstp_stops_when_the_reconnect_presents_an_untrusted_certificate() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use vpn_client::SessionState;
+    let (ca, acceptor) = fixture();
+    let (_, untrusted) = fixture();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ConnectConfig::AnyConnect(cfg) = config(listener.local_addr().unwrap(), ca, "192.0.2.0/25")
+    else {
+        unreachable!()
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let cfg = ConnectConfig::AnyConnect(cfg.with_cookie_refresh(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+        async { Some(b"second".to_vec()) }
+    }));
+    let server = async {
+        // An abrupt loss, which is retryable.
+        drop(accept_cookie(&listener, &acceptor, false, "synthetic-cookie", REPLY).await);
+        let (io, _) = listener.accept().await.unwrap();
+        assert!(untrusted.accept(io).await.is_err());
+    };
+    let exercise = async {
+        let client = VpnClient::new();
+        let mut options = ConnectOptions::default();
+        options.session.reconnect.initial_backoff = Duration::from_millis(10);
+        let session = client.connect_rebinding(cfg, options).await.unwrap();
+        session
+            .watch_state()
+            .wait_for(|s| *s == SessionState::Failed)
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        session.disconnect().await.unwrap();
+        assert!(client.sessions().is_empty());
+    };
+    timeout(Duration::from_secs(10), async {
+        tokio::join!(exercise, server);
+    })
+    .await
+    .unwrap();
+}

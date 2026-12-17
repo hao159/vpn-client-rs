@@ -2,8 +2,11 @@
 //! Internal to the workspace. The parent link owns timeouts and retransmissions.
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::{
-    ClientConfig, ClientConnection, RootCertStore, SignatureScheme, client::ResolvesClientCert,
-    pki_types::ServerName, sign::CertifiedKey,
+    ClientConfig, ClientConnection, RootCertStore, SignatureScheme,
+    client::{ResolvesClientCert, WebPkiServerVerifier},
+    crypto::CryptoProvider,
+    pki_types::ServerName,
+    sign::CertifiedKey,
 };
 use std::io::{Error, ErrorKind, Read, Result};
 use std::sync::{
@@ -45,6 +48,15 @@ const START: u8 = 0x20;
 const TYPE: u8 = 13;
 const MAX_FLIGHT: usize = 65536;
 const CHUNK: usize = 512;
+
+/// The ring provider, passed explicitly so this library neither depends on nor
+/// installs the process-wide default (which panics when both rustls providers are
+/// compiled in). rustls deprecates ring for lacking post-quantum key exchange; the
+/// workspace keeps it to avoid the aws-lc-rs C toolchain (ADR 0006).
+#[expect(deprecated, reason = "workspace uses the ring provider; see ADR 0006")]
+fn provider() -> Arc<CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
 
 // Require the server to request a usable client certificate, not merely to
 // finish its side of TLS with server authentication only.
@@ -115,8 +127,15 @@ impl PeerFactory {
         let name = ServerName::try_from(auth.server.name).map_err(|_| Error::from(BAD))?;
         let mut roots = RootCertStore::empty();
         roots.add(auth.server.ca).map_err(|_| Error::from(BAD))?;
-        let mut cfg = ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-            .with_root_certificates(roots)
+        let provider = provider();
+        let verifier =
+            WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+                .build()
+                .map_err(|_| Error::from(BAD))?;
+        let mut cfg = ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|_| Error::from(BAD))?
+            .with_webpki_verifier(verifier)
             .with_client_auth_cert(auth.chain, auth.private_key)
             .map_err(|_| Error::from(ErrorKind::InvalidInput))?;
         cfg.resumption = rustls::client::Resumption::disabled();

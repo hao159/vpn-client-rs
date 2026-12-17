@@ -136,14 +136,33 @@ impl Endpoint {
     }
 }
 
-/// A restricted set of transport errors is eligible for managed recovery. TLS alerts,
-/// unexpected protocol data and policy failures are not transport loss.
+/// A restricted set of transport errors is eligible for managed recovery during the
+/// handshake. TLS alerts, unexpected protocol data and policy failures are not
+/// transport loss. Once the tunnel is up, [`is_unauthenticated_record`] also counts.
 pub(crate) fn is_transport_loss(e: &std::io::Error) -> bool {
     use std::io::ErrorKind::*;
     matches!(
         e.kind(),
         UnexpectedEof | ConnectionReset | ConnectionAborted | BrokenPipe | TimedOut | NotConnected
     )
+}
+
+/// Whether rustls refused a record on an established connection: a bad MAC, or a
+/// malformed or out-of-place record. Records are not authenticated until decrypted,
+/// so an on-path attacker can cause this by injecting one, and it is lost transport,
+/// not a gateway decision. An alert the gateway sent is protected after the
+/// handshake and is not included, nor is a certificate failure.
+pub(crate) fn is_unauthenticated_record(e: &std::io::Error) -> bool {
+    e.get_ref()
+        .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+        .is_some_and(|r| {
+            !matches!(
+                r,
+                rustls::Error::AlertReceived(_)
+                    | rustls::Error::InvalidCertificate(_)
+                    | rustls::Error::NoCertificatesPresented
+            )
+        })
 }
 
 /// A certificate failure is a policy refusal that a retry cannot fix; everything else
@@ -162,5 +181,37 @@ fn classify_tls_error(e: std::io::Error) -> VpnError {
         VpnError::Rejected(format!("gateway certificate refused: {e}"))
     } else {
         VpnError::Handshake(format!("tls: {e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Error, ErrorKind};
+
+    use rustls::{AlertDescription, CertificateError, InvalidMessage};
+
+    use super::*;
+
+    fn tls(error: rustls::Error) -> Error {
+        Error::new(ErrorKind::InvalidData, error)
+    }
+
+    #[test]
+    fn only_records_rustls_refused_count_as_unauthenticated() {
+        assert!(is_unauthenticated_record(&tls(rustls::Error::DecryptError)));
+        assert!(is_unauthenticated_record(&tls(
+            rustls::Error::InvalidMessage(InvalidMessage::InvalidContentType)
+        )));
+        for error in [
+            tls(rustls::Error::AlertReceived(AlertDescription::DecodeError)),
+            tls(rustls::Error::InvalidCertificate(
+                CertificateError::UnknownIssuer,
+            )),
+            tls(rustls::Error::NoCertificatesPresented),
+            Error::from(ErrorKind::InvalidData),
+            Error::from(ErrorKind::ConnectionReset),
+        ] {
+            assert!(!is_unauthenticated_record(&error));
+        }
     }
 }

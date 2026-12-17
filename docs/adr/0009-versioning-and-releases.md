@@ -33,13 +33,14 @@ While the version is 0.x, every minor release may break the public API. The CHAN
 | Feature | Crates | Promise |
 | --- | --- | --- |
 | `wireguard` (default) | `vpn-client-rs` | The 0.x promise above: patch releases do not break it. |
-| `openvpn`, `ipsec`, `fortissl` | `vpn-client-rs` | Experimental. They may change in any release, patch releases included. |
+| `openvpn`, `ipsec`, `fortissl`, `sstp`, `anyconnect` | `vpn-client-rs` | Experimental. They may change in any release, patch releases included. |
+| `l2tp-lab` | `vpn-client-rs` | Lab surface, `#[doc(hidden)]`: no stability promise, not for production builds. It runs only inside the disposable L2TP interop guest and may change or disappear in any release. |
 | `mock` | `vpn-core`, `vpn-client-rs` | Test surface: no stability promise, not for production builds. |
 | `testing` | `vpn-fortissl`, and the crates the M5 fuzzing work extends it to | Test and fuzzing surface, `#[doc(hidden)]`: no stability promise, not for production builds. |
 | CLI (`vpn-cli`, binary `vpn-client`) | `vpn-cli` | Subcommands, flags, exit codes and the `status --json` schema carry the 0.x promise; human-readable output carries none. Defined by [ADR 0010](0010-cli-control-daemon.md). |
 | `platform` module, `#[doc(hidden)]` | `vpn-client-rs` | No stability promise: helpers for `vpn-cli` only ([ADR 0010](0010-cli-control-daemon.md)). |
 
-`vpn-core`, `vpn-netstack` and the engine crates (`vpn-wireguard`, `vpn-openvpn`, `vpn-ipsec`, `vpn-fortissl`) are implementation crates behind `vpn-client-rs`. An item that `vpn-client-rs` re-exports (`crates/vpn-client/src/lib.rs`) carries the promise of the feature it is re-exported under; the rest of their APIs carry no promise.
+`vpn-core`, `vpn-netstack` and the engine and codec crates (`vpn-wireguard`, `vpn-openvpn`, `vpn-ipsec`, `vpn-fortissl`, `vpn-sstp`, `vpn-ppp-eap`, `vpn-anyconnect`, `vpn-l2tp`) are implementation crates behind `vpn-client-rs`. An item that `vpn-client-rs` re-exports (`crates/vpn-client/src/lib.rs`) carries the promise of the feature it is re-exported under; the rest of their APIs carry no promise.
 
 "Experimental" in [PROTOCOL_MATRIX](../PROTOCOL_MATRIX.md) describes the verification evidence of a protocol. The API promise is the one in this table.
 
@@ -86,3 +87,7 @@ Publishing to crates.io is deferred. These blockers must be resolved first, in a
 - **Publish 0.1.0 to crates.io.** Rejected for now: the smoltcp git patch cannot be published, and the user decided against a registry release.
 - **A release workflow triggered by tags.** Rejected: it duplicates `ci.yml`, needs a token with write access and an approval gate, and saves one manual command per release.
 - **Independent versions per crate.** Rejected: the crates are released together and only `vpn-client-rs` is meant to be used directly.
+
+## Amendment, 2026-12-16: features added before 0.1.0
+
+The table now classifies the features added after this ADR. `sstp` and `anyconnect` join the experimental row. `l2tp-lab` gets its own row: decided by the user on 2026-12-16, its re-exports (`connect_l2tp_lab`, `L2tpLabSession`, `L2tpLabAuth`, `L2tpLabGateway`) are `#[doc(hidden)]` and carry no promise, because L2TP/IPsec has no production path yet ([protocol matrix](../PROTOCOL_MATRIX.md)). The private `vpn-ipsec` `l2tp-*` features are not re-exported and carry no promise either.

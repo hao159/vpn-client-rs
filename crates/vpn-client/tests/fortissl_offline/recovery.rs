@@ -126,6 +126,49 @@ async fn abrupt_tls_loss_rebinds_same_session_with_fresh_cookie_and_fences_old_s
 }
 
 #[tokio::test]
+async fn an_injected_tls_record_rebinds_with_a_fresh_cookie_instead_of_failing() {
+    timeout(LIMIT, async {
+        let gw = Arc::new(Gateway::start(Script::default()).await);
+        let config = gw.config(FortiSslAuth::Cookie(gw.issue_cookie()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let client = VpnClient::new();
+        let session = client
+            .connect_fortissl_rebinding(config, options(), {
+                let (gw, calls) = (gw.clone(), calls.clone());
+                move || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    ready(Some(gw.issue_cookie()))
+                }
+            })
+            .await
+            .unwrap();
+        let old_id = session.id();
+        gw.corrupt_tls_record();
+        while gw.counters().tunnels < 2 {
+            assert_ne!(*session.watch_state().borrow(), SessionState::Failed);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        state(&session, SessionState::Connected).await;
+        assert_eq!(session.id(), old_id);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let peer = (INNER_PEER, APP_PORT).into();
+        let socket = session.udp_bind((ASSIGNED, APP_PORT).into()).unwrap();
+        socket
+            .send_to(b"after the injected record", peer)
+            .await
+            .unwrap();
+        let mut echo = [0; 64];
+        let (n, _) = socket.recv_from(&mut echo).await.unwrap();
+        assert_eq!(&echo[..n], b"after the injected record");
+        drop(socket);
+        session.disconnect().await.unwrap();
+        assert_no_login_or_logout(&gw);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn replay_refused_missing_and_invalid_cookies_are_terminal_not_retried() {
     timeout(LIMIT, async {
         for case in ["replay", "refused", "decline", "invalid"] {

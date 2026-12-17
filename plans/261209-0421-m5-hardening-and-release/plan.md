@@ -28,6 +28,7 @@ Sources:
 - **Release.** `0.1.0` is a git tag and a GitHub Release. `publish = false` stays; nothing goes to crates.io. The tag is cut only after M4 closes (live proven, or its block recorded) and after the user approves.
 - **Windows ACL.** First choice was a safe-wrapper crate; the red team found none maintained (last releases 2021). Revised decision after red team: one `cfg(windows)` module may use `unsafe` on `windows-sys`; `forbid` stays everywhere else.
 - **Fuzzing.** `cargo-fuzz` (libFuzzer) in a separate `fuzz/` crate on a pinned nightly, in its own `fuzz.yml` (seed replay on PRs, time-boxed runs weekly).
+- **M4 disposition (2026-12-16).** M4 closes with its live steps recorded as blocked ([ADR 0008 amendment](../../docs/adr/0008-fortinet.md#amendment-2026-12-16-live-tests-blocked-milestone-closed)). `0.1.0` ships the Fortinet paths experimental and off by default. The phase 7 recheck covers all code changed since the M7 security review (`f3152e6`), not only M4's.
 - **Security review.** Independent agent reviews per area, findings fixed with tests, and a review packet for a human reviewer. The human review stays an open item until someone does it; it does not block the tag.
 
 **Non-goals:**
@@ -62,7 +63,7 @@ flowchart LR
 | 4 | [Traffic-leak audit](./phase-04-traffic-leak-audit.md) | Merged (#10); [M6/M7 live reruns](../../docs/reports/leak-audit-0.1.0.md#live-results) recorded for prior revisions |
 | 5 | [Release-build benchmarks](./phase-05-release-benchmarks.md) | Merged (#12) |
 | 6 | [Security review passes](./phase-06-security-review.md) | Merged (#13 and #9); human review open |
-| 7 | [Release 0.1.0](./phase-07-release-0-1-0.md) | Pending: blocked on M4 closing and user approval |
+| 7 | [Release 0.1.0](./phase-07-release-0-1-0.md) | In progress: M4 closed as blocked (2026-12-16); delta review, fuzz refresh and user approval open |
 
 Branches: one branch and one PR per phase, each from current `origin/main` (`feat/m5-<phase-slug>`), so M4's resumed live work and M5 merge in small pieces. Phases 2, 3 and 4 may run in parallel after phase 1, but they share `docs/SECURITY_MODEL.md` and `.github/workflows/ci.yml` (2 and 4), the root `Cargo.toml` and `crates/vpn-client/Cargo.toml` (2 and 3). Merge order 3 → 4 → 2: each later PR rebases and keeps every earlier SECURITY_MODEL test name (check with `git diff` that no test name disappears). Phase 2's move of `vpn-ipsec` test builders lands early to limit conflicts with M4 phase 5. Phase 2 extends the existing `testing` feature, which phases 4 and 5 reuse. <!-- Red Team: shared files -->
 

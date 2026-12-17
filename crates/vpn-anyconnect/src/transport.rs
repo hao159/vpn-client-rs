@@ -36,10 +36,12 @@ pub enum TransportError {
     /// Invalid gateway name, port, cookie value or trust root.
     #[error("invalid CSTP connection settings")]
     Configuration,
-    /// Could not complete the authenticated TLS handshake.
+    /// Could not complete the authenticated TLS handshake, or the peer sent a
+    /// TLS alert.
     #[error("CSTP TLS handshake failed")]
     Tls,
-    /// The transport failed, or closed without a CSTP close record.
+    /// The transport failed, closed without a CSTP close record, or delivered a
+    /// TLS record that could not be authenticated.
     #[error("CSTP transport interrupted")]
     Interrupted,
     /// The operation exceeded its timeout. The connection cannot be reused.
@@ -50,13 +52,24 @@ pub enum TransportError {
     Protocol(#[from] Error),
 }
 
-// A TLS alert, bad record or invalid certificate is not a transient network
-// outage. Only allow managed recovery for a broken/expired transport.
+// Errors on a connection whose TLS handshake has completed. A TLS alert from
+// the peer (protected after the handshake) or a certificate failure is a
+// refusal. A record rustls refuses (bad MAC, malformed or out-of-place) is not
+// authenticated, so an on-path attacker can inject one: like a reset, it
+// interrupts the transport and leaves managed recovery available.
 fn io_error(err: std::io::Error) -> TransportError {
-    if err.kind() == std::io::ErrorKind::InvalidData {
-        TransportError::Tls
-    } else {
-        TransportError::Interrupted
+    let tls = err
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<rustls::Error>());
+    match tls {
+        Some(
+            rustls::Error::AlertReceived(_)
+            | rustls::Error::InvalidCertificate(_)
+            | rustls::Error::NoCertificatesPresented,
+        ) => TransportError::Tls,
+        Some(_) => TransportError::Interrupted,
+        None if err.kind() == std::io::ErrorKind::InvalidData => TransportError::Tls,
+        None => TransportError::Interrupted,
     }
 }
 
@@ -274,5 +287,43 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
             self.tls = Some(tls);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Error as IoError, ErrorKind};
+
+    use rustls::{AlertDescription, CertificateError, InvalidMessage};
+
+    use super::*;
+
+    fn tls(error: rustls::Error) -> IoError {
+        IoError::new(ErrorKind::InvalidData, error)
+    }
+
+    #[test]
+    fn an_unauthenticated_record_interrupts_but_alerts_and_certificates_refuse() {
+        for error in [
+            rustls::Error::DecryptError,
+            rustls::Error::InvalidMessage(InvalidMessage::InvalidContentType),
+        ] {
+            assert_eq!(io_error(tls(error)), TransportError::Interrupted);
+        }
+        for error in [
+            rustls::Error::AlertReceived(AlertDescription::HandshakeFailure),
+            rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer),
+            rustls::Error::NoCertificatesPresented,
+        ] {
+            assert_eq!(io_error(tls(error)), TransportError::Tls);
+        }
+        assert_eq!(
+            io_error(IoError::from(ErrorKind::InvalidData)),
+            TransportError::Tls
+        );
+        assert_eq!(
+            io_error(IoError::from(ErrorKind::ConnectionReset)),
+            TransportError::Interrupted
+        );
     }
 }
