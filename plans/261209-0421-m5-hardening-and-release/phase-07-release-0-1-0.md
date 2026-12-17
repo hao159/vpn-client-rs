@@ -1,7 +1,7 @@
 ---
 phase: 7
 title: "Release 0.1.0"
-status: pending
+status: completed
 priority: P1
 effort: "6h"
 dependencies: [3, 5, 6]

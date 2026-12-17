@@ -1,7 +1,7 @@
 ---
 title: "M5 — Hardening and releases"
 description: "Harden the library for a first release while M4's live FortiGate runs wait for a licence: coverage-guided fuzzing of every wire and profile parser in CI, a syscall-level traffic-leak audit, Windows key-file ACL checks (one scoped unsafe module), release-build benchmarks, agent-run security reviews with a packet for a human reviewer, and a tagged (not published) 0.1.0."
-status: in-progress
+status: completed
 priority: P1
 effort: 102h
 branch: feat/m5-hardening
@@ -63,7 +63,7 @@ flowchart LR
 | 4 | [Traffic-leak audit](./phase-04-traffic-leak-audit.md) | Merged (#10); [M6/M7 live reruns](../../docs/reports/leak-audit-0.1.0.md#live-results) recorded for prior revisions |
 | 5 | [Release-build benchmarks](./phase-05-release-benchmarks.md) | Merged (#12) |
 | 6 | [Security review passes](./phase-06-security-review.md) | Merged (#13 and #9); human review open |
-| 7 | [Release 0.1.0](./phase-07-release-0-1-0.md) | In progress: M4 closed as blocked (2026-12-16); delta review, fuzz refresh and user approval open |
+| 7 | [Release 0.1.0](./phase-07-release-0-1-0.md) | Done: #67 merged, [`v0.1.0`](https://github.com/hao159/vpn-client-rs/releases/tag/v0.1.0) tagged on `229c419` (2026-12-17); human review open |
 
 Branches: one branch and one PR per phase, each from current `origin/main` (`feat/m5-<phase-slug>`), so M4's resumed live work and M5 merge in small pieces. Phases 2, 3 and 4 may run in parallel after phase 1, but they share `docs/SECURITY_MODEL.md` and `.github/workflows/ci.yml` (2 and 4), the root `Cargo.toml` and `crates/vpn-client/Cargo.toml` (2 and 3). Merge order 3 → 4 → 2: each later PR rebases and keeps every earlier SECURITY_MODEL test name (check with `git diff` that no test name disappears). Phase 2's move of `vpn-ipsec` test builders lands early to limit conflicts with M4 phase 5. Phase 2 extends the existing `testing` feature, which phases 4 and 5 reuse. <!-- Red Team: shared files -->
 
