@@ -62,7 +62,7 @@ done
 grep -Fq "test result: ok. ${#tests[@]} passed; 0 failed; 0 ignored;" "$tmp/runner.log"
 grep -Fxq 'HANDSHAKE ok' "$tmp/handshake"
 if [ "$test_case" = ipv6-psk ]; then
-    grep -Fxq 'endpoint = "[::1]:51820"' "$VPNRS_LIVE_PROFILE_DIR/desktop.toml"
+    grep -Eqx 'endpoint = "\[::1\]:[0-9]+"' "$VPNRS_LIVE_PROFILE_DIR/desktop.toml"
     grep -Fxq 'preshared_key_file = "desktop.psk"' "$VPNRS_LIVE_PROFILE_DIR/desktop.toml"
     grep -Fq 'first datagram from [::1]:' "$tmp/peer.log"
     grep -Fq 'first datagram to [::1]:' "$tmp/peer.log"

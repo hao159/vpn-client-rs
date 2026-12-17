@@ -3,7 +3,9 @@
 //
 // It runs wireguard-go on a userspace network stack, so it needs no TUN device, driver,
 // root or administrator rights, and it shares no code with the client's boringtun
-// engine. It binds only 127.0.0.1:51820 or, with -outer6, [::1]:51820.
+// engine. It binds only 127.0.0.1 or, with -outer6, [::1], on a UDP port the OS
+// assigns, so a port reserved or held on the host cannot stop it; the profile names
+// the port it got.
 // With -psk the two peers also share a fresh random key, written in a separate
 // private file. Inside the tunnel, at 10.99.0.1 and fd99::1, it serves:
 //
@@ -49,7 +51,6 @@ import (
 )
 
 const (
-	listenPort    = 51820
 	tunnelMTU     = 1420
 	keepaliveSecs = 25
 	echoPort      = 7
@@ -138,11 +139,13 @@ func run() error {
 	if *outer6 {
 		loopback = netip.IPv6Loopback()
 	}
-	dev := device.NewDevice(tun, &loopbackBind{addr: loopback}, device.NewLogger(device.LogLevelError, "wireguard: "))
+	bind := &loopbackBind{addr: loopback}
+	dev := device.NewDevice(tun, bind, device.NewLogger(device.LogLevelError, "wireguard: "))
 	defer dev.Close()
 	// The peer has no endpoint: it learns the client's address from the handshake.
-	uapi := fmt.Sprintf("private_key=%s\nlisten_port=%d\nreplace_peers=true\npublic_key=%s\nallowed_ip=%s\nallowed_ip=%s\n",
-		hex.EncodeToString(peerKeys.private[:]), listenPort,
+	// listen_port=0 lets the OS pick a free port, which bind reports after Up.
+	uapi := fmt.Sprintf("private_key=%s\nlisten_port=0\nreplace_peers=true\npublic_key=%s\nallowed_ip=%s\nallowed_ip=%s\n",
+		hex.EncodeToString(peerKeys.private[:]),
 		hex.EncodeToString(clientKeys.public[:]), netip.PrefixFrom(clientIP, 32), netip.PrefixFrom(clientIP6, 128))
 	var psk *[32]byte
 	if *usePSK {
@@ -156,8 +159,13 @@ func run() error {
 		return fmt.Errorf("configure device: %w", err)
 	}
 	if err := dev.Up(); err != nil {
-		return fmt.Errorf("listen on %s: %w", netip.AddrPortFrom(loopback, listenPort), err)
+		return fmt.Errorf("listen on %s: %w", loopback, err)
 	}
+	listen, err := bind.localAddr()
+	if err != nil {
+		return err
+	}
+	log.Printf("listening on %s", listen)
 
 	for _, addr := range []netip.Addr{peerIP, peerIP6} {
 		tcpEcho, err := tnet.ListenTCP(net.TCPAddrFromAddrPort(netip.AddrPortFrom(addr, echoPort)))
@@ -181,7 +189,7 @@ func run() error {
 		go serveDNS(dns)
 	}
 
-	if err := writeProfile(*profileDir, *profileName, clientKeys.private, profilePeerKey, loopback, psk); err != nil {
+	if err := writeProfile(*profileDir, *profileName, clientKeys.private, profilePeerKey, listen, psk); err != nil {
 		return err
 	}
 
@@ -219,7 +227,7 @@ func newKeyPair() (keyPair, error) {
 // writeProfile creates dir and writes <name>.key and <name>.toml into it. The directory
 // and all files are created fresh, so an existing one (or a symlink planted in its
 // place) makes it fail instead of being followed or overwritten.
-func writeProfile(dir, name string, clientPrivate, peerPublic [32]byte, loopback netip.Addr, psk *[32]byte) error {
+func writeProfile(dir, name string, clientPrivate, peerPublic [32]byte, listen netip.AddrPort, psk *[32]byte) error {
 	if err := os.MkdirAll(filepath.Dir(dir), 0o700); err != nil {
 		return fmt.Errorf("create parent of the profile directory: %w", err)
 	}
@@ -244,7 +252,7 @@ endpoint = "%s"
 allowed_ips = ["%s", "%s"]
 persistent_keepalive = %d
 `, keyFile, netip.PrefixFrom(clientIP, 32), netip.PrefixFrom(clientIP6, 128), peerIP, tunnelMTU,
-		base64.StdEncoding.EncodeToString(peerPublic[:]), netip.AddrPortFrom(loopback, listenPort),
+		base64.StdEncoding.EncodeToString(peerPublic[:]), listen,
 		tunnelNet, tunnelNet6, keepaliveSecs)
 	if psk != nil {
 		pskFile := name + ".psk"
@@ -508,6 +516,16 @@ func (b *loopbackBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 		return 1, nil
 	}
 	return []conn.ReceiveFunc{receive}, uint16(c.LocalAddr().(*net.UDPAddr).Port), nil
+}
+
+// localAddr is the address and port of the open socket.
+func (b *loopbackBind) localAddr() (netip.AddrPort, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.c == nil {
+		return netip.AddrPort{}, errors.New("the WireGuard socket is not open")
+	}
+	return b.c.LocalAddr().(*net.UDPAddr).AddrPort(), nil
 }
 
 func (b *loopbackBind) Close() error {

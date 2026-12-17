@@ -102,7 +102,7 @@ bash scripts/interop/run-loopback.sh soak
 `library` cần đủ 5 ca và handshake. `daemon` phải giữ ID phiên, ngắt luồng cũ,
 bắt tay mới, echo được qua listener cũ rồi dọn phiên. `soak` gồm 100 MiB và
 200 giây. Đây là wireguard-go cùng máy, IPv4/IPv6 **bên trong** đường hầm;
-kênh ngoài mặc định là IPv4 loopback. Riêng `ipv6-psk` cần UDP `[::1]:51820`
+kênh ngoài mặc định là IPv4 loopback. Peer nhận cổng UDP do hệ điều hành cấp và ghi cổng đó vào profile. Riêng `ipv6-psk` cần UDP trên `[::1]`
 và dùng thêm PSK tạm; [đã chạy trên ba hệ điều hành](https://github.com/hao159/vpn-client-rs/actions/runs/49150822736). [Kết quả cũ](../reports/ci-matrix-2026-12.md):
 macOS 26 và Windows Server 2025 mỗi bên 5/5 tại `2e4c1de`; Linux daemon
 `53ef176` phục hồi sau khi tạm dừng peer, không phải khởi động lại peer.
