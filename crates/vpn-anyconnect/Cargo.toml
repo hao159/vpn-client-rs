@@ -15,6 +15,7 @@ vpn-core.workspace = true
 async-trait.workspace = true
 httparse.workspace = true
 ipnet.workspace = true
+ring.workspace = true
 rustls.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

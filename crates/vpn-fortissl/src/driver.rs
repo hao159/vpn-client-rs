@@ -126,7 +126,8 @@ impl State {
     }
 
     fn io_error(&self, direction: &str, e: std::io::Error) -> VpnError {
-        let transport_loss = crate::tls::is_transport_loss(&e);
+        let transport_loss =
+            crate::tls::is_transport_loss(&e) || crate::tls::is_unauthenticated_record(&e);
         let why = format!("tunnel {direction}: {e}");
         if self.managed && !transport_loss {
             VpnError::Rejected(why)

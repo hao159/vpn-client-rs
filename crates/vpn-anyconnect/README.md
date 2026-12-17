@@ -29,11 +29,15 @@ credentials. Pass a cancellation-safe asynchronous callback before wrapping the
 config: `let cfg = cfg.with_cookie_refresh(provider);`. The callback implements
 `Fn() -> Fut` with `Fut: Future<Output = Option<Vec<u8>>> + Send + 'static`.
 Each retry asks for another authorized cookie value. Return `None` to stop;
-do not cache, replay or log old values. An in-progress request is dropped
-on cancellation or attempt deadline. Origin, trust and split policy stay fixed.
-A received disconnect/terminate or refused login ends the session. An interrupted
-transport or a missed negotiated DPD probe can initiate recovery. Without a
-negotiated DPD interval an idle black hole may go unnoticed until socket I/O.
+do not cache, replay or log old values. A cookie the session already used is
+refused without being sent and ends the session, as does a 65th cookie. An
+in-progress request is dropped on cancellation or attempt deadline. Origin,
+trust and split policy stay fixed. A received disconnect/terminate, TLS alert,
+certificate failure or refused login ends the session. An interrupted
+transport, a TLS record the connection cannot authenticate (which an on-path
+attacker can inject), or a missed DPD probe can initiate recovery. The engine
+probes after at most 60 s of silence, even when the gateway negotiates a longer
+DPD interval or none.
 After recovery reopen application sockets. Different tunnel parameters fail
 closed. This is not TLS renegotiation, a vendor login or a transparent TCP resume.
 
@@ -136,7 +140,7 @@ All packets and cookies in the fixtures are synthetic.
 The facade smoke test uses a loopback TCP listener, ephemeral TLS CA, and
 a second in-process IP stack instead of a gateway. It exercises the public
 session's TCP and UDP echo, DNS, DPD response, route enforcement, disconnect,
-and rejection of disjoint policies and credential-less rebinding. Managed tests cover fresh cookies, cancellation, DPD expiry, refused login and changed leases. The dual-stack case runs
+and rejection of disjoint policies and credential-less rebinding. Managed tests cover fresh cookies, cancellation, DPD expiry, refused login, changed leases, an injected TLS record (recovers) and an untrusted certificate on reconnect (ends the session). The dual-stack case runs
 IPv6 TCP echo, IPv4 and IPv6 UDP echo on the same local port, and an AAAA
 lookup through an IPv6-only DNS resolver. It checks that excluded and
 out-of-policy IPv6 packets do not cross TLS and that a disjoint IPv6 policy

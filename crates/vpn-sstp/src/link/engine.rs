@@ -200,11 +200,25 @@ fn invalid() -> VpnError {
     VpnError::Rejected("invalid SSTP channel or protocol state".into())
 }
 
+/// Classifies an I/O error on the established channel. TLS records are not
+/// authenticated until decrypted, so rustls refusing one (bad MAC, malformed or
+/// out-of-place record) is what an on-path attacker injecting garbage causes:
+/// the tunnel is lost, and a managed session reconnects. An alert the gateway
+/// sent is protected after the handshake and stays a refusal, as does invalid
+/// SSTP framing inside the authenticated stream.
 fn transport(error: std::io::Error) -> VpnError {
-    if error.kind() == std::io::ErrorKind::InvalidData {
-        invalid()
-    } else {
-        lost()
+    let tls = error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<rustls::Error>());
+    match tls {
+        Some(
+            rustls::Error::AlertReceived(_)
+            | rustls::Error::InvalidCertificate(_)
+            | rustls::Error::NoCertificatesPresented,
+        ) => invalid(),
+        Some(_) => lost(),
+        None if error.kind() == std::io::ErrorKind::InvalidData => invalid(),
+        None => lost(),
     }
 }
 
@@ -313,4 +327,40 @@ async fn run(
         .await;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Error, ErrorKind};
+
+    use rustls::{AlertDescription, CertificateError, InvalidMessage};
+
+    use super::*;
+
+    fn tls(error: rustls::Error) -> Error {
+        Error::new(ErrorKind::InvalidData, error)
+    }
+
+    #[test]
+    fn an_unauthenticated_record_loses_the_tunnel_but_alerts_and_framing_refuse() {
+        for error in [
+            tls(rustls::Error::DecryptError),
+            tls(rustls::Error::InvalidMessage(
+                InvalidMessage::InvalidContentType,
+            )),
+            Error::from(ErrorKind::UnexpectedEof),
+        ] {
+            assert!(matches!(transport(error), VpnError::TunnelLost(_)));
+        }
+        for error in [
+            tls(rustls::Error::AlertReceived(AlertDescription::DecodeError)),
+            tls(rustls::Error::InvalidCertificate(
+                CertificateError::UnknownIssuer,
+            )),
+            // Invalid SSTP framing inside the authenticated stream.
+            Error::from(ErrorKind::InvalidData),
+        ] {
+            assert!(matches!(transport(error), VpnError::Rejected(_)));
+        }
+    }
 }

@@ -4,6 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ring::digest::{SHA256, digest};
+use rustls::client::WebPkiServerVerifier;
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, RootCertStore};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -15,6 +17,27 @@ use super::{CONNECT_REQUEST, Call, Event, Zeroizing, packet_len};
 
 const METHOD: &str = "SSTP_DUPLEX_POST /sra_{BA195980-CD49-458b-9E23-C84EE0ADCD75}/ HTTP/1.1";
 const BAD: ErrorKind = ErrorKind::InvalidData;
+
+/// The ring provider, passed explicitly so this library neither depends on nor
+/// installs the process-wide default (which panics when both rustls providers are
+/// compiled in). rustls deprecates ring for lacking post-quantum key exchange; the
+/// workspace keeps it to avoid the aws-lc-rs C toolchain (ADR 0006).
+#[expect(deprecated, reason = "workspace uses the ring provider; see ADR 0006")]
+fn provider() -> Arc<CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+fn client_config(roots: RootCertStore) -> Result<ClientConfig> {
+    let provider = provider();
+    let verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+        .build()
+        .map_err(|_| Error::from(BAD))?;
+    Ok(ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+        .map_err(|_| Error::from(BAD))?
+        .with_webpki_verifier(verifier)
+        .with_no_client_auth())
+}
 
 async fn read_head(stream: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
@@ -88,9 +111,7 @@ pub(crate) async fn open<S: AsyncRead + AsyncWrite + Unpin>(
 ) -> Result<(BufReader<TlsStream<S>>, Call)> {
     let mut roots = RootCertStore::empty();
     roots.add(ca).map_err(|_| Error::from(BAD))?;
-    let config = ClientConfig::builder()
-        .with_root_certificates(roots.clone())
-        .with_no_client_auth();
+    let config = client_config(roots.clone())?;
     let name = ServerName::try_from(host.to_owned()).map_err(|_| Error::from(BAD))?;
     let tls = TlsConnector::from(Arc::new(config))
         .connect(name, channel)

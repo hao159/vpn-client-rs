@@ -402,7 +402,8 @@ impl VpnClient {
     ///
     /// When the established tunnel is lost (WireGuard connection expiry; OpenVPN
     /// `ping-restart` or a server exit notification; IPsec liveness failure or a gateway
-    /// that deletes the IKE or child SA; SSTP/CSTP transport loss or dead-peer timeout),
+    /// that deletes the IKE or child SA; SSTP/CSTP transport loss, including a TLS
+    /// record the established connection cannot authenticate, or dead-peer timeout),
     /// old sockets and in-flight DNS lookups fail
     /// closed, the old stack is retired, and the session reconnects through
     /// [`SessionState::Reconnecting`](vpn_core::SessionState::Reconnecting) under the
@@ -431,8 +432,10 @@ impl VpnClient {
     /// returned, no credential is sent and the session fails. This path does not
     /// prompt, log in on behalf of the caller, or replay an OTP, SAML ID or token.
     ///
-    /// Explicit shutdowns/refusals, TLS policy errors, and configured gateway idle
-    /// or authentication expiry do not reconnect. The same TLS trust and IPv4
+    /// A TLS record the established tunnel cannot authenticate, which an on-path
+    /// attacker can inject, counts as transport loss. Explicit shutdowns/refusals,
+    /// TLS alerts and certificate failures, and configured gateway idle or
+    /// authentication expiry do not reconnect. The same TLS trust and IPv4
     /// tunnel configuration stay required; open new sockets once the session
     /// returns to [`SessionState::Connected`](vpn_core::SessionState::Connected).
     #[cfg(feature = "fortissl")]
