@@ -50,7 +50,7 @@ async fn read_head(stream: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8>> {
     Err(Error::from(BAD))
 }
 
-fn validate_response(buf: &[u8]) -> Result<()> {
+pub(crate) fn validate_response(buf: &[u8]) -> Result<()> {
     let mut slots = [httparse::EMPTY_HEADER; 32];
     let mut res = httparse::Response::new(&mut slots);
     if res.parse(buf) != Ok(httparse::Status::Complete(buf.len()))

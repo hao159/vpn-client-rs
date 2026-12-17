@@ -10,6 +10,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Fuzz entry points, for tests and the fuzz crate.
+testing = []
+
 [dependencies]
 vpn-ppp-eap = { path = "../vpn-ppp-eap", version = "0.1.0" }
 vpn-core.workspace = true

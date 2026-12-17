@@ -15,6 +15,10 @@ use std::sync::{
 };
 use zeroize::Zeroizing;
 
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub mod testing;
+
 /// The expected TLS identity and its *only* trust anchor. No DNS lookup is
 /// performed.
 pub struct Gateway {

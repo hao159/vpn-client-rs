@@ -25,5 +25,9 @@ fn main() -> std::io::Result<()> {
     write_all(&dir, vpn_wireguard::testing::fuzz::seeds())?;
     write_all(&dir, vpn_netstack::testing::fuzz::seeds())?;
     write_all(&dir, vpn_client::testing::fuzz::seeds())?;
+    write_all(&dir, vpn_sstp::testing::fuzz::seeds())?;
+    write_all(&dir, vpn_anyconnect::testing::fuzz::seeds())?;
+    write_all(&dir, vpn_l2tp::testing::fuzz::seeds())?;
+    write_all(&dir, vpn_ppp_eap::testing::fuzz::seeds())?;
     Ok(())
 }

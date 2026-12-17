@@ -10,6 +10,14 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Throwaway credentials and fuzz entry points, for tests and the fuzz crate.
+testing = ["dep:rcgen"]
+
 [dependencies]
+rcgen = { workspace = true, optional = true }
 rustls.workspace = true
 zeroize.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true

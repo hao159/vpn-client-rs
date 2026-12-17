@@ -9,6 +9,9 @@
 mod engine;
 mod metadata;
 mod policy;
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub mod testing;
 mod transport;
 
 pub use engine::{AnyConnectConfig, AnyConnectEngine};

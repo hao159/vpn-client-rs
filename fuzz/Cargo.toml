@@ -19,7 +19,11 @@ vpn-openvpn = { path = "../crates/vpn-openvpn", features = ["testing"] }
 vpn-fortissl = { path = "../crates/vpn-fortissl", features = ["testing"] }
 vpn-wireguard = { path = "../crates/vpn-wireguard", features = ["testing"] }
 vpn-netstack = { path = "../crates/vpn-netstack", features = ["testing"] }
-vpn-client-rs = { path = "../crates/vpn-client", features = ["testing", "wireguard", "openvpn", "ipsec"] }
+vpn-client-rs = { path = "../crates/vpn-client", features = ["testing", "wireguard", "openvpn", "ipsec", "sstp", "anyconnect"] }
+vpn-sstp = { path = "../crates/vpn-sstp", features = ["testing"] }
+vpn-anyconnect = { path = "../crates/vpn-anyconnect", features = ["testing"] }
+vpn-l2tp = { path = "../crates/vpn-l2tp", features = ["testing", "eap-tls"] }
+vpn-ppp-eap = { path = "../crates/vpn-ppp-eap", features = ["testing"] }
 
 [[example]]
 name = "extract_seeds"
@@ -208,6 +212,62 @@ bench = false
 [[bin]]
 name = "netstack_ingress"
 path = "fuzz_targets/netstack_ingress.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sstp_frames"
+path = "fuzz_targets/sstp_frames.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sstp_http_response"
+path = "fuzz_targets/sstp_http_response.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sstp_ppp_control"
+path = "fuzz_targets/sstp_ppp_control.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "anyconnect_stream"
+path = "fuzz_targets/anyconnect_stream.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "anyconnect_connect"
+path = "fuzz_targets/anyconnect_connect.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "l2tp_datagram"
+path = "fuzz_targets/l2tp_datagram.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "l2tp_ppp"
+path = "fuzz_targets/l2tp_ppp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ppp_eap_tls"
+path = "fuzz_targets/ppp_eap_tls.rs"
 test = false
 doc = false
 bench = false

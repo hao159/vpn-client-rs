@@ -12,6 +12,9 @@ use zeroize::Zeroizing;
 
 mod https;
 mod link;
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub mod testing;
 pub use link::{EapTls, Gateway, Session, SstpConfig, SstpEngine, connect};
 
 /// The largest SSTP message (12-bit length including the four-byte header).

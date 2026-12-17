@@ -9,6 +9,9 @@
 
 use std::num::NonZeroU16;
 
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub mod testing;
 mod wire;
 
 use wire::{Control, Message};
