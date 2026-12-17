@@ -45,6 +45,7 @@ impl VpnClient {
     /// Open a protected L2TP session **only** in the project's isolated Linux
     /// guest, with its disposable identities and pinned peer. Not a general
     /// L2TP profile: IPv4 host pair only, 30 seconds, no resume or fallback.
+    #[doc(hidden)]
     pub async fn connect_l2tp_lab(
         &self,
         config: crate::IpsecConfig,
