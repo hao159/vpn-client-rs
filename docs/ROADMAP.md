@@ -67,7 +67,7 @@ Milestones are ordered; each starts only after the previous one meets its exit c
 - **Goal:** a first release.
 - **Scope:** cross-platform CI green on Linux, macOS and Windows; fuzzing of the packet parsers and profile loader; traffic-leak tests; benchmarks with a release build; Windows key-file permission checks; independent security review of the items in [SECURITY_MODEL.md](SECURITY_MODEL.md); release process and versioning.
 - **Exit criteria:** CI green on all three OSes, fuzz targets running in CI, review findings addressed, `0.1.0` tagged and released on GitHub ([ADR 0009](adr/0009-versioning-and-releases.md)).
-- **Status:** in progress, started in parallel with M4 by user decision (2026-12-09). M4 closed as blocked on 2026-12-16; the `0.1.0` tag now waits only for the post-review recheck, green CI and the user's approval. Plan: [M5 — Hardening and releases](../plans/261209-0421-m5-hardening-and-release/plan.md).
+- **Status:** completed 2026-12-17. [`v0.1.0`](https://github.com/hao159/vpn-client-rs/releases/tag/v0.1.0) is tagged on `229c419` and released on GitHub, with Fortinet experimental and off by default after M4 closed as blocked (2026-12-16). Plan: [M5 — Hardening and releases](../plans/261209-0421-m5-hardening-and-release/plan.md). Evidence: [fuzz campaign](../plans/reports/261217-0116-fuzz-campaign-0-1-0.md), [review scope](security-review-scope.md), [leak audit](reports/leak-audit-0.1.0.md). Independent human review remains open.
 
 ## M6 — CLI, docs and profiling
 
