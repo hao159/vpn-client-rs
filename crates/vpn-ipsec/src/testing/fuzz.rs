@@ -362,6 +362,61 @@ pub fn esp_open(data: &[u8]) {
     }
 }
 
+/// Client selector of `esp_transport_open`.
+#[cfg(feature = "l2tp-transport")]
+const TRANSPORT_LOCAL: std::net::SocketAddrV4 =
+    std::net::SocketAddrV4::new(std::net::Ipv4Addr::new(192, 0, 2, 2), 1701);
+/// Gateway selector of `esp_transport_open`.
+#[cfg(feature = "l2tp-transport")]
+const TRANSPORT_REMOTE: std::net::SocketAddrV4 =
+    std::net::SocketAddrV4::new(std::net::Ipv4Addr::new(198, 51, 100, 1), 1701);
+/// Mode bit of `esp_transport_open`: the record is a whole UDP datagram that the gateway
+/// seals as is, instead of an L2TP frame it wraps in a valid UDP header.
+#[cfg(feature = "l2tp-transport")]
+const RAW_UDP: u8 = 0b100;
+
+/// Inbound transport-mode ESP for L2TP (`esp::transport::Transport::open`): the ESP checks
+/// of `esp_open` with UDP as the required next header, then the UDP length, selector
+/// ports and checksum. Bits 0 and 1 of the mode byte select seal-first and AES-256-GCM (0)
+/// or AES-128-CBC with HMAC-SHA2-256 (1); bit 2 selects whole fuzzer UDP datagrams
+/// (`RAW_UDP`) or L2TP frames sealed in a valid UDP header. Without seal-first each record
+/// is a packet as received. Accepted payloads must be what the gateway sealed.
+#[cfg(feature = "l2tp-transport")]
+pub fn esp_transport_open(data: &[u8]) {
+    use crate::esp::transport::Transport;
+    use vpn_l2tp::EspTransport;
+    let Some((&mode, rest)) = data.split_first() else {
+        return;
+    };
+    let (ours, gateway) = esp_suite(mode & 0b10);
+    let mut ours = Transport::fixed(ours, TRANSPORT_LOCAL, TRANSPORT_REMOTE);
+    let mut gateway = Transport::fixed(gateway, TRANSPORT_REMOTE, TRANSPORT_LOCAL);
+    for record in records(rest) {
+        if mode & SEAL_FIRST == 0 {
+            let _ = ours.open(record);
+            continue;
+        }
+        let sealed = if mode & RAW_UDP != 0 {
+            gateway.seal_udp_bytes(record)
+        } else {
+            gateway.seal(record)
+        };
+        let Ok(packet) = sealed else {
+            continue;
+        };
+        if let Ok(Some(payload)) = ours.open(&packet) {
+            if mode & RAW_UDP == 0 {
+                assert_eq!(payload, record, "transport open changed a sealed frame");
+            } else {
+                assert!(
+                    record.ends_with(&payload),
+                    "payload is not the datagram's tail"
+                );
+            }
+        }
+    }
+}
+
 /// The IKE SA a fuzzed `CREATE_CHILD_SA` request arrives on.
 const REKEY_SUITE: IkeSuite = IkeSuite {
     cipher: Cipher::Gcm { key_len: 32 },
@@ -772,6 +827,46 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
         out.push(("esp_open", framed(suite | SEAL_FIRST, &sealed_records)));
     }
 
+    // esp_transport_open: sealed L2TP frames as received (then a replay), and seal-first
+    // frames and raw UDP datagrams.
+    #[cfg(feature = "l2tp-transport")]
+    {
+        use crate::esp::transport::Transport;
+        use vpn_l2tp::EspTransport;
+        let (_, gateway) = esp_suite(0);
+        let mut gateway = Transport::fixed(gateway, TRANSPORT_REMOTE, TRANSPORT_LOCAL);
+        let frames: [&[u8]; 3] = [
+            &[0xc8, 2, 0, 12, 0, 0, 0, 0, 0, 0, 0, 0],
+            &[2, 0, 0, 0],
+            &[],
+        ];
+        let mut packets: Vec<Vec<u8>> = frames
+            .iter()
+            .map(|f| gateway.seal(f).expect("seals"))
+            .collect();
+        packets.push(packets[0].clone());
+        out.push(("esp_transport_open", framed(0, &packets)));
+        let owned: Vec<Vec<u8>> = frames.iter().map(|f| f.to_vec()).collect();
+        out.push(("esp_transport_open", framed(SEAL_FIRST, &owned)));
+        let udp = |len: u16, checksum: u16| {
+            let mut d = vec![0x06, 0xa5, 0x06, 0xa5];
+            d.extend(len.to_be_bytes());
+            d.extend(checksum.to_be_bytes());
+            d.extend(std::iter::repeat_n(
+                0xab,
+                usize::from(len.saturating_sub(8)),
+            ));
+            d
+        };
+        out.push((
+            "esp_transport_open",
+            framed(
+                SEAL_FIRST | RAW_UDP | 0b10,
+                &[udp(12, 0), udp(12, 1), udp(9, 0x1234)],
+            ),
+        ));
+    }
+
     // ike_create_child_sa: the gateway's rekey requests, and every payload kind.
     for input in rekey_seeds() {
         out.push(("ike_create_child_sa", input));
@@ -839,6 +934,12 @@ mod tests {
     #[test]
     fn esp_open_survives_seeds_and_garbage() {
         assert_eq!(run("esp_open", esp_open), 4);
+    }
+
+    #[cfg(feature = "l2tp-transport")]
+    #[test]
+    fn esp_transport_open_survives_seeds_and_garbage() {
+        assert_eq!(run("esp_transport_open", esp_transport_open), 3);
     }
 
     #[test]
