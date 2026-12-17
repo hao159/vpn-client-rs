@@ -320,3 +320,6 @@ fn the_registry_lists_fortinet_ssl_vpn() {
             .any(|c| c.protocol == vpn_core::ProtocolKind::FortiSsl)
     );
 }
+
+#[path = "fortissl_offline/recovery.rs"]
+mod recovery;

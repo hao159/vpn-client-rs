@@ -19,13 +19,14 @@ use vpn_core::{
     SessionEvent, VpnEngine, VpnError, packet_channel,
 };
 
-use crate::config::FortiSslConfig;
+use crate::config::{Auth, FortiSslConfig};
 use crate::driver::{self, DriverParams, write_frame};
 use crate::frame::{Decoder, PPP_OVERHEAD, READ_CHUNK};
 use crate::http::{read_response, request};
 use crate::login::{Login, Portal, after_one_time, bounded};
 use crate::logout::SessionGuard;
 use crate::ppp::Link;
+use crate::recovery::Cookies;
 use crate::tls::{Endpoint, Tls};
 
 /// The engine gives up this long before the session's connect deadline, so its own
@@ -41,6 +42,7 @@ pub struct FortiSslEngine {
     config: FortiSslConfig,
     endpoint: Endpoint,
     shutdown_timeout: Duration,
+    recovery: Option<Cookies>,
 }
 
 impl std::fmt::Debug for FortiSslEngine {
@@ -60,7 +62,33 @@ impl FortiSslEngine {
             config,
             endpoint,
             shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
+            recovery: None,
         })
+    }
+
+    /// Builds the managed engine with one initial caller-owned cookie and a provider
+    /// for later attempts. Password, OTP, push and SAML configurations are refused.
+    ///
+    /// The same server name, trusted CA, TLS versions and client identity apply to
+    /// every attempt. TLS resumption is disabled; each connection verifies anew.
+    /// The provider supplies a new cookie or returns `None` to end recovery.
+    pub fn new_rebinding<F, Fut>(config: FortiSslConfig, fresh_cookie: F) -> Result<Self, VpnError>
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Option<secrecy::SecretString>> + Send + 'static,
+    {
+        if !matches!(&config.auth, Auth::Cookie(_)) {
+            return Err(VpnError::Config(
+                "managed FortiSSL requires a caller-owned initial cookie".into(),
+            ));
+        }
+        let mut engine = Self::new(config)?;
+        let Auth::Cookie(initial) = std::mem::take(&mut engine.config.auth) else {
+            unreachable!("validated initial cookie");
+        };
+        engine.endpoint.require_fresh_tls();
+        engine.recovery = Some(Cookies::new(initial, fresh_cookie)?);
+        Ok(engine)
     }
 
     /// Fits the disconnect (LCP Terminate, close_notify, logout) into `timeout`. Pass
@@ -90,11 +118,19 @@ impl FortiSslEngine {
             ctx,
             deadline: deadline.clone(),
         };
-        let login = portal.login().await?;
+        let managed = self.recovery.is_some();
+        let login = match &self.recovery {
+            Some(cookies) => Login {
+                cookie: cookies.next(&deadline).await?,
+                injected: true,
+                one_time_used: false,
+            },
+            None => portal.login().await?,
+        };
         let login_at = Instant::now();
         // From here on, every exit logs the session out.
         let guard = SessionGuard::new(&self.endpoint, &login);
-        let xml = portal.tunnel_xml(&login).await?;
+        let xml = portal.tunnel_xml(&login, managed).await?;
         let classify = |e: VpnError| {
             if login.one_time_used {
                 after_one_time(e)
@@ -116,7 +152,12 @@ impl FortiSslEngine {
             negotiate(&mut tls, &mut decoder, &mut link, &deadline),
         )
         .await
-        .map_err(classify)?;
+        .map_err(|e| match e {
+            VpnError::Handshake(_) | VpnError::Config(_) if managed => {
+                VpnError::Rejected(format!("managed FortiSSL PPP negotiation refused: {e}"))
+            }
+            other => classify(other),
+        })?;
         if link.ipcp.options.address() != xml.address {
             return Err(VpnError::Rejected(format!(
                 "IPCP assigned {}, but the tunnel configuration assigned {}",
@@ -141,6 +182,7 @@ impl FortiSslEngine {
             idle: self.config.idle,
             idle_timeout: xml.idle_timeout,
             auth_expires: xml.auth_timeout.map(|t| login_at + t),
+            managed,
             shutdown_timeout: self.shutdown_timeout,
             guard,
             events: ctx.events.clone(),
@@ -183,7 +225,14 @@ impl FortiSslEngine {
         }
         if buf.starts_with(b"HTTP/") {
             let response = read_response(&mut tls, &mut buf).await?;
-            return Err(refused_upgrade(response.status));
+            return Err(if self.recovery.is_some() {
+                VpnError::Rejected(format!(
+                    "the gateway refused the managed tunnel: HTTP {}",
+                    response.status
+                ))
+            } else {
+                refused_upgrade(response.status)
+            });
         }
         if buf[2..4] != [0x50, 0x50] {
             return Err(VpnError::Handshake(
@@ -226,7 +275,9 @@ async fn negotiate<S: AsyncRead + AsyncWrite + Unpin>(
             };
             let out = link.on_packet(ppp, Instant::now());
             for reply in &out.replies {
-                write_frame(tls, reply).await?;
+                if let Err(e) = write_frame(tls, reply).await {
+                    return Err(out.end.unwrap_or_else(|| e.into()));
+                }
             }
             if let Some(e) = out.end {
                 return Err(e);

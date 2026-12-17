@@ -70,6 +70,7 @@ pub(crate) struct DriverParams<S> {
     pub(crate) idle_timeout: Option<Duration>,
     /// When the gateway's `auth-timeout` ends the session.
     pub(crate) auth_expires: Option<Instant>,
+    pub(crate) managed: bool,
     pub(crate) shutdown_timeout: Duration,
     pub(crate) guard: SessionGuard,
     pub(crate) events: mpsc::Sender<SessionEvent>,
@@ -86,6 +87,7 @@ struct State {
     idle: Duration,
     idle_timeout: Option<Duration>,
     auth_expires: Option<Instant>,
+    managed: bool,
     events: mpsc::Sender<SessionEvent>,
     next_echo: Instant,
     missed: u32,
@@ -116,7 +118,36 @@ impl State {
     fn expired(&self, why: String) -> VpnError {
         let _ = self.events.try_send(SessionEvent::Warning(why.clone()));
         let _ = self.events.try_send(SessionEvent::ConnectionExpired);
-        VpnError::TunnelLost(why)
+        if self.managed {
+            VpnError::Rejected(why)
+        } else {
+            VpnError::TunnelLost(why)
+        }
+    }
+
+    fn io_error(&self, direction: &str, e: std::io::Error) -> VpnError {
+        let transport_loss = crate::tls::is_transport_loss(&e);
+        let why = format!("tunnel {direction}: {e}");
+        if self.managed && !transport_loss {
+            VpnError::Rejected(why)
+        } else {
+            VpnError::TunnelLost(why)
+        }
+    }
+
+    fn policy_expiry(&self, now: Instant) -> Option<String> {
+        if self.auth_expires.is_some_and(|at| now >= at) {
+            Some("the gateway's auth-timeout has passed; the session ended".into())
+        } else {
+            self.idle_timeout
+                .filter(|t| now >= self.last_user + *t)
+                .map(|t| {
+                    format!(
+                        "no traffic for the gateway's idle-timeout of {}s; the session ended",
+                        t.as_secs()
+                    )
+                })
+        }
     }
 
     /// Writes one frame. A write the gateway does not take within the liveness window
@@ -133,7 +164,7 @@ impl State {
                 self.write_pending = false;
                 result
             }) => match r {
-                Ok(r) => r.map_err(|e| VpnError::TunnelLost(format!("tunnel write: {e}")))?,
+                Ok(r) => r.map_err(|e| self.io_error("write", e))?,
                 Err(_) => {
                     return Err(VpnError::TunnelLost(format!(
                         "the gateway took no data for {}s",
@@ -148,20 +179,8 @@ impl State {
 
     async fn timers<W: AsyncWrite + Unpin>(&mut self, w: &mut W) -> Result<(), VpnError> {
         let now = Instant::now();
-        if let Some(t) = self.auth_expires
-            && now >= t
-        {
-            return Err(
-                self.expired("the gateway's auth-timeout has passed; the session ended".into())
-            );
-        }
-        if let Some(t) = self.idle_timeout
-            && now >= self.last_user + t
-        {
-            return Err(self.expired(format!(
-                "no traffic for the gateway's idle-timeout of {}s; the session ended",
-                t.as_secs()
-            )));
+        if let Some(why) = self.policy_expiry(now) {
+            return Err(self.expired(why));
         }
         if now >= self.next_echo {
             if self.missed >= MISSED_ECHOES {
@@ -199,14 +218,19 @@ impl State {
 
     /// Handles every complete frame in the decoder.
     async fn inbound<W: AsyncWrite + Unpin>(&mut self, w: &mut W) -> Result<(), VpnError> {
-        while let Some(ppp) = self
-            .decoder
-            .next_packet()
-            .map_err(|e| VpnError::TunnelLost(format!("tunnel framing: {e}")))?
-        {
+        while let Some(ppp) = self.decoder.next_packet().map_err(|e| {
+            let why = format!("tunnel framing: {e}");
+            if self.managed {
+                VpnError::Rejected(why)
+            } else {
+                VpnError::TunnelLost(why)
+            }
+        })? {
             let out = self.link.on_packet(ppp, Instant::now());
             for reply in &out.replies {
-                self.send(w, reply).await?;
+                if let Err(e) = self.send(w, reply).await {
+                    return Err(out.end.unwrap_or(e));
+                }
             }
             if out.echo_reply {
                 self.missed = 0;
@@ -215,8 +239,10 @@ impl State {
                 self.dropped_in += 1;
             }
             if let Some(ip) = out.ip {
-                self.last_user = Instant::now();
                 let allowed = vpn_core::inbound_allowed(&ip, self.mtu, &self.routes, self.local);
+                if allowed {
+                    self.last_user = Instant::now();
+                }
                 if !allowed || self.to_netstack.try_send(ip).is_err() {
                     self.dropped_in += 1;
                 }
@@ -260,6 +286,7 @@ where
         idle,
         idle_timeout,
         auth_expires,
+        managed,
         shutdown_timeout,
         guard,
         events,
@@ -280,6 +307,7 @@ where
         idle,
         idle_timeout,
         auth_expires,
+        managed,
         events,
         next_echo: now + idle,
         missed: 0,
@@ -304,9 +332,13 @@ where
                 biased;
                 _ = cancel.cancelled() => break,
                 r = rd.read(&mut chunk) => {
-                    let n = r.map_err(|e| VpnError::TunnelLost(format!("tunnel read: {e}")))?;
+                    let n = r.map_err(|e| st.io_error("read", e))?;
                     if n == 0 {
-                        return Err(VpnError::TunnelLost("the gateway closed the tunnel".into()));
+                        return Err(if st.managed {
+                            VpnError::Rejected("the gateway closed the authenticated TLS tunnel".into())
+                        } else {
+                            VpnError::TunnelLost("the gateway closed the tunnel".into())
+                        });
                     }
                     st.decoder.push(&chunk[..n]);
                     st.next_echo = Instant::now() + st.idle;
@@ -323,6 +355,13 @@ where
         Ok::<(), VpnError>(())
     }
     .await;
+    let outcome = match outcome {
+        Err(VpnError::TunnelLost(_)) if st.managed => match st.policy_expiry(Instant::now()) {
+            Some(why) => Err(st.expired(why)),
+            None => outcome,
+        },
+        _ => outcome,
+    };
     match outcome {
         // Cancelled inside a stalled write: the stream may hold half a frame, so no LCP
         // Terminate follows; dropping the guard logs out on a fresh connection.

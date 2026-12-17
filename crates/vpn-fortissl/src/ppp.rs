@@ -246,7 +246,7 @@ impl<O: Options> Negotiation<O> {
     ) -> Option<Result<Vec<Vec<u8>>, VpnError>> {
         let was_open = self.is_open();
         let renegotiation = || {
-            Err(VpnError::TunnelLost(format!(
+            Err(VpnError::Rejected(format!(
                 "the gateway restarted {} negotiation",
                 O::NAME
             )))
@@ -429,15 +429,13 @@ impl Link {
             code::TERMINATE_REQUEST => {
                 out.replies
                     .push(control(LCP, code::TERMINATE_ACK, ctl.id, &[]));
-                out.end = Some(VpnError::TunnelLost(
-                    "the gateway terminated the link".into(),
-                ));
+                out.end = Some(VpnError::Rejected("the gateway terminated the link".into()));
             }
             code::TERMINATE_ACK => out.terminate_ack = true,
             code::PROTOCOL_REJECT => {
                 let rejected = ctl.data.get(..2).map(|p| u16::from_be_bytes([p[0], p[1]]));
                 if matches!(rejected, Some(IPCP | IPV4)) {
-                    out.end = Some(VpnError::Handshake(
+                    out.end = Some(VpnError::Rejected(
                         "the gateway rejected IPv4 over PPP".into(),
                     ));
                 }

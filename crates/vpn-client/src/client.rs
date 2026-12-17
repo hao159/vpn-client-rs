@@ -365,6 +365,34 @@ impl VpnClient {
         self.connect_managed_engine(engine, options).await
     }
 
+    /// Opt in to Fortinet SSL recovery after unambiguous transport loss.
+    ///
+    /// `config` must use an initial caller-owned [`vpn_fortissl::Auth::Cookie`].
+    /// Each later attempt asks `fresh_cookie` for an independently authorized cookie
+    /// for this same gateway. Return `None` to decline. If an earlier cookie is
+    /// returned, no credential is sent and the session fails. This path does not
+    /// prompt, log in on behalf of the caller, or replay an OTP, SAML ID or token.
+    ///
+    /// Explicit shutdowns/refusals, TLS policy errors, and configured gateway idle
+    /// or authentication expiry do not reconnect. The same TLS trust and IPv4
+    /// tunnel configuration stay required; open new sockets once the session
+    /// returns to [`SessionState::Connected`](vpn_core::SessionState::Connected).
+    #[cfg(feature = "fortissl")]
+    pub async fn connect_fortissl_rebinding<F, Fut>(
+        &self,
+        config: vpn_fortissl::FortiSslConfig,
+        options: ConnectOptions,
+        fresh_cookie: F,
+    ) -> Result<Session, Error>
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Option<vpn_fortissl::FortiSslCookie>> + Send + 'static,
+    {
+        let engine = vpn_fortissl::FortiSslEngine::new_rebinding(config, fresh_cookie)?
+            .with_shutdown_timeout(options.session.shutdown_timeout);
+        self.connect_managed_engine(Arc::new(engine), options).await
+    }
+
     async fn connect_managed_engine(
         &self,
         engine: Arc<dyn VpnEngine>,

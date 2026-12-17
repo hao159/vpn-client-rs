@@ -27,7 +27,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use secrecy::SecretString;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 use tokio::task::AbortHandle;
 use tokio_rustls::TlsAcceptor;
 
@@ -191,11 +191,20 @@ pub struct Counters {
 /// The fixture's ends of the inner-packet channel: towards the test, and from it.
 type InnerEnds = (mpsc::Sender<Bytes>, mpsc::Receiver<Bytes>);
 
+#[derive(Clone, Copy)]
+pub(super) enum TunnelEnd {
+    TransportLoss,
+    Terminate,
+    TlsClose,
+}
+
 pub(super) struct Shared {
     pub(super) script: Script,
     pub(super) state: Mutex<State>,
     inner: Mutex<Option<InnerEnds>>,
     blackhole: AtomicBool,
+    wrong_ca: AtomicBool,
+    pub(super) tunnel_end: broadcast::Sender<TunnelEnd>,
 }
 
 #[derive(Default)]
@@ -203,6 +212,7 @@ pub(super) struct State {
     pub(super) counters: Counters,
     pub(super) cookies: HashSet<String>,
     saml_used: bool,
+    xml_override: Option<String>,
 }
 
 impl Shared {
@@ -264,14 +274,21 @@ impl Gateway {
             state: Mutex::new(State::default()),
             inner: Mutex::new(Some((to_test, from_test))),
             blackhole: AtomicBool::new(false),
+            wrong_ca: AtomicBool::new(false),
+            tunnel_end: broadcast::channel(4).0,
         });
         let acceptor = TlsAcceptor::from(tls);
+        let alternate_acceptor = TlsAcceptor::from(pki().1);
         let task = tokio::spawn({
             let shared = Arc::clone(&shared);
             async move {
                 while let Ok((tcp, _)) = listener.accept().await {
                     let shared = Arc::clone(&shared);
-                    let acceptor = acceptor.clone();
+                    let acceptor = if shared.wrong_ca.load(Ordering::SeqCst) {
+                        alternate_acceptor.clone()
+                    } else {
+                        acceptor.clone()
+                    };
                     tokio::spawn(async move {
                         if shared.script.stall_handshake || shared.blackhole.load(Ordering::SeqCst)
                         {
@@ -311,6 +328,31 @@ impl Gateway {
     /// became unreachable. Open connections are not affected.
     pub fn blackhole(&self) {
         self.shared.blackhole.store(true, Ordering::SeqCst);
+    }
+
+    /// Abruptly drops current TLS tunnels without an authenticated close record.
+    pub fn lose_transport(&self) {
+        let _ = self.shared.tunnel_end.send(TunnelEnd::TransportLoss);
+    }
+
+    /// Sends an explicit PPP Terminate-Request in the verified TLS tunnel.
+    pub fn terminate_tunnel(&self) {
+        let _ = self.shared.tunnel_end.send(TunnelEnd::Terminate);
+    }
+
+    /// Gracefully ends current tunnels with TLS close_notify.
+    pub fn close_tls(&self) {
+        let _ = self.shared.tunnel_end.send(TunnelEnd::TlsClose);
+    }
+
+    /// Future connections use a certificate from an unrelated fixture CA.
+    pub fn change_ca(&self) {
+        self.shared.wrong_ca.store(true, Ordering::SeqCst);
+    }
+
+    /// Overrides the tunnel policy for future session configuration requests.
+    pub fn change_tunnel_config(&self, xml: String) {
+        self.shared.lock().xml_override = Some(xml);
     }
 
     /// A snapshot of what the fixture saw.
@@ -558,7 +600,9 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(mut io: S, sh
             shared.lock().counters.xml_fetches += 1;
             if shared.valid(req.cookie.as_deref()) {
                 let headers = ["Content-Type: text/xml".to_owned()];
-                respond(&mut io, "200 OK", &headers, shared.script.xml.as_bytes()).await;
+                let cached = shared.lock().xml_override.clone();
+                let xml = cached.as_deref().unwrap_or(&shared.script.xml);
+                respond(&mut io, "200 OK", &headers, xml.as_bytes()).await;
             } else {
                 let headers = ["Location: /remote/login".to_owned()];
                 respond(&mut io, "302 Found", &headers, b"").await;

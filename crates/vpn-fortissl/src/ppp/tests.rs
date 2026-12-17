@@ -360,10 +360,10 @@ fn terminate_and_renegotiation_end_the_link() {
     let mut link = open_link(now);
     let out = send(&mut link, LCP, code::TERMINATE_REQUEST, 5, &[], now);
     assert_eq!(parse(&out.replies[0]).1, code::TERMINATE_ACK);
-    assert!(matches!(out.end, Some(VpnError::TunnelLost(_))));
+    assert!(matches!(out.end, Some(VpnError::Rejected(_))));
     let mut link = open_link(now);
     let out = send(&mut link, LCP, code::CONFIGURE_REQUEST, 6, &[], now);
-    assert!(matches!(out.end, Some(VpnError::TunnelLost(_))));
+    assert!(matches!(out.end, Some(VpnError::Rejected(_))));
     let mut link = open_link(now);
     let out = send(
         &mut link,
@@ -373,7 +373,7 @@ fn terminate_and_renegotiation_end_the_link() {
         &IPCP.to_be_bytes(),
         now,
     );
-    assert!(out.end.is_some());
+    assert!(matches!(out.end, Some(VpnError::Rejected(_))));
     assert!(send(&mut link, LCP, code::TERMINATE_ACK, 1, &[], now).terminate_ack);
 }
 
