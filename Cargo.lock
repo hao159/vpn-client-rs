@@ -2442,6 +2442,7 @@ dependencies = [
 name = "vpn-ppp-eap"
 version = "0.1.0"
 dependencies = [
+ "rcgen",
  "rustls",
  "zeroize",
 ]

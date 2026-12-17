@@ -12,11 +12,14 @@ workspace = true
 
 [features]
 eap-tls = ["dep:vpn-ppp-eap", "dep:zeroize"]
+# Fuzz entry points, for tests and the fuzz crate.
+testing = ["vpn-ppp-eap?/testing"]
 
 [dependencies]
 vpn-ppp-eap = { path = "../vpn-ppp-eap", version = "0.1.0", optional = true }
 zeroize = { workspace = true, optional = true }
 
 [dev-dependencies]
+vpn-ppp-eap = { path = "../vpn-ppp-eap", features = ["testing"] }
 rcgen.workspace = true
 rustls.workspace = true

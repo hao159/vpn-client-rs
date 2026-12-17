@@ -1,0 +1,9 @@
+HTTP/1.1 200 OK
+X-CSTP-Version: 1
+X-CSTP-Address: 192.0.2.1
+X-CSTP-Netmask: 255.255.255.255
+X-CSTP-MTU: 1280
+X-CSTP-DPD: 0
+X-CSTP-Keepalive: 0
+X-CSTP-Split-Include: 0.0.0.0/0
+

@@ -1,0 +1,15 @@
+HTTP/1.1 200 CONNECTED
+X-CSTP-Version: 1
+x-cstp-address: 192.0.2.14
+X-CSTP-Netmask: 255.255.255.0
+X-CSTP-DNS: 192.0.2.3
+X-CSTP-DNS: 192.0.2.4
+X-CSTP-Split-Include: 198.51.100.0/255.255.255.0
+X-CSTP-Split-Include: 203.0.113.0/24
+X-CSTP-Split-Exclude: 198.51.100.50/255.255.255.255
+X-CSTP-DPD: 30
+X-CSTP-Keepalive: 20
+X-DTLS-MTU: 1360
+X-CSTP-MTU: 1395
+X-CSTP-Content-Encoding: deflate
+

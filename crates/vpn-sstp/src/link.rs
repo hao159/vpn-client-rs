@@ -23,7 +23,7 @@ const IPCP: u16 = 0x8021;
 const IPV6CP: u16 = 0x8057;
 const CCP: u16 = 0x80fd;
 const IP: u16 = 0x0021;
-const LIMIT: usize = 1500;
+pub(crate) const LIMIT: usize = 1500;
 
 struct Channel<S> {
     io: BufReader<TlsStream<S>>,
@@ -33,9 +33,9 @@ struct Channel<S> {
 
 // RFC 1661 §5.7: consecutive rejects need distinct identifiers. The peer's
 // negotiated MRU bounds the entire LCP packet, including its 4-byte header.
-struct ProtocolRejects {
-    id: u8,
-    mru: usize,
+pub(crate) struct ProtocolRejects {
+    pub(crate) id: u8,
+    pub(crate) mru: usize,
 }
 
 impl ProtocolRejects {
@@ -45,7 +45,7 @@ impl ProtocolRejects {
     }
 }
 
-enum Inbound<'a> {
+pub(crate) enum Inbound<'a> {
     Data(u16, &'a [u8]),
     Reply(Zeroizing<Vec<u8>>, bool),
     Echoed,
@@ -60,7 +60,7 @@ fn encapsulate(call: &Call, proto: u16, bytes: &[u8]) -> Result<Zeroizing<Vec<u8
 
 // Both the serial link and the userspace driver enforce the same framing,
 // negotiated receive limit and control packet handling.
-fn inbound<'a>(
+pub(crate) fn inbound<'a>(
     call: &mut Call,
     rejects: &mut ProtocolRejects,
     frame: &'a [u8],
@@ -304,7 +304,7 @@ fn control(code: u8, id: u8, body: &[u8]) -> Vec<u8> {
     packet
 }
 
-fn parse(pkt: &[u8]) -> Result<(u8, u8, &[u8])> {
+pub(crate) fn parse(pkt: &[u8]) -> Result<(u8, u8, &[u8])> {
     let [code, id, hi, lo, ..] = *pkt else {
         return Err(Error::from(BAD));
     };
@@ -312,7 +312,7 @@ fn parse(pkt: &[u8]) -> Result<(u8, u8, &[u8])> {
     Ok((code, id, pkt.get(4..len).ok_or(Error::from(BAD))?))
 }
 
-fn options(mut body: &[u8]) -> Result<Vec<&[u8]>> {
+pub(crate) fn options(mut body: &[u8]) -> Result<Vec<&[u8]>> {
     let mut values = vec![];
     let mut seen = [false; 256];
     while let [kind, len, ..] = *body {
@@ -380,7 +380,7 @@ async fn negotiate<S: AsyncRead + AsyncWrite + Unpin>(
     .await?
 }
 
-fn check_ip(packet: &[u8], limit: usize, address: Ipv4Addr, at: usize) -> Result<()> {
+pub(crate) fn check_ip(packet: &[u8], limit: usize, address: Ipv4Addr, at: usize) -> Result<()> {
     if packet.len() < 20
         || packet.len() > limit
         || packet[0] >> 4 != 4
