@@ -8,7 +8,7 @@ IPsec is part of IKEv2, not a seventh engine. L2TP/IPsec has protected setup
 and point-to-point IPv4 echo tests but no application session. See the [protocol matrix](PROTOCOL_MATRIX.md)
 and [hosted checks by revision](reports/ci-matrix-2026-12.md).
 
-Milestones are ordered; each starts only after the previous one meets its exit criteria. None has a date. Three exceptions, by user decision: M5 runs in parallel with M4 while M4's live steps wait for a FortiGate licence (2026-12-09), M6 starts while M4 waits for that licence and M5's `0.1.0` tag waits for M4 (2026-12-09), and M7 starts while both still wait (2026-12-11).
+Milestones are ordered; each starts only after the previous one meets its exit criteria. None has a date. Three exceptions, by user decision: M5 runs in parallel with M4 while M4's live steps wait for a FortiGate licence (2026-12-09), M6 starts while M4 waits for that licence and M5's `0.1.0` tag waits for M4 (2026-12-09), and M7 starts while both still wait (2026-12-11). On 2026-12-16 the user closed M4 with its live steps recorded as blocked, so the `0.1.0` tag no longer waits for a licence.
 
 ## Remaining gates, in order
 
@@ -23,10 +23,11 @@ Milestones are ordered; each starts only after the previous one meets its exit c
    [SSTP and CSTP managed recovery](PROTOCOL_MATRIX.md#long-lived-connections)
    against independent peers, including failure, DNS, cleanup and host invariants.
    A scripted connection does not prove RRAS or Cisco interoperability.
-3. **Keep vendor and release decisions separate.** M4 still needs licensed
-   FortiGate tests for each tunnel type. For M5, record M4's disposition,
-   recheck any post-review changes and obtain explicit tag and release-note
-   approval per the [release plan](../plans/261209-0421-m5-hardening-and-release/phase-07-release-0-1-0.md).
+3. **Keep vendor and release decisions separate.** M4 is closed as blocked
+   ([ADR 0008 amendment](adr/0008-fortinet.md#amendment-2026-12-16-live-tests-blocked-milestone-closed));
+   a licensed FortiGate reopens its live tests as new work. For M5, recheck
+   the code changed since the last security review and obtain explicit tag
+   and release-note approval per the [release plan](../plans/261209-0421-m5-hardening-and-release/phase-07-release-0-1-0.md).
    Independent human review remains open, not a substitute for those gates.
 
 ## M1 — Multi-session hardening (master prompt Phase 3)
@@ -59,14 +60,14 @@ Milestones are ordered; each starts only after the previous one meets its exit c
 - **Goal:** reach FortiGate gateways.
 - **Scope:** IPsec vendor deltas on top of M3; SSL VPN (PPP over TLS); SAML and MFA flows (`Capabilities::interactive_auth`).
 - **Exit criteria:** documented protocol notes and a live test against an available FortiGate, or a recorded reason the milestone is blocked (no test gateway).
-- **Status:** implemented and merged; the live steps are blocked until a full-encryption FortiGate licence is available. Decision: [ADR 0008](adr/0008-fortinet.md).
+- **Status:** closed as blocked 2026-12-16 by user decision. Implemented and merged with offline evidence; the live steps need a full-encryption FortiGate licence, and both Fortinet paths stay experimental and off by default. Decision: [ADR 0008](adr/0008-fortinet.md) (Accepted with the [stop reason](adr/0008-fortinet.md#amendment-2026-12-16-live-tests-blocked-milestone-closed)). Plan: [M4 — Fortinet](../plans/261208-1742-m4-fortinet/plan.md).
 
 ## M5 — Hardening and releases
 
 - **Goal:** a first release.
 - **Scope:** cross-platform CI green on Linux, macOS and Windows; fuzzing of the packet parsers and profile loader; traffic-leak tests; benchmarks with a release build; Windows key-file permission checks; independent security review of the items in [SECURITY_MODEL.md](SECURITY_MODEL.md); release process and versioning.
 - **Exit criteria:** CI green on all three OSes, fuzz targets running in CI, review findings addressed, `0.1.0` tagged and released on GitHub ([ADR 0009](adr/0009-versioning-and-releases.md)).
-- **Status:** in progress, started in parallel with M4 by user decision (2026-12-09) while M4 waits for a FortiGate licence. Plan: [M5 — Hardening and releases](../plans/261209-0421-m5-hardening-and-release/plan.md).
+- **Status:** in progress, started in parallel with M4 by user decision (2026-12-09). M4 closed as blocked on 2026-12-16; the `0.1.0` tag now waits only for the post-review recheck, green CI and the user's approval. Plan: [M5 — Hardening and releases](../plans/261209-0421-m5-hardening-and-release/plan.md).
 
 ## M6 — CLI, docs and profiling
 
