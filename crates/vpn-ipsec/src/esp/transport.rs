@@ -30,6 +30,23 @@ impl Transport {
             remote: agreed.peer,
         }
     }
+
+    /// A transport on fixed selectors, for the fuzz harness.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn fixed(esp: EspSa, local: SocketAddrV4, remote: SocketAddrV4) -> Self {
+        Self { esp, local, remote }
+    }
+
+    /// Seals arbitrary bytes as transport-mode UDP plaintext, so the fuzz harness can
+    /// hand `open` UDP headers, lengths, ports and checksums that `seal` never builds.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn seal_udp_bytes(&mut self, udp: &[u8]) -> Result<Vec<u8>, Failure> {
+        let mut packet = Vec::new();
+        self.esp
+            .seal_as(Payload::TransportUdp, udp, &mut packet)
+            .map_err(Failure::Protection)?;
+        Ok(packet)
+    }
 }
 
 impl EspTransport for Transport {
