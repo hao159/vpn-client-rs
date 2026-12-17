@@ -4,7 +4,9 @@ vpn-client-rs is a Rust library for opening isolated VPN sessions inside an appl
 
 ## Status
 
-Experimental. Nothing is released (version 0.1.0, `publish = false`).
+Experimental. The first release is [0.1.0](https://github.com/hao159/vpn-client-rs/releases/tag/v0.1.0), distributed as a git tag and a GitHub Release only (`publish = false`; nothing is on crates.io). Changes are listed in the [CHANGELOG](CHANGELOG.md).
+
+`wireguard` is the default library feature. `openvpn`, `ipsec`, `fortissl`, `sstp` and `anyconnect` are experimental non-default library features; the Fortinet IPsec options are experimental options of `ipsec`, and L2TP/IPsec is a private foundation, not a registered engine. Of the library features, only `wireguard` carries the 0.x API promise ([ADR 0009](docs/adr/0009-versioning-and-releases.md)).
 
 - **WireGuard** (default feature): verified live on Linux against Linux kernel WireGuard 5.15, including UDP, tunnel DNS, overlapping sessions and opt-in rebinding ([interop report](docs/reports/interop-wireguard-2026-12.md), [M1 interop](docs/reports/interop-wireguard-m1-2026-12.md)), and against wireguard-go on the same matrix ([M6 interop](docs/reports/interop-wireguard-m6-2026-12.md)). On macOS and Windows [IPv4 and IPv6 inside the tunnel](docs/reports/ci-matrix-2026-12.md#desktop-wireguard-loopback) passed against wireguard-go on the same runner, with [additional IPv6 outer + PSK loopback runs](https://github.com/hao159/vpn-client-rs/actions/runs/49150822736).
 - **OpenVPN** (`openvpn`) and **IKEv2/IPsec** (`ipsec`): experimental library features. Each has [Linux interop evidence](docs/reports/interop-openvpn-ipsec-m7-2026-12.md) for one server, including TCP, UDP, DNS, session recovery, key rotation and CLI prompts. OpenVPN also passed [password-only login, echo and token renewal without a client certificate](docs/PROTOCOL_MATRIX.md#feature-matrix-openvpn) against 2.6.14 on Linux. Fortinet SSL VPN (`fortissl`) is experimental and unverified against a gateway.

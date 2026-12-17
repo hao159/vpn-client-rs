@@ -1,10 +1,10 @@
 # Security review scope
 
-This is the starting packet for a human security reviewer of version 0.1.0. Each area below was reviewed by AI agents on 2026-12-09; no human has reviewed it yet. The agents verified every finding against the source or a test, and the fixes listed here landed with regression tests. Mitigations, their tests and the known limits are in [SECURITY_MODEL.md](SECURITY_MODEL.md); this file does not repeat them.
+This is the starting packet for a human security reviewer of version 0.1.0. Each area below was reviewed by AI agents on 2026-12-09, with areas E, F and G added on the dates in their headings; no human has reviewed it yet. The agents verified every finding against the source or a test, and the fixes listed here landed with regression tests. Mitigations, their tests and the known limits are in [SECURITY_MODEL.md](SECURITY_MODEL.md); this file does not repeat them.
 
 ## Threat model in brief
 
-- **Assets:** WireGuard keys, the OpenVPN client key and data-channel keys, the EAP-MSCHAPv2 password and the keys derived from it, the Fortinet password, one-time codes, SAML id and `SVPNCOOKIE`, and the plaintext tunnel traffic inside the process.
+- **Assets:** WireGuard keys, the OpenVPN client key and data-channel keys, the EAP-MSCHAPv2 password and the keys derived from it, the Fortinet password, one-time codes, SAML id and `SVPNCOOKIE`, the SSTP EAP-TLS client key and the MSK and HLAK derived from it, the CSTP session cookie, and the plaintext tunnel traffic inside the process.
 - **Untrusted:** the network path (on-path and off-path attackers), the VPN server or gateway until it has authenticated, and every packet that arrives from the tunnel. An authenticated peer is still untrusted for availability: it must not be able to crash or exhaust the client.
 - **Local:** other local users can reach loopback listeners (the proxy and the SAML callback). Profiles and key files are protected by owner and permission checks. An attacker who can read process memory is out of scope.
 
@@ -54,9 +54,17 @@ This is the starting packet for a human security reviewer of version 0.1.0. Each
 - The daemon prompt relay and the kept password: `crates/vpn-cli/src/daemon/prompt_relay.rs`, `protocol.rs`, `control.rs`, `proxy.rs`.
 - The agent review and its dispositions: [security-review-261211-m7](../plans/reports/security-review-261211-m7.md).
 
+### G. Pre-release delta: SSTP, CSTP, L2TP and recovery (added 2026-12-16)
+
+- SSTP: framing, HTTPS and the crypto binding: `crates/vpn-sstp/src/lib.rs`, `https.rs`; PPP negotiation and the managed engine: `link.rs`, `link/engine.rs`; EAP-TLS: `crates/vpn-ppp-eap/src/lib.rs`; the profile: `crates/vpn-client/src/profile/sstp.rs`.
+- AnyConnect-compatible CSTP: CONNECT and route policy: `crates/vpn-anyconnect/src/metadata.rs`, `policy.rs`; TLS, cookie and recovery: `transport.rs`, `engine.rs`; the nonsecret profile reader: `crates/vpn-client/src/profile/anyconnect.rs`.
+- FortiSSL fresh-cookie recovery and TLS error classes: `crates/vpn-fortissl/src/recovery.rs`, `driver.rs`, `tls.rs`.
+- L2TP/IPsec lab path: `crates/vpn-l2tp`, ESP transport mode `crates/vpn-ipsec/src/esp/transport.rs`, the child policy `l2tp_policy.rs` and the protected handshake under `crates/vpn-ipsec/src/handshake/transport/`. Lab only, `#[doc(hidden)]`.
+- The agent reviews: [TLS and PPP engines](../plans/reports/261216-2055-security-review-delta-tls-ppp-engines.md), [IPsec, L2TP and core](../plans/reports/261216-2055-security-review-delta-ipsec-l2tp-core.md); fixes in [the TLS record recovery report](../plans/reports/261216-2244-fix-tls-record-recovery.md).
+
 ## Testing behind this review
 
-- **Fuzzing:** 22 cargo-fuzz targets, one per parser plus the netstack ingress path, each run for 30 minutes on 2026-12-09 with no crash, timeout or out-of-memory input. Results per target are in `plans/reports/261209-fuzz-campaign.md`. The five targets added or extended for production OpenVPN and IPsec (`openvpn_control_auth`, `openvpn_static_key`, `ike_create_child_sa`, `ovpn_import`, `profile_toml`) ran 30 minutes each on 2026-12-11, also with no finding; see `plans/reports/security-review-261211-m7.md`. CI replays the committed corpora on every pull request and fuzzes each target for 10 minutes weekly (`.github/workflows/fuzz.yml`).
+- **Fuzzing:** 35 cargo-fuzz targets, one per parser plus the netstack ingress path. The first 22 each ran for 30 minutes on 2026-12-09 with no crash, timeout or out-of-memory input. Results per target are in `plans/reports/261209-fuzz-campaign.md`. The five targets added or extended for production OpenVPN and IPsec (`openvpn_control_auth`, `openvpn_static_key`, `ike_create_child_sa`, `ovpn_import`, `profile_toml`) ran 30 minutes each on 2026-12-11, also with no finding; see `plans/reports/security-review-261211-m7.md`. Before 0.1.0, the nine targets added for SSTP, CSTP, L2TP, PPP EAP-TLS and transport-mode ESP, plus `esp_open`, `ike_auth_reply` and `profile_toml`, ran 30 minutes each on 2026-12-16/17 with no finding; see `plans/reports/261217-0116-fuzz-campaign-0-1-0.md`. CI replays the committed corpora on every pull request and fuzzes each target for 10 minutes weekly (`.github/workflows/fuzz.yml`).
 - **Traffic leaks:** a syscall-level audit checks that tunnel traffic never reaches the host network directly. The offline results and the remaining live runs are in [reports/leak-audit-0.1.0.md](reports/leak-audit-0.1.0.md).
 - **Interop:** live runs against WireGuard, OpenVPN 2.6 and strongSwan are linked from the [README](../README.md).
 
@@ -80,6 +88,10 @@ This is the starting packet for a human security reviewer of version 0.1.0. Each
 | F | A gateway DELETE of the CHILD SA our own rekey created rolled back to the SA we had asked it to delete (tunnel half-dead until expiry) | PR #46: only a gateway-created SA rolls back; test `a_gateway_that_deletes_the_sa_our_rekey_created_ends_the_tunnel` |
 | F | A hostile authenticated server could end every new tunnel and drive reconnects with no backoff | PR #46: a tunnel lost soon after it came up counts as a failed attempt; test `a_tunnel_lost_right_after_each_reconnect_backs_off` |
 | F | Outbound traffic could stay on an old CHILD SA past its lifetime and packet limit | PR #46: outbound moves to the new SA at either limit; tests `outbound_leaves_the_old_child_sa_when_it_expires`, `outbound_leaves_the_old_child_sa_at_the_packet_limit` |
+| G | One TLS record injected on-path ended a managed SSTP, CSTP or FortiSSL session as `Failed` | PR #65: a record rustls refuses on an established tunnel loses the tunnel and the session reconnects; alerts and certificate failures stay terminal; injected-record tests per engine |
+| G | SSTP and EAP-TLS used the process-default rustls provider, which panics when the application also enables aws-lc-rs | PR #65: explicit ring provider and verifier; test `crypto_provider` asserts no process default is installed |
+| G | Managed CSTP recovery could replay a cached cookie, and a gateway without DPD left idle sessions undetected | PR #65: keyed-digest history refuses reused cookies (64 per session); probe after at most 60 s; tests in `vpn-anyconnect` |
+| G | The `l2tp-lab` re-exports had no API classification | PR #64: `#[doc(hidden)]`, ADR 0009 lab row without promise |
 
 Lower-severity findings that were not fixed are recorded as known limits in SECURITY_MODEL: gateway sessions left open after some cancelled attempts, the quadratic HTTP re-parse, unwiped response buffers, FIN-WAIT socket pinning, proxy and SAML listener denial of service by local users, and revocation not being checked.
 
@@ -95,3 +107,5 @@ Lower-severity findings that were not fixed are recorded as known limits in SECU
 8. The `.ovpn` importer takes the username from an `auth-user-pass` file beside the `.ovpn` and prints it (accepted by the user on 2026-12-11). Is printing it enough, given that the user may import a file from an untrusted provider?
 9. When strongSwan rejects our CHILD rekey response, its source (`child_rekey.c`) deletes both the new and the old CHILD SA, and the client then ends the tunnel and reconnects. The client cannot corrupt its own response, so this was not reproduced live. Does another gateway delete only the new SA, and would the rollback then be right?
 10. On Windows, a prompt abandoned when the CLI exits leaves the console mode as `rpassword` set it; restoring it needs console API calls the crate does not make. Is that acceptable?
+11. The SSTP crypto binding (HLAK from the first 32 bytes of the EAP-TLS MSK, the CMK derivation and the compound MAC) is checked only by the project's own Go peer; SoftEther passes it without demonstrably checking the MAC, and no Windows RRAS run exists. Does the derivation match MS-SSTP as RRAS implements it?
+12. A corrupted TLS record that arrives after the TLS handshake but before the SSTP or FortiSSL tunnel is up ends that attempt instead of retrying; on an established tunnel it reconnects. Is that window acceptable?
