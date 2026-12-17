@@ -124,7 +124,7 @@ Each item below was agent-reviewed on 2026-12-09, the M7 additions on 2026-12-11
 - IKEv2/IPsec for FortiGate: the legacy AUTH adapters (`crates/vpn-ipsec/src/legacy_sig.rs`: RSA SHA-1 and the RFC 4754 `r‖s` to DER re-encoding), the AES-CBC/HMAC encrypt-then-MAC construction (`crates/vpn-ipsec/src/cbc_hmac.rs` and its use in `sk.rs` and `esp.rs`), the `fortigate_compat` boundary in `proposal.rs` that keeps proposal 2 out of a profile without the opt-in, and the RFC 7383 fragment reassembly (`Reassembly` and `open_fragment` in `sk.rs`, used in `handshake.rs`): each fragment is authenticated before it is kept, the count and total size are bounded, and a partial set is dropped with its request.
 - SSTP: the frame, HTTP and PPP parsers (`crates/vpn-sstp`; fuzz targets `sstp_frames`, `sstp_http_response`, `sstp_ppp_control`), the crypto binding and its key derivation, and the EAP-TLS peer (`crates/vpn-ppp-eap`; `ppp_eap_tls`).
 - AnyConnect-compatible CSTP: the CONNECT parser and route policy (`crates/vpn-anyconnect`; `anyconnect_connect`, `anyconnect_stream`) and cookie handling.
-- L2TP/IPsec lab path: the L2TP framing and PPP setup (`crates/vpn-l2tp`; `l2tp_datagram`, `l2tp_ppp`), ESP transport mode and the child policy in `crates/vpn-ipsec`.
+- L2TP/IPsec lab path: the L2TP framing and PPP setup (`crates/vpn-l2tp`; `l2tp_datagram`, `l2tp_ppp`), ESP transport mode (`esp_transport_open`) and the child policy in `crates/vpn-ipsec`.
 
 ## Reporting
 
