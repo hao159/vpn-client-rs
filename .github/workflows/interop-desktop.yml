@@ -73,11 +73,12 @@ jobs:
         timeout-minutes: 25
         run: cargo test --locked -p vpn-client-rs --test live_wireguard --no-run
 
-      - name: Allow the peer's WireGuard port through the firewall
+      # The peer binds a port the OS assigns, so the rule names the program, not a port.
+      - name: Allow the peer's WireGuard socket through the firewall
         if: runner.os == 'Windows' && matrix.outer == 'ipv4'
         run: >
           New-NetFirewallRule -DisplayName vpnrs-netstack-peer -Direction Inbound
-          -Protocol UDP -LocalPort 51820 -LocalAddress 127.0.0.1 -RemoteAddress 127.0.0.1
+          -Protocol UDP -LocalAddress 127.0.0.1 -RemoteAddress 127.0.0.1
           -Program $env:PEER_EXE -Action Allow | Out-Null
 
       # One step: on windows-2025 a peer started in its own step was gone, without a
@@ -123,7 +124,7 @@ jobs:
           if ($env:OUTER -eq 'ipv6-psk') {
             $profilePath = Join-Path $env:PEER_DIR profiles desktop.toml
             $profileLines = Get-Content -LiteralPath $profilePath
-            if ($profileLines -cnotcontains 'endpoint = "[::1]:51820"' -or
+            if (-not ($profileLines -cmatch '^endpoint = "\[::1\]:[0-9]+"$') -or
                 $profileLines -cnotcontains 'preshared_key_file = "desktop.psk"') {
               throw 'Expected the IPv6 loopback endpoint and a separate PSK file'
             }
