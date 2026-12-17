@@ -196,6 +196,7 @@ pub(super) enum TunnelEnd {
     TransportLoss,
     Terminate,
     TlsClose,
+    CorruptRecord,
 }
 
 pub(super) struct Shared {
@@ -295,8 +296,14 @@ impl Gateway {
                             // Hold the connection open without a handshake.
                             let _held = tcp;
                             std::future::pending::<()>().await;
-                        } else if let Ok(tls) = acceptor.accept(tcp).await {
-                            serve(tls, shared).await;
+                        } else {
+                            // A second handle on the socket writes below TLS.
+                            let Ok((tcp, raw)) = duplicate(tcp) else {
+                                return;
+                            };
+                            if let Ok(tls) = acceptor.accept(tcp).await {
+                                serve(tls, raw, shared).await;
+                            }
                         }
                     });
                 }
@@ -333,6 +340,13 @@ impl Gateway {
     /// Abruptly drops current TLS tunnels without an authenticated close record.
     pub fn lose_transport(&self) {
         let _ = self.shared.tunnel_end.send(TunnelEnd::TransportLoss);
+    }
+
+    /// Writes one TLS application-data record that does not decrypt into current
+    /// tunnels, below TLS, as an on-path attacker injecting garbage would. The
+    /// connections stay open.
+    pub fn corrupt_tls_record(&self) {
+        let _ = self.shared.tunnel_end.send(TunnelEnd::CorruptRecord);
     }
 
     /// Sends an explicit PPP Terminate-Request in the verified TLS tunnel.
@@ -375,7 +389,7 @@ impl Gateway {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         self.shared.lock().counters.tunnels += 1;
-        tokio::spawn(peer::run(io, Vec::new(), Arc::clone(&self.shared)))
+        tokio::spawn(peer::run(io, None, Vec::new(), Arc::clone(&self.shared)))
     }
 
     /// Issues a session cookie without a login, for injected-cookie tests.
@@ -563,7 +577,19 @@ pub(super) fn set_cookie(cookie: &str) -> String {
 }
 
 /// Serves one connection: one request, one response.
-async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(mut io: S, shared: Arc<Shared>) {
+/// Two handles on one accepted connection: the first for TLS, the second for raw
+/// writes below it.
+fn duplicate(tcp: TcpStream) -> std::io::Result<(TcpStream, TcpStream)> {
+    let tcp = tcp.into_std()?;
+    let raw = tcp.try_clone()?;
+    Ok((TcpStream::from_std(tcp)?, TcpStream::from_std(raw)?))
+}
+
+async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    mut io: S,
+    raw: TcpStream,
+    shared: Arc<Shared>,
+) {
     let Some(req) = read_request(&mut io).await else {
         return;
     };
@@ -615,7 +641,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(mut io: S, sh
                 respond(&mut io, &format!("{status} Refused"), &[], b"").await;
             } else {
                 shared.lock().counters.tunnels += 1;
-                peer::run(io, req.rest, Arc::clone(&shared)).await;
+                peer::run(io, Some(raw), req.rest, Arc::clone(&shared)).await;
             }
         }
         ("GET", "/remote/logout") => {

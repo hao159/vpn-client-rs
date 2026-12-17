@@ -354,3 +354,125 @@ async fn managed_sstp_renegotiates_eap_after_loss_but_honors_peer_disconnect() {
     .await
     .unwrap();
 }
+
+/// A managed SSTP session against a fresh local gateway. `server` gets the
+/// listener, the gateway's acceptor, inner EAP configuration and digest.
+async fn with_managed_session(
+    server: impl AsyncFnOnce(
+        TcpListener,
+        tokio_rustls::TlsAcceptor,
+        std::sync::Arc<rustls::ServerConfig>,
+        [u8; 32],
+    ),
+    exercise: impl AsyncFnOnce(&Session),
+) {
+    use vpn_client::ConnectOptions;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let (
+        Fixture {
+            gateway,
+            auth,
+            tls,
+            digest,
+            ..
+        },
+        inner_config,
+    ) = peer::repeatable(true);
+    let cfg = ConnectConfig::Sstp(
+        SstpConfig::new(
+            endpoint,
+            gateway,
+            auth,
+            vec!["10.0.1.0/24".parse().unwrap()],
+        )
+        .unwrap(),
+    );
+    let user = async {
+        let client = VpnClient::new();
+        let mut options = ConnectOptions::default();
+        options.session.reconnect.initial_backoff = Duration::from_millis(10);
+        let session = client.connect_rebinding(cfg, options).await.unwrap();
+        exercise(&session).await;
+        session.disconnect().await.unwrap();
+        assert!(client.sessions().is_empty());
+    };
+    timeout(Duration::from_secs(10), async {
+        tokio::join!(server(listener, tls, inner_config, digest), user);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn managed_sstp_reconnects_after_an_injected_tls_record() {
+    use vpn_client::SessionState;
+    let reconnected = tokio::sync::Notify::new();
+    with_managed_session(
+        async |listener, tls, inner_config, digest| {
+            let port = listener.local_addr().unwrap().port();
+            let mut first = None;
+            for generation in 0..2 {
+                let (socket, _) = listener.accept().await.unwrap();
+                socket.set_nodelay(true).unwrap();
+                let mut io = tls.accept(socket).await.unwrap();
+                let mut inner = rustls::ServerConnection::new(inner_config.clone()).unwrap();
+                establish(&mut io, &mut inner, digest, port).await;
+                if generation == 0 {
+                    // Traffic shows the client's tunnel is up. Then one
+                    // application-data record that no key decrypts, written below
+                    // TLS. The connection stays open: only the record ends it.
+                    read(&mut io, 0x21).await;
+                    let mut record = vec![0x17, 0x03, 0x03, 0x00, 0x20];
+                    record.resize(5 + 32, 0xa5);
+                    io.get_mut().0.write_all(&record).await.unwrap();
+                    first = Some(io);
+                } else {
+                    reconnected.notify_one();
+                    assert_eq!(&frame(&mut io).await[4..6], &[0, 6]);
+                }
+            }
+            drop(first);
+        },
+        async |session| {
+            let udp = session.udp_bind(SocketAddr::new(CLIENT, 9010)).unwrap();
+            udp.send_to(b"up", SocketAddr::new(PEER, 9000))
+                .await
+                .unwrap();
+            reconnected.notified().await;
+            session
+                .watch_state()
+                .wait_for(|s| *s == SessionState::Connected)
+                .await
+                .unwrap();
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn managed_sstp_stops_when_the_reconnect_presents_an_untrusted_certificate() {
+    use vpn_client::SessionState;
+    let untrusted = fixture(true).tls;
+    with_managed_session(
+        async |listener, tls, inner_config, digest| {
+            let port = listener.local_addr().unwrap().port();
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut io = tls.accept(socket).await.unwrap();
+            let mut inner = rustls::ServerConnection::new(inner_config).unwrap();
+            establish(&mut io, &mut inner, digest, port).await;
+            // An abrupt loss, which is retryable.
+            drop(io);
+            let (socket, _) = listener.accept().await.unwrap();
+            assert!(untrusted.accept(socket).await.is_err());
+        },
+        async |session| {
+            session
+                .watch_state()
+                .wait_for(|s| *s == SessionState::Failed)
+                .await
+                .unwrap();
+        },
+    )
+    .await;
+}

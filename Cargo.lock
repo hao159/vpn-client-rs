@@ -2239,6 +2239,7 @@ dependencies = [
  "httparse",
  "ipnet",
  "rcgen",
+ "ring",
  "rustls",
  "thiserror",
  "tokio",

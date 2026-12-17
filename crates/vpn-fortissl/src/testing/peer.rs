@@ -27,6 +27,9 @@ pub(super) const LCP: u16 = 0xc021;
 pub(super) const IPCP: u16 = 0x8021;
 pub(super) const IPV4: u16 = 0x0021;
 pub(super) const MAGIC: u32 = 0x5a5a_1234;
+/// Header of a TLS 1.2/1.3 application-data record with 32 bytes of payload. With a
+/// constant filler as payload, no key decrypts it.
+const CORRUPT_RECORD_HEADER: [u8; 5] = [0x17, 0x03, 0x03, 0x00, 0x20];
 
 /// How the fixture's PPP side behaves.
 #[derive(Debug, Clone)]
@@ -354,6 +357,7 @@ async fn recv_inner(rx: &mut Option<mpsc::Receiver<Bytes>>) -> Option<Bytes> {
 /// upgrade request.
 pub(super) async fn run<S: AsyncRead + AsyncWrite + Unpin>(
     io: S,
+    mut raw: Option<tokio::net::TcpStream>,
     initial: Vec<u8>,
     shared: Arc<Shared>,
 ) {
@@ -435,6 +439,16 @@ pub(super) async fn run<S: AsyncRead + AsyncWrite + Unpin>(
         tokio::select! {
             event = tunnel_end.recv() => {
                 match event {
+                    Ok(TunnelEnd::CorruptRecord) => {
+                        // Every earlier write was flushed, so this lands on a
+                        // record boundary.
+                        if let Some(raw) = raw.as_mut() {
+                            let mut record = CORRUPT_RECORD_HEADER.to_vec();
+                            record.resize(CORRUPT_RECORD_HEADER.len() + 32, 0xa5);
+                            let _ = raw.write_all(&record).await;
+                        }
+                        continue;
+                    }
                     Ok(TunnelEnd::Terminate) => { let _ = write_batch(&mut wr, &[ctl(LCP, 5, 42, &[])]).await; }
                     Ok(TunnelEnd::TlsClose) => { let _ = wr.shutdown().await; }
                     Ok(TunnelEnd::TransportLoss) | Err(_) => {}

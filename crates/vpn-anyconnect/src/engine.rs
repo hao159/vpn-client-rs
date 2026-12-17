@@ -3,11 +3,12 @@
 use std::{
     net::SocketAddr,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
 
 use ipnet::{Ipv4Net, Ipv6Net};
+use ring::hmac;
 use rustls::{RootCertStore, pki_types::CertificateDer};
 use tokio::{
     net::TcpStream,
@@ -19,10 +20,67 @@ use vpn_core::{
     ProtocolKind, SessionEvent, TunnelConfig, VpnEngine, VpnError, inbound_allowed, ipv4_source,
     outbound_allowed, packet_channel,
 };
+use zeroize::Zeroizing;
 
 use crate::{Channel, Connect, Event, Outbound, TransportError, policy};
 
 type Refresh = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Option<Vec<u8>>> + Send>> + Send + Sync>;
+
+/// Cookies one session may use, the initial one included.
+const MAX_SESSION_COOKIES: usize = 64;
+/// Longest silence before a dead-peer probe, whatever DPD interval the gateway
+/// offers, and the interval used when it offers none.
+const MAX_PROBE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Keyed digests of the cookies this session has used, so a repeated cookie is
+/// recognized without retaining any raw value. The key is random per session.
+struct Used {
+    key: hmac::Key,
+    tags: Mutex<Vec<hmac::Tag>>,
+}
+
+impl Used {
+    fn new() -> Result<Self, VpnError> {
+        let key = hmac::Key::generate(hmac::HMAC_SHA256, &ring::rand::SystemRandom::new())
+            .map_err(|_| VpnError::Engine("could not initialize the CSTP replay guard".into()))?;
+        Ok(Self {
+            key,
+            tags: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// The history, unless the session's cookie budget is exhausted.
+    fn tags(&self) -> Result<MutexGuard<'_, Vec<hmac::Tag>>, VpnError> {
+        let tags = self.tags.lock().unwrap_or_else(PoisonError::into_inner);
+        if tags.len() >= MAX_SESSION_COOKIES {
+            return Err(VpnError::Rejected(
+                "CSTP session credential budget exhausted".into(),
+            ));
+        }
+        Ok(tags)
+    }
+
+    /// Refuses, before the caller is asked, a cookie this session could not use.
+    fn check_budget(&self) -> Result<(), VpnError> {
+        self.tags().map(|_| ())
+    }
+
+    /// Records `cookie`, refusing one this session already used, or any once
+    /// the session's cookie budget is exhausted.
+    fn record(&self, cookie: &[u8]) -> Result<(), VpnError> {
+        let mut tags = self.tags()?;
+        if tags
+            .iter()
+            .any(|old| hmac::verify(&self.key, cookie, old.as_ref()).is_ok())
+        {
+            return Err(VpnError::Rejected(
+                "the CSTP cookie was already used by this session".into(),
+            ));
+        }
+        tags.push(hmac::sign(&self.key, cookie));
+        Ok(())
+    }
+}
 
 /// An explicit destination, verified identity and single-use, application-provided
 /// session cookie. No host name resolution, automatic login, or system routing.
@@ -31,6 +89,8 @@ pub struct AnyConnectConfig {
     server_name: String,
     request: Mutex<Option<Connect>>,
     refresh: Option<Refresh>,
+    // Boxed: the HMAC key would otherwise dominate the size of `ConnectConfig`.
+    used: Box<Used>,
     ca_der: Vec<u8>,
     allow: Vec<Ipv4Net>,
     allow6: Vec<Ipv6Net>,
@@ -48,7 +108,10 @@ impl AnyConnectConfig {
         cookie: Vec<u8>,
         allowed_routes: Vec<Ipv4Net>,
     ) -> Result<Self, VpnError> {
-        let request = Connect::new(server_name, endpoint.port(), cookie)
+        let mut cookie = Zeroizing::new(cookie);
+        let used = Box::new(Used::new()?);
+        used.record(&cookie)?;
+        let request = Connect::new(server_name, endpoint.port(), std::mem::take(&mut *cookie))
             .map_err(|e| VpnError::Config(e.to_string()))?;
         if endpoint.ip().is_unspecified() || endpoint.ip().is_multicast() {
             return Err(VpnError::Config("invalid CSTP TCP endpoint".into()));
@@ -62,6 +125,7 @@ impl AnyConnectConfig {
             server_name: server_name.to_owned(),
             request: Mutex::new(Some(request)),
             refresh: None,
+            used,
             ca_der,
             allow: allowed_routes,
             allow6: Vec::new(),
@@ -87,8 +151,10 @@ impl AnyConnectConfig {
     ///
     /// The first attempt still consumes the cookie passed to [`Self::new`].
     /// Every subsequent attempt asks for a new cookie. Never return a previous
-    /// cookie. Returning `None` stops recovery. The callback must not block, must
-    /// be cancellation-safe, and shares the connection attempt's timeout.
+    /// cookie: one this session already used is refused without being sent, and
+    /// recovery stops, as it does after 64 cookies. Returning `None` stops
+    /// recovery. The callback must not block, must be cancellation-safe, and
+    /// shares the connection attempt's timeout.
     /// `VpnClient::connect` is still single-use and never calls this provider.
     #[must_use]
     pub fn with_cookie_refresh<F, Fut>(mut self, provider: F) -> Self
@@ -118,11 +184,20 @@ impl AnyConnectConfig {
             .refresh
             .as_ref()
             .ok_or_else(|| VpnError::Rejected("CSTP requires a fresh login".into()))?;
-        let cookie = provider()
-            .await
-            .ok_or_else(|| VpnError::Rejected("CSTP fresh login declined".into()))?;
-        let request = Connect::new(&self.server_name, self.endpoint.port(), cookie)
-            .map_err(|_| VpnError::Rejected("invalid refreshed CSTP credential".into()))?;
+        // Don't ask the caller for a cookie this session could not use.
+        self.used.check_budget()?;
+        let mut cookie = Zeroizing::new(
+            provider()
+                .await
+                .ok_or_else(|| VpnError::Rejected("CSTP fresh login declined".into()))?,
+        );
+        self.used.record(&cookie)?;
+        let request = Connect::new(
+            &self.server_name,
+            self.endpoint.port(),
+            std::mem::take(&mut *cookie),
+        )
+        .map_err(|_| VpnError::Rejected("invalid refreshed CSTP credential".into()))?;
         Ok(if self.allow6.is_empty() {
             request
         } else {
@@ -259,7 +334,10 @@ async fn pump(
 ) -> Result<(), VpnError> {
     let local = config.addresses[0].addr();
     let mtu = usize::from(config.mtu);
-    let mut next_probe = dpd.map(|d| Instant::now() + d);
+    // Probe at least once a minute, even when the gateway disables DPD, so an
+    // idle session on a black-holed path is detected instead of staying up.
+    let probe = dpd.map_or(MAX_PROBE_INTERVAL, |d| d.min(MAX_PROBE_INTERVAL));
+    let mut next_probe = Instant::now() + probe;
     let mut next_keep = keepalive.map(|d| Instant::now() + d);
     let mut waiting = false;
     let dropped = |direction| {
@@ -270,21 +348,21 @@ async fn pump(
     };
     loop {
         tokio::select! {
-            _ = wait(next_probe) => {
+            _ = sleep_until(next_probe) => {
                 if waiting {
                     let _ = ctx.events.try_send(SessionEvent::ConnectionExpired);
                     return Err(VpnError::TunnelLost("CSTP peer did not respond".into()));
                 }
                 channel.send(Outbound::Probe(&[])).await.map_err(lost)?;
                 waiting = true;
-                next_probe = dpd.map(|d| Instant::now() + d);
+                next_probe = Instant::now() + probe;
             }
             _ = wait(next_keep) => {
                 channel.send(Outbound::Keepalive).await.map_err(lost)?;
             }
             event = channel.next_event() => {
                 let event = event.map_err(lost)?;
-                next_probe = dpd.map(|d| Instant::now() + d);
+                next_probe = Instant::now() + probe;
                 waiting = false;
                 match event {
                     Event::Probe(token) => channel.send(Outbound::Reply(&token)).await.map_err(lost)?,
@@ -325,5 +403,84 @@ async fn pump(
         }
         // Only a successful write moves the outbound keepalive deadline.
         next_keep = keepalive.map(|d| Instant::now() + d);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::VecDeque,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+
+    use super::*;
+
+    fn ca() -> Vec<u8> {
+        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let key = KeyPair::generate().unwrap();
+        params.self_signed(&key).unwrap().der().to_vec()
+    }
+
+    /// A managed configuration whose provider hands out `cookies` in order.
+    fn scripted(cookies: Vec<&'static str>, calls: Arc<AtomicUsize>) -> AnyConnectConfig {
+        let queue = Arc::new(Mutex::new(VecDeque::from(cookies)));
+        AnyConnectConfig::new(
+            "192.0.2.1:443".parse().unwrap(),
+            "cstp.test",
+            ca(),
+            b"initial".to_vec(),
+            vec!["192.0.2.0/24".parse().unwrap()],
+        )
+        .unwrap()
+        .with_cookie_refresh(move || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let next = queue.lock().unwrap().pop_front();
+            async move { next.map(|c| c.as_bytes().to_vec()) }
+        })
+    }
+
+    fn already_used(result: Result<Connect, VpnError>) -> bool {
+        matches!(result, Err(VpnError::Rejected(why)) if why.contains("already used"))
+    }
+
+    #[tokio::test]
+    async fn a_refreshed_cookie_this_session_already_used_is_refused() {
+        for replay in ["initial", "second"] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let config = scripted(vec!["second", replay, "third"], calls.clone());
+            assert!(config.take_request().await.is_ok());
+            assert!(config.take_request().await.is_ok());
+            assert!(already_used(config.take_request().await), "{replay}");
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_session_cookie_budget_stops_before_asking_the_caller() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let config = AnyConnectConfig::new(
+            "192.0.2.1:443".parse().unwrap(),
+            "cstp.test",
+            ca(),
+            b"initial".to_vec(),
+            vec!["192.0.2.0/24".parse().unwrap()],
+        )
+        .unwrap()
+        .with_cookie_refresh(move || {
+            let n = count.fetch_add(1, Ordering::SeqCst);
+            async move { Some(format!("cookie-{n}").into_bytes()) }
+        });
+        for _ in 0..MAX_SESSION_COOKIES {
+            assert!(config.take_request().await.is_ok());
+        }
+        assert!(matches!(
+            config.take_request().await,
+            Err(VpnError::Rejected(why)) if why.contains("budget")
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), MAX_SESSION_COOKIES - 1);
     }
 }
