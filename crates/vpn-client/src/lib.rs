@@ -93,6 +93,7 @@ mod session;
 pub mod testing;
 
 #[cfg(feature = "l2tp-lab")]
+#[doc(hidden)]
 pub use client::L2tpLabSession;
 pub use client::{ConnectConfig, ConnectOptions, VpnClient};
 pub use error::{DnsError, Error};
@@ -132,6 +133,7 @@ pub use vpn_fortissl::{
 #[cfg(feature = "ipsec")]
 pub use vpn_ipsec::{EapPassword, IpsecConfig};
 #[cfg(feature = "l2tp-lab")]
+#[doc(hidden)]
 pub use vpn_ipsec::{L2tpLabAuth, L2tpLabGateway};
 pub use vpn_netstack::{TcpStream, UdpSocket};
 #[cfg(feature = "openvpn")]
