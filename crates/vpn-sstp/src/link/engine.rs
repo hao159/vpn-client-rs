@@ -1,7 +1,6 @@
-//! Mode A adapter. Each engine consumes one fresh TLS client state.
+//! Mode A adapter. Each attempt consumes one fresh TLS client state.
 use super::{
-    Channel, EapTls, Gateway, IP, Inbound, Peer, check_ip, encapsulate, inbound, negotiate,
-    read_frame,
+    Channel, EapTls, Gateway, IP, Inbound, check_ip, encapsulate, inbound, negotiate, read_frame,
 };
 use ipnet::Ipv4Net;
 use rustls::{RootCertStore, pki_types::ServerName};
@@ -21,13 +20,14 @@ use vpn_core::{
     ProtocolKind, SessionEvent, TunnelConfig, VpnEngine, VpnError, inbound_allowed,
     outbound_allowed, packet_channel,
 };
+use vpn_ppp_eap::PeerFactory;
 
-/// One connection attempt, with explicit trust anchors and private routes.
+/// Certificate credentials for a full handshake, with explicit trust anchors and private routes.
 /// No host resolver, machine trust store, profile or password fallback.
 pub struct SstpConfig {
     endpoint: SocketAddr,
     gateway: Gateway,
-    peer: Box<Peer>,
+    peer: Box<PeerFactory>,
     routes: Vec<Ipv4Net>,
 }
 
@@ -62,7 +62,7 @@ impl SstpConfig {
             .add(gateway.ca.clone())
             .map_err(|_| VpnError::Config("invalid SSTP gateway CA".into()))?;
         let peer = Box::new(
-            Peer::new(auth)
+            PeerFactory::new(auth)
                 .map_err(|_| VpnError::Config("invalid SSTP EAP-TLS configuration".into()))?,
         );
         Ok(Self {
@@ -75,12 +75,29 @@ impl SstpConfig {
 }
 
 /// Experimental SSTP v1 engine for an in-process IPv4 network stack.
-pub struct SstpEngine(Mutex<Option<SstpConfig>>);
+pub struct SstpEngine {
+    // Non-managed callers retain their one-shot contract. Managed attempts
+    // borrow only the validated credentials and derive all session state anew.
+    pending: Mutex<Option<SstpConfig>>,
+    reusable: Option<Box<SstpConfig>>,
+}
 
 impl SstpEngine {
     /// A configuration is single-use even if opening the transport fails.
     pub fn new(config: SstpConfig) -> Self {
-        Self(Mutex::new(Some(config)))
+        Self {
+            pending: Mutex::new(Some(config)),
+            reusable: None,
+        }
+    }
+
+    /// Opt into fresh certificate-based authentication for each managed attempt.
+    /// No PPP state, TLS resumption, crypto binding or host lookup is reused.
+    pub fn new_rebinding(config: SstpConfig) -> Self {
+        Self {
+            pending: Mutex::new(None),
+            reusable: Some(Box::new(config)),
+        }
     }
 
     /// Fixed capabilities of the EAP-TLS 1.3 + IPCP profile.
@@ -105,17 +122,26 @@ impl VpnEngine for SstpEngine {
         if ctx.packet_capacity == 0 {
             return Err(VpnError::Config("empty SSTP packet queue".into()));
         }
-        let SstpConfig {
-            endpoint,
-            gateway,
-            peer,
-            routes,
-        } = self
-            .0
+        let once = self
+            .pending
             .lock()
             .map_err(|_| VpnError::Rejected("SSTP unavailable".into()))?
-            .take()
+            .take();
+        let config = self
+            .reusable
+            .as_deref()
+            .or(once.as_ref())
             .ok_or_else(|| VpnError::Rejected("SSTP requires a fresh configuration".into()))?;
+        let endpoint = config.endpoint;
+        let gateway = Gateway {
+            name: config.gateway.name.clone(),
+            ca: config.gateway.ca.clone(),
+        };
+        let routes = config.routes.clone();
+        let peer = config
+            .peer
+            .start()
+            .map_err(|_| VpnError::Rejected("SSTP could not initialize EAP-TLS".into()))?;
         let _ = ctx
             .events
             .try_send(SessionEvent::RemoteSelected { remote: endpoint });
@@ -127,9 +153,16 @@ impl VpnEngine for SstpEngine {
             }),
             outcome = async {
                 let stream = TcpStream::connect(endpoint).await
-                    .map_err(|_| VpnError::Rejected("SSTP endpoint unavailable".into()))?;
-                negotiate(stream, gateway, endpoint.port(), *peer).await
-                    .map_err(|_| VpnError::Rejected("SSTP TLS, binding or PPP negotiation failed".into()))
+                    .map_err(|_| VpnError::Handshake("SSTP endpoint unavailable".into()))?;
+                negotiate(stream, gateway, endpoint.port(), peer).await
+                    .map_err(|err| match err.kind() {
+                        std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::TimedOut => VpnError::Handshake("SSTP negotiation interrupted".into()),
+                        _ => VpnError::Rejected("SSTP TLS, binding or PPP negotiation failed".into()),
+                    })
             } => outcome?,
         };
         let address = session.address();
@@ -147,7 +180,7 @@ impl VpnEngine for SstpEngine {
             routes: routes.into_iter().map(Into::into).collect(),
         };
         config.validate()?;
-        let channel = session.take().map_err(|_| lost())?;
+        let channel = session.take().map_err(|_| invalid())?;
         let (packets, engine) = packet_channel(ctx.packet_capacity);
         let _ = ctx.events.try_send(SessionEvent::HandshakeCompleted);
         let driver = tokio::spawn(run(channel, engine, ctx, config.clone()));
@@ -160,7 +193,19 @@ impl VpnEngine for SstpEngine {
 }
 
 fn lost() -> VpnError {
-    VpnError::TunnelLost("SSTP transport closed or invalid".into())
+    VpnError::TunnelLost("SSTP transport interrupted".into())
+}
+
+fn invalid() -> VpnError {
+    VpnError::Rejected("invalid SSTP channel or protocol state".into())
+}
+
+fn transport(error: std::io::Error) -> VpnError {
+    if error.kind() == std::io::ErrorKind::InvalidData {
+        invalid()
+    } else {
+        lost()
+    }
 }
 
 async fn write(
@@ -175,7 +220,7 @@ async fn write(
         status = timeout(Duration::from_secs(10), async {
             writer.write_all(bytes).await?;
             writer.flush().await
-        }) => status.map_err(|_| lost())?.map_err(|_| lost()),
+        }) => status.map_err(|_| lost())?.map_err(transport),
     }
 }
 
@@ -211,13 +256,13 @@ async fn run(
         let frame = loop {
             tokio::select! {
                 _ = ctx.cancel.cancelled() => break 'active,
-                result = &mut frame => break result.map_err(|_| lost())?,
+                result = &mut frame => break result.map_err(transport)?,
                 _ = sleep_until(next) => {
                     if waiting {
                         let _ = ctx.events.try_send(SessionEvent::ConnectionExpired);
                         return Err(lost());
                     }
-                    write(&mut writer, &call.echo().map_err(|_| lost())?, &ctx).await?;
+                    write(&mut writer, &call.echo().map_err(|_| invalid())?, &ctx).await?;
                     next = Instant::now() + Duration::from_secs(60);
                     waiting = true;
                 }
@@ -227,18 +272,20 @@ async fn run(
                         dropped(Direction::Outbound);
                         continue;
                     }
-                    let wire = encapsulate(&call, IP, &packet).map_err(|_| lost())?;
+                    let wire = encapsulate(&call, IP, &packet).map_err(|_| invalid())?;
                     write(&mut writer, &wire, &ctx).await?;
                 }
             }
         };
-        match inbound(&mut call, &mut rejects, &frame).map_err(|_| lost())? {
+        match inbound(&mut call, &mut rejects, &frame).map_err(|_| invalid())? {
             Inbound::Echoed => {}
             Inbound::Reply(wire, closing) => {
-                write(&mut writer, &wire, &ctx).await?;
                 if closing {
-                    return Err(lost());
+                    // A gateway disconnect is authoritative even if its ack fails.
+                    let _ = write(&mut writer, &wire, &ctx).await;
+                    return Err(VpnError::Rejected("SSTP peer disconnected".into()));
                 }
+                write(&mut writer, &wire, &ctx).await?;
             }
             Inbound::Data(IP, ip) => {
                 if check_ip(ip, mtu, local, 16).is_err()
@@ -253,7 +300,7 @@ async fn run(
                     Err(TrySendError::Closed(_)) => break,
                 }
             }
-            Inbound::Data(_, _) => return Err(lost()),
+            Inbound::Data(_, _) => return Err(invalid()),
         }
     }
     // Best effort on local cancellation. Don't reuse a partial inbound read.

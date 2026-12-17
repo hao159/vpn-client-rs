@@ -9,10 +9,10 @@ nhánh vừa kéo về.
 
 Dùng Linux x86-64, tài khoản thường, Git, Bash 4+, Python 3, trình biên dịch C
 và rustup. Bước này cần mạng nếu máy chưa có mã hoặc phụ thuộc. Từ **thư mục
-mới**, lấy riêng nhánh thử, không đụng tới bản đang làm:
+mới**, lấy riêng bản chính, không đụng tới bản đang làm:
 
 ```bash
-git clone --branch feat/vpn-matrix-next --single-branch https://github.com/hao159/vpn-client-rs.git vpn-client-lab
+git clone --branch main --single-branch https://github.com/hao159/vpn-client-rs.git vpn-client-lab
 cd vpn-client-lab
 git rev-parse HEAD
 git status --short
@@ -22,7 +22,7 @@ cargo fetch --locked
 
 Nếu đã có bản clone riêng trên đúng nhánh, kiểm tra `git branch --show-current`
 và `git status --short`. Chỉ khi cây làm việc sạch mới dùng
-`git pull --ff-only origin feat/vpn-matrix-next` rồi cập nhật cache.
+`git pull --ff-only origin main` rồi cập nhật cache.
 Đối chiếu `git rev-parse HEAD` với SHA được bàn giao. Khi cần lặp lại trên
 máy không có mạng, chuẩn bị sẵn cả source, toolchain và cache Cargo
 (registry **và** git, gồm bản vá smoltcp) trên cùng hệ điều hành/kiến trúc.
@@ -36,6 +36,7 @@ Các bài thử dùng bộ nhớ hoặc socket cục bộ. Không truyền profi
 ```bash
 bash scripts/interop/verify-local.sh --preflight
 bash scripts/interop/verify-local.sh --focused
+bash scripts/interop/verify-local.sh --recovery
 bash scripts/interop/verify-local.sh --workspace
 ```
 
@@ -43,6 +44,9 @@ bash scripts/interop/verify-local.sh --workspace
 - `--focused` kiểm tra các điều kiện của bộ lab bằng dữ liệu giả, rồi chạy
   registry, SSTP, CSTP, Fortinet SSL, IPsec và L2TP. Tại `377de56` có **312**
   bài Rust đạt (5 + 6 + 1 + 3 + 278 + 19). Số bài có thể tăng khi cập nhật.
+- `--recovery` kiểm tra riêng ngắt mạng, giới hạn thử lại, đổi khóa, từ chối
+  đăng nhập, dọn socket cũ và phục hồi. Từng ca phải báo đúng tên và `ok`.
+  Không dùng mạng bên ngoài và không thay thế thử nghiệm trên thiết bị thật.
 - `--workspace` biên dịch riêng từng feature, kiểm tra registry rồi chạy
   workspace với `--all-features --locked --offline --no-fail-fast`. Không cộng
   số bài của hai lệnh. `ignored` là chưa chạy. `EPERM` khi tạo socket Unix
@@ -59,13 +63,17 @@ cargo test --offline --locked -p vpn-ipsec --lib --features l2tp-rekey transport
 ```
 
 - [SSTP](profiles.md#sstp): thư viện đọc/ghi TOML với CA của HTTPS và EAP
-  tách biệt, chứng chỉ client và tệp khóa có kiểm tra quyền. Không có CLI
-  hoặc tự kết nối lại.
+  tách biệt, chứng chỉ client và tệp khóa có kiểm tra quyền. Không có CLI.
+  `connect_rebinding` bắt tay lại từ đầu sau lỗi đường truyền. `connect`
+  vẫn thử một lần. Phải tạo socket ứng dụng mới khi kết nối trở lại.
 - [CSTP](../../crates/vpn-anyconnect/README.md) tại `296618f`: 7 ca giả lập,
   gồm `Profile::load_anyconnect` đọc chính sách TOML không chứa bí mật.
   Ứng dụng đối chiếu IP, cổng và tên TLS với đích đã được phép, truyền CA DER
   và cookie mới trong bộ nhớ cho mỗi lần thử. Không ghi cookie vào TOML;
   `Profile::load` thông thường không cấp quyền mở phiên.
+  Muốn tự phục hồi phải dùng `with_cookie_refresh` và `connect_rebinding`;
+  callback cấp cookie mới hoặc trả `None` để dừng. Không phát lại cookie cũ.
+  Nếu gateway đổi IP, tuyến, DNS hoặc MTU, phiên cũ dừng thay vì nhận cấu hình khác.
 - [L2TP/IPsec](../reports/l2tp-transport-offline.md) tại `de6e3ab`: bộ lọc
   trên phải chạy 7 ca (4 IPv4 + 3 đổi khóa). Đây là **một phần** của 281 bài
   IPsec; 19 bài L2TP thuộc crate khác. Chỉ mô phỏng một lần thay CHILD_SA
@@ -85,6 +93,7 @@ và UDP `127.0.0.1:51820` còn trống. Khi còn mạng, nạp cache riêng bằ
 ```bash
 export CARGO_NET_OFFLINE=true RUSTUP_AUTO_INSTALL=0 GOPROXY=off GOTOOLCHAIN=local
 bash scripts/interop/run-loopback.sh library
+bash scripts/interop/run-loopback.sh ipv6-psk
 bash scripts/interop/run-loopback.sh foreground
 bash scripts/interop/run-loopback.sh daemon
 bash scripts/interop/run-loopback.sh soak
@@ -93,7 +102,8 @@ bash scripts/interop/run-loopback.sh soak
 `library` cần đủ 5 ca và handshake. `daemon` phải giữ ID phiên, ngắt luồng cũ,
 bắt tay mới, echo được qua listener cũ rồi dọn phiên. `soak` gồm 100 MiB và
 200 giây. Đây là wireguard-go cùng máy, IPv4/IPv6 **bên trong** đường hầm;
-kênh ngoài vẫn là IPv4 loopback. [Kết quả cũ](../reports/ci-matrix-2026-12.md):
+kênh ngoài mặc định là IPv4 loopback. Riêng `ipv6-psk` cần UDP `[::1]:51820`
+và dùng thêm PSK tạm; [đã chạy trên ba hệ điều hành](https://github.com/hao159/vpn-client-rs/actions/runs/49150822736). [Kết quả cũ](../reports/ci-matrix-2026-12.md):
 macOS 26 và Windows Server 2025 mỗi bên 5/5 tại `2e4c1de`; Linux daemon
 `53ef176` phục hồi sau khi tạm dừng peer, không phải khởi động lại peer.
 Không chạy script POSIX này trong PowerShell.
@@ -119,13 +129,16 @@ VPNRS_DISPOSABLE_DOCKER=1 bash scripts/interop/verify-local.sh --lab auth-only-t
 ```
 
 Thay đối số cuối bằng đúng một tên dưới đây. [Lab lịch sử](../reports/linux-peer-lab-2026-12.md)
-`718f5d8` đã qua cả bốn; bản vừa kéo về phải tự chạy lại mới được tính.
+[`2912cf7` đã qua sáu ca](https://github.com/hao159/vpn-client-rs/actions/runs/49150816355);
+bản vừa kéo về phải tự chạy lại mới được tính.
 
 | Ca | Điều kiện đạt |
 | --- | --- |
 | `auth-only` | OpenVPN 2.6.14, xác minh tên và CA máy chủ, không dùng chứng chỉ client, TCP echo và kết thúc phiên |
 | `cli-auth-only` | Import, hỏi mật khẩu, kết nối, xem trạng thái, echo qua proxy và ngắt; kiểm tra daemon và đối chứng |
 | `auth-only-token` | Một lần xác minh mật khẩu, ít nhất hai lần làm mới token. Trước đây 360/360 ICMP trong 36 giây, không phải cam kết hiệu năng |
+| `dns` | OpenVPN: DNS A/AAAA qua IPv4, buộc kết nối TCP khi UDP bị cắt, echo và kiểm tra rò rỉ |
+| `client-fragment` | strongSwan: nhận đủ các mảnh IKE_AUTH, TCP echo, xóa SA và so sánh trạng thái máy |
 | `client-natt` | strongSwan 6.0.1: đối chứng dùng ESP nguyên bản, client Rust dùng ESP trong UDP; phải khớp endpoint và SA lúc echo, rồi xóa SA. Không chứng minh NAT vật lý hoặc FortiGate |
 
 Kiểm tra mã thoát 0, đúng tên ca, `teardown: PASS` và `host-snapshot: PASS`
@@ -139,7 +152,8 @@ Nhánh có bộ lab thủ công từ `f6e3677`. Cần Linux x86-64, Python 3.10+
 OpenSSL 3 và GNU coreutils. Không dùng lệnh `--lab` ở trên cho ocserv.
 
 1. `bash scripts/interop/ocserv/run.sh --preflight` chỉ kiểm tra cục bộ,
-   không cần Docker. Dòng `live gateway NOT RUN` là bình thường.
+   không cần Docker. Chạy thêm với đối số `--dual` và `--disjoint`.
+   Dòng `live gateway NOT RUN` là bình thường.
 2. Trên VM dùng một lần, khi còn mạng chạy
    `bash scripts/interop/ocserv/run.sh --prepare` để tạo image. Thao tác
    này không mở phiên VPN.
@@ -148,13 +162,21 @@ OpenSSL 3 và GNU coreutils. Không dùng lệnh `--lab` ở trên cho ocserv.
    kết nối TCP, ghi/đọc đủ payload TCP, UDP và ngắt phiên. Không coi DNS
    thành công là đã qua toàn bộ luồng.
 
+### SSTP và L2TP/IPsec không cần licence
+
+- `bash scripts/interop/sstp/run.sh soak` dùng Go 1.22+ chạy peer mô phỏng
+  trên localhost, xác minh EAP-TLS và binding, UDP trước/sau lúc chờ thăm dò.
+- `bash scripts/interop/l2tp/run.sh --preflight` chạy các ca socket nội bộ;
+  không tạo máy ảo. [Bộ lab riêng](../../scripts/interop/l2tp/README.md)
+  tách kết quả strongSwan khỏi phần LNS giả lập và ca xl2tpd bị từ chối.
+
 ## 5. Những gì chưa thể kết luận
 
 | Đường kết nối | Đã kiểm tra | Chưa đủ bằng chứng |
 | --- | --- | --- |
-| [SSTP](../research/sstp-transport.md) | HTTPS, EAP-TLS hai chiều, IPv4 TCP/UDP, DNS A/AAAA qua IPv4 và chuyển sang TCP | Chưa thử Windows RRAS. Cần máy chủ lab đúng chính sách, kiểm tra chứng chỉ, định tuyến, DNS và đóng phiên; AAAA không phải tải IPv6 |
-| [AnyConnect/CSTP](../../crates/vpn-anyconnect/README.md) | IPv4 và dual stack với peer giả lập. [ocserv 1.3.0-2, `60495a4`](https://github.com/hao159/vpn-client-rs/actions/runs/49129730930/job/151129746197): OpenConnect đăng nhập, Rust nhận IPv4, kiểm tra tuyến, DNS, TCP/UDP echo và ngắt phiên; lab đã gỡ TUN | Chỉ một phiên IPv4 trên Linux. Chưa xác nhận IPv6 với ocserv, Cisco, DTLS, SSO hoặc đăng nhập trực tiếp bằng Rust |
-| [L2TP/IPsec](../reports/l2tp-transport-offline.md) | `vpn-ipsec/l2tp-ipv4` nội bộ: IKEv2 → ESP → L2TP → EAP-TLS → IPCP → UDP 996 byte và TCP 4.096 byte giữa hai stack giả lập | Tối đa 30 giây và tổng 1.024 gói được chấp nhận giữa hai địa chỉ. Không có engine công khai, socket ngoài, DNS, NAT, đổi khóa định kỳ, đổi khóa IKE hoặc xác nhận gateway |
+| [SSTP](../research/sstp-transport.md) | [SoftEther Linux](../../scripts/interop/softether/README.md): hai phiên IPv4, UDP hai chiều, ngắt phiên. TCP, DNS, hồi phục sau mất mạng: peer mô phỏng | Chưa thử Windows RRAS, tải IPv6 hay reconnect với SoftEther. AAAA không đồng nghĩa với đường truyền IPv6 |
+| [AnyConnect/CSTP](../../crates/vpn-anyconnect/README.md) | [ocserv Linux](https://github.com/hao159/vpn-client-rs/actions/runs/49137916570): OpenConnect đăng nhập, Rust nhận IPv4 và dual stack, DNS, TCP/UDP, từ chối tuyến không khớp, ngắt phiên | Chưa chạy Cisco, DTLS, SSO, tự đăng nhập bằng Rust hay phục hồi lâu dài với ocserv |
+| [L2TP/IPsec](../../scripts/interop/l2tp/README.md) | strongSwan + LNS mô phỏng: UDP 996 byte, TCP 4.096 byte, StopCCN và DELETE | xl2tpd nguyên bản bị từ chối do thiếu UDP checksum. Chưa có engine công khai, DNS, NAT, đổi khóa định kỳ hay kiểm thử trọn phiên với máy chủ chuẩn |
 | [Fortinet](../adr/0008-fortinet.md) | IPsec và SSL có bài thử cục bộ riêng | Đợi licence full-encryption và FortiGate lab được phép; phải thử riêng IPsec và firmware có hỗ trợ SSL VPN tunnel mode |
 
 Mã workspace dùng [MIT](../../LICENSE-MIT) hoặc [Apache-2.0](../../LICENSE-APACHE).

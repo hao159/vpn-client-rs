@@ -54,6 +54,11 @@ fn authority() -> (CertificateDer<'static>, Issuer<'static, KeyPair>) {
 }
 
 pub(super) fn fixture(mutual: bool) -> Fixture {
+    repeatable(mutual).0
+}
+
+/// Every handshake gets the same identities, never the same connection.
+pub(super) fn repeatable(mutual: bool) -> (Fixture, Arc<ServerConfig>) {
     // Separate issuers catch accidental reuse of the HTTPS trust root for EAP.
     let (https_ca, https_issuer) = authority();
     let (trust, issuer) = authority();
@@ -82,24 +87,28 @@ pub(super) fn fixture(mutual: bool) -> Fixture {
     let mut cfg = server.with_single_cert(vec![cert], secret).unwrap();
     cfg.send_tls13_tickets = 0;
     let (cert, key) = certificate(&issuer, "client.test", ExtendedKeyUsagePurpose::ClientAuth);
-    Fixture {
-        gateway: Gateway {
-            name: "sstp.test".into(),
-            ca: https_ca,
-        },
-        auth: EapTls {
-            identity: "anonymous".into(),
-            server: Gateway {
-                name: "auth.test".into(),
-                ca: trust,
+    let cfg = Arc::new(cfg);
+    (
+        Fixture {
+            gateway: Gateway {
+                name: "sstp.test".into(),
+                ca: https_ca,
             },
-            chain: vec![cert],
-            private_key: key,
+            auth: EapTls {
+                identity: "anonymous".into(),
+                server: Gateway {
+                    name: "auth.test".into(),
+                    ca: trust,
+                },
+                chain: vec![cert],
+                private_key: key,
+            },
+            tls: TlsAcceptor::from(Arc::new(https)),
+            digest,
+            inner: ServerConnection::new(cfg.clone()).unwrap(),
         },
-        tls: TlsAcceptor::from(Arc::new(https)),
-        digest,
-        inner: ServerConnection::new(Arc::new(cfg)).unwrap(),
-    }
+        cfg,
+    )
 }
 
 pub(super) async fn frame(io: &mut (impl AsyncRead + Unpin)) -> Vec<u8> {

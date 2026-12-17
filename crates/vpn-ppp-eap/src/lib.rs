@@ -90,8 +90,17 @@ pub struct Peer {
     offset: usize,
 }
 
-impl Peer {
-    /// Validate identities and prepare a fresh TLS 1.3 session.
+/// Validated, immutable credentials for fresh, independent EAP handshakes.
+/// This stores the signing configuration, never an in-progress TLS connection,
+/// selected-certificate flag, transcript, exporter, or resumable TLS session.
+pub struct PeerFactory {
+    identity: String,
+    name: ServerName<'static>,
+    config: ClientConfig,
+}
+
+impl PeerFactory {
+    /// Validate the identities, trust root and signing key once.
     pub fn new(auth: EapTls) -> Result<Self> {
         if auth.identity.is_empty()
             || auth.identity.len() > 253
@@ -107,14 +116,25 @@ impl Peer {
             .with_client_auth_cert(auth.chain, auth.private_key)
             .map_err(|_| Error::from(ErrorKind::InvalidInput))?;
         cfg.resumption = rustls::client::Resumption::disabled();
+        Ok(Self {
+            identity: auth.identity,
+            name,
+            config: cfg,
+        })
+    }
+
+    /// Construct a fresh, full mutual TLS handshake for a new PPP channel.
+    pub fn start(&self) -> Result<Peer> {
+        let mut cfg = self.config.clone();
         let resolver = Arc::new(Resolver {
             inner: cfg.client_auth_cert_resolver,
             selected: AtomicBool::new(false),
         });
         cfg.client_auth_cert_resolver = resolver.clone();
-        let tls = ClientConnection::new(Arc::new(cfg), name).map_err(|_| Error::from(BAD))?;
-        Ok(Self {
-            identity: auth.identity,
+        let tls = ClientConnection::new(Arc::new(cfg), self.name.clone())
+            .map_err(|_| Error::from(BAD))?;
+        Ok(Peer {
+            identity: self.identity.clone(),
             tls,
             resolver,
             started: false,
@@ -125,6 +145,13 @@ impl Peer {
             outgoing: vec![],
             offset: 0,
         })
+    }
+}
+
+impl Peer {
+    /// Validate identities and prepare a fresh TLS 1.3 session.
+    pub fn new(auth: EapTls) -> Result<Self> {
+        PeerFactory::new(auth)?.start()
     }
 
     // RFC 5216 §2.1.5: each more-fragments flag requires one empty reply.

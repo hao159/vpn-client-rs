@@ -15,8 +15,8 @@ and [other protocol families](research/protocol-landscape.md).
 | Fortinet IPsec | experimental options of `ipsec` | implemented, offline | no | certificate + EAP, optional appended OTP or push wait | no live FortiGate session | [ADR 0008](adr/0008-fortinet.md), [behavior report](reports/interop-behavior-2026-12.md); capture verification alone is not gateway interop |
 | Fortinet SSL VPN | experimental library feature `fortissl` | implemented, offline | no | password, OTP/push, browser login, cookie | scripted peer only, not FortiGate | [offline tests](../crates/vpn-client/tests/fortissl_offline.rs), [ADR 0008](adr/0008-fortinet.md) |
 | SSTP | experimental library feature `sstp` | IPv4 | no | mutual EAP-TLS 1.3 over verified HTTPS | [SoftEther DE 5.2.5192 on Linux](../scripts/interop/softether/README.md); no RRAS | Stock: two IPCP leases, UDP round trip and teardown. [Scripted: exact binding, TCP, DNS and idle probes](research/sstp-transport.md) |
-| L2TP/IPsec | foundation | no | no | IKEv2 + protected PPP EAP-TLS fixtures | bounded IPv4 in memory only; no live gateway | [Authenticated ESP, protected PPP and TCP/UDP echo](reports/l2tp-transport-offline.md) |
-| AnyConnect-compatible CSTP | experimental library feature `anyconnect` | IPv4; opt-in dual stack offline only | no | caller-supplied cookie; no native login | scripted peer and [ocserv 1.3.0-2 IPv4](../scripts/interop/ocserv/README.md); no Cisco appliance | [Split policy and TLS](../crates/vpn-anyconnect/README.md), [public socket and DNS checks](../crates/vpn-client/tests/anyconnect_offline.rs) |
+| L2TP/IPsec | private foundation | no | no | IKEv2 transport + protected PPP EAP-TLS | Linux strongSwan/XFRM + scripted LNS; stock xl2tpd call refused | [Connected UDP lab](../scripts/interop/l2tp/README.md), [bounded echo and rotation fixtures](reports/l2tp-transport-offline.md) |
+| AnyConnect-compatible CSTP | experimental library feature `anyconnect` | IPv4; opt-in dual stack | no | caller-supplied cookie; no native login | scripted peer and [ocserv 1.3.0-2 IPv4/dual](../scripts/interop/ocserv/README.md); no Cisco appliance | [Split policy and TLS](../crates/vpn-anyconnect/README.md), [public TCP, UDP, DNS and recovery](../crates/vpn-client/tests/anyconnect_offline.rs) |
 
 ## Which client can open a session?
 
@@ -26,8 +26,8 @@ and [other protocol families](research/protocol-landscape.md).
 | `openvpn` | TOML, `.ovpn` importer, default CLI | yes | UDP, supported split-route subset |
 | `ipsec` | TOML, default CLI | yes | IKEv2 tunnel mode; Fortinet options share this engine |
 | `fortissl` | none | no | Fortinet SSL, not a generic PPP profile |
-| `sstp` | [TOML](guide/profiles.md#sstp), no CLI | no | One attempt; verified HTTPS and EAP-TLS with separate trust anchors, client certificate and checked key file |
-| `anyconnect` | [Nonsecret TOML reader](../crates/vpn-anyconnect/README.md), no CLI or writer | no | `Profile::load_anyconnect` checks the independently authorized endpoint and TLS name. Caller supplies DER CA and a fresh in-memory cookie per attempt. |
+| `sstp` | [TOML](guide/profiles.md#sstp), no CLI | yes, opt-in | Verified HTTPS and mutual EAP-TLS with separate trust decisions; always a full new handshake. |
+| `anyconnect` | [Nonsecret TOML reader](../crates/vpn-anyconnect/README.md), no CLI or writer | only with `with_cookie_refresh` | The application supplies a newly authorized cookie per attempt. Endpoint, identity, CA and route policy cannot be replaced by the callback. |
 
 This gives **six** network engines. Fortinet IPsec is an option,
 L2TP is not registered and `mock` is a test engine. The [public registry](../crates/vpn-client/tests/registry.rs)
@@ -39,16 +39,19 @@ negotiated session configuration before using a route or address family.
 | Family | Linux | macOS | Windows |
 | --- | --- | --- | --- |
 | WireGuard | [Lab](reports/interop-wireguard-m6-2026-12.md), [loopback](reports/interop-behavior-2026-12.md) | wireguard-go loopback | wireguard-go loopback |
-| OpenVPN / IKEv2 | [Lab: OpenVPN and strongSwan](reports/interop-openvpn-ipsec-m7-2026-12.md) | not run | not run |
+| OpenVPN | [M7](reports/interop-openvpn-ipsec-m7-2026-12.md); [stock DNS fallback](https://github.com/hao159/vpn-client-rs/actions/runs/49150816355/job/151197037462) | not run | not run |
+| IKEv2 | [M7 strongSwan](reports/interop-openvpn-ipsec-m7-2026-12.md); [fragmented IKE_AUTH](https://github.com/hao159/vpn-client-rs/actions/runs/49150816355/job/151197037180) | not run | not run |
 | Fortinet IPsec / SSL | licence pending | licence pending | licence pending |
-| SSTP | not run | not run | not run |
-| CSTP | [ocserv `60495a4`](https://github.com/hao159/vpn-client-rs/actions/runs/49129730930/job/151129746197): OpenConnect login, Rust IPv4 lease, split policy, DNS, TCP/UDP echo and teardown | not run | not run |
-| L2TP/IPsec | no registered session | no registered session | no registered session |
+| SSTP | [SoftEther DE 5.2.5192](https://github.com/hao159/vpn-client-rs/actions/runs/49140380602/job/151163673216): two authenticated IPv4 leases, UDP both ways and teardown, **not RRAS** | not run | not run |
+| CSTP | [ocserv 1.3.0-2 IPv4](https://github.com/hao159/vpn-client-rs/actions/runs/49137916570/job/151155863305) and [dual stack](https://github.com/hao159/vpn-client-rs/actions/runs/49137916570/job/151155863086): OpenConnect login, Rust leases, split policy, DNS, TCP/UDP both families, teardown and disjoint-policy refusal. Six inbound drops observed during multicast, **not Cisco** | not run | not run |
+| L2TP/IPsec | [Partial only](https://github.com/hao159/vpn-client-rs/actions/runs/49143344404/job/151173137275): strongSwan 6.0.1/XFRM + scripted LNS, mutual EAP-TLS, IPCP, protected UDP/TCP echo, StopCCN + IKE DELETE; stock xl2tpd 1.3.18 SCCRP refused (missing UDP checksum) | not run | not run |
 
-The peer table deliberately excludes [scripted adapters](reports/interop-adapters-2026-12.md)
+The table records historical peer runs, not results on the latest revision. It excludes **purely** [scripted adapters](reports/interop-adapters-2026-12.md)
 and workspace CI. A successful Windows client test with a scripted peer does not
 verify a Windows RRAS server. For WireGuard, loopback does not test a desktop
 kernel driver, a routed path, NAT or the path MTU.
+[Separate loopback jobs on Linux, macOS and Windows](https://github.com/hao159/vpn-client-rs/actions/runs/49150822736)
+at `2912cf7` also used outer IPv6 with a fresh PSK and dual-stack inner traffic.
 
 WireGuard interop has been checked on Linux against two independent peer implementations, Linux kernel WireGuard 5.15 and wireguard-go, plus boringtun-cli, which shares the client's core and so checks packaging only ([M6 interop](reports/interop-wireguard-m6-2026-12.md)). Behaviour with other peers is unverified.
 
@@ -57,9 +60,39 @@ WireGuard interop has been checked on Linux against two independent peer impleme
 | Path | Exercised in process | What is still missing |
 | --- | --- | --- |
 | [Fortinet SSL](../crates/vpn-client/tests/fortissl_offline.rs) | Token login and TCP echo; browser event, SAML callback and PPP UDP; prompt cancellation and push denial | Licensed FortiGate tunnel mode and real login policy; a strongSwan tunnel cannot verify either Fortinet row |
-| [SSTP](../crates/vpn-client/tests/sstp.rs) | [Checked TOML profile round trip](../crates/vpn-client/tests/sstp/profile.rs), two trust decisions, bound EAP-TLS, IPCP, IPv4 TCP/UDP, A/AAAA queries via IPv4, TCP fallback after a truncated UDP answer, unrouted DNS refusal; [driver tests](research/sstp-transport.md) cover idle probes and remote close | Independent server, RRAS, IPv6 payload, real-time idle soak; an AAAA answer is not IPv6 transport |
-| [CSTP](../crates/vpn-client/tests/anyconnect_offline.rs) | TLS split routes and exclusions, overlapping session isolation; `with_ipv6_routes` adds IPv6 DNS/TCP and simultaneous IPv4/IPv6 UDP. Disjoint IPv6 policy fails rather than downgrading. | Native login acquisition, SSO, DTLS, IPv6-only, stock IPv6, idle/rekey and independent Cisco results |
-| [L2TP/IPsec](reports/l2tp-transport-offline.md) | IKEv2 → ESP → L2TP → mutual EAP-TLS → IPCP → bounded IPv4 TCP/UDP between two in-memory stacks; [one client-initiated CHILD_SA renewal](reports/l2tp-transport-offline.md#one-private-client-initiated-transport-child-renewal) with a pause until old-child DELETE is acknowledged | No `VpnClient` variant, production I/O, scheduled or peer-driven renewal, IKE rekey, NAT, tunnel DNS or gateway evidence |
+| [SSTP](../crates/vpn-client/tests/sstp.rs) | [Checked TOML profile round trip](../crates/vpn-client/tests/sstp/profile.rs), two trust decisions, bound EAP-TLS, IPCP, IPv4 TCP/UDP, A/AAAA queries via IPv4, TCP fallback after a truncated UDP answer, unrouted DNS refusal; [driver tests](research/sstp-transport.md) cover idle probes and remote close | RRAS, IPv6 payload, stock TCP, DNS, reconnect and long idle soak; an AAAA answer is not IPv6 transport |
+| [CSTP](../crates/vpn-client/tests/anyconnect_offline.rs) | TLS split routes and exclusions, overlapping session isolation; `with_ipv6_routes` adds IPv6 DNS/TCP and simultaneous IPv4/IPv6 UDP. Disjoint IPv6 policy fails rather than downgrading. | Native login acquisition, SSO, DTLS, IPv6-only, stock recovery, long idle/rekey and independent Cisco results |
+| [L2TP/IPsec](reports/l2tp-transport-offline.md) | IKEv2 → ESP → L2TP → mutual EAP-TLS → IPCP → bounded IPv4 TCP/UDP between two in-memory stacks; [one client-initiated CHILD_SA renewal](reports/l2tp-transport-offline.md#one-private-client-initiated-transport-child-renewal) with a pause until old-child DELETE is acknowledged | No `VpnClient` variant, production I/O, scheduled or peer-driven renewal, IKE rekey, NAT, tunnel DNS or complete stock gateway call |
+
+## Long-lived connections
+
+`connect` remains one-shot for SSTP and CSTP. For managed sessions use
+[`connect_rebinding`](guide/library.md#events-state-and-rebinding), check
+`supports_rebinding` first, and **reopen application sockets** after recovery.
+A replacement must preserve the negotiated addresses, routes, DNS and MTU.
+A changed lease, refused authentication or exhausted retry budget is not a
+successful recovery. No host route, resolver or TUN state is installed.
+
+| Path | Local regression coverage | Independent continuity evidence / limits |
+| --- | --- | --- |
+| WireGuard | Peer reset; timer progress under inbound load | Linux idle expiry, rekey, sustained echo and pause/resume below. No physical roam proof. |
+| OpenVPN UDP | Busy ping restart, failed renegotiation and lease mismatch | Linux key rollover and ping-restart recovery below. Not TCP transport. |
+| IKEv2 | Dead peer, unanswered rekey and auth expiry | Linux strongSwan CHILD/IKE rekeys and auth lifetime below. Direct UDP encapsulation does not test a physical NAT. |
+| Fortinet IPsec / SSL | IPsec uses the IKE engine. SSL echo, idle/auth timeouts, cancellation and denied push; no managed SSL rebind. | Both FortiGate modes **NOT RUN**. Do not substitute a generic gateway or weaken tunnel crypto. |
+| SSTP | Three fresh HTTPS + EAP-TLS handshakes on one session, stale UDP rejected, peer close acknowledged and terminal; [Go idle/UDP probe](../scripts/interop/sstp/README.md) | Recovery scripted only. No stock recovery, desktop idle soak or RRAS result. |
+| CSTP | Dropped TLS, new cookie, dual-stack UDP and DNS policy retained; changed lease refused. Negotiated DPD timeout, cancellation, login refusal and explicit peer termination stop when required. | Scripted recovery only. ocserv short idle is not a soak. No native login, in-session rekey or Cisco certification. |
+| L2TP/IPsec | One private transport CHILD_SA rotation with traffic gated on DELETE acknowledgement | Scripted rotation only. No public recovery path or stock PPP success. |
+
+Reproduce from a populated dependency cache:
+`bash scripts/interop/verify-local.sh --recovery`. This checks exact named
+test successes, not a count of compiled or ignored tests. It uses synthetic
+credentials and local fixtures only. [Lab instructions in Vietnamese](guide/kiem-thu-cuc-bo.md)
+separate controlled peers from offline tests. For each platform, real
+suspend/resume, Wi-Fi changes, NAT rebinding and 24-hour operation across
+rekeys remain **NOT RUN** unless an explicit run is linked. A release check
+should record the exact build, peer version, outage and first recovered echo,
+old-handle rejection, DNS and route policy before/after, and process, socket
+and SA teardown. Do not collect raw credentials or packet captures in reports.
 
 ## Feature matrix (WireGuard)
 
@@ -70,7 +103,7 @@ WireGuard interop has been checked on Linux against two independent peer impleme
 | Overlapping session CIDRs | verified on Linux | `live_overlapping_cidrs`: two peers share an inner endpoint; no cross-delivery ([M1 interop](reports/interop-wireguard-m1-2026-12.md)) |
 | UDP sockets | verified on Linux | `live_udp_echo` and offline [packet pipe tests](../crates/vpn-netstack/tests/pipe_udp.rs) |
 | Tunnel DNS | verified on Linux | A/AAAA, UDP and TCP fallback; no host DNS observed ([M1 interop](reports/interop-wireguard-m1-2026-12.md)) |
-| IPv6 inner traffic | Linux, macOS and Windows loopback; IPv4 outer only | `live_dual_stack`: IPv4 and IPv6 TCP, same-port UDP and DNS over IPv6 against wireguard-go on [Linux](reports/interop-behavior-2026-12.md) and [desktop CI](reports/ci-matrix-2026-12.md#desktop-wireguard-loopback) |
+| IPv6 inner traffic | Linux, macOS and Windows loopback; [IPv6 outer + PSK also checked](https://github.com/hao159/vpn-client-rs/actions/runs/49150822736) | `live_dual_stack`: IPv4 and IPv6 TCP, same-port UDP and DNS over IPv6 against wireguard-go on [Linux](reports/interop-behavior-2026-12.md) and [desktop CI](reports/ci-matrix-2026-12.md#desktop-wireguard-loopback) |
 | Multiple peers | not supported | `WireGuardConfig` has one `peer` |
 | Session-level reconnect after drop | opt-in in the library (`connect_rebinding`), always on in the CLI daemon and `proxy --foreground`; verified on Linux | `live_session_rebind`: fresh authenticated tunnel on the same session, old handles fail closed ([M1 interop](reports/interop-wireguard-m1-2026-12.md)); [CLI foreground recovery](reports/interop-behavior-2026-12.md) and [daemon recovery](reports/ci-matrix-2026-12.md#linux-daemon-recovery) passed on Linux loopback with peer pause/resume |
 | Rekey | verified | `live_rekey_soak_200s`: handshake received 120.3 s after connect (> 115 s), plus VM `wg show wg0 latest-handshakes` advanced from 1796659457 to 1796659610 (153 s, ≥ 100 s) |
@@ -105,7 +138,7 @@ Prototype scope from [ADR 0007](adr/0007-ipsec-rust-native.md). It has been veri
 | Gateway `AUTH_LIFETIME` (RFC 4478, in IKE_AUTH or INFORMATIONAL): the tunnel ends at 90 % of it, but not before 60 s so a tiny or zero lifetime cannot loop, as `TunnelLost("gateway authentication lifetime")`, the IKE SA is deleted, and a rebinding session reconnects with a fresh authentication; there is no make-before-break | verified offline and live on Linux | `live_reauth_rebind`: against `reauth_time = 70s` the session went `Reconnecting` at 63 s, then `Connected` with the same tunnel configuration, and a TCP echo worked before and after; `the_authentication_lifetime_ends_the_tunnel_at_ninety_percent`, `a_tiny_authentication_lifetime_waits_a_minute_before_it_ends_the_tunnel` (`crates/vpn-ipsec/src/driver/tests.rs`), `the_gateway_authentication_lifetime_rebinds_before_it_ends` (`crates/vpn-ipsec/src/engine/tests.rs`) |
 | TOML profiles (`protocol = "ipsec"`): the CA and password in separate checked files, a missing `password_file` prompted; the gateway a `host:port` string resolved on each attempt (first IPv4 address, else the first address); a prompted password asked before the one-time code ([profiles.md](guide/profiles.md)) | verified offline | `an_ipsec_profile_loads_its_files_and_keeps_the_host_name`, `without_a_password_file_the_password_is_prompted`, `ipsec_passwords_are_bounded_at_255_bytes` (`crates/vpn-client/tests/profile_protocols.rs`); `the_password_is_prompted_before_the_one_time_code`, `a_missing_password_without_a_prompter_is_rejected_before_any_ike_traffic`, `a_gateway_host_name_is_resolved_when_connecting` (`crates/vpn-ipsec/src/engine/tests.rs`) |
 | CLI through the daemon: `connect` with the password typed into the relayed prompt, `status --json` (`protocol` `ipsec`), `proxy`, `disconnect`; the daemon leak audit | verified live on Linux | `run-m3.sh cli` run `m3cli-20261211234257-2244842-b300b08d` ([M7 interop](reports/interop-openvpn-ipsec-m7-2026-12.md)) |
-| Receive fragmented IKE_AUTH responses, including a lost fragment and retransmission | verified offline | `every_response_fragmented_connects_with_gcm_and_cbc`, `a_lost_fragment_is_recovered_by_the_retransmission` in [handshake tests](../crates/vpn-ipsec/src/handshake/tests.rs) |
+| Receive fragmented IKE_AUTH responses, including a lost fragment and retransmission | [stock Linux fragmentation](https://github.com/hao159/vpn-client-rs/actions/runs/49150816355/job/151197037180), lost fragment offline only | `every_response_fragmented_connects_with_gcm_and_cbc`, `a_lost_fragment_is_recovered_by_the_retransmission` in [handshake tests](../crates/vpn-ipsec/src/handshake/tests.rs) |
 | Opt-in `fortigate_compat`: AES-CBC/HMAC-SHA2 and legacy RSA AUTH method 1 | verified offline; no live FortiGate proof | [ADR 0008](adr/0008-fortinet.md), `a_fortigate_rsa_gateway_signs_with_sha1_and_needs_compat` |
 | General outbound fragmentation, MODP groups, AES-CTR, RFC 7427 RSA, client certificates, PSK, EAP-TLS/TTLS, raw ESP, MOBIKE, IPv6 inner traffic, traffic selector protocol and port limits, Mode B | not supported | [ADR 0007](adr/0007-ipsec-rust-native.md), [ADR 0008](adr/0008-fortinet.md) |
 | macOS / Windows | build and offline tests only | CI; live interop unverified |

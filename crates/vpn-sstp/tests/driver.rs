@@ -124,7 +124,7 @@ async fn gateway_disconnect_is_acknowledged_and_not_reported_as_idle_expiry() {
     );
     assert!(matches!(
         timeout(LIMIT, tunnel.driver).await.unwrap().unwrap(),
-        Err(VpnError::TunnelLost(_))
+        Err(VpnError::Rejected(_))
     ));
     while let Ok(event) = events.try_recv() {
         assert!(!matches!(event, SessionEvent::ConnectionExpired));

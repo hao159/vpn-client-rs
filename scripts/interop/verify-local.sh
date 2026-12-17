@@ -6,16 +6,16 @@ cd "$(dirname "$0")/../.."
 fail() { echo "STOP: $*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null || fail "missing $1"; }
 usage() {
-    echo 'usage: bash scripts/interop/verify-local.sh [--preflight|--focused|--workspace|--lab-check]' >&2
-    echo '       VPNRS_DISPOSABLE_DOCKER=1 bash scripts/interop/verify-local.sh --lab auth-only|cli-auth-only|auth-only-token|client-natt' >&2
+    echo 'usage: bash scripts/interop/verify-local.sh [--preflight|--focused|--recovery|--workspace|--lab-check]' >&2
+    echo '       VPNRS_DISPOSABLE_DOCKER=1 bash scripts/interop/verify-local.sh --lab auth-only|cli-auth-only|auth-only-token|dns|client-natt|client-fragment' >&2
     exit 2
 }
 mode=${1:---preflight}
 case "$mode" in
-    --preflight|--focused|--workspace|--lab-check) [[ $# -le 1 ]] || usage ;;
+    --preflight|--focused|--recovery|--workspace|--lab-check) [[ $# -le 1 ]] || usage ;;
     --lab)
         [[ $# -eq 2 ]] || usage
-        case "$2" in auth-only|cli-auth-only|auth-only-token|client-natt) ;; *) usage ;; esac
+        case "$2" in auth-only|cli-auth-only|auth-only-token|dns|client-natt|client-fragment) ;; *) usage ;; esac
         [[ -z ${CI:-}${GITHUB_ACTIONS:-} ]] || fail 'manual --lab only; refusing CI'
         [[ ${VPNRS_DISPOSABLE_DOCKER:-} == 1 ]] || fail 'requires explicit VPNRS_DISPOSABLE_DOCKER=1'
         ;;
@@ -49,6 +49,61 @@ case "$mode" in
             --test registry --test sstp --test anyconnect_offline --test fortissl_offline
         cargo test --locked --offline --all-features --lib -p vpn-ipsec -p vpn-l2tp
         ;;
+    --recovery)
+        # A misspelled/renamed cargo test filter otherwise exits successfully
+        # with zero cases. Require the named successes, not just an exit code.
+        check() {
+            local package=$1 target=$2 output name
+            local args=(--locked --offline --all-features -p "$package")
+            shift 2
+            if [[ $target = lib ]]; then
+                args+=(--lib)
+            else
+                args+=(--test "$target")
+            fi
+            echo "Checking $package / $target"
+            output=$(cargo test "${args[@]}" -- --color never --exact --test-threads=1 "$@") ||
+                { echo "$output" >&2; fail "$package / $target"; }
+            echo "$output"
+            for name in "$@"; do
+                grep -Fxq "test $name ... ok" <<< "$output" || fail "missing success: $package / $name"
+            done
+        }
+        check vpn-core session_lifecycle \
+            a_tunnel_lost_right_after_each_reconnect_backs_off \
+            a_tunnel_that_stayed_up_resets_the_backoff \
+            shutdown_during_a_rebind_prompt_still_disconnects \
+            managed_shutdown_cancels_pending_install_and_retires_candidate
+        check vpn-client-rs lib \
+            client::tests::managed_rebind_retry_exhaustion_marks_failed \
+            client::tests::managed_rebind_rejects_mismatched_config_and_releases_candidate \
+            client::tests::managed_rebind_repeated_recoveries_stale_cleanup_and_b_isolation
+        check vpn-wireguard loopback_peer peer_restart_recovers timers_survive_inbound_flood
+        check vpn-openvpn lib \
+            engine::tests::ping_restart_fires_under_busy_outbound_traffic \
+            engine::tests::an_unanswered_renegotiation_expires_the_key_and_the_session_rebinds \
+            engine::tests::a_rebind_with_another_address_fails_the_session
+        check vpn-ipsec lib \
+            driver::tests::silent_gateway_is_declared_lost_after_the_retransmits \
+            driver::tests::an_unanswered_rekey_request_loses_the_tunnel \
+            engine::tests::the_gateway_authentication_lifetime_rebinds_before_it_ends \
+            handshake::tests::transport_review::control::ppp::ipv4::renewal::protected_child_rotation_and_delete_resume_only_on_fresh_keys
+        check vpn-fortissl lib \
+            engine::tests::answered_echoes_keep_a_silent_tunnel \
+            engine::tests::inner_traffic_defers_the_idle_timeout_but_not_the_auth_timeout
+        check vpn-client-rs fortissl_offline \
+            cancelling_an_interactive_login_ends_the_prompt_and_event_stream \
+            denied_push_reports_the_pending_request_then_failure_once
+        check vpn-sstp driver valid_inbound_frames_reset_idle_and_a_silent_probe_expires_once
+        check vpn-client-rs sstp managed_sstp_renegotiates_eap_after_loss_but_honors_peer_disconnect
+        check vpn-client-rs anyconnect_offline \
+            managed_dual_stack_refreshes_cookie_and_never_reuses_retired_udp_sockets \
+            managed_cstp_does_not_publish_a_changed_lease \
+            managed_cstp_probes_a_silent_peer_then_stops_when_login_is_declined \
+            disconnect_cancels_pending_cookie_refresh_without_another_connection \
+            cstp_server_login_refusal_never_prompts_or_retries
+        echo 'PASS: local recovery checks (fixtures only; stock and vendor gateways NOT RUN)'
+        ;;
     --workspace)
         bash scripts/interop/check-features.sh
         cargo test --workspace --all-features --offline --locked --no-fail-fast
@@ -68,9 +123,9 @@ case "$mode" in
         # No fallback to the separate SSH harness. Never forward arbitrary arguments.
         export DOCKER_HOST=unix:///var/run/docker.sock
         case "$2" in
-            auth-only|auth-only-token) scripts/interop/run-m2.sh --leak-audit "$2" ;;
+            auth-only|auth-only-token|dns) scripts/interop/run-m2.sh --leak-audit "$2" ;;
             cli-auth-only) scripts/interop/run-m2.sh cli-auth-only ;;
-            client-natt) scripts/interop/run-m3.sh client-natt ;;
+            client-natt|client-fragment) scripts/interop/run-m3.sh "$2" ;;
         esac
         ;;
 esac

@@ -2,7 +2,8 @@
 
 **Current scope:** six Mode A network engines. WireGuard, OpenVPN and IKEv2
 have CLI/profile support and independent peer results. Fortinet SSL, SSTP
-and CSTP are opt-in library paths with scripted evidence only. Fortinet
+and CSTP are opt-in library paths. Only Fortinet SSL remains scripted-only;
+Linux SoftEther and ocserv provide limited independent SSTP/CSTP evidence. Fortinet
 IPsec is part of IKEv2, not a seventh engine. L2TP/IPsec has protected setup
 and point-to-point IPv4 echo tests but no application session. See the [protocol matrix](PROTOCOL_MATRIX.md)
 and [hosted checks by revision](reports/ci-matrix-2026-12.md).
@@ -18,8 +19,9 @@ Milestones are ordered; each starts only after the previous one meets its exit c
    covers pause/resume. Next: full WireGuard peer restart, actual NAT,
    and independent OpenVPN/strongSwan tests with macOS and Windows clients.
 2. **Finish the application paths.** Follow the [expansion gates](PROTOCOL_EXPANSION.md)
-   for L2TP/IPsec runtime I/O, lifecycle and rekey; test SSTP and CSTP against
-   independent peers, including failure, DNS, cleanup and host invariants.
+   for L2TP/IPsec production I/O, stock PPP, lifecycle and rekey. Recheck
+   [SSTP and CSTP managed recovery](PROTOCOL_MATRIX.md#long-lived-connections)
+   against independent peers, including failure, DNS, cleanup and host invariants.
    A scripted connection does not prove RRAS or Cisco interoperability.
 3. **Keep vendor and release decisions separate.** M4 still needs licensed
    FortiGate tests for each tunnel type. For M5, record M4's disposition,

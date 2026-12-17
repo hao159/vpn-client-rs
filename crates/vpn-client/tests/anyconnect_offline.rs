@@ -87,6 +87,23 @@ fn config(addr: SocketAddr, ca: Vec<u8>, route: &str) -> ConnectConfig {
 }
 
 async fn accept(listener: TcpListener, acceptor: TlsAcceptor, dual: bool) -> TlsStream<TcpStream> {
+    accept_cookie(
+        &listener,
+        &acceptor,
+        dual,
+        "synthetic-cookie",
+        if dual { DUAL_REPLY } else { REPLY },
+    )
+    .await
+}
+
+async fn accept_cookie(
+    listener: &TcpListener,
+    acceptor: &TlsAcceptor,
+    dual: bool,
+    cookie: &str,
+    reply: &[u8],
+) -> TlsStream<TcpStream> {
     let (io, _) = listener.accept().await.unwrap();
     let mut tls = acceptor.accept(io).await.unwrap();
     assert_eq!(tls.get_ref().1.server_name(), Some(HOST));
@@ -100,7 +117,7 @@ async fn accept(listener: TcpListener, acceptor: TlsAcceptor, dual: bool) -> Tls
     assert!(
         request
             .lines()
-            .any(|s| s == "Cookie: webvpn=synthetic-cookie")
+            .any(|s| s == format!("Cookie: webvpn={cookie}"))
     );
     assert!(request.lines().any(|s| s == "X-CSTP-Base-MTU: 1406"));
     let family = if dual { "IPv6,IPv4" } else { "IPv4" };
@@ -115,9 +132,7 @@ async fn accept(listener: TcpListener, acceptor: TlsAcceptor, dual: bool) -> Tls
             .any(|s| s == "X-CSTP-Full-IPv6-Capability: true"),
         dual
     );
-    tls.write_all(if dual { DUAL_REPLY } else { REPLY })
-        .await
-        .unwrap();
+    tls.write_all(reply).await.unwrap();
     tls.flush().await.unwrap();
     tls
 }
@@ -649,6 +664,263 @@ allowed_ipv6_routes = ["2001:db8:1::1/128"]
     };
     timeout(Duration::from_secs(15), async {
         tokio::join!(exercise, peer(listener, acceptor, PEER6.into()))
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn managed_dual_stack_refreshes_cookie_and_never_reuses_retired_udp_sockets() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use vpn_client::SessionState;
+    let (ca, acceptor) = fixture();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ConnectConfig::AnyConnect(cfg) =
+        dual_config(listener.local_addr().unwrap(), ca, "2001:db8:1::/121")
+    else {
+        unreachable!()
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let cfg = ConnectConfig::AnyConnect(cfg.with_cookie_refresh(move || {
+        assert_eq!(count.fetch_add(1, Ordering::SeqCst), 0);
+        async { Some(b"second".to_vec()) }
+    }));
+    assert!(cfg.supports_rebinding());
+    let server = async {
+        for (generation, cookie) in ["synthetic-cookie", "second"].into_iter().enumerate() {
+            let mut tls = accept_cookie(&listener, &acceptor, true, cookie, DUAL_REPLY).await;
+            let mut wire = [0; 8 + 40 + 8 + 1];
+            tls.read_exact(&mut wire).await.unwrap();
+            assert_eq!(&wire[..8], b"STF\x01\0\x31\0\0");
+            assert_eq!(&wire[32..48], &PEER6.octets());
+            assert_eq!(usize::from(wire[56]), generation);
+            if generation == 1 {
+                tls.write_all(b"STF\x01\0\0\x09\0").await.unwrap();
+                tls.flush().await.unwrap();
+            }
+        }
+    };
+    let exercise = async {
+        let client = VpnClient::new();
+        let mut options = ConnectOptions::default();
+        options.session.reconnect.initial_backoff = Duration::from_millis(40);
+        let session = client.connect_rebinding(cfg, options).await.unwrap();
+        let mut states = session.watch_state();
+        for generation in 0..2u8 {
+            let target = SocketAddr::from((PEER6, 7));
+            let udp = session.udp_bind("[::]:32768".parse().unwrap()).unwrap();
+            udp.send_to(&[generation], target).await.unwrap();
+            assert!(udp.recv_from(&mut [0; 8]).await.is_err());
+            if generation == 0 {
+                states
+                    .wait_for(|s| *s == SessionState::Connected)
+                    .await
+                    .unwrap();
+                assert!(udp.send_to(b"stale", target).await.is_err());
+                assert_eq!(session.tunnel_config().dns, [IpAddr::V6(PEER6)]);
+            }
+        }
+        states
+            .wait_for(|s| *s == SessionState::Failed)
+            .await
+            .unwrap();
+        session.disconnect().await.unwrap();
+        assert!(client.sessions().is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    };
+    timeout(Duration::from_secs(10), async {
+        tokio::join!(exercise, server);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn managed_cstp_does_not_publish_a_changed_lease() {
+    use vpn_client::SessionState;
+    let (ca, acceptor) = fixture();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ConnectConfig::AnyConnect(cfg) = config(listener.local_addr().unwrap(), ca, "192.0.2.0/25")
+    else {
+        unreachable!()
+    };
+    let cfg =
+        ConnectConfig::AnyConnect(cfg.with_cookie_refresh(|| async { Some(b"second".to_vec()) }));
+    let server = async {
+        let mut tls = accept_cookie(&listener, &acceptor, false, "synthetic-cookie", REPLY).await;
+        let mut wire = [0; 8 + 20 + 8 + 1];
+        tls.read_exact(&mut wire).await.unwrap();
+        drop(tls);
+        let changed = std::str::from_utf8(REPLY)
+            .unwrap()
+            .replace("192.0.2.14", "192.0.2.15");
+        let mut tls =
+            accept_cookie(&listener, &acceptor, false, "second", changed.as_bytes()).await;
+        let mut bye = [0; 9];
+        tls.read_exact(&mut bye).await.unwrap();
+        assert_eq!(&bye, b"STF\x01\0\x01\x05\0\xb0");
+    };
+    let exercise = async {
+        let client = VpnClient::new();
+        let mut options = ConnectOptions::default();
+        options.session.reconnect.initial_backoff = Duration::from_millis(40);
+        let session = client.connect_rebinding(cfg, options).await.unwrap();
+        let mut states = session.watch_state();
+        let local = "0.0.0.0:32768".parse().unwrap();
+        let udp = session.udp_bind(local).unwrap();
+        udp.send_to(b"1", (PEER, 7).into()).await.unwrap();
+        states
+            .wait_for(|s| *s == SessionState::Failed)
+            .await
+            .unwrap();
+        assert!(session.udp_bind(local).is_err());
+        assert_eq!(
+            session.tunnel_config().addresses[0].addr().to_string(),
+            "192.0.2.14"
+        );
+        session.disconnect().await.unwrap();
+        assert!(client.sessions().is_empty());
+    };
+    timeout(Duration::from_secs(10), async {
+        tokio::join!(exercise, server);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn managed_cstp_probes_a_silent_peer_then_stops_when_login_is_declined() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use vpn_client::SessionState;
+    let (ca, acceptor) = fixture();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ConnectConfig::AnyConnect(cfg) = config(listener.local_addr().unwrap(), ca, "192.0.2.0/25")
+    else {
+        unreachable!()
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let cfg = ConnectConfig::AnyConnect(cfg.with_cookie_refresh(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+        async { None }
+    }));
+    let server = async {
+        let reply = std::str::from_utf8(REPLY)
+            .unwrap()
+            .replace("X-CSTP-Version", "X-CSTP-DPD: 1\r\nX-CSTP-Version");
+        let mut tls = accept_cookie(
+            &listener,
+            &acceptor,
+            false,
+            "synthetic-cookie",
+            reply.as_bytes(),
+        )
+        .await;
+        let mut probe = [0; 8];
+        tls.read_exact(&mut probe).await.unwrap();
+        assert_eq!(&probe, b"STF\x01\0\0\x03\0");
+        // Stay open without answering DPD; no more packets should be sent.
+        assert!(!matches!(tls.read(&mut [0; 1]).await, Ok(1)));
+    };
+    let exercise = async {
+        let client = VpnClient::new();
+        let mut options = ConnectOptions::default();
+        options.session.reconnect.initial_backoff = Duration::from_millis(10);
+        let mut session = client.connect_rebinding(cfg, options).await.unwrap();
+        let mut events = session.take_events().unwrap();
+        let mut states = session.watch_state();
+        while !matches!(
+            events.recv().await.unwrap(),
+            SessionEvent::ConnectionExpired
+        ) {}
+        states
+            .wait_for(|s| *s == SessionState::Failed)
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        session.disconnect().await.unwrap();
+        assert!(client.sessions().is_empty());
+    };
+    timeout(Duration::from_secs(10), async {
+        tokio::join!(exercise, server);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn disconnect_cancels_pending_cookie_refresh_without_another_connection() {
+    let (ca, acceptor) = fixture();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ConnectConfig::AnyConnect(cfg) = config(listener.local_addr().unwrap(), ca, "192.0.2.0/25")
+    else {
+        unreachable!()
+    };
+    let started = Arc::new(tokio::sync::Notify::new());
+    let notifier = started.clone();
+    let cfg = ConnectConfig::AnyConnect(cfg.with_cookie_refresh(move || {
+        let notifier = notifier.clone();
+        async move {
+            notifier.notify_one();
+            std::future::pending().await
+        }
+    }));
+    let server = async {
+        let mut tls = accept_cookie(&listener, &acceptor, false, "synthetic-cookie", REPLY).await;
+        let mut wire = [0; 8 + 20 + 8 + 1];
+        tls.read_exact(&mut wire).await.unwrap();
+    };
+    let exercise = async {
+        let client = VpnClient::new();
+        let mut options = ConnectOptions::default();
+        options.session.reconnect.initial_backoff = Duration::from_millis(10);
+        let session = client.connect_rebinding(cfg, options).await.unwrap();
+        let udp = session.udp_bind("0.0.0.0:0".parse().unwrap()).unwrap();
+        udp.send_to(b"1", (PEER, 7).into()).await.unwrap();
+        started.notified().await;
+        session.disconnect().await.unwrap();
+        assert!(client.sessions().is_empty());
+        assert_eq!(Arc::strong_count(&started), 1);
+    };
+    timeout(Duration::from_secs(5), async {
+        tokio::join!(exercise, server);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn cstp_server_login_refusal_never_prompts_or_retries() {
+    let (ca, acceptor) = fixture();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ConnectConfig::AnyConnect(cfg) = config(listener.local_addr().unwrap(), ca, "192.0.2.0/25")
+    else {
+        unreachable!()
+    };
+    let cfg = ConnectConfig::AnyConnect(
+        cfg.with_cookie_refresh(|| async { panic!("unauthorized retry") }),
+    );
+    let server = async {
+        let _ = accept_cookie(
+            &listener,
+            &acceptor,
+            false,
+            "synthetic-cookie",
+            b"HTTP/1.1 401 Unauthorized\r\n\r\n",
+        )
+        .await;
+    };
+    let exercise = async {
+        let client = VpnClient::new();
+        assert!(matches!(
+            client.connect_rebinding(cfg, Default::default()).await,
+            Err(Error::Vpn(VpnError::Rejected(_)))
+        ));
+        assert!(client.sessions().is_empty());
+    };
+    timeout(Duration::from_secs(5), async {
+        tokio::join!(exercise, server);
     })
     .await
     .unwrap();
