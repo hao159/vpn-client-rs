@@ -3,10 +3,9 @@
 use super::*;
 use crate::esp::l2tp::{ICRP, IDS, SCCRP, ack};
 use crate::esp::transport::Transport;
-use rustls::pki_types::PrivateKeyDer;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use vpn_core::{EnginePackets, TunnelConfig, packet_channel};
-use vpn_l2tp::{EapTls, EspTransport, Gateway};
+use vpn_l2tp::{EapTls, EspTransport};
 use vpn_netstack::{NetStack, NetStackConfig};
 
 use crate::handshake::ppp_peer as peer;
@@ -41,6 +40,12 @@ async fn exercise(stack: &NetStack) {
     let mut received = [0; 1024];
     assert_eq!(udp.recv_from(&mut received).await.unwrap(), (996, ENDPOINT));
     assert_eq!(received[..996], bytes);
+    let dns = SocketAddr::new(REMOTE.into(), 53);
+    let question = b"\xab\xcd\x01\0\0\x01\0\0\0\0\0\0\x04echo\x04test\0\0\x01\0\x01";
+    udp.send_to(question, dns).await.unwrap();
+    assert_eq!(udp.recv_from(&mut received).await.unwrap(), (43, dns));
+    assert_eq!(&received[..2], &question[..2]);
+    assert_eq!(&received[39..43], &REMOTE.octets());
     let mut tcp = stack.tcp_connect(ENDPOINT).await.unwrap();
     let payload = random::<4096>(&SystemRandom::new()).unwrap();
     tcp.write_all(&payload).await.unwrap();
@@ -48,6 +53,30 @@ async fn exercise(stack: &NetStack) {
     tcp.read_exact(&mut echo).await.unwrap();
     assert_eq!(echo, payload);
     eprintln!("l2tp: UDP and TCP echoed");
+}
+
+// Only echo.test IN A or AAAA. No recursion, forwarding or host DNS access.
+async fn answer_dns(stack: &NetStack) {
+    let udp = stack.udp_bind(SocketAddr::new(REMOTE.into(), 53)).unwrap();
+    let mut question = [0; 512];
+    loop {
+        let (n, source) = udp.recv_from(&mut question).await.unwrap();
+        assert_eq!(source.ip(), LOCAL);
+        assert_eq!(n, 27);
+        assert_eq!(
+            &question[2..23],
+            b"\x01\0\0\x01\0\0\0\0\0\0\x04echo\x04test\0"
+        );
+        assert!(matches!(&question[23..27], [0, 1 | 28, 0, 1]));
+        let mut reply = question[..n].to_vec();
+        reply[2] = 0x85; // response, authoritative, RD copied
+        if question[24] == 1 {
+            reply[7] = 1;
+            reply.extend([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4]);
+            reply.extend(REMOTE.octets());
+        }
+        udp.send_to(&reply, source).await.unwrap();
+    }
 }
 
 async fn respond(stack: &NetStack) {
@@ -127,7 +156,10 @@ impl Lns {
             self.write(reply);
         }
         assert_eq!(self.reply(), [255, 3, 0xc0, 0x21, 1, 1, 0, 4]);
-        self.ppp(&[0xc0, 0x21, 1, 8, 0, 12, 1, 4, 4, 0, 3, 4, 0xc2, 0x27]);
+        // Negotiate a nonzero peer magic; the client did not request one.
+        self.ppp(&[
+            0xc0, 0x21, 1, 8, 0, 18, 1, 4, 4, 0, 3, 4, 0xc2, 0x27, 5, 6, 1, 2, 3, 4,
+        ]);
         assert_eq!(&mut self.reply()[..5], &[255, 3, 0xc0, 0x21, 2]);
         self.ppp(&[0xc0, 0x21, 2, 1, 0, 4]);
         self.ppp(&[0xc2, 0x27, 1, 1, 0, 5, 1]);
@@ -180,27 +212,55 @@ async fn scripted_lns() {
 }
 
 async fn serve(server: Lns) {
+    let require_idle = matches!(server.1, Protection::GuestXfrm);
     let mut protection = server.1;
     let (net, mut chan) = stack(REMOTE);
     server.0.set_nonblocking(true).unwrap();
     let endpoint = tokio::net::UdpSocket::from_std(server.0).unwrap();
+    let probe = protection.seal(
+        &[
+            CLIENT_HEADER,
+            &[255, 3, 0xc0, 0x21, 9, 73, 0, 10, 1, 2, 3, 4, 42, 19],
+        ]
+        .concat(),
+    );
+    assert_eq!(endpoint.send(&probe).await.unwrap(), probe.len());
+    let mut answered = false;
+    let mut probed = false;
+    let dns = answer_dns(&net);
     let echo = respond(&net);
     let mut buf = [0; 2048];
     {
-        tokio::pin!(echo);
+        tokio::pin!(echo, dns);
         loop {
             tokio::select! {
                 biased;
                 _ = &mut echo => unreachable!(),
+                _ = &mut dns => unreachable!(),
                 n = endpoint.recv(&mut buf) => {
                     let data = protection.open(&buf[..n.unwrap()]);
                     if data.starts_with(&[0xc8, 2]) {
+                        assert!(answered, "missing protected post-IPCP Echo-Reply");
+                        assert!(!require_idle || probed, "missing protected idle probe");
                         assert_eq!(&data[4..12], &[0, 5, 0, 0, 0, 4, 0, 2]);
                         assert_eq!(&data[18..20], &[0, 4]);
                         endpoint.send(&protection.seal(&ack(2, 5))).await.unwrap();
                         break;
                     }
-                    let p = data.strip_prefix(SERVER_HEADER).unwrap().strip_prefix(&[255, 3, 0, 0x21]).unwrap();
+                    let p = data.strip_prefix(SERVER_HEADER).unwrap();
+                    if let Some(lcp) = p.strip_prefix(&[255, 3, 0xc0, 0x21]) {
+                        if let [9, id, 0, 8, 0, 0, 0, 0] = lcp {
+                            probed = true;
+                            let response = protection.seal(&[CLIENT_HEADER, &[255, 3, 0xc0, 0x21, 10, *id, 0, 8, 1, 2, 3, 4]].concat());
+                            endpoint.send(&response).await.unwrap();
+                        } else {
+                            assert!(!answered);
+                            assert_eq!(lcp, &[10, 73, 0, 10, 0, 0, 0, 0, 42, 19]);
+                            answered = true;
+                        }
+                        continue;
+                    }
+                    let p = p.strip_prefix(&[255, 3, 0, 0x21]).unwrap();
                     chan.to_netstack.send(p.to_vec().into()).await.unwrap();
                 },
                 Some(ip) = chan.from_netstack.recv() => {
@@ -214,18 +274,6 @@ async fn serve(server: Lns) {
     net.shutdown().await;
 }
 
-fn guest_auth() -> Result<EapTls, VpnError> {
-    Ok(EapTls {
-        identity: "anonymous".into(),
-        server: Gateway {
-            name: "auth.test".into(),
-            ca: std::fs::read("/run/client/ca.der")?.into(),
-        },
-        chain: vec![std::fs::read("/run/client/client.der")?.into()],
-        private_key: PrivateKeyDer::try_from(std::fs::read("/run/client/key.der")?).unwrap(),
-    })
-}
-
 async fn traffic(
     ex: &Exchanger,
     client: &mut ReviewTransport,
@@ -234,28 +282,13 @@ async fn traffic(
     let mut link = data::setup(ex, client, IDS, auth, LOCAL, REMOTE).await?;
     assert_eq!(link.mtu(), 1024);
     eprintln!("l2tp: mutual PPP and IPCP");
-    let (net, chan) = stack(LOCAL);
+    let (net, mut chan) = stack(LOCAL);
     tokio::select! {
         _ = exercise(&net) => {},
-        result = data::relay(ex, &mut link, chan) => return result,
+        result = data::relay(ex, &mut link, &mut chan) => return result,
     }
     net.shutdown().await;
     data::stop(ex, link).await
-}
-
-#[tokio::test]
-#[ignore = "stock strongSwan with scripted PPP inside isolated guest"]
-async fn scripted_ppp() {
-    let (ex, mut client) = connected().await;
-    let result = tokio::time::timeout(
-        Duration::from_secs(27),
-        traffic(&ex, &mut client, guest_auth().unwrap()),
-    )
-    .await;
-    let delete = close(&ex, client).await;
-    result.unwrap().unwrap();
-    delete.unwrap();
-    eprintln!("l2tp: protected StopCCN and IKE DELETE");
 }
 
 pub(in crate::handshake) async fn local_echo(client: &mut ReviewTransport, peer: Transport) {

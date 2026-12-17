@@ -1,4 +1,4 @@
-//! One client-initiated transport CHILD_SA rekey, without I/O. Stop data
+//! State for one client-initiated transport CHILD_SA rekey. Stop data
 //! while the encrypted exchange and old-SA DELETE are outstanding. No
 //! overlap, collision handling, IKE rotation, or extension of the parent.
 

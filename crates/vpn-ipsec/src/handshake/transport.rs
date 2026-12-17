@@ -153,3 +153,6 @@ impl SaContextOwner {
         self.0.sa_context()
     }
 }
+
+#[cfg(feature = "l2tp-lab")]
+pub use socket::{L2tpLabControl, L2tpLabEngine};

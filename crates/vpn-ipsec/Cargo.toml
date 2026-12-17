@@ -18,6 +18,8 @@ l2tp-transport = ["dep:vpn-l2tp", "dep:smoltcp"]
 l2tp-eap-tls = ["l2tp-transport", "vpn-l2tp/eap-tls"]
 l2tp-ipv4 = ["l2tp-eap-tls"]
 l2tp-rekey = ["l2tp-ipv4"]
+# Disposable isolated guest only. No runtime profile or general selector support.
+l2tp-lab = ["l2tp-rekey"]
 
 [dependencies]
 aes.workspace = true
