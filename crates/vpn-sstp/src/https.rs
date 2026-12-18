@@ -39,6 +39,36 @@ fn client_config(roots: RootCertStore) -> Result<ClientConfig> {
         .with_no_client_auth())
 }
 
+/// Whether rustls refused a record after the TLS handshake: a bad MAC, or a malformed
+/// or out-of-place record. Records are not authenticated until decrypted, so an
+/// on-path attacker can cause this by injecting one; it is lost transport, not a
+/// gateway decision. An alert the gateway sent is protected after the handshake and
+/// is not included, nor is a certificate failure. The EAP-TLS peer reports its own
+/// TLS errors without a rustls source, so only the outer stream can match.
+pub(crate) fn is_unauthenticated_record(error: &Error) -> bool {
+    error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+        .is_some_and(|tls| {
+            !matches!(
+                tls,
+                rustls::Error::AlertReceived(_)
+                    | rustls::Error::InvalidCertificate(_)
+                    | rustls::Error::NoCertificatesPresented
+            )
+        })
+}
+
+/// After the TLS handshake, reports a refused record as an interrupted connection,
+/// like a reset, so the attempt can be retried. Other errors pass through.
+pub(crate) fn interrupted_by_record(error: Error) -> Error {
+    if is_unauthenticated_record(&error) {
+        Error::new(ErrorKind::ConnectionAborted, error)
+    } else {
+        error
+    }
+}
+
 async fn read_head(stream: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
     while buf.len() < 8192 {
@@ -116,6 +146,20 @@ pub(crate) async fn open<S: AsyncRead + AsyncWrite + Unpin>(
     let tls = TlsConnector::from(Arc::new(config))
         .connect(name, channel)
         .await?;
+    // Handshake failures stay as they are; from here on, see `interrupted_by_record`.
+    call(tls, roots, host, port)
+        .await
+        .map_err(interrupted_by_record)
+}
+
+/// Verifies the server certificate's usage, then runs the HTTP request and the SSTP
+/// call connect on the established TLS stream.
+async fn call<S: AsyncRead + AsyncWrite + Unpin>(
+    tls: TlsStream<S>,
+    roots: RootCertStore,
+    host: &str,
+    port: u16,
+) -> Result<(BufReader<TlsStream<S>>, Call)> {
     let (leaf, intermediates) = tls
         .get_ref()
         .1
@@ -167,6 +211,34 @@ pub(crate) async fn open<S: AsyncRead + AsyncWrite + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_refused_records_become_interruptions() {
+        let tls = |e: rustls::Error| Error::new(BAD, e);
+        for record in [
+            tls(rustls::Error::DecryptError),
+            tls(rustls::Error::InvalidMessage(
+                rustls::InvalidMessage::InvalidContentType,
+            )),
+        ] {
+            assert_eq!(
+                interrupted_by_record(record).kind(),
+                ErrorKind::ConnectionAborted
+            );
+        }
+        for kept in [
+            tls(rustls::Error::AlertReceived(
+                rustls::AlertDescription::HandshakeFailure,
+            )),
+            tls(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::UnknownIssuer,
+            )),
+            tls(rustls::Error::NoCertificatesPresented),
+            Error::from(BAD),
+        ] {
+            assert_eq!(interrupted_by_record(kept).kind(), BAD);
+        }
+    }
     use rcgen::{
         BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
     };

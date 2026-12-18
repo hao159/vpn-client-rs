@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- `vpn-sstp`: a TLS record injected on-path after the TLS handshake but before the tunnel was up (during the HTTP exchange or PPP negotiation) ended a managed SSTP attempt as `Rejected`, so the session failed instead of retrying. That attempt now fails as an interruption and is retried, as on an established tunnel. A TLS alert, a certificate failure and failures during the TLS handshake itself still end the session. FortiSSL already retried in this window; a test now covers its tunnel upgrade and PPP negotiation.
+
 ## [0.1.0] - 2026-12-16
 
 First release. WireGuard is the default feature of `vpn-client-rs` and carries the 0.x API promise; every other engine is an experimental library feature that is off by default (the `vpn-client` CLI enables OpenVPN and IPsec by default), and L2TP/IPsec is a private lab path ([ADR 0009](docs/adr/0009-versioning-and-releases.md), [PROTOCOL_MATRIX](docs/PROTOCOL_MATRIX.md)). Distributed as a git tag and a GitHub Release only; nothing is published to crates.io.

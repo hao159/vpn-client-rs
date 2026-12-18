@@ -207,18 +207,12 @@ fn invalid() -> VpnError {
 /// sent is protected after the handshake and stays a refusal, as does invalid
 /// SSTP framing inside the authenticated stream.
 fn transport(error: std::io::Error) -> VpnError {
-    let tls = error
-        .get_ref()
-        .and_then(|inner| inner.downcast_ref::<rustls::Error>());
-    match tls {
-        Some(
-            rustls::Error::AlertReceived(_)
-            | rustls::Error::InvalidCertificate(_)
-            | rustls::Error::NoCertificatesPresented,
-        ) => invalid(),
-        Some(_) => lost(),
-        None if error.kind() == std::io::ErrorKind::InvalidData => invalid(),
-        None => lost(),
+    if crate::https::is_unauthenticated_record(&error) {
+        lost()
+    } else if error.kind() == std::io::ErrorKind::InvalidData {
+        invalid()
+    } else {
+        lost()
     }
 }
 

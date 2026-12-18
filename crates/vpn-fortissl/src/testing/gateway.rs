@@ -199,12 +199,22 @@ pub(super) enum TunnelEnd {
     CorruptRecord,
 }
 
+/// Where [`Gateway::corrupt_next_tunnel`] injects its record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TunnelPhase {
+    /// Before the gateway answers the tunnel request.
+    Upgrade,
+    /// During PPP negotiation, after the gateway's first LCP Configure-Request.
+    Negotiation,
+}
+
 pub(super) struct Shared {
     pub(super) script: Script,
     pub(super) state: Mutex<State>,
     inner: Mutex<Option<InnerEnds>>,
     blackhole: AtomicBool,
     wrong_ca: AtomicBool,
+    corrupt_next: std::sync::atomic::AtomicU8,
     pub(super) tunnel_end: broadcast::Sender<TunnelEnd>,
 }
 
@@ -217,6 +227,16 @@ pub(super) struct State {
 }
 
 impl Shared {
+    /// The phase in which the next tunnel connection gets a corrupted record, if any.
+    /// Only one connection consumes it.
+    pub(super) fn take_corruption(&self) -> Option<TunnelPhase> {
+        match self.corrupt_next.swap(0, Ordering::SeqCst) {
+            1 => Some(TunnelPhase::Upgrade),
+            2 => Some(TunnelPhase::Negotiation),
+            _ => None,
+        }
+    }
+
     pub(super) fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -276,6 +296,7 @@ impl Gateway {
             inner: Mutex::new(Some((to_test, from_test))),
             blackhole: AtomicBool::new(false),
             wrong_ca: AtomicBool::new(false),
+            corrupt_next: std::sync::atomic::AtomicU8::new(0),
             tunnel_end: broadcast::channel(4).0,
         });
         let acceptor = TlsAcceptor::from(tls);
@@ -347,6 +368,17 @@ impl Gateway {
     /// connections stay open.
     pub fn corrupt_tls_record(&self) {
         let _ = self.shared.tunnel_end.send(TunnelEnd::CorruptRecord);
+    }
+
+    /// The next tunnel connection receives one TLS record that does not decrypt, below
+    /// TLS, before the tunnel is up: either before the gateway answers the tunnel
+    /// request, or after its first LCP Configure-Request. The connection stays open.
+    pub fn corrupt_next_tunnel(&self, phase: TunnelPhase) {
+        let code = match phase {
+            TunnelPhase::Upgrade => 1,
+            TunnelPhase::Negotiation => 2,
+        };
+        self.shared.corrupt_next.store(code, Ordering::SeqCst);
     }
 
     /// Sends an explicit PPP Terminate-Request in the verified TLS tunnel.
