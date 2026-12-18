@@ -25,10 +25,12 @@ Milestones are ordered; each starts only after the previous one meets its exit c
    A scripted connection does not prove RRAS or Cisco interoperability.
 3. **Keep vendor and release decisions separate.** M4 is closed as blocked
    ([ADR 0008 amendment](adr/0008-fortinet.md#amendment-2026-12-16-live-tests-blocked-milestone-closed));
-   a licensed FortiGate reopens its live tests as new work. For M5, recheck
-   the code changed since the last security review and obtain explicit tag
-   and release-note approval per the [release plan](../plans/261209-0421-m5-hardening-and-release/phase-07-release-0-1-0.md).
-   Independent human review remains open, not a substitute for those gates.
+   a licensed FortiGate reopens its live tests as new work. Each release is a
+   separate decision: recheck the code changed since the last security review
+   and get explicit tag and release-note approval, as for
+   [`v0.1.0`](../plans/261209-0421-m5-hardening-and-release/phase-07-release-0-1-0.md).
+   Independent human review ([scope](security-review-scope.md)) remains open and
+   does not replace those checks.
 
 ## M1 — Multi-session hardening (master prompt Phase 3)
 
