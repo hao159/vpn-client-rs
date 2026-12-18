@@ -21,7 +21,8 @@ use zeroize::Zeroizing;
 const SERVICE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 7);
 const SERVICE6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 7, 0, 0, 0, 0, 7);
 const GATEWAY: Ipv4Addr = Ipv4Addr::LOCALHOST;
-/// The fixture's relay in front of ocserv; it resets the client's connection on request.
+/// The fixture's relay in front of ocserv; on request it resets the client's
+/// connection or silently drops everything on it.
 const RELAY_PORT: u16 = 8444;
 
 // Keep diagnostics finite: never interpolate an error or packet.
@@ -63,6 +64,7 @@ fn driver_warning(message: &str) {
         "tunnel connection lost: CSTP limit exceeded" => "record limit",
         "tunnel connection lost: CSTP transport interrupted" => "transport interrupted",
         "tunnel connection lost: CSTP peer closed" => "peer closed",
+        "tunnel connection lost: CSTP peer did not respond" => "peer silent",
         _ => "other warning",
     };
     eprintln!("fixture error: {category}");
@@ -204,7 +206,22 @@ async fn stock_ocserv_disjoint_ipv6() {
 #[tokio::test]
 #[ignore = "requires the isolated scripts/interop/ocserv/run.sh recovery fixture"]
 async fn stock_ocserv_managed_recovery() {
-    run_recovery().await;
+    run_recovery(Cut::Reset).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the isolated scripts/interop/ocserv/run.sh black-hole fixture"]
+async fn stock_ocserv_blackhole_recovery() {
+    run_recovery(Cut::Silence).await;
+}
+
+/// How the relay breaks the established connection.
+#[derive(Clone, Copy)]
+enum Cut {
+    /// A TCP reset reaches the client.
+    Reset,
+    /// The path goes silent: no reset or close, and nothing from the gateway.
+    Silence,
 }
 
 enum Mode {
@@ -262,26 +279,44 @@ async fn dns_ok(session: &Session) -> bool {
 }
 
 /// Before teardown, a recovery may show one lost-transport warning and one
-/// reconnect; nothing else. Teardown itself must be clean, as in [`clean_events`].
-fn clean_recovery_events(before: &[SessionEvent], after: &[SessionEvent]) -> bool {
-    use SessionEvent::{HandshakeCompleted, RemoteSelected, StateChanged, Warning};
+/// reconnect; nothing else. A silent path must be detected by the dead-peer
+/// timer, exactly once, and a reset never by it. Teardown itself must be clean,
+/// as in [`clean_events`].
+fn clean_recovery_events(cut: Cut, before: &[SessionEvent], after: &[SessionEvent]) -> bool {
+    use SessionEvent::{
+        ConnectionExpired, HandshakeCompleted, RemoteSelected, StateChanged, Warning,
+    };
     use SessionState::{Connected, Connecting, Reconnecting};
-    let mut reconnects = 0;
-    let mut warnings = 0;
+    let (mut reconnects, mut warnings, mut expired) = (0, 0, 0);
     let allowed = before.iter().all(|event| match event {
         StateChanged(Connecting | Connected) | HandshakeCompleted | RemoteSelected { .. } => true,
         StateChanged(Reconnecting { .. }) => {
             reconnects += 1;
             true
         }
+        ConnectionExpired => {
+            expired += 1;
+            true
+        }
         Warning(reason) => {
             warnings += 1;
-            reason.ends_with("tunnel connection lost: CSTP transport interrupted")
-                || reason.ends_with("tunnel connection lost: CSTP peer closed")
+            match cut {
+                Cut::Reset => {
+                    reason.ends_with("tunnel connection lost: CSTP transport interrupted")
+                        || reason.ends_with("tunnel connection lost: CSTP peer closed")
+                }
+                Cut::Silence => {
+                    reason.ends_with("tunnel connection lost: CSTP peer did not respond")
+                }
+            }
         }
         _ => false,
     });
-    allowed && reconnects == 1 && warnings <= 1 && clean_events(&[], after)
+    let detected = match cut {
+        Cut::Reset => expired == 0,
+        Cut::Silence => expired == 1,
+    };
+    allowed && detected && reconnects == 1 && warnings <= 1 && clean_events(&[], after)
 }
 
 #[test]
@@ -297,8 +332,11 @@ fn a_recovery_allows_one_lost_transport_and_one_reconnect_only() {
         StateChanged(Reconnecting { attempt: 1 }),
         StateChanged(Connected),
     ];
-    assert!(clean_recovery_events(&recovered, &teardown));
-    assert!(clean_recovery_events(
+    let reset = |before: &[SessionEvent], after: &[SessionEvent]| {
+        clean_recovery_events(Cut::Reset, before, after)
+    };
+    assert!(reset(&recovered, &teardown));
+    assert!(reset(
         &recovered[..1]
             .iter()
             .chain(&recovered[2..])
@@ -306,20 +344,55 @@ fn a_recovery_allows_one_lost_transport_and_one_reconnect_only() {
             .collect::<Vec<_>>(),
         &teardown
     ));
-    assert!(!clean_recovery_events(&recovered[..1], &teardown));
+    assert!(!reset(&recovered[..1], &teardown));
     let twice = [recovered.to_vec(), recovered[2..].to_vec()].concat();
-    assert!(!clean_recovery_events(&twice, &teardown));
+    assert!(!reset(&twice, &teardown));
     let mut other = recovered.clone();
     other[1] = Warning("tunnel driver stopped: tunnel connection lost: invalid CSTP record".into());
-    assert!(!clean_recovery_events(&other, &teardown));
-    assert!(!clean_recovery_events(&recovered, &teardown[..1]));
+    assert!(!reset(&other, &teardown));
+    assert!(!reset(&recovered, &teardown[..1]));
 }
 
-/// Managed recovery against stock ocserv. The relay resets the client's TCP
-/// connection after the first data checks; the session must reconnect with a fresh
-/// cookie from a new stock login, keep the same policy, fence the old socket, and
-/// pass the same DNS and echo checks again before a clean teardown.
-async fn run_recovery() {
+#[test]
+fn a_silent_path_must_be_detected_by_the_dead_peer_timer_alone() {
+    use SessionEvent::{ConnectionExpired, StateChanged, Warning};
+    use SessionState::{Connected, Disconnected, Disconnecting, Reconnecting};
+    let silent =
+        Warning("tunnel driver stopped: tunnel connection lost: CSTP peer did not respond".into());
+    let teardown = [StateChanged(Disconnecting), StateChanged(Disconnected)];
+    let recovered = [
+        StateChanged(Connected),
+        ConnectionExpired,
+        silent.clone(),
+        StateChanged(Reconnecting { attempt: 1 }),
+        StateChanged(Connected),
+    ];
+    assert!(clean_recovery_events(Cut::Silence, &recovered, &teardown));
+    // The reset case never accepts a timer expiry, nor a silent path a reset.
+    assert!(!clean_recovery_events(Cut::Reset, &recovered, &teardown));
+    let mut reset = recovered.to_vec();
+    reset.remove(1);
+    reset[1] =
+        Warning("tunnel driver stopped: tunnel connection lost: CSTP transport interrupted".into());
+    assert!(!clean_recovery_events(Cut::Silence, &reset, &teardown));
+    // Exactly one expiry: none means something else ended the tunnel.
+    let unexpired: Vec<_> = recovered
+        .iter()
+        .filter(|e| **e != ConnectionExpired)
+        .cloned()
+        .collect();
+    assert!(!clean_recovery_events(Cut::Silence, &unexpired, &teardown));
+    let mut twice = recovered.to_vec();
+    twice.insert(1, ConnectionExpired);
+    assert!(!clean_recovery_events(Cut::Silence, &twice, &teardown));
+}
+
+/// Managed recovery against stock ocserv. After the first data checks the relay
+/// resets the client's TCP connection or, for [`Cut::Silence`], drops everything
+/// on it without closing it; the session must detect the loss, reconnect with a
+/// fresh cookie from a new stock login, keep the same policy, fence the old
+/// socket, and pass the same DNS and echo checks again before a clean teardown.
+async fn run_recovery(cut: Cut) {
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -377,20 +450,22 @@ async fn run_recovery() {
             .map_err(client_error)
             .unwrap();
         let mut states = session.watch_state();
-        // The supervisor resets the relayed connection now.
+        assert_eq!(*states.borrow_and_update(), SessionState::Connected);
+        // The supervisor resets or silences the relayed connection now. A
+        // silent path is only noticed by the dead-peer timer, within two
+        // probe intervals of the gateway's (fixture) 5-second DPD.
         eprintln!("lab-break-transport");
         let reconnected = timeout(Duration::from_secs(25), async {
-            states
-                .wait_for(|s| matches!(s, SessionState::Reconnecting { .. }))
-                .await
-                .is_ok()
-                && {
-                    eprintln!("fixture: reconnecting");
-                    states
-                        .wait_for(|s| *s == SessionState::Connected)
-                        .await
-                        .is_ok()
-                }
+            // Any change leaves Connected. A tunnel that was up longer than the
+            // reconnect backoff skips the delay, so the watch may never show
+            // `Reconnecting` itself; the event check below requires exactly one.
+            states.changed().await.is_ok() && {
+                eprintln!("fixture: reconnecting");
+                states
+                    .wait_for(|s| *s == SessionState::Connected)
+                    .await
+                    .is_ok()
+            }
         })
         .await
         .unwrap_or(false);
@@ -428,7 +503,8 @@ async fn run_recovery() {
         assert_eq!(*state.borrow(), SessionState::Disconnected);
         assert!(client.sessions().is_empty());
         let after: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
-        if !(data_ok && connected && fresh_cookies == 1) || !clean_recovery_events(&before, &after)
+        if !(data_ok && connected && fresh_cookies == 1)
+            || !clean_recovery_events(cut, &before, &after)
         {
             for event in before.iter().chain(&after) {
                 if let SessionEvent::Warning(message) = event {
