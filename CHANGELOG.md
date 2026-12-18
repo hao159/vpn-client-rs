@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 
 - ocserv lab: a `--recovery` case. A managed CSTP session that loses its TLS connection reconnects with a cookie from a fresh stock OpenConnect login, keeps its policy, refuses old sockets and passes DNS and echo again ([ocserv lab](scripts/interop/ocserv/README.md#managed-recovery-checkpoint)).
+- ocserv lab: a `--blackhole` case. The relay goes silent without a reset or close; the managed CSTP session detects it with its dead-peer timer alone, then recovers as in `--recovery` ([ocserv lab](scripts/interop/ocserv/README.md#black-holed-path-checkpoint)).
 
 ### Fixed
 
