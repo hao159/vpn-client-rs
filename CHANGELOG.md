@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- ocserv lab: a `--recovery` case. A managed CSTP session that loses its TLS connection reconnects with a cookie from a fresh stock OpenConnect login, keeps its policy, refuses old sockets and passes DNS and echo again ([ocserv lab](scripts/interop/ocserv/README.md#managed-recovery-checkpoint)).
+
 ### Fixed
 
 - `vpn-sstp`: a TLS record injected on-path after the TLS handshake but before the tunnel was up (during the HTTP exchange or PPP negotiation) ended a managed SSTP attempt as `Rejected`, so the session failed instead of retrying. That attempt now fails as an interruption and is retried, as on an established tunnel. A TLS alert, a certificate failure and failures during the TLS handshake itself still end the session. FortiSSL already retried in this window; a test now covers its tunnel upgrade and PPP negotiation.

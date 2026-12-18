@@ -21,6 +21,8 @@ use zeroize::Zeroizing;
 const SERVICE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 7);
 const SERVICE6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 7, 0, 0, 0, 0, 7);
 const GATEWAY: Ipv4Addr = Ipv4Addr::LOCALHOST;
+/// The fixture's relay in front of ocserv; it resets the client's connection on request.
+const RELAY_PORT: u16 = 8444;
 
 // Keep diagnostics finite: never interpolate an error or packet.
 fn net_error(error: NetStackError) {
@@ -199,10 +201,246 @@ async fn stock_ocserv_disjoint_ipv6() {
     run(Mode::Disjoint).await;
 }
 
+#[tokio::test]
+#[ignore = "requires the isolated scripts/interop/ocserv/run.sh recovery fixture"]
+async fn stock_ocserv_managed_recovery() {
+    run_recovery().await;
+}
+
 enum Mode {
     Ipv4,
     Dual,
     Disjoint,
+}
+
+/// Runs only as UID 33 with no capabilities, inside the isolated fixture.
+fn require_fixture_context() {
+    assert_eq!(std::env::var("VPNRS_OCSERV_FIXTURE").as_deref(), Ok("1"));
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    assert!(
+        status
+            .lines()
+            .any(|line| line == "CapEff:\t0000000000000000")
+    );
+    let user = status
+        .lines()
+        .find(|line| line.starts_with("Uid:"))
+        .unwrap();
+    assert!(user.split_whitespace().skip(1).all(|v| v == "33"));
+}
+
+/// One cookie from the supervisor: a 2-byte big-endian length, then 1–4096 bytes.
+/// The supervisor writes one after each fresh stock login, never a reused one.
+fn read_cookie() -> Option<Zeroizing<Vec<u8>>> {
+    let mut stdin = std::io::stdin().lock();
+    let mut len = [0; 2];
+    stdin.read_exact(&mut len).ok()?;
+    let len = usize::from(u16::from_be_bytes(len));
+    if !(1..=4096).contains(&len) {
+        return None;
+    }
+    let mut cookie = Zeroizing::new(vec![0; len]);
+    stdin.read_exact(&mut cookie).ok()?;
+    Some(cookie)
+}
+
+async fn dns_ok(session: &Session) -> bool {
+    match session.resolve("echo.test").await {
+        Ok(addresses) if addresses == [IpAddr::V4(SERVICE)] => {
+            eprintln!("fixture: dns");
+            true
+        }
+        Ok(_) => {
+            eprintln!("fixture error: DNS mismatch");
+            false
+        }
+        Err(error) => {
+            client_error(error);
+            false
+        }
+    }
+}
+
+/// Before teardown, a recovery may show one lost-transport warning and one
+/// reconnect; nothing else. Teardown itself must be clean, as in [`clean_events`].
+fn clean_recovery_events(before: &[SessionEvent], after: &[SessionEvent]) -> bool {
+    use SessionEvent::{HandshakeCompleted, RemoteSelected, StateChanged, Warning};
+    use SessionState::{Connected, Connecting, Reconnecting};
+    let mut reconnects = 0;
+    let mut warnings = 0;
+    let allowed = before.iter().all(|event| match event {
+        StateChanged(Connecting | Connected) | HandshakeCompleted | RemoteSelected { .. } => true,
+        StateChanged(Reconnecting { .. }) => {
+            reconnects += 1;
+            true
+        }
+        Warning(reason) => {
+            warnings += 1;
+            reason.ends_with("tunnel connection lost: CSTP transport interrupted")
+                || reason.ends_with("tunnel connection lost: CSTP peer closed")
+        }
+        _ => false,
+    });
+    allowed && reconnects == 1 && warnings <= 1 && clean_events(&[], after)
+}
+
+#[test]
+fn a_recovery_allows_one_lost_transport_and_one_reconnect_only() {
+    use SessionEvent::{StateChanged, Warning};
+    use SessionState::{Connected, Disconnected, Disconnecting, Reconnecting};
+    let lost =
+        Warning("tunnel driver stopped: tunnel connection lost: CSTP transport interrupted".into());
+    let teardown = [StateChanged(Disconnecting), StateChanged(Disconnected)];
+    let recovered = [
+        StateChanged(Connected),
+        lost.clone(),
+        StateChanged(Reconnecting { attempt: 1 }),
+        StateChanged(Connected),
+    ];
+    assert!(clean_recovery_events(&recovered, &teardown));
+    assert!(clean_recovery_events(
+        &recovered[..1]
+            .iter()
+            .chain(&recovered[2..])
+            .cloned()
+            .collect::<Vec<_>>(),
+        &teardown
+    ));
+    assert!(!clean_recovery_events(&recovered[..1], &teardown));
+    let twice = [recovered.to_vec(), recovered[2..].to_vec()].concat();
+    assert!(!clean_recovery_events(&twice, &teardown));
+    let mut other = recovered.clone();
+    other[1] = Warning("tunnel driver stopped: tunnel connection lost: invalid CSTP record".into());
+    assert!(!clean_recovery_events(&other, &teardown));
+    assert!(!clean_recovery_events(&recovered, &teardown[..1]));
+}
+
+/// Managed recovery against stock ocserv. The relay resets the client's TCP
+/// connection after the first data checks; the session must reconnect with a fresh
+/// cookie from a new stock login, keep the same policy, fence the old socket, and
+/// pass the same DNS and echo checks again before a clean teardown.
+async fn run_recovery() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    require_fixture_context();
+    let mut first = read_cookie().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let cfg = AnyConnectConfig::new(
+        SocketAddr::from((GATEWAY, RELAY_PORT)),
+        "ocserv.test",
+        std::fs::read("/run/lab/ca.der").unwrap(),
+        std::mem::take(&mut *first),
+        vec!["192.0.2.7/32".parse().unwrap()],
+    )
+    .unwrap()
+    .with_cookie_refresh(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+        eprintln!("lab-cookie-request");
+        async {
+            let mut cookie = tokio::task::spawn_blocking(read_cookie)
+                .await
+                .ok()
+                .flatten()?;
+            Some(std::mem::take(&mut *cookie))
+        }
+    });
+    eprintln!("fixture: configured");
+    let client = VpnClient::new();
+    timeout(Duration::from_secs(60), async {
+        let mut options = ConnectOptions::default();
+        options.session.reconnect.initial_backoff = Duration::from_millis(200);
+        let mut session = client
+            .connect_rebinding(ConnectConfig::AnyConnect(cfg), options)
+            .await
+            .inspect_err(|_| eprintln!("fixture error: session unavailable"))
+            .unwrap();
+        eprintln!("fixture: connected");
+        let mut events = session.take_events().unwrap();
+        let tunnel = session.tunnel_config();
+        let IpAddr::V4(local) = tunnel.addresses[0].addr() else {
+            panic!("expected IPv4 lease")
+        };
+        assert_eq!(tunnel.addresses.len(), 1);
+        assert_eq!(&local.octets()[..3], &[10, 217, 0]);
+        assert_eq!(tunnel.routes.len(), 1);
+        assert_eq!(tunnel.routes[0].to_string(), "192.0.2.7/32");
+        assert_eq!(tunnel.dns, [IpAddr::V4(SERVICE)]);
+        eprintln!("lab-lease: {local}");
+        eprintln!("fixture: policy");
+        let service = SocketAddr::from((SERVICE, 18080));
+        let mut data_ok = dns_ok(&session).await && echoes(&session, service).await;
+        let stale = session
+            .udp_bind("0.0.0.0:0".parse().unwrap())
+            .map_err(client_error)
+            .unwrap();
+        let mut states = session.watch_state();
+        // The supervisor resets the relayed connection now.
+        eprintln!("lab-break-transport");
+        let reconnected = timeout(Duration::from_secs(25), async {
+            states
+                .wait_for(|s| matches!(s, SessionState::Reconnecting { .. }))
+                .await
+                .is_ok()
+                && {
+                    eprintln!("fixture: reconnecting");
+                    states
+                        .wait_for(|s| *s == SessionState::Connected)
+                        .await
+                        .is_ok()
+                }
+        })
+        .await
+        .unwrap_or(false);
+        if reconnected {
+            eprintln!("fixture: reconnected");
+        } else {
+            eprintln!("fixture error: session ended");
+        }
+        data_ok &= reconnected;
+        if reconnected {
+            if session.tunnel_config() == tunnel {
+                eprintln!("fixture: same policy");
+            } else {
+                eprintln!("fixture error: policy changed");
+                data_ok = false;
+            }
+            if stale
+                .send_to(b"stale", SocketAddr::from((SERVICE, 18080)))
+                .await
+                .is_err()
+            {
+                eprintln!("fixture: old socket closed");
+            } else {
+                eprintln!("fixture error: old socket open");
+                data_ok = false;
+            }
+            data_ok &= dns_ok(&session).await;
+            data_ok &= echoes(&session, service).await;
+        }
+        let fresh_cookies = calls.load(Ordering::SeqCst);
+        let before: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        let connected = session.state() == SessionState::Connected;
+        let state = session.watch_state();
+        session.disconnect().await.unwrap();
+        assert_eq!(*state.borrow(), SessionState::Disconnected);
+        assert!(client.sessions().is_empty());
+        let after: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        if !(data_ok && connected && fresh_cookies == 1) || !clean_recovery_events(&before, &after)
+        {
+            for event in before.iter().chain(&after) {
+                if let SessionEvent::Warning(message) = event {
+                    driver_warning(message);
+                }
+            }
+            panic!("unexpected recovery, data or disconnect outcome");
+        }
+        eprintln!("fixture: disconnected");
+    })
+    .await
+    .unwrap();
 }
 
 async fn echoes(session: &Session, service: SocketAddr) -> bool {
@@ -261,18 +499,7 @@ fn only_individual_dual_inbound_drops_are_counted_separately() {
 async fn run(mode: Mode) {
     let dual = !matches!(mode, Mode::Ipv4);
     let disjoint = matches!(mode, Mode::Disjoint);
-    assert_eq!(std::env::var("VPNRS_OCSERV_FIXTURE").as_deref(), Ok("1"));
-    let status = std::fs::read_to_string("/proc/self/status").unwrap();
-    assert!(
-        status
-            .lines()
-            .any(|line| line == "CapEff:\t0000000000000000")
-    );
-    let user = status
-        .lines()
-        .find(|line| line.starts_with("Uid:"))
-        .unwrap();
-    assert!(user.split_whitespace().skip(1).all(|v| v == "33"));
+    require_fixture_context();
     let mut cookie = Zeroizing::new(Vec::with_capacity(4097));
     std::io::stdin()
         .take(4097)

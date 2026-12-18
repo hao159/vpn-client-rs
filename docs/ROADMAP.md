@@ -19,10 +19,12 @@ Milestones are ordered; each starts only after the previous one meets its exit c
    covers pause/resume. Next: full WireGuard peer restart, actual NAT,
    and independent OpenVPN/strongSwan tests with macOS and Windows clients.
 2. **Finish the application paths.** Follow the [expansion gates](PROTOCOL_EXPANSION.md)
-   for L2TP/IPsec production I/O, stock PPP, lifecycle and rekey. Recheck
-   [SSTP and CSTP managed recovery](PROTOCOL_MATRIX.md#long-lived-connections)
-   against independent peers, including failure, DNS, cleanup and host invariants.
-   A scripted connection does not prove RRAS or Cisco interoperability.
+   for L2TP/IPsec production I/O, stock PPP, lifecycle and rekey. CSTP managed
+   recovery passed against [stock ocserv](../scripts/interop/ocserv/README.md#managed-recovery-checkpoint)
+   after a reset connection (DNS, echo, old sockets, cleanup, host snapshot);
+   a black-holed path is still scripted only. Recheck
+   [SSTP managed recovery](PROTOCOL_MATRIX.md#long-lived-connections) against an
+   independent peer. Neither proves RRAS or Cisco interoperability.
 3. **Keep vendor and release decisions separate.** M4 is closed as blocked
    ([ADR 0008 amendment](adr/0008-fortinet.md#amendment-2026-12-16-live-tests-blocked-milestone-closed));
    a licensed FortiGate reopens its live tests as new work. Each release is a

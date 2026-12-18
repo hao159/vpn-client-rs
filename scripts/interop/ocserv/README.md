@@ -1,5 +1,30 @@
 # Manual, isolated stock ocserv IPv4 and dual-stack lab
 
+## Managed recovery checkpoint
+
+On 2026-12-17 the `--recovery` case passed three times in a row on the lab VM
+with the test binary from `caa8980` and stock ocserv 1.3.0-2 and OpenConnect
+9.12-3+deb13u2. The IPv4, `--dual` and `--disjoint` cases also passed with the
+same binary.
+
+- **What happens:** the managed session (`connect_rebinding`) connects through
+  a loopback relay inside the isolated container and passes DNS, TCP and UDP
+  echo. The relay then resets the client's TCP connection. The session goes
+  `Reconnecting`, asks its cookie provider once, gets a cookie from a new stock
+  OpenConnect login, and is `Connected` again over a second relayed connection.
+- **What passed after the reset:** the same tunnel policy (lease, route, DNS),
+  an old UDP socket refused, then DNS, TCP and UDP echo again, all from the
+  same negotiated lease. The server saw dns=4, tcp=2, udp=2, no rejected
+  sources or peer errors. Teardown was clean, the server and TUN were removed,
+  and the host snapshot was unchanged.
+- **How it was run:** the VM has Docker and TUN but no Rust toolchain, and is
+  shared with other projects. The binary was built on the dev host with the
+  same `cargo test --no-run` command as `run.sh`, and a runner repeated
+  `run.sh`'s image tag, `docker create` flags and host-snapshot check. On that
+  VM the snapshot comparison ignored the IPv6 router-advertisement `expires`
+  countdown, which changes every second. This is not a hosted CI result.
+
+
 ## Dual-stack and policy checkpoint
 
 The [isolated Linux job](https://github.com/hao159/vpn-client-rs/actions/runs/49137916570/job/151155863086)
@@ -73,6 +98,7 @@ cargo fetch --locked
 bash scripts/interop/ocserv/run.sh --preflight
 bash scripts/interop/ocserv/run.sh --preflight --dual
 bash scripts/interop/ocserv/run.sh --preflight --disjoint
+bash scripts/interop/ocserv/run.sh --preflight --recovery
 
 # Prepare both images before disconnecting. The negative case uses the
 # same dual-stack image, but starts a fresh, independent container.
@@ -82,6 +108,8 @@ bash scripts/interop/ocserv/run.sh --prepare --dual
 bash scripts/interop/ocserv/run.sh --run
 bash scripts/interop/ocserv/run.sh --run --dual
 bash scripts/interop/ocserv/run.sh --run --disjoint
+# The recovery case uses the default IPv4 image.
+bash scripts/interop/ocserv/run.sh --run --recovery
 ```
 
 - `--preflight` validates ephemeral PKI, cookie framing, DNS, segmented
@@ -167,6 +195,17 @@ bash scripts/interop/ocserv/run.sh --run --disjoint
   destination in Rust. Require a split-policy rejection, no registered
   session and no application requests. An IPv4-only fallback or a generic
   connection failure is not a pass.
+
+- `--recovery`: the IPv4 server, with the Rust client connecting through a
+  loopback relay (127.0.0.1:8444) that never reads TLS. After the first DNS
+  and echo checks the test prints `lab-break-transport`; the relay resets the
+  client's connection with a TCP RST. The test prints `lab-cookie-request`
+  when its cookie provider is called; the supervisor runs a new stock login
+  and writes the cookie to the test's stdin as a 2-byte length and the bytes.
+  Exactly one reset, one fresh login and two relayed connections are
+  required, plus the same policy, a refused old socket and the full data
+  checks again. It does not test a black-holed path (DPD timeout), a changed
+  lease or reconnection with the same cookie.
 
 These cases do **not** test native Rust login, Cisco ASA/FTD, DTLS,
 IPv6-only service, SSO, rekey, rebinding or production readiness.

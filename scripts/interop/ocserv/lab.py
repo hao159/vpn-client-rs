@@ -23,7 +23,8 @@ LEASES = ipaddress.ip_network("10.217.0.0/24")
 LEASES6 = ipaddress.ip_network("fd6e:217:50::/48")
 DISJOINT = sys.argv[-1:] == ["--disjoint"]
 DUAL = DISJOINT or sys.argv[-1:] == ["--dual"]
-MODE = sys.argv[-1:] if DUAL else []
+RECOVERY = sys.argv[-1:] == ["--recovery"]
+MODE = sys.argv[-1:] if DUAL or RECOVERY else []
 USER = "fixture"
 CASE = "stock_ocserv_dual_stack_echo" if DUAL else "stock_ocserv_ipv4_echo"
 STAGES = ("configured", "connected", "policy", "dns", "tcp connected", "tcp written",
@@ -33,6 +34,13 @@ if DUAL:
 if DISJOINT:
     CASE = "stock_ocserv_disjoint_ipv6"
     STAGES = ("configured", "disjoint ipv6 refused")
+if RECOVERY:
+    # Data checks before the reset, the reconnect, then the same checks again.
+    CASE = "stock_ocserv_managed_recovery"
+    STAGES = (STAGES[:-1] + ("reconnecting", "reconnected", "same policy", "old socket closed")
+              + STAGES[3:-1] + STAGES[-1:])
+# Gateway port the Rust client uses in recovery mode: a relay to ocserv.
+RELAY_PORT = 8444
 ERRORS = ("metadata", "split policy", "CONNECT refused", "TLS handshake",
           "stack closed", "stack refused or reset", "stack connect timeout", "address family",
           "address in use", "datagram truncated", "other stack error", "session unavailable",
@@ -40,7 +48,8 @@ ERRORS = ("metadata", "split policy", "CONNECT refused", "TLS handshake",
           "DNS timeout", "DNS no records", "DNS failure", "DNS mismatch", "TCP timeout",
           "driver panic", "driver exited", "invalid record", "unsupported record", "record limit",
           "transport interrupted", "peer closed", "other warning", "session ended",
-          "RNG", "TCP payload mismatch", "short UDP send", "UDP reply mismatch", "UDP timeout")
+          "RNG", "TCP payload mismatch", "short UDP send", "UDP reply mismatch", "UDP timeout",
+          "policy changed", "old socket open")
 COUNTERS = ("source rejected", "dns", "tcp accepted", "tcp read", "tcp", "udp",
             "peer timeout", "peer reset", "peer error")
 
@@ -197,8 +206,9 @@ def verify_sources(result, seen, multicast):
               if line.startswith(b"lab-lease: ")]
     require(len(leases) == (2 if DUAL else 1))
     require(ipaddress.ip_address(leases[0]) in LEASES)
-    expected = Counter({("tcp", leases[0]): 1, ("udp", leases[0]): 1,
-                        ("dns", leases[-1]): 2})
+    rounds = 2 if RECOVERY else 1
+    expected = Counter({("tcp", leases[0]): rounds, ("udp", leases[0]): rounds,
+                        ("dns", leases[-1]): 2 * rounds})
     if DUAL:
         require(ipaddress.ip_address(leases[1]) in LEASES6)
         expected.update({("tcp", leases[1]): 1, ("udp", leases[1]): 2})
@@ -218,11 +228,78 @@ def multicast_count():
         return None
 
 
-def exercise():
-    require(os.getuid() == 33 and os.getgid() == 33)
-    password = sys.stdin.buffer.read(128)
-    require(len(password) == 49 and password.endswith(b"\n"))
-    stage("stock OpenConnect login")
+def cookie_frame(cookie):
+    # The Rust test reads a 2-byte big-endian length, then the cookie.
+    require(1 <= len(cookie) <= 4096)
+    return struct.pack("!H", len(cookie)) + cookie
+
+
+class Relay:
+    """Loopback TCP relay to ocserv. It never reads TLS; `reset` aborts the client
+    side of every open connection with a TCP reset, as a middlebox dropping the
+    stream would. Only connection counts are kept."""
+
+    def __init__(self):
+        self.listener = socket.create_server(("127.0.0.1", RELAY_PORT))
+        self.lock = threading.Lock()
+        self.connections = []
+        self.accepted = 0
+        threading.Thread(target=self.accept, daemon=True).start()
+
+    def accept(self):
+        while True:
+            try:
+                client, _ = self.listener.accept()
+            except OSError:
+                return
+            upstream = socket.create_connection(("127.0.0.1", 8443), timeout=5)
+            upstream.settimeout(None)
+            aborted = threading.Event()
+            reader = threading.Thread(target=self.pump, args=(client, upstream, aborted),
+                                      daemon=True)
+            writer = threading.Thread(target=self.pump, args=(upstream, client, aborted),
+                                      daemon=True)
+            with self.lock:
+                self.accepted += 1
+                self.connections.append((client, upstream, reader, aborted))
+            reader.start()
+            writer.start()
+
+    @staticmethod
+    def pump(source, sink, aborted):
+        try:
+            while data := source.recv(65536):
+                sink.sendall(data)
+        except OSError:
+            pass
+        finally:
+            # Pass an orderly end on, except while `reset` aborts the connection.
+            if not aborted.is_set():
+                with contextlib.suppress(OSError):
+                    sink.shutdown(socket.SHUT_WR)
+
+    def reset(self):
+        with self.lock:
+            connections, self.connections = self.connections, []
+        for client, upstream, reader, aborted in connections:
+            aborted.set()
+            with contextlib.suppress(OSError):
+                client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                # SHUT_RD sends nothing but wakes the blocked reader, so the close
+                # below drops the last reference and the kernel sends the reset.
+                client.shutdown(socket.SHUT_RD)
+            reader.join(2)
+            with contextlib.suppress(OSError):
+                client.close()
+            with contextlib.suppress(OSError):
+                upstream.shutdown(socket.SHUT_RDWR)
+        return len(connections)
+
+    def close(self):
+        self.listener.close()
+
+
+def stock_login(password):
     # This fixture has exactly one auth method: a local password. Do not
     # advertise an external browser we do not have. OpenConnect 9.12 with
     # HPKE can otherwise output a private-key bundle instead of one cookie.
@@ -233,16 +310,65 @@ def exercise():
         "--user=" + USER, "--no-system-trust", "--cafile=/run/lab/ca.pem",
         "--resolve=ocserv.test:127.0.0.1", "https://ocserv.test:8443",
     ], input=password, stdout=sp.PIPE, stderr=sp.PIPE, timeout=15)
-    del password
     if login.returncode:
         stage("OpenConnect failed: " + login_failure(login.stderr))
         raise RuntimeError("login failed")
     try:
-        cookie = single_cookie(login.stdout)
+        return single_cookie(login.stdout)
     except RuntimeError:
         stage("OpenConnect succeeded but output is not one opaque cookie")
         raise
-    del login
+
+
+def supervise_recovery(cookie, password, relay):
+    # Each cookie request gets a fresh stock login; one reset is allowed. The
+    # child's stderr is kept for the fixed-marker check and never printed.
+    child = sp.Popen(["/fixture/live_ocserv", "--exact", "--ignored", "--nocapture", CASE],
+                     stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE,
+                     env={"VPNRS_OCSERV_FIXTURE": "1"})
+    stdout = []
+    reader = threading.Thread(target=lambda: stdout.append(child.stdout.read()), daemon=True)
+    reader.start()
+    timer = threading.Timer(55, child.kill)
+    timer.start()
+    stderr = bytearray()
+    resets = logins = 0
+    try:
+        child.stdin.write(cookie_frame(cookie))
+        child.stdin.flush()
+        del cookie
+        for line in child.stderr:
+            stderr.extend(line)
+            if line == b"lab-break-transport\n" and not resets:
+                resets = relay.reset()
+                stage(f"relay reset {resets} connection(s)")
+            elif line == b"lab-cookie-request\n" and not logins:
+                logins += 1
+                stage("stock OpenConnect login for a fresh cookie")
+                child.stdin.write(cookie_frame(stock_login(password)))
+                child.stdin.flush()
+                stage("fresh cookie issued")
+        child.wait()
+    finally:
+        timer.cancel()
+        with contextlib.suppress(OSError):
+            child.stdin.close()
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+        reader.join(5)
+    require(resets == 1 and logins == 1)
+    return sp.CompletedProcess(child.args, child.returncode, b"".join(stdout), bytes(stderr))
+
+
+def exercise():
+    require(os.getuid() == 33 and os.getgid() == 33)
+    password = sys.stdin.buffer.read(128)
+    require(len(password) == 49 and password.endswith(b"\n"))
+    stage("stock OpenConnect login")
+    cookie = stock_login(password)
+    if not RECOVERY:
+        del password
     stage("one-use cookie issued")
     seen = Counter()
     counts = Counter()
@@ -260,9 +386,17 @@ def exercise():
             thread.start()
             stack.callback(sock.shutdown)
         before = multicast_count()
-        result = sp.run(["/fixture/live_ocserv", "--exact", "--ignored", "--nocapture", CASE],
-                        input=cookie, stdout=sp.PIPE, stderr=sp.PIPE, timeout=55 if DUAL else 25,
-                        env={"VPNRS_OCSERV_FIXTURE": "1"})
+        if RECOVERY:
+            relay = Relay()
+            stack.callback(relay.close)
+            result = supervise_recovery(cookie, password, relay)
+            del password
+            stage(f"relay connections: {relay.accepted}")
+            require(relay.accepted == 2)
+        else:
+            result = sp.run(["/fixture/live_ocserv", "--exact", "--ignored", "--nocapture", CASE],
+                            input=cookie, stdout=sp.PIPE, stderr=sp.PIPE,
+                            timeout=55 if DUAL else 25, env={"VPNRS_OCSERV_FIXTURE": "1"})
         del cookie
         after = multicast_count()
         if before is None or after is None:
@@ -285,7 +419,9 @@ def exercise():
     multicast = None if before is None or after is None else after - before
     drops = verify_sources(result, seen, multicast)
     stage(f"verified negotiated sources; inbound drops: {drops}")
-    stage("dual IPv4/IPv6 echoes and IPv6 DNS" if DUAL else "IPv4 echoes and IPv4 DNS")
+    stage("dual IPv4/IPv6 echoes and IPv6 DNS" if DUAL else
+          "IPv4 echoes and DNS before and after recovery" if RECOVERY else
+          "IPv4 echoes and IPv4 DNS")
 
 
 def listening():
@@ -325,7 +461,8 @@ def fixture():
         # OpenConnect, echo responders and the Rust test run without privileges
         # and as a user distinct from both root and the ocserv worker.
         sp.run([sys.executable, "-I", "-B", __file__, "--exercise", *MODE], check=True,
-               user=33, group=33, extra_groups=[], input=password, timeout=80 if DUAL else 45,
+               user=33, group=33, extra_groups=[], input=password,
+               timeout=80 if DUAL or RECOVERY else 45,
                env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/tmp"})
         require(server.poll() is None)
     finally:
@@ -395,9 +532,18 @@ def preflight():
         if kind == 1 or DUAL:
             require(reply.endswith(ipaddress.ip_address(SERVICE if kind == 1 else SERVICE6).packed))
 
+    require(cookie_frame(b"abc") == b"\0\3abc")
+    for invalid in (b"", b"a" * 4097):
+        try:
+            cookie_frame(invalid)
+        except RuntimeError:
+            continue
+        raise RuntimeError("invalid cookie frame accepted")
     v4, v6 = "10.217.0.2", "fd6e:217:50::17"
     leases = f"lab-lease: {v4}\n"
-    seen = Counter({("tcp", v4): 1, ("udp", v4): 1, ("dns", v6 if DUAL else v4): 2})
+    rounds = 2 if RECOVERY else 1
+    seen = Counter({("tcp", v4): rounds, ("udp", v4): rounds,
+                    ("dns", v6 if DUAL else v4): 2 * rounds})
     if DUAL:
         leases += f"lab-lease: {v6}\n"
         seen.update({("tcp", v6): 1, ("udp", v6): 2})
