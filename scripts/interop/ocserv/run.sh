@@ -5,8 +5,8 @@ umask 077
 here="$(cd "$(dirname "$0")" && pwd)"
 cd "$here/../../.."
 if [[ ! "${1:-}" =~ ^--(preflight|prepare|run)$ ||
-      ( $# != 1 && ( $# != 2 || ! "$2" =~ ^--(dual|disjoint)$ ) ) ]]; then
-    echo "Usage: bash scripts/interop/ocserv/run.sh --preflight|--prepare|--run [--dual|--disjoint]" >&2
+      ( $# != 1 && ( $# != 2 || ! "$2" =~ ^--(dual|disjoint|recovery)$ ) ) ]]; then
+    echo "Usage: bash scripts/interop/ocserv/run.sh --preflight|--prepare|--run [--dual|--disjoint|--recovery]" >&2
     exit 2
 fi
 if [[ $(id -u) == 0 || $(uname -sm) != 'Linux x86_64' ]]; then
@@ -30,7 +30,11 @@ fi
 mode=()
 ipv6=(--sysctl net.ipv6.conf.default.disable_ipv6=1)
 synthetic=userspace_tcp_udp_dns_and_route_filter_over_verified_tls
-if [[ $# == 2 ]]; then
+if [[ "${2:-}" == --recovery ]]; then
+    # IPv4 server; the managed session reconnects through a relay that resets it.
+    mode=("$2")
+    synthetic=managed_dual_stack_refreshes_cookie_and_never_reuses_retired_udp_sockets
+elif [[ $# == 2 ]]; then
     mode=("$2")
     ipv6=(--sysctl net.ipv6.conf.all.disable_ipv6=0 --sysctl net.ipv6.conf.default.disable_ipv6=0)
     synthetic=dual_stack_ipv6_tcp_dns_and_same_port_udp_enforce_split_policy
@@ -78,7 +82,7 @@ if len(paths) != 1:
 shutil.copyfile(paths[0], sys.argv[1])
 os.chmod(sys.argv[1], 0o755)
 ' "$work/live_ocserv"
-[[ "$("$work/live_ocserv" --ignored --list --format terse)" == $'stock_ocserv_disjoint_ipv6: test\nstock_ocserv_dual_stack_echo: test\nstock_ocserv_ipv4_echo: test' ]]
+[[ "$("$work/live_ocserv" --ignored --list --format terse)" == $'stock_ocserv_disjoint_ipv6: test\nstock_ocserv_dual_stack_echo: test\nstock_ocserv_ipv4_echo: test\nstock_ocserv_managed_recovery: test' ]]
 if [[ "$1" == --preflight ]]; then
     # One local simulated peer. Reject a renamed, skipped or filtered-out case.
     cargo test --offline --locked -p vpn-client-rs --no-default-features --features anyconnect \
@@ -92,7 +96,7 @@ fi
 
 # Minimal build context. Install stock packages before creating credentials.
 cp "$here/"{Dockerfile,lab.py,ocserv.conf} "$work/"
-if [[ $# == 2 ]]; then
+if [[ $# == 2 && "$2" != --recovery ]]; then
     # The only DNS resolver is on the IPv6 route. Provide one host lease
     # per family, never a default route; MTU includes the tunnel overhead.
     sed -i -e '/^dns = /d' -e 's/^mtu = .*/mtu = 1460/' \
