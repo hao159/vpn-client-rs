@@ -12,7 +12,7 @@ use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
-use super::gateway::{Shared, TunnelEnd};
+use super::gateway::{Shared, TunnelEnd, TunnelPhase};
 use super::{ASSIGNED, DNS};
 
 /// The gateway's own IPCP address.
@@ -346,6 +346,27 @@ async fn write_split<W: AsyncWrite + Unpin>(w: &mut W, f: &[u8]) -> std::io::Res
     w.flush().await
 }
 
+/// Writes one application-data record that no key decrypts, below TLS. Call it only
+/// after every TLS write was flushed, so it lands on a record boundary.
+async fn write_corrupt_record(raw: &mut Option<tokio::net::TcpStream>) {
+    if let Some(raw) = raw.as_mut() {
+        let mut record = CORRUPT_RECORD_HEADER.to_vec();
+        record.resize(CORRUPT_RECORD_HEADER.len() + 32, 0xa5);
+        let _ = raw.write_all(&record).await;
+    }
+}
+
+/// Injects a corrupted record, then keeps the connection open until the client closes
+/// it, so only the record can end the attempt.
+async fn corrupt_and_hold<R: AsyncRead + Unpin>(
+    raw: &mut Option<tokio::net::TcpStream>,
+    rd: &mut R,
+) {
+    write_corrupt_record(raw).await;
+    let mut sink = [0u8; 1024];
+    while matches!(rd.read(&mut sink).await, Ok(n) if n > 0) {}
+}
+
 async fn recv_inner(rx: &mut Option<mpsc::Receiver<Bytes>>) -> Option<Bytes> {
     match rx {
         Some(rx) => rx.recv().await,
@@ -391,10 +412,21 @@ pub(super) async fn run<S: AsyncRead + AsyncWrite + Unpin>(
         client_ipcp_acked: false,
         open_actions_done: false,
     };
+    let corruption = peer.shared.take_corruption();
     let (mut rd, mut wr) = tokio::io::split(io);
+    if corruption == Some(TunnelPhase::Upgrade) {
+        corrupt_and_hold(&mut raw, &mut rd).await;
+        return;
+    }
     let mut buf = initial;
     // The gateway speaks first.
     let mut out = vec![peer.lcp_request()];
+    if corruption == Some(TunnelPhase::Negotiation) {
+        if write_batch(&mut wr, &out).await.is_ok() {
+            corrupt_and_hold(&mut raw, &mut rd).await;
+        }
+        return;
+    }
     let mut chunk = vec![0u8; 16 * 1024];
     loop {
         loop {
@@ -442,11 +474,7 @@ pub(super) async fn run<S: AsyncRead + AsyncWrite + Unpin>(
                     Ok(TunnelEnd::CorruptRecord) => {
                         // Every earlier write was flushed, so this lands on a
                         // record boundary.
-                        if let Some(raw) = raw.as_mut() {
-                            let mut record = CORRUPT_RECORD_HEADER.to_vec();
-                            record.resize(CORRUPT_RECORD_HEADER.len() + 32, 0xa5);
-                            let _ = raw.write_all(&record).await;
-                        }
+                        write_corrupt_record(&mut raw).await;
                         continue;
                     }
                     Ok(TunnelEnd::Terminate) => { let _ = write_batch(&mut wr, &[ctl(LCP, 5, 42, &[])]).await; }

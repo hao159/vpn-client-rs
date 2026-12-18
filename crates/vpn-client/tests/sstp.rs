@@ -13,7 +13,7 @@ use hickory_proto::{
     },
     serialize::binary::{BinDecodable, BinDecoder, BinEncodable, BinEncoder},
 };
-use peer::{Fixture, establish, fixture, frame, read, send};
+use peer::{Fixture, establish, fixture, frame, preface, read, send};
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     time::Duration,
@@ -440,6 +440,50 @@ async fn managed_sstp_reconnects_after_an_injected_tls_record() {
                 .await
                 .unwrap();
             reconnected.notified().await;
+            session
+                .watch_state()
+                .wait_for(|s| *s == SessionState::Connected)
+                .await
+                .unwrap();
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn managed_sstp_retries_after_an_injected_tls_record_before_the_tunnel_is_up() {
+    use vpn_client::SessionState;
+    with_managed_session(
+        async |listener, tls, inner_config, digest| {
+            let port = listener.local_addr().unwrap().port();
+            let mut held = Vec::new();
+            for attempt in 0..3 {
+                let (socket, _) = listener.accept().await.unwrap();
+                socket.set_nodelay(true).unwrap();
+                let mut io = tls.accept(socket).await.unwrap();
+                if attempt == 2 {
+                    let mut inner = rustls::ServerConnection::new(inner_config.clone()).unwrap();
+                    establish(&mut io, &mut inner, digest, port).await;
+                    // Serve until the client disconnects.
+                    let mut sink = [0u8; 1024];
+                    while matches!(io.read(&mut sink).await, Ok(n) if n > 0) {}
+                    break;
+                }
+                // After the TLS handshake: before the HTTP response on the first
+                // attempt, during PPP authentication on the second. One
+                // application-data record that no key decrypts, written below TLS;
+                // the connection stays open.
+                if attempt == 1 {
+                    preface(&mut io, port).await;
+                }
+                let mut record = vec![0x17, 0x03, 0x03, 0x00, 0x20];
+                record.resize(5 + 32, 0xa5);
+                io.get_mut().0.write_all(&record).await.unwrap();
+                held.push(io);
+            }
+            drop(held);
+        },
+        async |session| {
             session
                 .watch_state()
                 .wait_for(|s| *s == SessionState::Connected)

@@ -1,7 +1,7 @@
 //! Narrow, client-only PPP profile: EAP-TLS and negotiated uncompressed IPv4.
 use crate::{
     Call, Event,
-    https::{open, read_frame},
+    https::{interrupted_by_record, open, read_frame},
 };
 use std::io::{Error, ErrorKind, Result};
 use std::net::Ipv4Addr;
@@ -366,11 +366,16 @@ async fn negotiate<S: AsyncRead + AsyncWrite + Unpin>(
             call,
             rejects: ProtocolRejects { id: 0, mru: LIMIT },
         };
-        let mtu = channel.lcp().await?;
-        channel.rejects.mru = mtu;
-        channel.authenticate(peer).await?;
-        let (address, dns) = channel.ipcp().await?;
-        Ok(Session {
+        async {
+            let mtu = channel.lcp().await?;
+            channel.rejects.mru = mtu;
+            channel.authenticate(peer).await?;
+            let (address, dns) = channel.ipcp().await?;
+            Ok((address, dns, mtu))
+        }
+        .await
+        .map_err(interrupted_by_record)
+        .map(|(address, dns, mtu)| Session {
             channel: Some(channel),
             address,
             dns,

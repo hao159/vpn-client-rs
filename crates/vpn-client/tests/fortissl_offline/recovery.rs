@@ -169,6 +169,40 @@ async fn an_injected_tls_record_rebinds_with_a_fresh_cookie_instead_of_failing()
 }
 
 #[tokio::test]
+async fn an_injected_tls_record_before_the_tunnel_is_up_retries_the_attempt() {
+    use vpn_fortissl::testing::TunnelPhase;
+    timeout(LIMIT, async {
+        for phase in [TunnelPhase::Upgrade, TunnelPhase::Negotiation] {
+            let gw = Arc::new(Gateway::start(Script::default()).await);
+            let config = gw.config(FortiSslAuth::Cookie(gw.issue_cookie()));
+            let client = VpnClient::new();
+            let session = client
+                .connect_fortissl_rebinding(config, options(), {
+                    let gw = gw.clone();
+                    move || ready(Some(gw.issue_cookie()))
+                })
+                .await
+                .unwrap();
+            // The reconnect's first tunnel gets the record; its second must succeed.
+            gw.corrupt_next_tunnel(phase);
+            gw.lose_transport();
+            while gw.counters().tunnels < 3 {
+                assert_ne!(
+                    *session.watch_state().borrow(),
+                    SessionState::Failed,
+                    "{phase:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            state(&session, SessionState::Connected).await;
+            session.disconnect().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn replay_refused_missing_and_invalid_cookies_are_terminal_not_retried() {
     timeout(LIMIT, async {
         for case in ["replay", "refused", "decline", "invalid"] {
