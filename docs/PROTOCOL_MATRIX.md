@@ -75,7 +75,7 @@ successful recovery. No host route, resolver or TUN state is installed.
 
 | Path | Local regression coverage | Independent continuity evidence / limits |
 | --- | --- | --- |
-| WireGuard | Peer reset; timer progress under inbound load | Linux idle expiry, rekey, sustained echo and pause/resume below. No physical roam proof. |
+| WireGuard | Peer reset; timer progress under inbound load | Linux idle expiry, rekey, sustained echo, pause/resume and a [peer process restart](reports/ci-matrix-2026-12.md#linux-peer-process-restart) below. No physical roam proof. |
 | OpenVPN UDP | Busy ping restart, failed renegotiation and lease mismatch | Linux key rollover and ping-restart recovery below. Not TCP transport. |
 | IKEv2 | Dead peer, unanswered rekey and auth expiry | Linux strongSwan CHILD/IKE rekeys and auth lifetime below. Direct UDP encapsulation does not test a physical NAT. |
 | Fortinet IPsec / SSL | IPsec uses the IKE engine. SSL echo, idle/auth timeouts, cancellation and denied push; no managed SSL rebind. | Both FortiGate modes **NOT RUN**. Do not substitute a generic gateway or weaken tunnel crypto. |
@@ -105,7 +105,7 @@ and SA teardown. Do not collect raw credentials or packet captures in reports.
 | Tunnel DNS | verified on Linux | A/AAAA, UDP and TCP fallback; no host DNS observed ([M1 interop](reports/interop-wireguard-m1-2026-12.md)) |
 | IPv6 inner traffic | Linux, macOS and Windows loopback; [IPv6 outer + PSK also checked](https://github.com/hao159/vpn-client-rs/actions/runs/49150822736) | `live_dual_stack`: IPv4 and IPv6 TCP, same-port UDP and DNS over IPv6 against wireguard-go on [Linux](reports/interop-behavior-2026-12.md) and [desktop CI](reports/ci-matrix-2026-12.md#desktop-wireguard-loopback) |
 | Multiple peers | not supported | `WireGuardConfig` has one `peer` |
-| Session-level reconnect after drop | opt-in in the library (`connect_rebinding`), always on in the CLI daemon and `proxy --foreground`; verified on Linux | `live_session_rebind`: fresh authenticated tunnel on the same session, old handles fail closed ([M1 interop](reports/interop-wireguard-m1-2026-12.md)); [CLI foreground recovery](reports/interop-behavior-2026-12.md) and [daemon recovery](reports/ci-matrix-2026-12.md#linux-daemon-recovery) passed on Linux loopback with peer pause/resume |
+| Session-level reconnect after drop | opt-in in the library (`connect_rebinding`), always on in the CLI daemon and `proxy --foreground`; verified on Linux | `live_session_rebind`: fresh authenticated tunnel on the same session, old handles fail closed ([M1 interop](reports/interop-wireguard-m1-2026-12.md)); [CLI foreground recovery](reports/interop-behavior-2026-12.md) and [daemon recovery](reports/ci-matrix-2026-12.md#linux-daemon-recovery) passed on Linux loopback with peer pause/resume; after a [peer process restart](reports/ci-matrix-2026-12.md#linux-peer-process-restart) WireGuard re-handshakes on its own and the session stays connected |
 | Rekey | verified | `live_rekey_soak_200s`: handshake received 120.3 s after connect (> 115 s), plus VM `wg show wg0 latest-handshakes` advanced from 1796659457 to 1796659610 (153 s, ≥ 100 s) |
 | Idle expiry and re-handshake | verified | `live_idle_545s`: `ConnectionExpired` at 540.0 s, fresh handshake on the next outbound packet at 560 s |
 | Bulk transfer | verified | `live_bulk_verified`: 100 MiB each direction at MTU 1420 (34.01 s), MTU 1280 (29.68 s) and MTU 1280 under 1 % added loss (54.03 s), debug build |

@@ -6,8 +6,8 @@ umask 077
 here="$(cd "$(dirname "$0")" && pwd)"
 cd "$here/../.."
 case "${1:-library}" in
-    library|ipv6-psk|soak|foreground|daemon) test_case=${1:-library} ;;
-    *) echo 'usage: run-loopback.sh [library|ipv6-psk|soak|foreground|daemon]' >&2; exit 2 ;;
+    library|ipv6-psk|soak|foreground|daemon|restart|daemon-restart) test_case=${1:-library} ;;
+    *) echo 'usage: run-loopback.sh [library|ipv6-psk|soak|foreground|daemon|restart|daemon-restart]' >&2; exit 2 ;;
 esac
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/vpnrs-wg.XXXXXXXX")
 pid=""
@@ -21,7 +21,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
 (cd "$here/netstack-peer" && go build -mod=readonly -trimpath -o "$tmp/peer" .)
-if [ "$test_case" = foreground ] || [ "$test_case" = daemon ]; then
+if [ "$test_case" != library ] && [ "$test_case" != ipv6-psk ] && [ "$test_case" != soak ]; then
     bin=$(cargo build --locked -p vpn-cli --message-format=json | python3 -I -c '
 import json,sys
 bins = [m["executable"] for m in map(json.loads, sys.stdin)
@@ -31,7 +31,8 @@ if len(bins) != 1:
 print(bins[0])
 ')
     args=(--cli "$bin" --peer "$tmp/peer")
-    if [ "$test_case" = daemon ]; then args+=(--daemon); fi
+    case "$test_case" in daemon|daemon-restart) args+=(--daemon) ;; esac
+    case "$test_case" in restart|daemon-restart) args+=(--restart) ;; esac
     python3 -I "$here/wg-cli-rebind.py" "${args[@]}"
     exit
 fi

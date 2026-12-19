@@ -90,6 +90,21 @@ This resolves the earlier [local setup failure](interop-behavior-2026-12.md)
 on a host permitting Unix sockets. It is pause/resume, not a peer process
 restart or a new physical network.
 
+## Linux peer process restart
+
+[`0d42890`, Ubuntu 24.04](https://github.com/hao159/vpn-client-rs/actions/runs/50459655199/job/155696055159)
+passed `scripts/interop/run-loopback.sh daemon-restart` as a non-root user, in
+the same job as the pause/resume case above (which again closed its stale relay
+after 95.1 s). The fixture stopped its wireguard-go peer with SIGTERM and started
+a new process with the same keys and port but no WireGuard session and no TCP
+state behind the tunnel. The client's next handshake completed with the new
+process, which then reset the old relayed TCP connection: the stale relay closed
+after **6.2 s**, well inside the 90 s failed-rekey window, so the daemon session
+stayed `connected` with the same session ID and never reconnected. A new IPv6
+echo passed through the **original listener**, and explicit disconnect removed
+the session. The same result (6.2 s, foreground and daemon) was seen locally.
+It is a loopback peer restart, not a new physical network or NAT rebinding.
+
 ## Stock Linux peers
 
 [`8955dac`](https://github.com/hao159/vpn-client-rs/actions/runs/49125628473)

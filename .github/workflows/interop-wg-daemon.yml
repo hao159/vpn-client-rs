@@ -1,10 +1,16 @@
 name: WireGuard daemon loopback
 
-# A dedicated review branch only. No VM, native driver, host changes,
+# The review branch, and pull requests that change this harness. No VM, native driver, host changes,
 # deployment credentials, or dependency on a developer's existing daemon.
 on:
   push:
     branches: [test/wg-daemon-loopback]
+  pull_request:
+    paths:
+      - .github/workflows/interop-wg-daemon.yml
+      - scripts/interop/run-loopback.sh
+      - scripts/interop/wg-cli-rebind.py
+      - scripts/interop/netstack-peer/**
 
 permissions:
   contents: read
@@ -33,6 +39,15 @@ jobs:
           printf '%s\n' "$result"
           grep -Exq 'old relay closed after [0-9]+[.][0-9]s; new handshake and echo on original listener' <<<"$result"
           grep -Fxq 'PASS daemon' <<<"$result"
+      - name: Check recovery after a peer process restart
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$EUID" -ne 0
+          result=$(scripts/interop/run-loopback.sh daemon-restart)
+          printf '%s\n' "$result"
+          grep -Exq 'old relay closed after [0-9]+[.][0-9]s; restarted peer handshake and echo on original listener' <<<"$result"
+          grep -Fxq 'PASS daemon restart' <<<"$result"
       - name: Confirm daemon shutdown
         if: always()
         shell: bash

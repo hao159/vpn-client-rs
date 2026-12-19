@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- WireGuard loopback: a peer process restart case (`run-loopback.sh restart|daemon-restart`, also in the daemon workflow). The CLI session re-handshakes with the restarted peer within the failed-rekey window, stays connected with the same session ID, and a new echo passes through the original listener ([CI](docs/reports/ci-matrix-2026-12.md#linux-peer-process-restart)). `netstack-peer` gains `-state-file` and `-resume`.
 - ocserv lab: a `--recovery` case. A managed CSTP session that loses its TLS connection reconnects with a cookie from a fresh stock OpenConnect login, keeps its policy, refuses old sockets and passes DNS and echo again ([ocserv lab](scripts/interop/ocserv/README.md#managed-recovery-checkpoint)).
 - ocserv lab: a `--blackhole` case. The relay goes silent without a reset or close; the managed CSTP session detects it with its dead-peer timer alone, then recovers as in `--recovery` ([ocserv lab](scripts/interop/ocserv/README.md#black-holed-path-checkpoint)).
 
