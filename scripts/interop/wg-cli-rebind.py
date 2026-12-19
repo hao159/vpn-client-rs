@@ -3,7 +3,9 @@
 
 POSIX only. The default is proxy --foreground. --daemon also verifies the
 reconnecting state, stable session id and explicit disconnect over the local
-control socket. The only host-facing listeners are on 127.0.0.1. Never uses
+control socket. The peer is paused (SIGSTOP) until WireGuard gives up, or with
+--restart stopped (SIGTERM) and started again as a new process with the same
+keys and address but no WireGuard session or tunnel connections. The only host-facing listeners are on 127.0.0.1. Never uses
 an existing daemon, profile, peer, credentials, VPN VM or host network config.
 """
 import argparse
@@ -58,6 +60,8 @@ def echo(conn, payload):
 def run(args, tmp):
     profiles = tmp / "profiles"
     log = tmp / "peer.log"
+    restarted_log = tmp / "peer-restarted.log"
+    state_file = tmp / "peer-state"
     status_file = tmp / "handshake"
     proxy_log = tmp / "proxy.log"
     env = dict(os.environ, VPNRS_RUNTIME_DIR=str(tmp / "run"))
@@ -85,10 +89,42 @@ def run(args, tmp):
         check(proc.poll() is None, f"{path.name}: child exited early")
         return re.search(regex, path.read_text(), re.MULTILINE)
 
-    def handshakes():
-        return set(re.findall(r"last_handshake_time_sec=([1-9][0-9]*)", log.read_text()))
+    def handshakes(path=log):
+        return set(re.findall(r"last_handshake_time_sec=([1-9][0-9]*)", path.read_text()))
 
-    def exercise(peer, proxy):
+    def start_peer(out, *extra):
+        return subprocess.Popen([args.peer, "-profile-dir", profiles, "-status-file", status_file,
+                                 "-state-file", state_file, *extra],
+                                stdout=out, stderr=subprocess.STDOUT)
+
+    def restart(peers):
+        # Stop the process this test spawned and start a new one: same keys and
+        # port, no WireGuard session, no TCP state behind the tunnel.
+        check(stop(peers[-1], signal.SIGTERM) == 0, "peer did not stop cleanly")
+        out = restarted_log.open("w")
+        peers.append(start_peer(out, "-resume"))
+        out.close()
+        wait_for(lambda: live(peers[-1], restarted_log, "^READY$"), 20, "restarted peer not ready")
+        check(not status_file.exists(), "restarted peer kept the old handshake status")
+
+    def outage(old, proxy, started):
+        # Repeated writes keep the client sending, so its WireGuard timers run.
+        old.settimeout(1.5)
+        while time.monotonic() - started < 180:
+            check(proxy.poll() is None, "proxy terminated during outage")
+            try:
+                old.sendall(b"outage")
+                check(not old.recv(1), "unexpected echo on the old relay")
+                break
+            except socket.timeout:
+                continue
+            except (ConnectionResetError, BrokenPipeError):
+                break
+        else:
+            raise RuntimeError("stale relay still open after 180 s")
+        return time.monotonic() - started
+
+    def exercise(peers, proxy):
         listening = wait_for(lambda: live(proxy, proxy_log, r"^listening on 127\.0\.0\.1:(\d+)$"),
                              30, "proxy did not start")
         local = ("127.0.0.1", int(listening.group(1)))
@@ -101,33 +137,37 @@ def run(args, tmp):
                 initial = session()
                 check(initial["state"] == "connected", "not connected before outage")
 
-            # Pause only the process this test spawned. Repeated writes activate
-            # WireGuard's ordinary failed-rekey timer (not the 540 s idle path).
             started = time.monotonic()
-            peer.send_signal(signal.SIGSTOP)
-            try:
-                old.settimeout(1.5)
-                while time.monotonic() - started < 180:
-                    check(proxy.poll() is None, "proxy terminated during outage")
-                    try:
-                        old.sendall(b"outage")
-                        check(not old.recv(1), "unexpected echo while peer was stopped")
-                        break
-                    except socket.timeout:
-                        continue
-                    except (ConnectionResetError, BrokenPipeError):
-                        break
-                else:
-                    raise RuntimeError("stale relay still open after 180 s")
-                elapsed = time.monotonic() - started
-                check(elapsed >= 90, "relay closed before WireGuard failed-rekey expiry")
+            if args.restart:
+                # The client's session keys mean nothing to the new process. Its
+                # data goes unanswered until WireGuard starts a new handshake
+                # (after 15 s without a reply); then the new peer's stack resets
+                # the old TCP connection. That is well before the 90 s at which
+                # failed rekeys would end the tunnel, so the session never drops.
+                restart(peers)
+                elapsed = outage(old, proxy, started)
+                check(elapsed < 90, "relay outlived the failed-rekey window")
+                check(status_file.is_file() and status_file.read_text() == "HANDSHAKE ok\n",
+                      "no handshake with the restarted peer")
                 if args.daemon:
                     during = session()
                     check(during["session_id"] == initial["session_id"] and
-                          during["state"] in ("connecting", "reconnecting"),
-                          "daemon did not retain a reconnecting session")
-            finally:
-                peer.send_signal(signal.SIGCONT)
+                          during["state"] == "connected",
+                          "daemon session did not stay connected across the restart")
+            else:
+                # Pause only the process this test spawned. Repeated writes activate
+                # WireGuard's ordinary failed-rekey timer (not the 540 s idle path).
+                peers[-1].send_signal(signal.SIGSTOP)
+                try:
+                    elapsed = outage(old, proxy, started)
+                    check(elapsed >= 90, "relay closed before WireGuard failed-rekey expiry")
+                    if args.daemon:
+                        during = session()
+                        check(during["session_id"] == initial["session_id"] and
+                              during["state"] in ("connecting", "reconnecting"),
+                              "daemon did not retain a reconnecting session")
+                finally:
+                    peers[-1].send_signal(signal.SIGCONT)
 
         # The existing listener must work without restarting the listener,
         # reconnecting via CLI, or reloading the profile.
@@ -146,14 +186,17 @@ def run(args, tmp):
                 return False
 
         wait_for(recovered, 45, "no new echo through original CLI listener")
-        wait_for(lambda: handshakes() - before, 20, "no new peer handshake")
-        print(f"old relay closed after {elapsed:.1f}s; new handshake and echo on original listener")
+        if args.restart:
+            wait_for(lambda: handshakes(restarted_log), 20, "no handshake reported by the restarted peer")
+            print(f"old relay closed after {elapsed:.1f}s; restarted peer handshake and echo on original listener")
+        else:
+            wait_for(lambda: handshakes() - before, 20, "no new peer handshake")
+            print(f"old relay closed after {elapsed:.1f}s; new handshake and echo on original listener")
 
     with log.open("w") as out, proxy_log.open("w") as err:
-        peer = subprocess.Popen([args.peer, "-profile-dir", profiles, "-status-file", status_file],
-                                stdout=out, stderr=subprocess.STDOUT)
+        peers = [start_peer(out)]
         try:
-            wait_for(lambda: live(peer, log, "^READY$"), 20, "peer not ready")
+            wait_for(lambda: live(peers[0], log, "^READY$"), 20, "peer not ready")
             try:
                 if args.daemon:
                     command("connect", "--profile", name)
@@ -163,7 +206,7 @@ def run(args, tmp):
                     cmd.append("--foreground")
                 proxy = subprocess.Popen(cmd, env=env, stderr=err, stdout=subprocess.DEVNULL)
                 try:
-                    exercise(peer, proxy)
+                    exercise(peers, proxy)
                 finally:
                     code = stop(proxy, signal.SIGINT)
                 check(code == 0, f"proxy exit {code}")
@@ -174,9 +217,9 @@ def run(args, tmp):
                 if args.daemon:
                     command("disconnect", "--all", "--stop")
         finally:
-            code = stop(peer, signal.SIGTERM)
+            code = stop(peers[-1], signal.SIGTERM)
         check(code == 0, f"peer exit {code}")
-    print("PASS", "daemon" if args.daemon else "foreground")
+    print("PASS", "daemon" if args.daemon else "foreground", *["restart"] if args.restart else [])
 
 
 if __name__ == "__main__":
@@ -184,6 +227,8 @@ if __name__ == "__main__":
     parser.add_argument("--cli", type=Path, required=True)
     parser.add_argument("--peer", type=Path, required=True)
     parser.add_argument("--daemon", action="store_true")
+    parser.add_argument("--restart", action="store_true",
+                        help="restart the peer process instead of pausing it")
     opts = parser.parse_args()
     if os.name != "posix":
         parser.error("requires SIGSTOP/SIGCONT on a POSIX host")

@@ -19,6 +19,11 @@
 // Administrators, which the files inherit). It never prints a key. It prints READY
 // once every listener is up, and writes "HANDSHAKE ok" to -status-file as soon as the
 // first handshake with the client completes. SIGINT or SIGTERM stops it.
+//
+// With -state-file it also saves its own private key, the client's public key, the
+// PSK and its address to that new private file. A later process started with -resume
+// and the same -state-file restarts the peer: same keys and address, but no WireGuard
+// session, tunnel connections or profile write. It never reads the client's key.
 package main
 
 import (
@@ -97,6 +102,8 @@ func run() error {
 	outer6 := fs.Bool("outer6", false, "bind the WireGuard UDP socket only to [::1]")
 	usePSK := fs.Bool("psk", false, "use a fresh ephemeral preshared key as well as both static keys")
 	wrongPeerKey := fs.Bool("wrong-peer-key", false, "negative control: write an unrelated peer public key into the profile, so no handshake can complete")
+	stateFile := fs.String("state-file", "", "new private file that receives the peer's keys and address, for a later -resume")
+	resume := fs.Bool("resume", false, "restart from -state-file: same keys and address, fresh WireGuard state, no profile write")
 	if err := fs.Parse(os.Args[1:]); err != nil {
 		return errUsage
 	}
@@ -107,21 +114,46 @@ func run() error {
 		return errors.New("-profile-dir and -status-file are required")
 	case !validName.MatchString(*profileName):
 		return fmt.Errorf("invalid -profile %q (allowed: 1-64 of A-Z a-z 0-9 _ -)", *profileName)
+	case *resume && *stateFile == "":
+		return errors.New("-resume requires -state-file")
+	case *resume && (*outer6 || *usePSK || *wrongPeerKey):
+		return errors.New("-resume takes the address and keys from -state-file only")
 	}
 	// A status file left over from an earlier run must not pass for this run's handshake.
 	if err := os.Remove(*statusFile); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove stale status file: %w", err)
 	}
 
-	peerKeys, err := newKeyPair()
-	if err != nil {
-		return err
+	var st peerState
+	if *resume {
+		var err error
+		if st, err = readState(*stateFile); err != nil {
+			return err
+		}
+		log.Print("restarting from saved keys and address, with no WireGuard session")
+	} else {
+		peerKeys, err := newKeyPair()
+		if err != nil {
+			return err
+		}
+		clientKeys, err := newKeyPair()
+		if err != nil {
+			return err
+		}
+		st = peerState{peerPrivate: peerKeys.private, peerPublic: peerKeys.public,
+			clientPrivate: clientKeys.private, clientPublic: clientKeys.public}
+		st.listen = netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), 0)
+		if *outer6 {
+			st.listen = netip.AddrPortFrom(netip.IPv6Loopback(), 0)
+		}
+		if *usePSK {
+			st.psk = new([32]byte)
+			if _, err := rand.Read(st.psk[:]); err != nil {
+				return fmt.Errorf("generate PSK: %w", err)
+			}
+		}
 	}
-	clientKeys, err := newKeyPair()
-	if err != nil {
-		return err
-	}
-	profilePeerKey := peerKeys.public
+	profilePeerKey := st.peerPublic
 	if *wrongPeerKey {
 		unrelated, err := newKeyPair()
 		if err != nil {
@@ -135,25 +167,18 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("create netstack: %w", err)
 	}
-	loopback := netip.MustParseAddr("127.0.0.1")
-	if *outer6 {
-		loopback = netip.IPv6Loopback()
-	}
+	loopback := st.listen.Addr()
 	bind := &loopbackBind{addr: loopback}
 	dev := device.NewDevice(tun, bind, device.NewLogger(device.LogLevelError, "wireguard: "))
 	defer dev.Close()
 	// The peer has no endpoint: it learns the client's address from the handshake.
-	// listen_port=0 lets the OS pick a free port, which bind reports after Up.
-	uapi := fmt.Sprintf("private_key=%s\nlisten_port=0\nreplace_peers=true\npublic_key=%s\nallowed_ip=%s\nallowed_ip=%s\n",
-		hex.EncodeToString(peerKeys.private[:]),
-		hex.EncodeToString(clientKeys.public[:]), netip.PrefixFrom(clientIP, 32), netip.PrefixFrom(clientIP6, 128))
-	var psk *[32]byte
-	if *usePSK {
-		psk = new([32]byte)
-		if _, err := rand.Read(psk[:]); err != nil {
-			return fmt.Errorf("generate PSK: %w", err)
-		}
-		uapi += "preshared_key=" + hex.EncodeToString(psk[:]) + "\n"
+	// listen_port=0 lets the OS pick a free port, which bind reports after Up. A
+	// restart asks for the saved port again.
+	uapi := fmt.Sprintf("private_key=%s\nlisten_port=%d\nreplace_peers=true\npublic_key=%s\nallowed_ip=%s\nallowed_ip=%s\n",
+		hex.EncodeToString(st.peerPrivate[:]), st.listen.Port(),
+		hex.EncodeToString(st.clientPublic[:]), netip.PrefixFrom(clientIP, 32), netip.PrefixFrom(clientIP6, 128))
+	if st.psk != nil {
+		uapi += "preshared_key=" + hex.EncodeToString(st.psk[:]) + "\n"
 	}
 	if err := dev.IpcSet(uapi); err != nil {
 		return fmt.Errorf("configure device: %w", err)
@@ -189,8 +214,20 @@ func run() error {
 		go serveDNS(dns)
 	}
 
-	if err := writeProfile(*profileDir, *profileName, clientKeys.private, profilePeerKey, listen, psk); err != nil {
-		return err
+	if *resume {
+		if listen != st.listen {
+			return fmt.Errorf("restarted on %s, not the saved %s", listen, st.listen)
+		}
+	} else {
+		if err := writeProfile(*profileDir, *profileName, st.clientPrivate, profilePeerKey, listen, st.psk); err != nil {
+			return err
+		}
+		st.listen = listen
+		if *stateFile != "" {
+			if err := writeState(*stateFile, st); err != nil {
+				return err
+			}
+		}
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -201,6 +238,73 @@ func run() error {
 	<-ctx.Done()
 	log.Print("stopping")
 	return nil
+}
+
+// peerState is what a restarted peer needs: its keys, the client's public key, the
+// PSK and the address it listens on. The client's private key is only kept in memory
+// until the profile is written; it is never saved here.
+type peerState struct {
+	peerPrivate, peerPublic     [32]byte
+	clientPrivate, clientPublic [32]byte
+	psk                         *[32]byte
+	listen                      netip.AddrPort
+}
+
+func writeState(path string, st peerState) error {
+	text := fmt.Sprintf("peer_private=%s\npeer_public=%s\nclient_public=%s\nlisten=%s\n",
+		hex.EncodeToString(st.peerPrivate[:]), hex.EncodeToString(st.peerPublic[:]),
+		hex.EncodeToString(st.clientPublic[:]), st.listen)
+	if st.psk != nil {
+		text += "psk=" + hex.EncodeToString(st.psk[:]) + "\n"
+	}
+	if err := createFile(path, text); err != nil {
+		return fmt.Errorf("write peer state: %w", err)
+	}
+	return nil
+}
+
+func readState(path string) (peerState, error) {
+	var st peerState
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return st, fmt.Errorf("read peer state: %w", err)
+	}
+	seen := map[string]bool{}
+	for line := range strings.Lines(string(data)) {
+		key, value, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if !ok || seen[key] {
+			return st, errors.New("malformed peer state")
+		}
+		seen[key] = true
+		var dst *[32]byte
+		switch key {
+		case "peer_private":
+			dst = &st.peerPrivate
+		case "peer_public":
+			dst = &st.peerPublic
+		case "client_public":
+			dst = &st.clientPublic
+		case "psk":
+			st.psk = new([32]byte)
+			dst = st.psk
+		case "listen":
+			if st.listen, err = netip.ParseAddrPort(value); err != nil || !st.listen.Addr().IsLoopback() || st.listen.Port() == 0 {
+				return st, errors.New("malformed peer state")
+			}
+			continue
+		default:
+			return st, errors.New("malformed peer state")
+		}
+		if b, err := hex.DecodeString(value); err != nil || len(b) != 32 {
+			return st, errors.New("malformed peer state")
+		} else {
+			copy(dst[:], b)
+		}
+	}
+	if !seen["peer_private"] || !seen["peer_public"] || !seen["client_public"] || !seen["listen"] {
+		return st, errors.New("incomplete peer state")
+	}
+	return st, nil
 }
 
 // keyPair is a clamped X25519 private key and its public key.
