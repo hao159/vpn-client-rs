@@ -23,7 +23,7 @@ nat_ip() {
 # Prints a network's IPv4 subnet: nat_subnet <network>.
 nat_subnet() {
     vm "docker network inspect -f '{{range .IPAM.Config}}{{if .Subnet}}{{println .Subnet}}{{end}}{{end}}' '$1'" \
-        | grep -E '^[0-9.]+/[0-9]+$' | head -n 1
+        | { grep -E '^[0-9.]+/[0-9]+$' || true; } | head -n 1
 }
 
 # Starts the router on <wan> and joins it to a new internal <lan>, then masquerades the
@@ -49,9 +49,12 @@ if ipaddress.ip_network(sys.argv[1]).overlaps(ipaddress.ip_network(sys.argv[2]))
     NAT_ROUTER_WAN="$(nat_ip "$router" "$wan")"
     NAT_WAN_IF="$(vm "docker exec '${router}' ip -o -4 addr show" | awk -v ip="$NAT_ROUTER_WAN" '{ split($4, a, "/"); if (a[1] == ip) print $2 }')"
     [ -n "$NAT_WAN_IF" ] || fx_die "cannot find the router's WAN interface"
+    # A chain of its own: Docker keeps its embedded-DNS rules in POSTROUTING.
     vm "docker exec '${router}' sh -c 'set -e
-        iptables -t nat -A POSTROUTING -s ${NAT_LAN_SUBNET} -o ${NAT_WAN_IF} -p udp -j MASQUERADE --to-ports ${NAT_FIRST_PORTS}
-        iptables -t nat -A POSTROUTING -s ${NAT_LAN_SUBNET} -o ${NAT_WAN_IF} -j MASQUERADE'" \
+        iptables -t nat -N VPNRS_NAT
+        iptables -t nat -A VPNRS_NAT -s ${NAT_LAN_SUBNET} -o ${NAT_WAN_IF} -p udp -j MASQUERADE --to-ports ${NAT_FIRST_PORTS}
+        iptables -t nat -A VPNRS_NAT -s ${NAT_LAN_SUBNET} -o ${NAT_WAN_IF} -j MASQUERADE
+        iptables -t nat -A POSTROUTING -j VPNRS_NAT'" \
         || fx_die "cannot install the router's masquerade rules"
 }
 
@@ -96,7 +99,7 @@ print(ipaddress.ip_network(sys.argv[1]).broadcast_address - 1)
     local prefix="${NAT_WAN_SUBNET#*/}"
     vm "docker exec '${router}' sh -c 'set -e
         ip addr add ${NAT_ROUTER_WAN2}/${prefix} dev ${NAT_WAN_IF}
-        iptables -t nat -R POSTROUTING 1 -s ${NAT_LAN_SUBNET} -o ${NAT_WAN_IF} -p udp -j SNAT --to-source ${NAT_ROUTER_WAN2}:${NAT_REBOUND_PORTS}
+        iptables -t nat -R VPNRS_NAT 1 -s ${NAT_LAN_SUBNET} -o ${NAT_WAN_IF} -p udp -j SNAT --to-source ${NAT_ROUTER_WAN2}:${NAT_REBOUND_PORTS}
         conntrack -D -p udp >/dev/null 2>&1 || true'" \
         || fx_die "cannot rebind the router's translation"
 }

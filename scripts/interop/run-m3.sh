@@ -148,6 +148,7 @@ case "$case_cmd" in
         ;;
 esac
 
+[ "$LEAK_AUDIT" = 0 ] || [ "$variant" != nat ] || fx_die "--leak-audit is not supported for nat: its client runs in a container without strace"
 if [ "$LEAK_AUDIT" = 1 ] && [ "$case_cmd" != all ]; then
     for c in "${cargo_cases[@]}"; do
         LEAK_AUDIT_TEST="${LEAK_AUDIT_CASES[$c]:-$LEAK_AUDIT_TEST}"

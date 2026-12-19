@@ -440,7 +440,7 @@ natt_evidence() {
         extra=("$RUN_DIR/nat-mappings-$role.txt")
         [ "$role" = oracle ] || extra+=("$3")
         docker exec "$GATEWAY" cat "/var/log/natt-$role" \
-            | python3 -I "$here/m3-natt-check.py" nat "$role" "$vm_ip" "$router_wan" "$peer" "${extra[@]}"
+            | python3 -I "$here/m3-natt-check.py" nat "$role" "$vm_ip" "$router_wan" "$peer" "$NAT_FIRST_PORTS" "${extra[@]}"
         return
     fi
     if [ "$role" = proto ]; then
@@ -1056,14 +1056,14 @@ cmd_nat_client() {
     local bin="${2:-}" test_name="${3:-}"
     [ -x "$bin" ] && [ -n "$test_name" ] || fx_die "usage: m3-fixture.sh nat-client <test-binary> <test-name>"
     nat_restore
-    if ! docker container inspect "$CLIENT" >/dev/null 2>&1; then
-        docker run -d --name "$CLIENT" --label vpnrs.m3=1 --label "$RUN_LABEL" --label vpnrs.m3.role=client \
-            --network "$network" --cap-add NET_ADMIN \
-            -v "$bin:/opt/vpnrs/live-test:ro" -v "$RUN_DIR:$RUN_DIR:ro" "$IMAGE" sleep infinity >/dev/null \
-            || fx_die "cannot start the client container ${CLIENT}"
-        apt_install "$CLIENT" iproute2
-        nat_attach "$CLIENT" "$network" "$LAN_NAME" "$vm_ip"
-    fi
+    # One container per test binary: a reused one would still mount the first binary.
+    ! docker container inspect "$CLIENT" >/dev/null 2>&1 || fx_die "the client container already ran a test"
+    docker run -d --name "$CLIENT" --label vpnrs.m3=1 --label "$RUN_LABEL" --label vpnrs.m3.role=client \
+        --network "$network" --cap-add NET_ADMIN \
+        -v "$bin:/opt/vpnrs/live-test:ro" -v "$RUN_DIR:$RUN_DIR:ro" "$IMAGE" sleep infinity >/dev/null \
+        || fx_die "cannot start the client container ${CLIENT}"
+    apt_install "$CLIENT" iproute2
+    nat_attach "$CLIENT" "$network" "$LAN_NAME" "$vm_ip"
     local user env=() name
     user="$(id -u):$(id -g)"
     [ "$(docker exec --user "$user" "$CLIENT" awk '/^CapEff:/ { print $2 }' /proc/self/status)" = 0000000000000000 ] \

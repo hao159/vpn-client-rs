@@ -64,9 +64,6 @@ def check(text, role, gateway, peer, trace=""):
         expect(key, *flags)
 
 
-NAT_PORTS = range(20000, 21000)
-
-
 def sa_fields(text, role):
     # strongSwan 6.0.1 vici_query.c emits a field only when a flag is set.
     # The un-prettified list-sa event is one line; list-sas itself also
@@ -92,10 +89,11 @@ def socket_markers(trace, gateway):
     return addr, int(port)
 
 
-def check_nat(text, role, gateway, router, inside, mappings, trace=""):
+def check_nat(text, role, gateway, router, inside, ports, mappings, trace=""):
     if role not in ("oracle", "proto"):
         raise ValueError("expected oracle or proto")
     gateway, router, inside = (str(ipaddress.IPv4Address(a)) for a in (gateway, router, inside))
+    first, last = (int(p) for p in ports.split("-"))
     if len({gateway, router, inside}) != 3:
         raise ValueError("expected distinct gateway, router and inside addresses")
     fields = sa_fields(text, role)
@@ -116,10 +114,10 @@ def check_nat(text, role, gateway, router, inside, mappings, trace=""):
     expect("nat-fake")
     for key in ("nat-remote", "nat-any", "encap"):
         expect(key, "yes")
-    ports = [v for k, v in fields if k == "remote-port"]
-    if len(ports) != 1 or not ports[0].isdigit() or int(ports[0]) not in NAT_PORTS:
-        raise ValueError(f"rw-{role}: remote port {ports} is not a translated port")
-    outside_port = int(ports[0])
+    seen = [v for k, v in fields if k == "remote-port"]
+    if len(seen) != 1 or not seen[0].isdigit() or not first <= int(seen[0]) <= last:
+        raise ValueError(f"rw-{role}: remote port {seen} is not in the translated range {ports}")
+    outside_port = int(seen[0])
     if role == "proto":
         addr, inside_port = socket_markers(trace, gateway)
         if addr != inside:
@@ -141,6 +139,7 @@ def check_nat(text, role, gateway, router, inside, mappings, trace=""):
 
 def nat_selftest():
     gateway, router, inside = "198.51.100.2", "198.51.100.3", "203.0.113.5"
+    R = "20000-20999"
     sa = ("list-sa event {rw-proto {state=ESTABLISHED version=2 local-host=198.51.100.2 "
           "local-port=4500 remote-host=198.51.100.3 remote-port=20017 "
           "remote-id=vpnrs-proto@vpnrs-m3.test nat-remote=yes nat-any=yes child-sas {net-1 "
@@ -149,10 +148,10 @@ def nat_selftest():
     trace = marker.format("before") + marker.format("after")
     table = "203.0.113.5 41234 198.51.100.2 4500 198.51.100.3 20017\n"
     control_row = "203.0.113.5 4500 198.51.100.2 4500 198.51.100.3 20009\n"
-    check_nat(sa, "proto", gateway, router, inside, table + control_row, trace)
+    check_nat(sa, "proto", gateway, router, inside, R, table + control_row, trace)
     control = sa.replace("rw-proto", "rw-oracle").replace("vpnrs-proto", "vpnrs-oracle")
     control_table = "203.0.113.5 4500 198.51.100.2 4500 198.51.100.3 20017\n"
-    check_nat(control, "oracle", gateway, router, inside, control_table)
+    check_nat(control, "oracle", gateway, router, inside, R, control_table)
     bad = [
         (sa.replace("remote-port=20017", "remote-port=41234"), table, trace),
         (sa.replace("remote-host=198.51.100.3", "remote-host=203.0.113.5"), table, trace),
@@ -170,11 +169,28 @@ def nat_selftest():
     ]
     for raw, mapping, client_trace in bad:
         try:
-            check_nat(raw, "proto", gateway, router, inside, mapping, client_trace)
+            check_nat(raw, "proto", gateway, router, inside, R, mapping, client_trace)
         except ValueError:
             continue
         raise AssertionError("accepted an invalid NAT observation")
-    print(f"NAT checker: two synthetic positives and {len(bad)} rejections passed")
+    bad_control = [
+        control_table.replace("20017", "20018"),
+        control_table.replace(" 4500 198.51.100.2", " 4501 198.51.100.2"),
+        "",
+    ]
+    for mapping in bad_control:
+        try:
+            check_nat(control, "oracle", gateway, router, inside, R, mapping)
+        except ValueError:
+            continue
+        raise AssertionError("accepted an invalid control translation")
+    try:
+        check_nat(sa, "proto", gateway, router, inside, "30000-30999", table, trace)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("accepted a port outside the translated range")
+    print(f"NAT checker: two synthetic positives and {len(bad) + len(bad_control) + 1} rejections passed")
 
 
 def selftest():
@@ -236,16 +252,16 @@ if __name__ == "__main__":
     if sys.argv[1:] == ["selftest"]:
         selftest()
         nat_selftest()
-    elif sys.argv[1:2] == ["nat"] and len(sys.argv) in (7, 8):
-        role, gateway, router, inside, table = sys.argv[2:7]
+    elif sys.argv[1:2] == ["nat"] and len(sys.argv) in (8, 9):
+        role, gateway, router, inside, ports, table = sys.argv[2:8]
         trace = ""
-        if len(sys.argv) == 8:
-            with open(sys.argv[7], encoding="utf-8", errors="replace") as f:
+        if len(sys.argv) == 9:
+            with open(sys.argv[8], encoding="utf-8", errors="replace") as f:
                 trace = f.read()
         with open(table, encoding="utf-8") as f:
             mappings = f.read()
         try:
-            path = check_nat(sys.stdin.read(), role, gateway, router, inside, mappings, trace)
+            path = check_nat(sys.stdin.read(), role, gateway, router, inside, ports, mappings, trace)
         except ValueError as error:
             sys.exit(f"nat: {error}")
         print(f"nat: verified {role} gateway SA during echo through the router ({path})")
@@ -261,4 +277,4 @@ if __name__ == "__main__":
         print(f"client-natt: verified {sys.argv[1]} gateway SA during echo")
     else:
         sys.exit("usage: m3-natt-check.py selftest | <oracle|proto> <gateway-ip> <peer-ip> [client-trace]"
-                 " | nat <oracle|proto> <gateway-ip> <router-ip> <inside-ip> <mappings> [client-log]")
+                 " | nat <oracle|proto> <gateway-ip> <router-ip> <inside-ip> <first-last> <mappings> [client-log]")

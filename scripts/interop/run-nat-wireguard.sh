@@ -164,7 +164,7 @@ wait_barrier() {
 
 # Checks one phase: the client's only UDP socket, the router's single translation of it
 # and the peer's view of its source. observe <phase> <outside-ip> <first-port> <last-port>
-# <peer-log-pattern>; prints the socket's local port.
+# <peer-log-pattern>; prints the socket's local port and inode as <port>/<inode>.
 observe() {
     local udp mappings
     udp="$(docker exec "$CLIENT" cat /proc/net/udp)" || fx_die "cannot read the client's UDP table"
@@ -172,17 +172,19 @@ observe() {
     python3 -I -c '
 import re, sys
 phase, client, peer, peer_port, outside, first, last, log_pattern, udp, mappings, peer_log, summary = sys.argv[1:]
+with open(peer_log, encoding="utf-8", errors="replace") as f:
+    peer_log = f.read()
 
 def endpoint(raw):
     addr, port = raw.split(":")
     return ".".join(str(b) for b in bytes.fromhex(addr)[::-1]), int(port, 16)
 
 # Docker'"'"'s embedded resolver listens on 127.0.0.11 in every user-defined network.
-sockets = [tuple(endpoint(f) for f in line.split()[1:3]) for line in udp.splitlines()[1:] if line.strip()]
+sockets = [(endpoint(f[1]), endpoint(f[2]), f[9]) for f in map(str.split, udp.splitlines()[1:]) if f]
 sockets = [s for s in sockets if not s[0][0].startswith("127.")]
 if len(sockets) != 1 or sockets[0][1] != (peer, int(peer_port)):
     sys.exit(f"{phase}: expected one client UDP socket connected to the peer, got {sockets}")
-(_, local_port), _ = sockets[0]
+(_, local_port), _, inode = sockets[0]
 rows = [r.split() for r in mappings.splitlines()]
 own = [r for r in rows if len(r) == 6 and r[0] == client and r[2] == peer and r[3] == peer_port]
 if len(own) != 1:
@@ -199,8 +201,8 @@ line = (f"{phase}: socket {client}:{local_port} -> router {out_ip}:{out_port} ->
 print(line, file=sys.stderr)
 with open(summary, "a", encoding="utf-8") as f:
     print(line, file=f)
-print(local_port)
-' "$1" "$client_ip" "$peer_ip" "$PEER_PORT" "$2" "$3" "$4" "$5" "$udp" "$mappings" "$(cat "$SHARE/peer.log")" "$SUMMARY"
+print(f"{local_port}/{inode}")
+' "$1" "$client_ip" "$peer_ip" "$PEER_PORT" "$2" "$3" "$4" "$5" "$udp" "$mappings" "$SHARE/peer.log" "$SUMMARY"
 }
 
 wait_barrier ready 90
@@ -210,15 +212,15 @@ for _ in $(seq 50); do
     sleep 0.1
 done
 grep -Fxq 'HANDSHAKE ok' "$SHARE/handshake" || fx_die "the peer recorded no handshake"
-first_port="$(observe before "$NAT_ROUTER_WAN" "${NAT_FIRST_PORTS%-*}" "${NAT_FIRST_PORTS#*-}" 'first datagram from')"
+first_socket="$(observe before "$NAT_ROUTER_WAN" "${NAT_FIRST_PORTS%-*}" "${NAT_FIRST_PORTS#*-}" 'first datagram from')"
 
 nat_rebind "$ROUTER"
 note "rebind: router now translates UDP to ${NAT_ROUTER_WAN2} (ports ${NAT_REBOUND_PORTS}); old translations deleted"
 : > "$SHARE/barrier/rebound"
 wait_barrier echoed 90
-second_port="$(observe after "$NAT_ROUTER_WAN2" "${NAT_REBOUND_PORTS%-*}" "${NAT_REBOUND_PORTS#*-}" 'datagram source changed to')"
-[ "$first_port" = "$second_port" ] || fx_die "the client's UDP socket changed (${first_port} -> ${second_port})"
-note "same-socket: PASS (client port ${first_port} before and after; only the translation moved)"
+second_socket="$(observe after "$NAT_ROUTER_WAN2" "${NAT_REBOUND_PORTS%-*}" "${NAT_REBOUND_PORTS#*-}" 'datagram source changed to')"
+[ "$first_socket" = "$second_socket" ] || fx_die "the client's UDP socket changed (${first_socket} -> ${second_socket})"
+note "same-socket: PASS (client port ${first_socket%/*}, same inode, before and after; only the translation moved)"
 
 : > "$SHARE/barrier/release"
 rc=0
