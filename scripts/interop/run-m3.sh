@@ -5,7 +5,7 @@
 # teardown and snapshot errors separately. The fixture compares the VM's IPsec kernel
 # modules before up, after charon starts, and after down.
 #
-# usage: run-m3.sh [--leak-audit] <oracle|probe|kat|kat-rekey|rollback <step>|<cargo case>|all|all-lab|all-long|client-natt|client-fragment|cli|check-exact-filter <name>>
+# usage: run-m3.sh [--leak-audit] <oracle|probe|kat|kat-rekey|rollback <step>|<cargo case>|all|all-lab|all-long|client-natt|client-fragment|nat|cli|check-exact-filter <name>>
 #   --leak-audit     run the case's audited test under strace with scripts/leak/audit.sh
 #                    rules: echo (live_ipsec_echo), or ike-rekey (live_ike_rekey, so its IKE
 #                    and CHILD SA rekeys are inside one audited tunnel); traces stay in the
@@ -30,6 +30,11 @@
 #                    Compare raw ESP (strongSwan control) to ESP-in-UDP (Rust client); always audits.
 #                    See docs/reports/interop-ipsec-client-natt.md. Not included in all.
 #   client-fragment  same isolated controls plus real RFC 7383 server fragmentation.
+#   nat              opt-in ONLY on a disposable native Linux Docker runner. The strongSwan
+#                    control and the Rust client each sit behind a masquerading router;
+#                    the gateway must see only the router's address and translated port,
+#                    and the router's table must map that port to the client's socket.
+#                    The Rust client runs unprivileged in a container. Not included in all.
 #   all              all-lab and all-long, then retry on a second (retry-variant) fixture
 #   all-lab          oracle, probe, smoke, data, echo on one lab fixture
 #   all-long         probe, then the rekey, reauthentication and UDP/DNS cases (60-105 s
@@ -89,7 +94,7 @@ fi
 
 case_cmd="${1:-}"
 if [ -z "$case_cmd" ]; then
-    echo "usage: run-m3.sh [--leak-audit] <oracle|probe|kat|kat-rekey|rollback <step>|<cargo case>|all|all-lab|all-long|client-natt|client-fragment|cli|check-exact-filter <test-name>>" >&2
+    echo "usage: run-m3.sh [--leak-audit] <oracle|probe|kat|kat-rekey|rollback <step>|<cargo case>|all|all-lab|all-long|client-natt|client-fragment|nat|cli|check-exact-filter <test-name>>" >&2
     exit 2
 fi
 
@@ -131,6 +136,7 @@ case "$case_cmd" in
             export VPNRS_M3_TEST_FRAGMENT=1
         fi
         ;;
+    nat) variant="nat"; run_prefix="m3nat"; cargo_cases=(echo) ;;
     retry) variant="retry"; run_prefix="m3rt"; cargo_cases=(retry) ;;
     all) ;;
     all-lab) cargo_cases=(smoke data echo) ;;
@@ -142,6 +148,7 @@ case "$case_cmd" in
         ;;
 esac
 
+[ "$LEAK_AUDIT" = 0 ] || [ "$variant" != nat ] || fx_die "--leak-audit is not supported for nat: its client runs in a container without strace"
 if [ "$LEAK_AUDIT" = 1 ] && [ "$case_cmd" != all ]; then
     for c in "${cargo_cases[@]}"; do
         LEAK_AUDIT_TEST="${LEAK_AUDIT_CASES[$c]:-$LEAK_AUDIT_TEST}"
@@ -170,6 +177,10 @@ if [ "$variant" = client-natt ]; then
     [ "$(uname -s)" = Linux ] && [ -S /var/run/docker.sock ] && [ -c /dev/net/tun ] \
         || fx_die "client-natt needs native Linux, a local Docker socket and /dev/net/tun"
     command -v strace >/dev/null || fx_die "client-natt needs strace to compare both UDP endpoints"
+elif [ "$variant" = nat ]; then
+    [ "${VPNRS_DISPOSABLE_DOCKER:-}" = 1 ] || fx_die "nat needs VPNRS_DISPOSABLE_DOCKER=1 on a disposable local Linux Docker lab"
+    [ "$(uname -s)" = Linux ] && [ -S /var/run/docker.sock ] && [ -c /dev/net/tun ] \
+        || fx_die "nat needs native Linux, a local Docker socket and /dev/net/tun"
 else
     [ -n "${VPNRS_VM:-}" ] || fx_die "set VPNRS_VM (user@host of the Docker test VM)"
     source "$here/env.sh"
@@ -248,11 +259,25 @@ trap 'exit 130' INT TERM HUP
 cd "$REPO_ROOT"
 
 # Build Cargo test binaries before touching VM state.
+NAT_TEST_BIN=""
 for c in "${cargo_cases[@]}"; do
     cargo_case_parts "$c"
     extra=()
     [ -n "$case_args" ] && read -r -a extra <<< "$case_args"
-    "$CARGO_BIN" test -p "$case_pkg" "${extra[@]}" --no-run
+    if [ "$variant" = nat ]; then
+        # The client container runs this exact binary; it has no toolchain.
+        NAT_TEST_BIN="$("$CARGO_BIN" test -p "$case_pkg" "${extra[@]}" --no-run --message-format=json \
+            | python3 -I -c '
+import json, sys
+bins = {m["executable"] for m in map(json.loads, sys.stdin)
+        if m.get("reason") == "compiler-artifact" and m.get("executable") and m["profile"]["test"]}
+if len(bins) != 1:
+    sys.exit(f"expected exactly one test executable, got {sorted(bins)}")
+print(bins.pop())
+')" || fx_die "cannot build the test binary for case $c"
+    else
+        "$CARGO_BIN" test -p "$case_pkg" "${extra[@]}" --no-run
+    fi
 done
 if [ "$case_cmd" = cli ]; then
     "$CARGO_BIN" build -p vpn-cli
@@ -312,10 +337,20 @@ run_cargo_case() {
     local esp_before esp_after started
     esp_before="$("$here/m3-fixture.sh" ipsec0)"
     started="$(date -u +%H:%M:%S)"
-    (
-        eval "$user_env"
-        run_exact_live_test "$RUN_DIR/$1.log" "$case_pkg" "$case_args" "$case_name"
-    )
+    if [ "$variant" = nat ]; then
+        local rc=0
+        "$here/m3-fixture.sh" nat-client "$NAT_TEST_BIN" "$case_name" > "$RUN_DIR/$1.log" 2>&1 || rc=$?
+        if [ "$rc" -ne 0 ]; then
+            tail -n 40 "$RUN_DIR/$1.log" >&2
+            fx_die "the client behind the router exited with $rc for $case_name"
+        fi
+        verify_exact_test_log "$RUN_DIR/$1.log" "$case_name"
+    else
+        (
+            eval "$user_env"
+            run_exact_live_test "$RUN_DIR/$1.log" "$case_pkg" "$case_args" "$case_name"
+        )
+    fi
     esp_after="$("$here/m3-fixture.sh" ipsec0)"
     echo "$1-test: PASS ($case_name as ${case_user}, started ${started}Z, ended $(date -u +%H:%M:%S)Z)" | tee -a "$SUMMARY"
     # libtest prints a test's output after "test <name> ... " on the same line.
@@ -459,6 +494,11 @@ case "$case_cmd" in
             python3 -I "$here/m3-fragment-check.py" "$RUN_DIR/echo-server.log" | tee -a "$SUMMARY"
         fi
         "$here/m3-fixture.sh" natt-evidence | tee -a "$SUMMARY"
+        ;;
+    nat)
+        run_oracle
+        run_cargo_case echo
+        "$here/m3-fixture.sh" natt-evidence "$RUN_DIR/echo.log" | tee -a "$SUMMARY"
         ;;
     all-lab)
         run_oracle

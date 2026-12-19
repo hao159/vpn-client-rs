@@ -8,9 +8,10 @@ if [ "$(id -u)" -eq 0 ]; then
 fi
 out="${1:?usage: host-snapshot.sh <outfile>}"
 
+# Router-advertised routes count down their lifetime; the remaining time is not a change.
 {
-    echo "## ip -4 route"; ip -4 route
-    echo "## ip -6 route"; ip -6 route
+    echo "## ip -4 route"; ip -4 route | sed -E 's/ expires [0-9]+sec//'
+    echo "## ip -6 route"; ip -6 route | sed -E 's/ expires [0-9]+sec//'
     echo "## ip -br addr"; ip -br addr
     echo "## ip -br link"; ip -br link
     echo "## cat /etc/resolv.conf"; cat /etc/resolv.conf

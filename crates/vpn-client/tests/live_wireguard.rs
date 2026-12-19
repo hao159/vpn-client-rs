@@ -1221,3 +1221,67 @@ async fn live_session_rebind() {
     .await
     .expect("live_session_rebind timed out");
 }
+
+/// Behind the NAT lab's router (`scripts/interop/run-nat-wireguard.sh`): one TCP stream
+/// echoes, the router then moves the client's translated address and port, and the same
+/// stream must echo again with no reconnect. The lab, not this test, checks the
+/// translations and the peer's view through files in `VPNRS_NAT_BARRIER_DIR`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the NAT lab; see scripts/interop/run-nat-wireguard.sh"]
+async fn live_nat_rebinding() {
+    let (_, name) = live_profile();
+    let barrier = PathBuf::from(
+        std::env::var_os("VPNRS_NAT_BARRIER_DIR").expect("set VPNRS_NAT_BARRIER_DIR"),
+    );
+    timeout(Duration::from_secs(240), async {
+        let (_client, mut session) = connect(&name).await;
+        let events = collect_events(&mut session);
+        let mut stream = session.tcp_connect(remote()).await.expect("tcp connect");
+        echo_once(&mut stream, b"before the NAT rebinding").await;
+        std::fs::write(barrier.join("ready"), "ready\n").expect("write ready barrier");
+
+        wait_for_file(&barrier.join("rebound"), Duration::from_secs(120)).await;
+        let rebound = Instant::now();
+        // One datagram from the new mapping is enough for the peer to roam; TCP
+        // retransmits until it does.
+        timeout(Duration::from_secs(30), async {
+            stream
+                .write_all(b"after the NAT rebinding")
+                .await
+                .expect("write");
+            let mut got = [0u8; 23];
+            stream.read_exact(&mut got).await.expect("read echo");
+            assert_eq!(&got, b"after the NAT rebinding", "echo mismatch");
+        })
+        .await
+        .expect("the original stream did not echo after the rebinding");
+        println!(
+            "nat rebinding: original TCP stream echoed {:.1} ms after the mapping changed",
+            rebound.elapsed().as_secs_f64() * 1000.0
+        );
+        let mut fresh = session
+            .tcp_connect(remote())
+            .await
+            .expect("new tcp connect");
+        echo_once(&mut fresh, b"new stream after the NAT rebinding").await;
+
+        assert_eq!(session.state(), SessionState::Connected);
+        let restarts = offsets(&events, rebound, |e| {
+            matches!(
+                e,
+                SessionEvent::StateChanged(
+                    SessionState::Reconnecting { .. } | SessionState::Connecting
+                ) | SessionEvent::ConnectionExpired
+            )
+        });
+        assert!(restarts.is_empty(), "the session restarted: {restarts:?}");
+        println!("nat rebinding: no reconnect, no expiry, session still connected");
+
+        std::fs::write(barrier.join("echoed"), "echoed\n").expect("write echoed barrier");
+        wait_for_file(&barrier.join("release"), Duration::from_secs(60)).await;
+        drop((stream, fresh));
+        session.disconnect().await.expect("disconnect");
+    })
+    .await
+    .expect("test timed out");
+}
