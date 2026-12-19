@@ -1,5 +1,29 @@
 # Manual, isolated stock ocserv IPv4 and dual-stack lab
 
+## Black-holed path checkpoint
+
+On 2026-12-18 the `--blackhole` case passed three times in a row on the lab VM,
+run the same way as the [managed recovery checkpoint](#managed-recovery-checkpoint),
+with stock ocserv 1.3.0-2 and OpenConnect 9.12-3+deb13u2. With the same test
+binary, `--recovery`, IPv4, `--dual` and `--disjoint` passed again.
+
+- **What happens:** after the first DNS and echo checks, the relay stops
+  forwarding in both directions without a reset or close. It still accepts the
+  client's bytes, so writes succeed. The server advertises a 5-second DPD.
+  Only the client's dead-peer timer can notice: an unanswered probe expires,
+  the session goes `Reconnecting`, gets a cookie from a new stock login, and is
+  `Connected` again over a second relayed connection.
+- **What passed:** exactly one `ConnectionExpired` and no transport error,
+  which shows that the timer detected the loss, not a reset. After that the
+  same checks as the reset case passed: same policy, an old UDP socket
+  refused, DNS, TCP and UDP echo again from the same lease (server counts
+  dns=4, tcp=2, udp=2, nothing rejected), a clean teardown and an unchanged
+  host snapshot.
+- **Limits:** the relay closes its gateway side when the path goes silent,
+  so ocserv frees the session and lease at once instead of waiting out its
+  own DPD. The client sees only silence. This is not a soak, a changed lease,
+  or a real network partition.
+
 ## Managed recovery checkpoint
 
 On 2026-12-17 the `--recovery` case passed three times in a row on the lab VM
@@ -99,6 +123,7 @@ bash scripts/interop/ocserv/run.sh --preflight
 bash scripts/interop/ocserv/run.sh --preflight --dual
 bash scripts/interop/ocserv/run.sh --preflight --disjoint
 bash scripts/interop/ocserv/run.sh --preflight --recovery
+bash scripts/interop/ocserv/run.sh --preflight --blackhole
 
 # Prepare both images before disconnecting. The negative case uses the
 # same dual-stack image, but starts a fresh, independent container.
@@ -110,11 +135,14 @@ bash scripts/interop/ocserv/run.sh --run --dual
 bash scripts/interop/ocserv/run.sh --run --disjoint
 # The recovery case uses the default IPv4 image.
 bash scripts/interop/ocserv/run.sh --run --recovery
+# The black-hole case needs its own image (the server DPD is 5 seconds).
+bash scripts/interop/ocserv/run.sh --prepare --blackhole
+bash scripts/interop/ocserv/run.sh --run --blackhole
 ```
 
 - `--preflight` validates ephemeral PKI, cookie framing, DNS, segmented
   TCP reads, rejected sources and the result checker. It compiles and lists
-  the three ignored stock tests and runs exactly one synthetic loopback
+  the five ignored stock tests and runs exactly one synthetic loopback
   case matching the requested mode. Expect
   `1 passed` and `live gateway NOT RUN`.
 - `--prepare` requires a trusted local Docker Engine at
@@ -204,8 +232,14 @@ bash scripts/interop/ocserv/run.sh --run --recovery
   and writes the cookie to the test's stdin as a 2-byte length and the bytes.
   Exactly one reset, one fresh login and two relayed connections are
   required, plus the same policy, a refused old socket and the full data
-  checks again. It does not test a black-holed path (DPD timeout), a changed
-  lease or reconnection with the same cookie.
+  checks again. It does not test a changed lease or reconnection with the
+  same cookie.
+- `--blackhole`: as `--recovery`, but the server DPD is 5 seconds and on
+  `lab-break-transport` the relay silences the connection instead: it discards
+  the client's bytes, forwards nothing, sends no reset or close to the client,
+  and closes only its gateway side. The test requires exactly one
+  `ConnectionExpired` and a "peer did not respond" loss, never a transport
+  error, then the same reconnect and data checks.
 
 These cases do **not** test native Rust login, Cisco ASA/FTD, DTLS,
 IPv6-only service, SSO, rekey, rebinding or production readiness.

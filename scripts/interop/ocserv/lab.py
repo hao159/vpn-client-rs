@@ -23,7 +23,8 @@ LEASES = ipaddress.ip_network("10.217.0.0/24")
 LEASES6 = ipaddress.ip_network("fd6e:217:50::/48")
 DISJOINT = sys.argv[-1:] == ["--disjoint"]
 DUAL = DISJOINT or sys.argv[-1:] == ["--dual"]
-RECOVERY = sys.argv[-1:] == ["--recovery"]
+BLACKHOLE = sys.argv[-1:] == ["--blackhole"]
+RECOVERY = BLACKHOLE or sys.argv[-1:] == ["--recovery"]
 MODE = sys.argv[-1:] if DUAL or RECOVERY else []
 USER = "fixture"
 CASE = "stock_ocserv_dual_stack_echo" if DUAL else "stock_ocserv_ipv4_echo"
@@ -35,8 +36,8 @@ if DISJOINT:
     CASE = "stock_ocserv_disjoint_ipv6"
     STAGES = ("configured", "disjoint ipv6 refused")
 if RECOVERY:
-    # Data checks before the reset, the reconnect, then the same checks again.
-    CASE = "stock_ocserv_managed_recovery"
+    # Data checks before the break, the reconnect, then the same checks again.
+    CASE = "stock_ocserv_blackhole_recovery" if BLACKHOLE else "stock_ocserv_managed_recovery"
     STAGES = (STAGES[:-1] + ("reconnecting", "reconnected", "same policy", "old socket closed")
               + STAGES[3:-1] + STAGES[-1:])
 # Gateway port the Rust client uses in recovery mode: a relay to ocserv.
@@ -47,7 +48,7 @@ ERRORS = ("metadata", "split policy", "CONNECT refused", "TLS handshake",
           "connection reset", "not connected", "broken pipe", "short read", "other I/O error",
           "DNS timeout", "DNS no records", "DNS failure", "DNS mismatch", "TCP timeout",
           "driver panic", "driver exited", "invalid record", "unsupported record", "record limit",
-          "transport interrupted", "peer closed", "other warning", "session ended",
+          "transport interrupted", "peer closed", "peer silent", "other warning", "session ended",
           "RNG", "TCP payload mismatch", "short UDP send", "UDP reply mismatch", "UDP timeout",
           "policy changed", "old socket open")
 COUNTERS = ("source rejected", "dns", "tcp accepted", "tcp read", "tcp", "udp",
@@ -237,12 +238,14 @@ def cookie_frame(cookie):
 class Relay:
     """Loopback TCP relay to ocserv. It never reads TLS; `reset` aborts the client
     side of every open connection with a TCP reset, as a middlebox dropping the
-    stream would. Only connection counts are kept."""
+    stream would, and `blackhole` keeps it open but silent, as a dead path
+    would. Only connection counts are kept."""
 
     def __init__(self):
         self.listener = socket.create_server(("127.0.0.1", RELAY_PORT))
         self.lock = threading.Lock()
         self.connections = []
+        self.silent = []
         self.accepted = 0
         threading.Thread(target=self.accept, daemon=True).start()
 
@@ -254,34 +257,38 @@ class Relay:
                 return
             upstream = socket.create_connection(("127.0.0.1", 8443), timeout=5)
             upstream.settimeout(None)
-            aborted = threading.Event()
-            reader = threading.Thread(target=self.pump, args=(client, upstream, aborted),
-                                      daemon=True)
-            writer = threading.Thread(target=self.pump, args=(upstream, client, aborted),
-                                      daemon=True)
+            aborted, silenced = threading.Event(), threading.Event()
+            reader = threading.Thread(target=self.pump,
+                                      args=(client, upstream, aborted, silenced), daemon=True)
+            writer = threading.Thread(target=self.pump,
+                                      args=(upstream, client, aborted, silenced), daemon=True)
             with self.lock:
                 self.accepted += 1
-                self.connections.append((client, upstream, reader, aborted))
+                self.connections.append((client, upstream, reader, aborted, silenced))
             reader.start()
             writer.start()
 
     @staticmethod
-    def pump(source, sink, aborted):
+    def pump(source, sink, aborted, silenced):
         try:
             while data := source.recv(65536):
-                sink.sendall(data)
+                # A silenced connection still accepts the client's bytes, so its
+                # writes succeed, but nothing crosses in either direction.
+                if not silenced.is_set():
+                    sink.sendall(data)
         except OSError:
             pass
         finally:
-            # Pass an orderly end on, except while `reset` aborts the connection.
-            if not aborted.is_set():
+            # Pass an orderly end on, except while `reset` aborts the connection
+            # or after `blackhole`: a silent path signals nothing.
+            if not aborted.is_set() and not silenced.is_set():
                 with contextlib.suppress(OSError):
                     sink.shutdown(socket.SHUT_WR)
 
     def reset(self):
         with self.lock:
             connections, self.connections = self.connections, []
-        for client, upstream, reader, aborted in connections:
+        for client, upstream, reader, aborted, _ in connections:
             aborted.set()
             with contextlib.suppress(OSError):
                 client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
@@ -293,6 +300,20 @@ class Relay:
                 client.close()
             with contextlib.suppress(OSError):
                 upstream.shutdown(socket.SHUT_RDWR)
+        return len(connections)
+
+    def blackhole(self):
+        with self.lock:
+            connections, self.connections = self.connections, []
+        for client, upstream, _, _, silenced in connections:
+            silenced.set()
+            # The client sees nothing. Only the gateway side ends, so ocserv
+            # releases the session and its lease at once instead of waiting
+            # for its own dead-peer timeout.
+            with contextlib.suppress(OSError):
+                upstream.shutdown(socket.SHUT_RDWR)
+            # Held open until the fixture exits; closing it would send a FIN.
+            self.silent.append(client)
         return len(connections)
 
     def close(self):
@@ -321,7 +342,7 @@ def stock_login(password):
 
 
 def supervise_recovery(cookie, password, relay):
-    # Each cookie request gets a fresh stock login; one reset is allowed. The
+    # Each cookie request gets a fresh stock login; one break is allowed. The
     # child's stderr is kept for the fixed-marker check and never printed.
     child = sp.Popen(["/fixture/live_ocserv", "--exact", "--ignored", "--nocapture", CASE],
                      stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE,
@@ -340,8 +361,12 @@ def supervise_recovery(cookie, password, relay):
         for line in child.stderr:
             stderr.extend(line)
             if line == b"lab-break-transport\n" and not resets:
-                resets = relay.reset()
-                stage(f"relay reset {resets} connection(s)")
+                if BLACKHOLE:
+                    resets = relay.blackhole()
+                    stage(f"relay silenced {resets} connection(s)")
+                else:
+                    resets = relay.reset()
+                    stage(f"relay reset {resets} connection(s)")
             elif line == b"lab-cookie-request\n" and not logins:
                 logins += 1
                 stage("stock OpenConnect login for a fresh cookie")
@@ -420,6 +445,7 @@ def exercise():
     drops = verify_sources(result, seen, multicast)
     stage(f"verified negotiated sources; inbound drops: {drops}")
     stage("dual IPv4/IPv6 echoes and IPv6 DNS" if DUAL else
+          "IPv4 echoes and DNS before and after a silent path" if BLACKHOLE else
           "IPv4 echoes and DNS before and after recovery" if RECOVERY else
           "IPv4 echoes and IPv4 DNS")
 
