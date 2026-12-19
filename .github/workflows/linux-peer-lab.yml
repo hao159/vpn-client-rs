@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        case: [client-natt, client-fragment, auth-only, cli-auth-only, auth-only-token, dns]
+        case: [client-natt, client-fragment, nat, nat-wireguard, auth-only, cli-auth-only, auth-only-token, dns]
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
@@ -43,6 +43,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
           toolchain: 1.100.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: matrix.case == 'nat-wireguard'
+        with:
+          go-version-file: scripts/interop/netstack-peer/go.mod
+          cache: false
       - run: cargo fetch --locked --quiet
       - name: Run stock peer and exact live test under audit
         env:
@@ -52,7 +57,8 @@ jobs:
         run: |
           umask 077
           case "$LAB_CASE" in
-            client-natt|client-fragment) scripts/interop/run-m3.sh "$LAB_CASE" ;;
+            client-natt|client-fragment|nat) scripts/interop/run-m3.sh "$LAB_CASE" ;;
+            nat-wireguard) scripts/interop/run-nat-wireguard.sh ;;
             dns) scripts/interop/run-m2.sh dns ;;
             auth-only) scripts/interop/run-m2.sh --leak-audit auth-only ;;
             cli-auth-only) scripts/interop/run-m2.sh cli-auth-only ;;

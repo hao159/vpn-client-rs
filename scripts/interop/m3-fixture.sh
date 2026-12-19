@@ -20,11 +20,19 @@
 #   user-env <user> prints the identity exports (EAP id, password file, address) of one
 #                   USERS entry, to be sourced after env
 #   dns-stats       prints the gateway DNS responder's query counts (JSON)
+#   natt-evidence [client-log]
+#                   client-natt and nat: checks the gateway's SA snapshot taken during the
+#                   Rust client's echo; nat also needs the test's log and checks the
+#                   router's translation
+#   nat-client <test-binary> <test-name>
+#                   nat only: runs one exact ignored test, unprivileged, in a container
+#                   behind the router and prints its output
 #   down [run-id]   leak check, then removes everything labelled with the run and deletes
 #                   local keys, passwords and raw logs
 #
-# Environment: VPNRS_VM (except local client-natt), VPNRS_M3_RUN_ID, VPNRS_M3_RUN_DIR,
-# VPNRS_M3_VARIANT=lab|kat|kat-rekey|retry|client-natt (last: disposable local Docker only),
+# Environment: VPNRS_VM (except local client-natt and nat), VPNRS_M3_RUN_ID, VPNRS_M3_RUN_DIR,
+# VPNRS_M3_VARIANT=lab|kat|kat-rekey|retry|client-natt|nat (last two: disposable local
+# Docker only; nat puts the control and the Rust client behind a masquerading router),
 # VPNRS_M3_FAIL_AFTER_STEP=pki|network|gateway|secrets (failure injection for rollback tests).
 #
 # m3-seccomp.json is Docker's default profile (moby/profiles a0fa70805f74,
@@ -35,9 +43,10 @@ set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 # The opt-in local NAT-D lab must not use SSH or a published Docker port:
 # either could mask a client regression behind real address translation.
-if [ "${VPNRS_M3_VARIANT:-lab}" = client-natt ]; then
+case "${VPNRS_M3_VARIANT:-lab}" in client-natt|nat) local_lab=1 ;; *) local_lab=0 ;; esac
+if [ "$local_lab" = 1 ]; then
     if [ "${VPNRS_DISPOSABLE_DOCKER:-}" != 1 ]; then
-        echo "client-natt requires explicit opt-in on a disposable local Docker lab" >&2
+        echo "${VPNRS_M3_VARIANT} requires explicit opt-in on a disposable local Docker lab" >&2
         exit 1
     fi
     unset DOCKER_CONTEXT DOCKER_TLS_VERIFY DOCKER_CERT_PATH
@@ -49,6 +58,7 @@ fi
 FX_TAG="m3-fixture"
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 source "$here/lib-fixture.sh"
+source "$here/nat-lib.sh"
 
 fx_refuse_root
 cmd="${1:-}"
@@ -79,6 +89,10 @@ KAT_REKEY_FIXTURE_PATH="crates/vpn-ipsec/tests/fixtures/kat-rekey-strongswan-6.0
 NET_NAME="vpnrs-m3-${RUN_ID}-net"
 GATEWAY="vpnrs-m3-${RUN_ID}-gw"
 ORACLE="vpnrs-m3-${RUN_ID}-oracle"
+# nat variant only: the internal LAN, its masquerading router and the Rust client.
+LAN_NAME="vpnrs-m3-${RUN_ID}-lan"
+ROUTER="vpnrs-m3-${RUN_ID}-router"
+CLIENT="vpnrs-m3-${RUN_ID}-client"
 RUN_LABEL="vpnrs.m3.run=${RUN_ID}"
 TUN_NET="10.209.0.0/24"
 GW_INNER_IP="10.209.0.1"
@@ -389,7 +403,7 @@ remove_owned_resources() {
     {
         echo "run_id=${RUN_ID}"
         echo "owned_network=${NET_NAME}"
-        echo "owned_containers=${GATEWAY},${ORACLE}"
+        echo "owned_containers=${GATEWAY},${ORACLE},${ROUTER},${CLIENT}"
         echo "remaining_containers=${REMAINING_CONTAINERS:-unknown}"
         echo "remaining_networks=${REMAINING_NETWORKS:-unknown}"
         echo "remaining_local_secrets=${rem_local:-none}"
@@ -420,6 +434,15 @@ bridge_ip() {
 
 natt_evidence() {
     local role="$1" peer="$2" extra=()
+    if [ "$variant" = nat ]; then
+        # shellcheck disable=SC2154 # router_wan comes from the state file
+        nat_mappings "$ROUTER" > "$RUN_DIR/nat-mappings-$role.txt" || return 1
+        extra=("$RUN_DIR/nat-mappings-$role.txt")
+        [ "$role" = oracle ] || extra+=("$3")
+        docker exec "$GATEWAY" cat "/var/log/natt-$role" \
+            | python3 -I "$here/m3-natt-check.py" nat "$role" "$vm_ip" "$router_wan" "$peer" "${extra[@]}"
+        return
+    fi
     if [ "$role" = proto ]; then
         extra=("$RUN_DIR/leak/vpn-client-rs-live_ipsec_echo/trace")
     fi
@@ -429,7 +452,7 @@ natt_evidence() {
 
 cmd_up() {
     variant="${VPNRS_M3_VARIANT:-lab}"
-    case "$variant" in lab|kat|kat-rekey|retry|client-natt) ;; *) fx_die "unknown VPNRS_M3_VARIANT '$variant' (lab, kat, kat-rekey, retry, client-natt)" ;; esac
+    case "$variant" in lab|kat|kat-rekey|retry|client-natt|nat) ;; *) fx_die "unknown VPNRS_M3_VARIANT '$variant' (lab, kat, kat-rekey, retry, client-natt, nat)" ;; esac
     created_any=0
     setup_ok=0
     on_exit() {
@@ -452,7 +475,7 @@ cmd_up() {
     esac
 
     local publish=""
-    if [ "$variant" != client-natt ]; then
+    if [ "$local_lab" != 1 ]; then
         vm_ip="$(resolve_vm_ip)"
         publish="-p '$(publish_spec "$vm_ip" 4500/udp)'"
         python3 -I -c '
@@ -462,7 +485,7 @@ if ipaddress.ip_address(sys.argv[1]) in ipaddress.ip_network(sys.argv[2]):
 ' "$vm_ip" "$TUN_NET" || fx_die "VM address ${vm_ip} lies inside the tunnel subnet ${TUN_NET}"
     fi
 
-    check_no_conflicts "$NET_NAME" "$GATEWAY" "$ORACLE"
+    check_no_conflicts "$NET_NAME" "$GATEWAY" "$ORACLE" "$ROUTER" "$CLIENT"
 
     mkdir -p "$RUN_DIR"
     chmod 700 "$RUN_DIR"
@@ -501,6 +524,9 @@ for s in sys.argv[2].split():
         bridge="$(docker network inspect -f '{{.Id}}' "$NET_NAME")"
         ip -4 route get "$vm_ip" | grep -F " dev br-${bridge:0:12} " | grep -v ' via ' >/dev/null \
             || fx_die "gateway is not directly on the fixture bridge"
+    elif [ "$variant" = nat ]; then
+        vm_ip="$(bridge_ip "$GATEWAY")"
+        gw_port=4500
     else
         gw_port="$(published_port "$GATEWAY" 4500/udp)"
     fi
@@ -518,7 +544,7 @@ for s in sys.argv[2].split():
     local levels="            ike = 2\n            cfg = 2\n            chd = 2\n            net = 1\n            knl = 1"
     local charon_extra="" ike_proposals="default" encap=yes
     case "$variant" in
-        client-natt)
+        client-natt|nat)
             encap=no
             charon_extra="$RAW_ESP"
             if [ "${VPNRS_M3_TEST_FRAGMENT:-0}" = 1 ]; then
@@ -557,7 +583,7 @@ for s in sys.argv[2].split():
     compare_modules before after-start || fx_die "starting charon changed the VM's IPsec modules"
 
     local echo_exec=cat
-    if [ "$variant" = client-natt ]; then
+    if [ "$local_lab" = 1 ]; then
         # Capture the gateway's view while the exact tunnel is active. The
         # self-check is local; only the two assigned virtual addresses count.
         echo_exec=/usr/local/bin/natt-echo
@@ -595,6 +621,13 @@ ECHO
         || fx_die "cannot start the DNS responder inside ${GATEWAY}"
     wait_for_file "$GATEWAY" /var/log/m3-dns-stats.json 25 || fx_die "the DNS responder in ${GATEWAY} did not start"
 
+    local router_wan=""
+    if [ "$variant" = nat ]; then
+        nat_router_up "$NET_NAME" "$LAN_NAME" "$ROUTER" vpnrs.m3 "$RUN_LABEL"
+        router_wan="$NAT_ROUTER_WAN"
+        echo "m3-fixture: router ${ROUTER} masquerades LAN ${NAT_LAN_SUBNET} as ${NAT_ROUTER_WAN} (UDP ports ${NAT_FIRST_PORTS})"
+    fi
+
     {
         printf 'run_id=%q\n' "$RUN_ID"
         printf 'variant=%q\n' "$variant"
@@ -607,6 +640,10 @@ ECHO
         printf 'network_subnets=%q\n' "$subnets"
         printf 'gateway_plugins=%q\n' "$(cat "$RUN_DIR/gw-plugins.txt")"
         printf 'dns_name=%q\n' "$dns_name"
+        printf 'router_wan=%q\n' "$router_wan"
+        printf 'lan_subnet=%q\n' "${NAT_LAN_SUBNET:-}"
+        printf 'wan_subnet=%q\n' "${NAT_WAN_SUBNET:-}"
+        printf 'router_lan=%q\n' "${NAT_ROUTER_LAN:-}"
     } > "$STATE_FILE"
     chmod 600 "$STATE_FILE"
     write_exports
@@ -636,6 +673,10 @@ oracle_steps() {
         < "$here/m3-seccomp.json" || fx_die "cannot start oracle container ${ORACLE}"
     apt_install "$ORACLE" "$PACKAGES"
     check_plugins "$ORACLE"
+    if [ "$variant" = nat ]; then
+        nat_restore
+        nat_attach "$ORACLE" "$network" "$LAN_NAME" "$vm_ip"
+    fi
 
     local proposals="default" esp="default"
     case "$variant" in
@@ -645,7 +686,7 @@ oracle_steps() {
             ;;
     esac
     local conf="$RUN_DIR/oracle-swanctl.conf" oid pfs_conn="" encap=yes extra=""
-    if [ "$variant" = client-natt ]; then
+    if [ "$local_lab" = 1 ]; then
         encap=no
         extra="$RAW_ESP"
     fi
@@ -754,6 +795,8 @@ EOF
     [ "$after" -gt "$before" ] || fx_die "gateway ipsec0 counters did not grow across the echo (${before} -> ${after})"
     if [ "$variant" = client-natt ]; then
         natt_evidence oracle "$(bridge_ip "$ORACLE")" || fx_die "control did not negotiate plain ESP"
+    elif [ "$variant" = nat ]; then
+        natt_evidence oracle "$(nat_ip "$ORACLE" "$LAN_NAME")" || fx_die "control did not detect the router's translation"
     fi
     echo "oracle: tunnel echo returned marker ${marker}"
     echo "userspace-esp: gateway ipsec0 packets ${before} -> ${after}; kernel-libipsec loaded ahead of kernel-netlink; XFRM netlink blocked by seccomp"
@@ -909,8 +952,8 @@ cmd_ipsec0() {
 cmd_sas() {
     load_state
     [ -n "${2:-}" ] || fx_die "usage: m3-fixture.sh sas <eap-id>"
-    if [ "$variant" = client-natt ] && [ "$2" != "$(eap_id proto)" ]; then
-        fx_die "client-natt sas expects only its own proto user"
+    if [ "$local_lab" = 1 ] && [ "$2" != "$(eap_id proto)" ]; then
+        fx_die "${variant} sas expects only its own proto user"
     fi
     sas_count "$2" 1
 }
@@ -1005,6 +1048,44 @@ cmd_dns_stats() {
     vm "docker exec '${GATEWAY}' cat /var/log/m3-dns-stats.json" || fx_die "cannot read the DNS responder's counts"
 }
 
+# Runs one exact ignored test binary as the runner's own uid, with no capability, in a
+# container whose only path to the gateway is the router: cmd_nat_client <binary> <test>.
+cmd_nat_client() {
+    load_state
+    [ "$variant" = nat ] || fx_die "not a nat fixture"
+    local bin="${2:-}" test_name="${3:-}"
+    [ -x "$bin" ] && [ -n "$test_name" ] || fx_die "usage: m3-fixture.sh nat-client <test-binary> <test-name>"
+    nat_restore
+    if ! docker container inspect "$CLIENT" >/dev/null 2>&1; then
+        docker run -d --name "$CLIENT" --label vpnrs.m3=1 --label "$RUN_LABEL" --label vpnrs.m3.role=client \
+            --network "$network" --cap-add NET_ADMIN \
+            -v "$bin:/opt/vpnrs/live-test:ro" -v "$RUN_DIR:$RUN_DIR:ro" "$IMAGE" sleep infinity >/dev/null \
+            || fx_die "cannot start the client container ${CLIENT}"
+        apt_install "$CLIENT" iproute2
+        nat_attach "$CLIENT" "$network" "$LAN_NAME" "$vm_ip"
+    fi
+    local user env=() name
+    user="$(id -u):$(id -g)"
+    [ "$(docker exec --user "$user" "$CLIENT" awk '/^CapEff:/ { print $2 }' /proc/self/status)" = 0000000000000000 ] \
+        || fx_die "the client would run with capabilities"
+    # shellcheck disable=SC1090
+    source "$EXPORTS_FILE"
+    for name in $(compgen -e | grep '^VPNRS_IPSEC_'); do
+        env+=(-e "$name")
+    done
+    VPNRS_M3_VARIANT=nat docker exec --user "$user" -e VPNRS_M3_VARIANT "${env[@]}" "$CLIENT" \
+        /opt/vpnrs/live-test --ignored --exact --nocapture --test-threads=1 "$test_name"
+}
+
+# Restores the router addresses that nat-lib.sh helpers need from the state file.
+# shellcheck disable=SC2154 # the values come from the state file
+nat_restore() {
+    NAT_LAN_SUBNET="$lan_subnet"
+    NAT_WAN_SUBNET="$wan_subnet"
+    NAT_ROUTER_LAN="$router_lan"
+    NAT_ROUTER_WAN="$router_wan"
+}
+
 cmd_down() {
     remove_owned_resources
     echo "m3-fixture down: run=${RUN_ID} removed; no owned containers, networks or local secrets remain"
@@ -1018,12 +1099,18 @@ case "$cmd" in
     sas) cmd_sas "$@" ;;
     ipsec0) cmd_ipsec0 ;;
     natt-evidence)
-        [ "${VPNRS_M3_VARIANT:-lab}" = client-natt ] || fx_die "not a client-natt run"
+        [ "$local_lab" = 1 ] || fx_die "not a client-natt or nat run"
         load_state
-        [ "$variant" = client-natt ] || fx_die "not a client-natt fixture"
-        peer="$(docker network inspect -f '{{(index .IPAM.Config 0).Gateway}}' "$network")"
-        natt_evidence proto "$peer"
+        if [ "$variant" = nat ]; then
+            [ -f "${2:-}" ] || fx_die "usage: m3-fixture.sh natt-evidence <client-log>"
+            natt_evidence proto "$(nat_ip "$CLIENT" "$LAN_NAME")" "$2"
+        else
+            [ "$variant" = client-natt ] || fx_die "not a client-natt fixture"
+            peer="$(docker network inspect -f '{{(index .IPAM.Config 0).Gateway}}' "$network")"
+            natt_evidence proto "$peer"
+        fi
         ;;
+    nat-client) cmd_nat_client "$@" ;;
     env) cmd_env ;;
     user-env) cmd_user_env "$@" ;;
     dns-stats) cmd_dns_stats ;;

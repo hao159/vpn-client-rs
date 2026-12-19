@@ -101,7 +101,7 @@ fn engine_log() {
 }
 
 // strace -yy can annotate a UDP fd with only its inode. On the native Linux
-// NAT-T fixture, sample the kernel's connected tuple on both sides of the echo.
+// NAT-T and NAT fixtures, sample the kernel's connected tuple on both sides of the echo.
 // Match only sockets owned by this test. Never log the namespace's socket list.
 #[cfg(target_os = "linux")]
 fn connected_udp(gateway: SocketAddr) -> (SocketAddr, u64) {
@@ -157,7 +157,10 @@ fn natt_evidence_matches_own_connected_socket() {
 
 #[cfg(target_os = "linux")]
 fn record_natt_socket(phase: &str) {
-    if std::env::var("VPNRS_M3_VARIANT").as_deref() == Ok("client-natt") {
+    if matches!(
+        std::env::var("VPNRS_M3_VARIANT").as_deref(),
+        Ok("client-natt" | "nat")
+    ) {
         let gateway = env("VPNRS_IPSEC_GATEWAY").parse().unwrap();
         let (addr, inode) = connected_udp(gateway);
         audit(&format!("ike-udp/{phase}/{addr}/{gateway}/{inode}"));
