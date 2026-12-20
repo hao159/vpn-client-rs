@@ -1,0 +1,79 @@
+name: Desktop stock peers
+
+# The Rust client on macOS and Windows against stock OpenVPN and strongSwan. Hosted
+# runners cannot reach the lab VM and cannot run Linux containers or a hypervisor, so
+# the peers run in a Debian guest under QEMU's emulator on the same runner, reached
+# only through loopback ports (scripts/interop/desktop-guest/run.py).
+on:
+  pull_request:
+    paths:
+      - "scripts/interop/desktop-guest/**"
+      - "scripts/interop/desktop-stock-peer.py"
+      - ".github/workflows/desktop-stock-peer.yml"
+  push:
+    branches: [ci/desktop-stock-peer]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  stock-peers:
+    name: stock peers (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, windows-2025]
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.100.1
+
+      - name: Install QEMU
+        run: |
+          if ($IsMacOS) {
+            brew install qemu
+            $dir = Split-Path (Get-Command qemu-system-x86_64).Source
+          } else {
+            choco install qemu -y --no-progress
+            $dir = 'C:\Program Files\qemu'
+          }
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & (Join-Path $dir ($IsWindows ? 'qemu-system-x86_64.exe' : 'qemu-system-x86_64')) --version
+          "QEMU_DIR=$dir" >> $env:GITHUB_ENV
+
+      - name: Build the live tests
+        timeout-minutes: 30
+        run: |
+          cargo test --locked -p vpn-client-rs --features openvpn --test live_openvpn --no-run
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked -p vpn-client-rs --features ipsec --test live_ipsec --no-run
+
+      - name: Allow QEMU's loopback forwards through the firewall
+        if: runner.os == 'Windows'
+        run: >
+          New-NetFirewallRule -DisplayName vpnrs-desktop-guest -Direction Inbound
+          -LocalAddress 127.0.0.1 -RemoteAddress 127.0.0.1
+          -Program (Join-Path $env:QEMU_DIR qemu-system-x86_64.exe) -Action Allow | Out-Null
+
+      - name: Run the six cases against the guest's stock peers
+        timeout-minutes: 60
+        run: |
+          $python = $IsWindows ? 'python' : 'python3'
+          & $python -I scripts/interop/desktop-guest/run.py --disposable-loopback-fixture `
+            --work-dir (Join-Path $env:RUNNER_TEMP desktop-guest) `
+            --cache-dir (Join-Path $env:RUNNER_TEMP desktop-guest-cache) `
+            --qemu-dir $env:QEMU_DIR
+          exit $LASTEXITCODE
+
+      - name: Remove the firewall rule
+        if: always() && runner.os == 'Windows'
+        run: Remove-NetFirewallRule -DisplayName vpnrs-desktop-guest -ErrorAction SilentlyContinue

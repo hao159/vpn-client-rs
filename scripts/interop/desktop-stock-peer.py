@@ -9,13 +9,18 @@ import subprocess
 import sys
 
 CASES = {
-    "openvpn-echo": ("live_openvpn", "live_openvpn_echo", "VPNRS_OVPN_REMOTE", 60),
-    "openvpn-dns": ("live_openvpn", "live_openvpn_udp_dns", "VPNRS_OVPN_REMOTE", 60),
-    "openvpn-rebind": ("live_openvpn", "live_openvpn_key_expiry_rebind", "VPNRS_OVPN_REMOTE", 210),
-    "ikev2-echo": ("live_ipsec", "live_ipsec_echo", "VPNRS_IPSEC_GATEWAY", 60),
-    "ikev2-dns": ("live_ipsec", "live_ipsec_udp_dns", "VPNRS_IPSEC_GATEWAY", 60),
-    "ikev2-rebind": ("live_ipsec", "live_reauth_rebind", "VPNRS_IPSEC_GATEWAY", 150),
+    "openvpn-echo": ("live_openvpn", "live_openvpn_echo", "VPNRS_OVPN_REMOTE", 90),
+    "openvpn-dns": ("live_openvpn", "live_openvpn_udp_dns", "VPNRS_OVPN_REMOTE", 90),
+    "openvpn-rebind": ("live_openvpn", "live_openvpn_key_expiry_rebind", "VPNRS_OVPN_REMOTE", 270),
+    "ikev2-echo": ("live_ipsec", "live_ipsec_echo", "VPNRS_IPSEC_GATEWAY", 90),
+    "ikev2-dns": ("live_ipsec", "live_ipsec_udp_dns", "VPNRS_IPSEC_GATEWAY", 90),
+    "ikev2-rebind": ("live_ipsec", "live_reauth_rebind", "VPNRS_IPSEC_GATEWAY", 180),
 }
+# Each suite is built only with its protocol's feature (crates/vpn-client/Cargo.toml).
+FEATURES = {"live_openvpn": "openvpn", "live_ipsec": "ipsec"}
+# On failure, only these lines of the test output are shown: results, assertion
+# messages and the tests' own progress lines, never the captured engine logs.
+EXCERPT = re.compile(r"^(test |thread '|  left|  right|failures:|state |tcp echo|udp echo|dns ok|resolved)")
 
 
 def loopback_socket(value):
@@ -47,7 +52,8 @@ def main():
         return 0
 
     root = Path(__file__).resolve().parents[2]
-    cargo = ["cargo", "test", "--locked", "-p", "vpn-client-rs", "--test", suite]
+    cargo = ["cargo", "test", "--locked", "-p", "vpn-client-rs", "--features", FEATURES[suite],
+             "--test", suite]
     try:
         # Building is separate from peer timeout. Never dump build/test logs
         # from this wrapper: the peer fixture credentials must remain local.
@@ -69,6 +75,10 @@ def main():
           and f"test {case} ... ok" in result.stdout.splitlines()
           and re.search(r"^test result: ok\. 1 passed; 0 failed;", result.stdout, re.MULTILINE))
     print(f"{sys.platform} {args.case}: {'PASS' if ok else 'FAIL (missing exact successful case)'}")
+    if not ok:
+        for line in result.stdout.splitlines():
+            if EXCERPT.match(line):
+                print(f"  {line}")
     return 0 if ok else 1
 
 
