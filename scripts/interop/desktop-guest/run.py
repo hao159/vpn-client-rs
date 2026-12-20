@@ -106,8 +106,10 @@ def fetch_image(cache):
 
 
 def user_data(token):
+    # A Windows checkout may have turned LF into CRLF; the guest's bash and charon want LF.
     files = [{"path": f"/opt/vpnrs/{src.name}", "permissions": mode, "encoding": "b64",
-              "content": base64.b64encode(src.read_bytes()).decode()} for src, mode in GUEST_FILES]
+              "content": base64.b64encode(src.read_bytes().replace(b"\r\n", b"\n")).decode()}
+             for src, mode in GUEST_FILES]
     files.append({"path": "/opt/vpnrs/token", "permissions": "0600", "content": token + "\n"})
     config = {"write_files": files, "runcmd": [["bash", "/opt/vpnrs/peer-setup.sh"]],
               "package_update": False, "package_upgrade": False, "ssh_pwauth": False}
@@ -188,8 +190,12 @@ class Guest:
                     + (f", {last[-1].strip()}" if last else ""))
             if self.proc.poll() is not None:
                 raise RuntimeError(f"QEMU exited with {self.proc.returncode}")
-            if "vpnrs-guest: SETUP FAILED" in self.console_tail(400):
+            tail = self.console_tail(400)
+            if "vpnrs-guest: SETUP FAILED" in tail:
                 raise RuntimeError("the guest setup failed")
+            # cloud-init could not run the setup at all.
+            if "Failed to start cloud-final.service" in tail:
+                raise RuntimeError("cloud-init's final stage failed in the guest")
             try:
                 return self.request("GET", "/versions", timeout=5).decode()
             except OSError:
