@@ -69,4 +69,6 @@ Keep artifacts private under `target/interop-m3/<run-id>/`. Record the
 revision, run ID, peer version and sanitized summary before updating the
 matrix. Missing prerequisites, a translated path or a control that already
 uses UDP are not passes. This test cannot demonstrate support for another
-gateway implementation, raw ESP in the Rust client, or a desktop OS.
+gateway implementation, raw ESP in the Rust client, or a desktop OS. For the
+same gateway behind a real Linux address translator see the
+[NAT lab](interop-nat-lab.md).

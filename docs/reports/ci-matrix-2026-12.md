@@ -105,6 +105,20 @@ echo passed through the **original listener**, and explicit disconnect removed
 the session. The same result (6.2 s, foreground and daemon) was seen locally.
 It is a loopback peer restart, not a new physical network or NAT rebinding.
 
+## Linux NAT lab
+
+[`f363024`, Ubuntu 24.04](https://github.com/hao159/vpn-client-rs/actions/runs/50483287666) passed all eight Linux peer lab jobs,
+including the two [NAT lab](interop-nat-lab.md) cases, as a non-root user
+(the [run at `a989bac`](https://github.com/hao159/vpn-client-rs/actions/runs/50482330826), before review hardening, gave the same result):
+
+| Case | Result |
+| --- | --- |
+| [IKEv2 `nat`](https://github.com/hao159/vpn-client-rs/actions/runs/50483287666/job/155769828927) | strongSwan 6.0.1 saw the stock control as `172.18.0.3:20640` and the Rust client as `172.18.0.3:20757`, both with remote NAT and ESP-in-UDP. The router's `conntrack` table mapped those ports to `172.19.0.3:4500` and to the client's own connected socket `172.19.0.3:50388`. Echo, SA teardown, IPsec module and host snapshot checks passed. |
+| [WireGuard `nat-wireguard`](https://github.com/hao159/vpn-client-rs/actions/runs/50483287666/job/155769829085) | Client socket `172.19.0.3:46253` was first seen by the peer as `172.18.0.3:20991`. After the router moved to `172.18.255.254` and dropped its UDP translations, the peer saw the same socket (same port and inode) as `172.18.255.254:30185`. The original TCP stream echoed 0.7 ms after the change, with no reconnect or expiry; teardown and host snapshot passed. |
+
+The translator is a Linux router in a container, not a home or carrier NAT.
+No IKEv2 rebinding across a changed translation was tested.
+
 ## Stock Linux peers
 
 [`8955dac`](https://github.com/hao159/vpn-client-rs/actions/runs/49125628473)

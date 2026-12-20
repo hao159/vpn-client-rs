@@ -140,9 +140,12 @@ bản vừa kéo về phải tự chạy lại mới được tính.
 | `dns` | OpenVPN: DNS A/AAAA qua IPv4, buộc kết nối TCP khi UDP bị cắt, echo và kiểm tra rò rỉ |
 | `client-fragment` | strongSwan: nhận đủ các mảnh IKE_AUTH, TCP echo, xóa SA và so sánh trạng thái máy |
 | `client-natt` | strongSwan 6.0.1: đối chứng dùng ESP nguyên bản, client Rust dùng ESP trong UDP; phải khớp endpoint và SA lúc echo, rồi xóa SA. Không chứng minh NAT vật lý hoặc FortiGate |
+| `nat` | Đối chứng strongSwan và client Rust nằm sau router Linux thật (MASQUERADE). Gateway chỉ thấy địa chỉ router và cổng đã dịch, đúng với bảng `conntrack` của router; TCP echo, rồi xóa SA ([báo cáo](../reports/interop-nat-lab.md)) |
+| `nat-wireguard` | Cần Go. Peer wireguard-go sau cùng router. Router đổi địa chỉ và dải cổng giữa phiên; cùng socket của client, peer chuyển sang địa chỉ mới, luồng TCP cũ vẫn echo, không kết nối lại |
 
 Kiểm tra mã thoát 0, đúng tên ca, `teardown: PASS` và `host-snapshot: PASS`
-trong `target/interop-m2/<run-id>/summary.txt` hoặc `target/interop-m3/<run-id>/summary.txt`.
+trong `target/interop-m2/<run-id>/summary.txt`, `target/interop-m3/<run-id>/summary.txt`
+hoặc `target/interop-nat/<run-id>/summary.txt`.
 Giữ log thô, ảnh chụp mạng, cấu hình và khóa trong VM. Khi báo lỗi chỉ gửi
 SHA, OS, phiên bản peer, tên ca, trạng thái và thông báo đã ẩn dữ liệu nhạy cảm.
 

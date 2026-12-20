@@ -24,6 +24,12 @@
 // PSK and its address to that new private file. A later process started with -resume
 // and the same -state-file restarts the peer: same keys and address, but no WireGuard
 // session, tunnel connections or profile write. It never reads the client's key.
+//
+// With -listen it binds one IPv4 address and port instead, for an isolated lab network
+// such as the NAT lab, where the client reaches it only through an address
+// translator. Each time a datagram arrives from a source other than the previous
+// datagram's, it logs "datagram source changed to <addr:port>", so the lab can see
+// the client's translated address move.
 package main
 
 import (
@@ -104,6 +110,7 @@ func run() error {
 	wrongPeerKey := fs.Bool("wrong-peer-key", false, "negative control: write an unrelated peer public key into the profile, so no handshake can complete")
 	stateFile := fs.String("state-file", "", "new private file that receives the peer's keys and address, for a later -resume")
 	resume := fs.Bool("resume", false, "restart from -state-file: same keys and address, fresh WireGuard state, no profile write")
+	listenOn := fs.String("listen", "", "bind this IPv4 address:port instead of loopback; only on an isolated lab network")
 	if err := fs.Parse(os.Args[1:]); err != nil {
 		return errUsage
 	}
@@ -116,8 +123,18 @@ func run() error {
 		return fmt.Errorf("invalid -profile %q (allowed: 1-64 of A-Z a-z 0-9 _ -)", *profileName)
 	case *resume && *stateFile == "":
 		return errors.New("-resume requires -state-file")
-	case *resume && (*outer6 || *usePSK || *wrongPeerKey):
+	case *resume && (*outer6 || *usePSK || *wrongPeerKey || *listenOn != ""):
 		return errors.New("-resume takes the address and keys from -state-file only")
+	case *listenOn != "" && *outer6:
+		return errors.New("-listen and -outer6 are exclusive")
+	}
+	var listenAddr netip.AddrPort
+	if *listenOn != "" {
+		var err error
+		listenAddr, err = netip.ParseAddrPort(*listenOn)
+		if err != nil || !listenAddr.Addr().Is4() || listenAddr.Addr().IsUnspecified() || listenAddr.Port() == 0 {
+			return fmt.Errorf("invalid -listen %q: want a specific IPv4 address and a non-zero port", *listenOn)
+		}
 	}
 	// A status file left over from an earlier run must not pass for this run's handshake.
 	if err := os.Remove(*statusFile); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -146,6 +163,9 @@ func run() error {
 		if *outer6 {
 			st.listen = netip.AddrPortFrom(netip.IPv6Loopback(), 0)
 		}
+		if listenAddr.IsValid() {
+			st.listen = listenAddr
+		}
 		if *usePSK {
 			st.psk = new([32]byte)
 			if _, err := rand.Read(st.psk[:]); err != nil {
@@ -168,7 +188,7 @@ func run() error {
 		return fmt.Errorf("create netstack: %w", err)
 	}
 	loopback := st.listen.Addr()
-	bind := &loopbackBind{addr: loopback}
+	bind := &loopbackBind{addr: loopback, lab: listenAddr.IsValid()}
 	dev := device.NewDevice(tun, bind, device.NewLogger(device.LogLevelError, "wireguard: "))
 	defer dev.Close()
 	// The peer has no endpoint: it learns the client's address from the handshake.
@@ -554,7 +574,9 @@ func answerDNS(query []byte) ([]byte, error) {
 // interface. It logs the first datagram in each direction and socket errors, which
 // wireguard-go itself reports only at its verbose level.
 type loopbackBind struct {
-	addr       netip.Addr
+	addr netip.Addr
+	// lab allows the one non-loopback IPv4 address given by -listen.
+	lab        bool
 	mu         sync.Mutex
 	c          *net.UDPConn
 	received   atomic.Bool
@@ -582,10 +604,11 @@ func (b *loopbackBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 		return nil, 0, conn.ErrBindAlreadyOpen
 	}
 	network := "udp4"
-	switch b.addr {
-	case netip.MustParseAddr("127.0.0.1"):
-	case netip.IPv6Loopback():
+	switch {
+	case b.addr == netip.MustParseAddr("127.0.0.1"):
+	case b.addr == netip.IPv6Loopback():
 		network = "udp6"
+	case b.lab && b.addr.Is4():
 	default:
 		return nil, 0, errors.New("the test peer requires a loopback bind")
 	}
@@ -604,6 +627,8 @@ func (b *loopbackBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 	log.Printf("udp buffer requests: %d bytes each, read error=%v, write error=%v",
 		socketBuffer, readErr, writeErr)
 	b.c = c
+	// wireguard-go calls each ReceiveFunc from one goroutine, so last needs no lock.
+	var last netip.AddrPort
 	receive := func(packets [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
 		n, from, err := c.ReadFromUDPAddrPort(packets[0])
 		if err != nil {
@@ -614,7 +639,10 @@ func (b *loopbackBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 		}
 		if !b.received.Swap(true) {
 			log.Printf("first datagram from %s", from)
+		} else if from != last {
+			log.Printf("datagram source changed to %s", from)
 		}
+		last = from
 		sizes[0] = n
 		eps[0] = endpoint(netip.AddrPortFrom(from.Addr().Unmap(), from.Port()))
 		return 1, nil

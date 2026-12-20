@@ -7,7 +7,7 @@ fail() { echo "STOP: $*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null || fail "missing $1"; }
 usage() {
     echo 'usage: bash scripts/interop/verify-local.sh [--preflight|--focused|--recovery|--workspace|--lab-check]' >&2
-    echo '       VPNRS_DISPOSABLE_DOCKER=1 bash scripts/interop/verify-local.sh --lab auth-only|cli-auth-only|auth-only-token|dns|client-natt|client-fragment' >&2
+    echo '       VPNRS_DISPOSABLE_DOCKER=1 bash scripts/interop/verify-local.sh --lab auth-only|cli-auth-only|auth-only-token|dns|client-natt|client-fragment|nat|nat-wireguard' >&2
     exit 2
 }
 mode=${1:---preflight}
@@ -15,7 +15,7 @@ case "$mode" in
     --preflight|--focused|--recovery|--workspace|--lab-check) [[ $# -le 1 ]] || usage ;;
     --lab)
         [[ $# -eq 2 ]] || usage
-        case "$2" in auth-only|cli-auth-only|auth-only-token|dns|client-natt|client-fragment) ;; *) usage ;; esac
+        case "$2" in auth-only|cli-auth-only|auth-only-token|dns|client-natt|client-fragment|nat|nat-wireguard) ;; *) usage ;; esac
         [[ -z ${CI:-}${GITHUB_ACTIONS:-} ]] || fail 'manual --lab only; refusing CI'
         [[ ${VPNRS_DISPOSABLE_DOCKER:-} == 1 ]] || fail 'requires explicit VPNRS_DISPOSABLE_DOCKER=1'
         ;;
@@ -125,7 +125,8 @@ case "$mode" in
         case "$2" in
             auth-only|auth-only-token|dns) scripts/interop/run-m2.sh --leak-audit "$2" ;;
             cli-auth-only) scripts/interop/run-m2.sh cli-auth-only ;;
-            client-natt|client-fragment) scripts/interop/run-m3.sh "$2" ;;
+            client-natt|client-fragment|nat) scripts/interop/run-m3.sh "$2" ;;
+            nat-wireguard) need go; scripts/interop/run-nat-wireguard.sh ;;
         esac
         ;;
 esac
