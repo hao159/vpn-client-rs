@@ -9,7 +9,18 @@ on:
     paths:
       - "scripts/interop/desktop-guest/**"
       - "scripts/interop/desktop-stock-peer.py"
+      # The Linux lab files the guest reuses, and the two test suites it runs.
+      - "scripts/interop/m2-server.conf"
+      - "scripts/interop/m3-swanctl.conf"
+      - "scripts/interop/m3-strongswan.conf"
+      - "scripts/interop/m1-dns-peer.py"
+      - "crates/vpn-client/tests/live_openvpn.rs"
+      - "crates/vpn-client/tests/live_ipsec.rs"
       - ".github/workflows/desktop-stock-peer.yml"
+  # The OpenVPN and IKEv2 engines change too often for a 40-minute job per pull
+  # request; a weekly run catches what they break on macOS and Windows.
+  schedule:
+    - cron: "17 9 * * 1"
   push:
     branches: [ci/desktop-stock-peer]
   workflow_dispatch:

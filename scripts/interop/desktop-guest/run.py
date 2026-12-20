@@ -176,8 +176,16 @@ class Guest:
             return r.read()
 
     def wait_ready(self, limit):
-        deadline = time.monotonic() + limit
+        started = time.monotonic()
+        deadline, report = started + limit, started + 60
         while time.monotonic() < deadline:
+            if time.monotonic() > report:
+                report += 60
+                size = (self.work / "console.log").stat().st_size \
+                    if (self.work / "console.log").exists() else -1
+                last = [l for l in self.console_tail(400).splitlines() if "vpnrs-guest:" in l]
+                log(f"waiting {time.monotonic() - started:.0f} s: console {size} bytes"
+                    + (f", {last[-1].strip()}" if last else ""))
             if self.proc.poll() is not None:
                 raise RuntimeError(f"QEMU exited with {self.proc.returncode}")
             if "vpnrs-guest: SETUP FAILED" in self.console_tail(400):
@@ -207,6 +215,7 @@ class Guest:
                 self.proc.kill()
                 self.proc.wait()
         self.seed.shutdown()
+        self.seed.server_close()
 
 
 def take_materials(guest, client):
@@ -326,6 +335,8 @@ def main():
         guest.start()
         log(f"guest booting (OpenVPN 127.0.0.1:{guest.ovpn}, IKE 127.0.0.1:{guest.ike})")
         versions = guest.wait_ready(args.boot_timeout)
+        # The guest has its files; the seed (which holds the control token) goes away.
+        guest.seed.shutdown()
         log(f"guest ready after {time.monotonic() - started:.0f} s")
         for line in versions.splitlines():
             log(f"peer: {line}")
@@ -355,6 +366,10 @@ def main():
         log(results[-1])
         log("guest console (last lines):")
         print(guest.console_tail(), flush=True)
+        qemu_out = work / "qemu.out"
+        if qemu_out.exists():
+            log("QEMU output:")
+            print(qemu_out.read_text(errors="replace")[-4000:], flush=True)
     finally:
         guest.stop()
         shutil.rmtree(client, ignore_errors=True)
