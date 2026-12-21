@@ -22,6 +22,8 @@ use crate::testing::in_flight::Link;
 use crate::verifier::tests::{GATEWAY, Leaf, TestCa};
 use crate::wire::{Proposal, Transform, payload_type, protocol, transform_type};
 
+#[cfg(feature = "l2tp")]
+mod transport_child;
 mod transport_review;
 
 pub(crate) const IDENTITY: &str = "user@example.test";
@@ -69,6 +71,9 @@ pub(crate) struct Behaviour {
     transport: Option<transport_review::Reply>,
     /// Record IKE_SA_INIT datagrams with the actual UDP endpoints for NAT-D checks.
     observe_natd: bool,
+    /// Answer IKE_SA_INIT with NAT detection notifies: the client address the gateway saw,
+    /// then its own address.
+    natd: Option<(SocketAddr, SocketAddr)>,
     /// Demand a COOKIE before answering.
     cookie: bool,
     /// Answer INVALID_KE_PAYLOAD unless the KE uses this group.
@@ -447,6 +452,18 @@ impl Gateway {
                 notify::FRAGMENTATION_SUPPORTED,
                 vec![],
             )));
+        }
+        if let Some((client, gateway)) = self.b.natd {
+            reply.extend([
+                Payload::Notify(Notify::new(
+                    notify::NAT_DETECTION_SOURCE_IP,
+                    nat_hash(&h.spi_i, &spi_r, gateway),
+                )),
+                Payload::Notify(Notify::new(
+                    notify::NAT_DETECTION_DESTINATION_IP,
+                    nat_hash(&h.spi_i, &spi_r, client),
+                )),
+            ]);
         }
         let response = Self::plain(h, spi_r, &reply);
         let seed = skeyseed(prf, &ni, &nr, &shared);

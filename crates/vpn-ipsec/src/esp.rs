@@ -32,7 +32,7 @@ const HEADER_LEN: usize = 8;
 #[repr(u8)]
 enum Payload {
     TunnelIpv4 = 4,
-    #[cfg(any(test, feature = "l2tp-transport"))]
+    #[cfg(any(test, feature = "l2tp"))]
     TransportUdp = 17,
 }
 /// Next header value of a dummy packet (RFC 4303 §2.6), discarded silently.
@@ -346,5 +346,5 @@ fn append_payload(out: &mut Vec<u8>, inner: &[u8], block: usize, payload: Payloa
 pub(crate) mod l2tp;
 #[cfg(test)]
 mod tests;
-#[cfg(any(test, feature = "l2tp-transport"))]
+#[cfg(any(test, feature = "l2tp"))]
 pub(crate) mod transport;

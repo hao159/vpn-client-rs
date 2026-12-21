@@ -157,6 +157,82 @@ impl Lifetimes {
     }
 }
 
+/// What the CHILD SA carries. The handshake negotiated it; every rekey keeps it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChildKind {
+    /// Tunnel mode: inner IPv4 packets to and from the netstack.
+    Tunnel,
+    /// Transport mode on one UDP flow between these two endpoints (RFC 3193): the
+    /// packet channel carries the UDP payloads, never IP packets.
+    #[cfg(feature = "l2tp")]
+    Transport {
+        local: std::net::SocketAddrV4,
+        remote: std::net::SocketAddrV4,
+    },
+}
+
+impl ChildKind {
+    /// Adds `USE_TRANSPORT_MODE` after the leading `REKEY_SA` notify of our CHILD SA
+    /// rekey request: every CREATE_CHILD_SA of a transport child repeats the mode
+    /// (RFC 7296 §1.3.1). A tunnel request is unchanged.
+    fn mark_request(self, payloads: &mut Vec<Payload>) {
+        #[cfg(feature = "l2tp")]
+        if let ChildKind::Transport { .. } = self {
+            payloads.insert(1, transport_mode());
+        }
+        let _ = payloads;
+    }
+
+    /// Adds `USE_TRANSPORT_MODE` before the selectors of our answer to a gateway rekey.
+    fn mark_answer(self, reply: &mut Vec<Payload>) {
+        #[cfg(feature = "l2tp")]
+        if let ChildKind::Transport { .. } = self {
+            let at = reply
+                .iter()
+                .position(|p| matches!(p, Payload::TsI(_)))
+                .unwrap_or(reply.len());
+            reply.insert(at, transport_mode());
+        }
+        let _ = reply;
+    }
+
+    /// Whether a CREATE_CHILD_SA message for this child keeps its mode and selectors:
+    /// always for a tunnel, whose selectors a rekey may narrow; for a transport child,
+    /// one `USE_TRANSPORT_MODE` and exactly these selectors (TSi of the exchange's
+    /// initiator first).
+    fn kept(self, payloads: &[Payload], tsi: &[TrafficSelector], tsr: &[TrafficSelector]) -> bool {
+        #[cfg(feature = "l2tp")]
+        if let ChildKind::Transport { .. } = self {
+            let mode = payloads
+                .iter()
+                .filter(|p| matches!(p, Payload::Notify(n) if n.kind == crate::l2tp_policy::USE_TRANSPORT_MODE))
+                .collect::<Vec<_>>();
+            let selectors = |want: &[TrafficSelector], tsi: bool| {
+                let found = payloads
+                    .iter()
+                    .filter_map(|p| match (p, tsi) {
+                        (Payload::TsI(ts), true) | (Payload::TsR(ts), false) => Some(ts),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                found.len() == 1 && found[0] == want
+            };
+            return mode == [&transport_mode()] && selectors(tsi, true) && selectors(tsr, false);
+        }
+        let _ = (payloads, tsi, tsr);
+        true
+    }
+}
+
+/// The empty `USE_TRANSPORT_MODE` status notify.
+#[cfg(feature = "l2tp")]
+fn transport_mode() -> Payload {
+    Payload::Notify(crate::wire::Notify::new(
+        crate::l2tp_policy::USE_TRANSPORT_MODE,
+        Vec::new(),
+    ))
+}
+
 /// Everything [`run`] needs.
 pub(crate) struct DriverParams {
     /// The handshake's exchanger; its socket is connected to the gateway, so the kernel
@@ -419,6 +495,7 @@ enum Effect {
 
 struct State {
     ex: Exchanger,
+    kind: ChildKind,
     ike: IkeEntry,
     previous_ike: Option<IkeEntry>,
     redundant_ike: Option<IkeEntry>,
@@ -753,7 +830,7 @@ impl State {
 
     /// Starts our rekey of the current CHILD SA, offering the IKE SA's group.
     async fn start_child_rekey(&mut self) -> vpn_core::Result<()> {
-        let (payloads, offer) = rekey::offer_child(
+        let (mut payloads, offer) = rekey::offer_child(
             self.child.esp.inbound_spi(),
             self.child.cipher,
             self.ike.suite.group,
@@ -762,6 +839,7 @@ impl State {
             &self.rng,
         )
         .map_err(rng_failed)?;
+        self.kind.mark_request(&mut payloads);
         self.send_request(
             Slot::Current,
             exchange::CREATE_CHILD_SA,
@@ -829,7 +907,23 @@ impl State {
                 None => return,
             },
         };
-        match sa.open(datagram, Instant::now().into_std()) {
+        let opened = match self.kind {
+            ChildKind::Tunnel => sa.open(datagram, Instant::now().into_std()),
+            #[cfg(feature = "l2tp")]
+            ChildKind::Transport { local, remote } => crate::esp::transport::open_udp(
+                sa,
+                local,
+                remote,
+                datagram,
+                Instant::now().into_std(),
+                crate::esp::transport::Checksum::ZeroAllowed,
+            )
+            .map(|payload| match payload {
+                Some(p) => EspInbound::Packet(p),
+                None => EspInbound::Dummy,
+            }),
+        };
+        match opened {
             Ok(inbound) => {
                 self.last_rx = Instant::now();
                 if !self.esp_confirmed {
@@ -840,9 +934,23 @@ impl State {
                     self.outbound_on_previous = false;
                     tracing::debug!("first packet on the new child SA; outbound switched");
                 }
+                let allowed = |p: &[u8]| match self.kind {
+                    ChildKind::Tunnel => {
+                        vpn_core::inbound_allowed(p, self.mtu, &self.routes, self.local)
+                    }
+                    #[cfg(feature = "l2tp")]
+                    ChildKind::Transport { .. } => true,
+                };
+                // A transport child reports a datagram with the wrong ports, length or
+                // checksum (and a dummy packet) as Dummy: count it as dropped.
+                #[cfg(feature = "l2tp")]
+                if matches!(self.kind, ChildKind::Transport { .. })
+                    && matches!(inbound, EspInbound::Dummy)
+                {
+                    self.dropped_in += 1;
+                }
                 if let EspInbound::Packet(p) = inbound
-                    && (!vpn_core::inbound_allowed(&p, self.mtu, &self.routes, self.local)
-                        || self.to_netstack.try_send(Bytes::from(p)).is_err())
+                    && (!allowed(&p) || self.to_netstack.try_send(Bytes::from(p)).is_err())
                 {
                     self.dropped_in += 1;
                 }
@@ -1075,13 +1183,22 @@ impl State {
                         Refusal::ChildNotFound(req.spi)
                     });
                 }
-                let (reply, child) = rekey::answer_child(
+                // The gateway's TSi is its own side.
+                if !self
+                    .kind
+                    .kept(payloads, &self.selectors.1, &self.selectors.0)
+                {
+                    tracing::debug!("gateway CHILD SA rekey changes the transport child; refused");
+                    return Err(Refusal::NoProposal);
+                }
+                let (mut reply, child) = rekey::answer_child(
                     &req,
                     ctx,
                     self.child.cipher,
                     |spi| self.spi_taken(spi),
                     &self.rng,
                 )?;
+                self.kind.mark_answer(&mut reply);
                 let esp = EspSa::new(&child).map_err(|_| Refusal::TemporaryFailure)?;
                 let lowest = rekey::lowest_nonce(&req.ni, rekey::nonce(&reply).unwrap_or_default());
                 let entry = ChildEntry::new(esp, child.cipher, self.child_schedule(), Some(lowest));
@@ -1219,7 +1336,17 @@ impl State {
         payloads: &[Payload],
     ) -> vpn_core::Result<()> {
         let target = offer.rekeyed;
-        let result = rekey::complete_child(&mut offer, self.context(slot), payloads);
+        let result =
+            rekey::complete_child(&mut offer, self.context(slot), payloads).and_then(|done| {
+                if self
+                    .kind
+                    .kept(payloads, &self.selectors.0, &self.selectors.1)
+                {
+                    Ok(done)
+                } else {
+                    Err(Declined::Malformed("transport mode or selectors not kept"))
+                }
+            });
         let still_current = self.child.esp.inbound_spi() == target;
         match result {
             Ok((child, lowest)) => {
@@ -1234,9 +1361,10 @@ impl State {
                     group = group.id(),
                     "child SA rekey retried in another group"
                 );
-                let (payloads, offer) = offer
+                let (mut payloads, offer) = offer
                     .rebuilt(group, |spi| self.spi_taken(spi), &self.rng)
                     .map_err(rng_failed)?;
+                self.kind.mark_request(&mut payloads);
                 self.send_request(
                     Slot::Current,
                     exchange::CREATE_CHILD_SA,
@@ -1421,11 +1549,28 @@ impl State {
             (Some(c), true) => &mut c.esp,
             _ => &mut self.child.esp,
         };
-        sa.seal(p, &mut self.out)
+        match self.kind {
+            ChildKind::Tunnel => sa.seal(p, &mut self.out),
+            #[cfg(feature = "l2tp")]
+            ChildKind::Transport { local, remote } => {
+                use crate::esp::transport::{Failure, seal_udp};
+                match seal_udp(sa, local, remote, p, &mut self.out) {
+                    Ok(()) => Ok(()),
+                    Err(Failure::Protection(e)) => Err(e),
+                    Err(Failure::Size) => unreachable!("outbound() bounds the payload"),
+                }
+            }
+        }
     }
 
     async fn outbound(&mut self, p: &[u8]) -> vpn_core::Result<()> {
-        if !vpn_core::outbound_allowed(p, self.mtu, &self.routes) {
+        let allowed = match self.kind {
+            ChildKind::Tunnel => vpn_core::outbound_allowed(p, self.mtu, &self.routes),
+            // An opaque UDP payload: the session above filters what it sends.
+            #[cfg(feature = "l2tp")]
+            ChildKind::Transport { .. } => p.len() <= vpn_core::MAX_IP_PACKET - 28,
+        };
+        if !allowed {
             self.dropped_out += 1;
             return Ok(());
         }
@@ -1538,6 +1683,11 @@ fn send_delete_with(
 /// deleting the SA in use, an unanswered request, an SA expiring without a rekey, or the
 /// gateway's authentication lifetime running low.
 pub(crate) async fn run(params: DriverParams) -> vpn_core::Result<()> {
+    run_with_kind(params, ChildKind::Tunnel).await
+}
+
+/// [`run`] for a CHILD SA of `kind`.
+pub(crate) async fn run_with_kind(params: DriverParams, kind: ChildKind) -> vpn_core::Result<()> {
     let DriverParams {
         exchanger,
         ike,
@@ -1561,6 +1711,7 @@ pub(crate) async fn run(params: DriverParams) -> vpn_core::Result<()> {
     let ike_schedule = Schedule::new(lifetimes.ike, lifetimes.ike_jitter, &rng);
     let mut st = State {
         ex: exchanger,
+        kind,
         ike: IkeEntry {
             spi_i: ike.spi_i,
             spi_r: ike.spi_r,
@@ -1657,3 +1808,5 @@ pub(crate) async fn run(params: DriverParams) -> vpn_core::Result<()> {
 
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, feature = "l2tp"))]
+mod transport_tests;
