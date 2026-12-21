@@ -43,7 +43,7 @@ flowchart LR
 | # | Phase | Status |
 |---|-------|--------|
 | 1 | [Spike and ADR 0012](./phase-01-spike-and-adr.md) | Completed |
-| 2 | [Driver transport child](./phase-02-driver-transport-child.md) | Pending |
+| 2 | [Driver transport child](./phase-02-driver-transport-child.md) | Completed |
 | 3 | [L2TP/PPP session layer](./phase-03-l2tp-ppp-session-layer.md) | Pending |
 | 4 | [Public L2TP engine](./phase-04-public-l2tp-engine.md) | Pending |
 | 5 | [Stock guest interop](./phase-05-stock-guest-interop.md) | Pending |

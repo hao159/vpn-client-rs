@@ -1,7 +1,7 @@
 ---
 phase: 2
 title: "Driver transport child"
-status: pending
+status: completed
 priority: P1
 effort: "32h"
 dependencies: [1]
@@ -129,6 +129,20 @@ Give the M7 IKEv2 driver a second child kind: a transport-mode CHILD SA with exa
   - `ak host gate -- cargo clippy --locked --offline -p vpn-ipsec --all-features --all-targets -- -D warnings`
   - `cargo fmt --all -- --check`
   - The `Linux peer lab` workflow runs only on pushes to `ci/linux-peer-lab`. Run `git push -f origin HEAD:ci/linux-peer-lab`, then wait with `gh run watch <id> --exit-status` (the id comes from `gh run list --branch ci/linux-peer-lab --limit 1 --json databaseId --jq '.[0].databaseId'`). It must exit 0 with every matrix case green.
+
+## Deviations recorded at completion
+
+kongming reviewed these at the phase checkpoint (2026-12-20) and found no conflict with a user decision or ADR 0012.
+
+1. **Test location.** The handshake-level tests of Tasks 2.2 and 2.5 need the in-test gateway double, so they live in `handshake/tests/transport_child.rs`. The driver tests of Tasks 2.3 and 2.4 live in `driver/transport_tests.rs`. The Verify counts of Tasks 2.2–2.5 apply to the two filters together: `ak host gate -- cargo test --locked --offline -p vpn-ipsec --lib --features l2tp -- driver::transport_tests handshake::tests::transport_child`. At completion: 18 + 11 = 29 passed, 0 failed.
+2. **In-memory negotiation.** `Offer::new` refuses loopback endpoints, so the IKE_AUTH negotiation tests run in memory. Over loopback, `establish_child` is tested through the NAT check: translated and missing NAT detection fail closed, and an untranslated path passes on the first attempt and then stops at the loopback refusal. No test yet carries a transport IKE_AUTH through `establish_child`; phase 4 Task 4.4 must.
+3. **Rekey mode checks.** The checks live in `driver.rs` as `ChildKind::{mark_request, mark_answer, kept}`, not as a mode parameter on `rekey::offer_child`, `answer_child` and `complete_child`. `rekey.rs`, `engine.rs` and the lab `renewal.rs` are unchanged.
+4. **Zero UDP checksum.** It is accepted only on the driver path (`Checksum::ZeroAllowed`). The private lab `Transport::open` still refuses it until phase 6 removes that path.
+5. **`ChildKind` shape.** It is `Transport { local: SocketAddrV4, remote: SocketAddrV4 }`, holding both selector endpoints, not `Transport { local_port }`.
+6. **Driver entry.** The kind reaches the driver through `driver::run_with_kind(params, kind)`; `DriverParams` is unchanged. The handshake takes `handshake::establish_child(.., ChildRequest::Transport { local_port })`.
+7. **NAT retries.** The IKE_SA_INIT reply is unauthenticated, so a NAT mismatch restarts the exchange like any unauthenticated failure. It returns `Unsupported("L2TP/IPsec through NAT")` after the third attempt. No identity or credential is sent on any attempt.
+
+Contract for later phases: the driver drops and counts a transport payload when `len + 28 > mtu`, so the `mtu` passed to the driver must cover the inner MTU plus the PPP and L2TP headers plus 28.
 
 ## Risk Assessment
 

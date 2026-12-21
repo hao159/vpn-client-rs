@@ -41,7 +41,7 @@ There is no CLI or daemon support (user decision).
 ## Tasks
 
 ### Task 4.1 — Engine type
-- Goal: `L2tpEngine::new(config)` for one-shot use and `L2tpEngine::new_rebinding(config)`, mirroring `SstpEngine`. `connect` runs the driver with `ChildKind::Transport { local_port }` plus `l2tp_session::run`, and returns `EstablishedTunnel` with the session's `TunnelConfig`. Capabilities: `ProtocolKind::L2tp`, `Userspace`, `ipv4: true`, `ipv6: false`, `interactive_auth` the same as `IpsecEngine`.
+- Goal: `L2tpEngine::new(config)` for one-shot use and `L2tpEngine::new_rebinding(config)`, mirroring `SstpEngine`. `connect` runs `handshake::establish_child(.., ChildRequest::Transport { local_port })`, then `driver::run_with_kind(params, ChildKind::Transport { local, remote })` (local:`local_port` and gateway:1701, the negotiated selectors) plus `l2tp_session::run`. The driver `mtu` must be at least the inner MTU plus the PPP and L2TP headers plus 28: the driver drops and counts any transport payload where `len + 28 > mtu`, and returns `EstablishedTunnel` with the session's `TunnelConfig`. Capabilities: `ProtocolKind::L2tp`, `Userspace`, `ipv4: true`, `ipv6: false`, `interactive_auth` the same as `IpsecEngine`.
 - `L2tpConfig` fields: `ipsec: IpsecConfig`, `ppp: EapTls`, `routes: Vec<Ipv4Net>` (required, non-empty), `local_port: u16` (default 1701). It has a redacted `Debug`.
 - Success criteria: `cargo check -p vpn-ipsec --features l2tp` passes, and a unit test `l2tp_config_debug_is_redacted` passes.
 - Verify: `ak host gate -- cargo test --locked --offline -p vpn-ipsec --lib --features l2tp l2tp_engine::` exits 0 with at least 1 passed.
@@ -74,6 +74,7 @@ There is no CLI or daemon support (user decision).
   - `session.resolve()` through IPCP DNS;
   - a forced transport break with one reconnect, the same lease, and the old socket refused;
   - a clean disconnect with CDN, StopCCN and IKE DELETE observed by the peer.
+- Loopback constraint: `Offer::new` refuses loopback and equal local and peer addresses, so an in-process connect over 127.0.0.1 stops before IKE_AUTH. Decide the test seam at the start of this task. The default is a `testing`-feature seam that lets the scripted peer test use loopback; do not loosen `Offer::new` for production. If no seam is acceptable, STOP and consult kongming before moving the test to the guest lab. This is the first test to carry a transport IKE_AUTH through `establish_child`.
 - Target files: `crates/vpn-client/tests/l2tp.rs`.
 - Success criteria: tests `managed_l2tp_session_echoes_resolves_and_recovers` and `a_detected_nat_fails_closed_with_unsupported` pass.
 - Verify: same command as 4.3, at least 6 passed.

@@ -116,7 +116,7 @@ Build a long-lived L2TP/PPP session task that sits between the phase 2 driver ch
 
 ### Task 3.5 — Session survives driver rekeys
 - Goal: a CHILD rekey and an IKE rekey in the driver are invisible to the session. No packet is dropped from the session's point of view except those in flight on the old SA.
-- Target files: `l2tp_session/tests.rs`, using the phase 2 transport rig with shortened lifetimes (`Setup` helpers like `child_lifetime` and `ike_lifetime` in `driver/tests.rs`; add transport equivalents in `driver/transport_tests.rs`, not in `driver/tests.rs`).
+- Target files: `l2tp_session/tests.rs`, using the phase 2 transport rig with shortened lifetimes (`Setup` helpers like `child_lifetime` and `ike_lifetime` in `driver/tests.rs`; add transport equivalents in `driver/transport_tests.rs`, not in `driver/tests.rs`). The transport `Rig`, `rig()` and peer helpers in `driver/transport_tests.rs` are private, and there is no `ike_lifetime` helper yet: widen their visibility to `pub(crate)` and add it there.
 - Success criteria: test `session_keeps_echoing_across_child_and_ike_rekey` passes with the same lease and the same L2TP tunnel and session ids before and after.
 - Verify: same command as 3.4, at least 6 passed.
 
