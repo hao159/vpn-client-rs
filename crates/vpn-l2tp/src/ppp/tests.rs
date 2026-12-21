@@ -3,7 +3,12 @@
 use super::*;
 use crate::{Gateway, Ids, Message, wire};
 use rustls::ServerConnection;
-use std::{cell::RefCell, num::NonZeroU16, rc::Rc};
+use std::{
+    cell::RefCell,
+    num::NonZeroU16,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 #[path = "../../tests/common/eap_tls.rs"]
 mod peer;
@@ -76,6 +81,10 @@ struct Client {
 
 impl Client {
     fn new(auth: EapTls) -> Self {
+        Self::with(auth, PppOptions::default())
+    }
+
+    fn with(auth: EapTls, options: PppOptions) -> Self {
         let wire = Tokens::default();
         let ids = Ids {
             tunnel: nz(10),
@@ -90,7 +99,7 @@ impl Client {
         ] {
             call.receive(&wire.issue(frame)).unwrap();
         }
-        let (setup, token) = PppSetup::start(call, auth).unwrap();
+        let (setup, token) = PppSetup::start_with(call, auth, options).unwrap();
         assert_eq!(wire.unwrap_ppp(token), CONFIGURE);
         Self { setup, wire }
     }
@@ -165,7 +174,8 @@ fn mutual_tls_then_matched_success_then_two_way_ipcp() {
         PppLink {
             local: Ipv4Addr::new(192, 0, 2, 2),
             remote: Ipv4Addr::new(192, 0, 2, 1),
-            peer_mru: 1024
+            peer_mru: 1024,
+            dns: Vec::new(),
         }
     );
 }
@@ -202,6 +212,25 @@ fn no_success_without_protected_indicator_and_matching_identifier() {
         assert_eq!(client.setup.phase(), Phase::Closed);
         assert!(client.setup.finish().is_none());
     }
+}
+
+#[test]
+fn eap_policy_option_admits_the_incremented_success_id() {
+    let options = PppOptions {
+        eap: EapTlsPolicy {
+            allow_tls12: true,
+            success_id_plus_one: true,
+        },
+        ..PppOptions::default()
+    };
+    let (auth, mut tls) = identities(true);
+    let mut client = Client::with(auth, options);
+    let id = client.tls(&mut tls).unwrap();
+    let first = client
+        .send(&[0xc2, 0x27, 3, id.wrapping_add(1), 0, 4])
+        .unwrap()
+        .unwrap();
+    assert_eq!(first, Ipcp::start(1).1);
 }
 
 #[test]
@@ -301,4 +330,294 @@ fn invalid_profile_and_early_start_refused() {
         PppSetup::start(client.setup.call, auth),
         Err(PppError::Authentication)
     ));
+}
+
+#[test]
+fn peer_terminate_during_setup_is_acked_and_the_call_comes_back() {
+    let mut client = Client::new(identities(true).0);
+    client.lcp();
+    let terminate = [0xc0, 0x21, 5, 3, 0, 4];
+    assert_eq!(
+        client.send(&terminate),
+        Ok(Some(vec![255, 3, 0xc0, 0x21, 6, 3, 0, 4]))
+    );
+    assert_eq!(client.setup.phase(), Phase::Closed);
+    assert_eq!(client.send(&IDENTITY), Err(PppError::State));
+    assert_eq!(client.setup.retransmit(), Err(PppError::State));
+    let mut call = client.setup.into_call();
+    assert_eq!(call.phase(), Phase::Ppp, "the call itself stays open");
+    assert!(call.request_disconnect().is_ok());
+}
+
+#[test]
+fn unknown_lcp_code_during_setup_gets_code_reject_and_setup_goes_on() {
+    let mut client = Client::new(identities(true).0);
+    let unknown = [0xc0, 0x21, 12, 4, 0, 6, 0xaa, 0xbb];
+    assert_eq!(
+        client.send(&unknown),
+        Ok(Some(vec![
+            255, 3, 0xc0, 0x21, 7, 1, 0, 10, 12, 4, 0, 6, 0xaa, 0xbb
+        ]))
+    );
+    client.lcp();
+    assert_ne!(client.setup.phase(), Phase::Closed);
+}
+
+#[test]
+fn a_refused_start_hands_the_call_back() {
+    let client = Client::new(identities(true).0);
+    let mut auth = identities(true).0;
+    auth.identity.clear();
+    let Err((mut call, error)) =
+        PppSetup::try_start(client.setup.into_call(), auth, PppOptions::default())
+    else {
+        panic!("an empty identity is refused");
+    };
+    assert_eq!(error, PppError::Authentication);
+    assert!(call.request_disconnect().is_ok());
+}
+
+const CCP: [u8; 10] = [0x80, 0xfd, 1, 1, 0, 8, 18, 4, 0, 1];
+const IPV6CP: [u8; 16] = [0x80, 0x57, 1, 1, 0, 14, 1, 10, 1, 2, 3, 4, 5, 6, 7, 8];
+
+fn protocol_reject(id: u8, frame: &[u8]) -> Vec<u8> {
+    let len = (4 + frame.len()) as u16;
+    [&[255, 3, 0xc0, 0x21, 8, id][..], &len.to_be_bytes(), frame].concat()
+}
+
+/// Run LCP and mutual EAP-TLS to the EAP-Success, then return the client
+/// with its first IPCP request.
+fn authenticated(options: PppOptions, before_tls: &[u8]) -> (Client, Vec<u8>) {
+    let (auth, mut tls) = identities(true);
+    let mut client = Client::with(auth, options);
+    client.lcp();
+    if !before_tls.is_empty() {
+        let reply = client.send(before_tls).unwrap().unwrap();
+        assert_eq!(reply, protocol_reject(1, before_tls));
+    }
+    let id = peer::handshake(&mut tls, |packet| client.eap(packet)).unwrap();
+    let first = client.send(&[0xc2, 0x27, 3, id, 0, 4]).unwrap().unwrap();
+    (client, first)
+}
+
+#[test]
+fn unknown_lcp_option_gets_config_reject() {
+    let mut client = Client::new(identities(true).0);
+    // Stock pppd: mru, asyncmap, auth eap, magic, pcomp, accomp; plus an
+    // unassigned option type.
+    let stock = [
+        0xc0, 0x21, 1, 1, 0, 32, 1, 4, 4, 0, 2, 6, 0, 0, 0, 0, 3, 4, 0xc2, 0x27, 5, 6, 1, 2, 3, 4,
+        7, 2, 8, 2, 200, 4, 9, 9,
+    ];
+    assert_eq!(
+        client.send(&stock).unwrap().unwrap(),
+        [
+            255, 3, 0xc0, 0x21, 4, 1, 0, 18, 2, 6, 0, 0, 0, 0, 7, 2, 8, 2, 200, 4, 9, 9
+        ]
+    );
+    // pppd then asks again without them, and gets an Ack.
+    let request = [
+        0xc0, 0x21, 1, 2, 0, 18, 1, 4, 4, 0, 3, 4, 0xc2, 0x27, 5, 6, 1, 2, 3, 4,
+    ];
+    let mut ack = request.to_vec();
+    ack[2] = 2;
+    assert_eq!(client.send(&request).unwrap().unwrap()[2..], ack);
+    assert_eq!(client.setup.phase(), Phase::Ppp);
+}
+
+#[test]
+fn ccp_and_ipv6cp_get_protocol_reject_and_the_link_stays() {
+    // Before LCP is open, unknown protocols are silently discarded.
+    let mut early = Client::new(identities(true).0);
+    assert_eq!(early.send(&CCP), Ok(None));
+
+    // CCP right after LCP opens, before authentication.
+    let (mut client, first) = authenticated(PppOptions::default(), &CCP);
+    assert_eq!(first, Ipcp::start(1).1);
+    // Stock pppd: VJ before the address, then IPV6CP before IPCP completes.
+    let vj = [
+        0x80, 0x21, 1, 1, 0, 16, 2, 6, 0, 0x2d, 0x0f, 1, 3, 6, 192, 0, 2, 1,
+    ];
+    assert_eq!(
+        client.send(&vj).unwrap().unwrap(),
+        [255, 3, 0x80, 0x21, 4, 1, 0, 10, 2, 6, 0, 0x2d, 0x0f, 1]
+    );
+    assert_eq!(
+        client.send(&IPV6CP).unwrap().unwrap(),
+        protocol_reject(2, &IPV6CP)
+    );
+    let mut request = client
+        .send(&[0x80, 0x21, 3, 1, 0, 10, 3, 6, 192, 0, 2, 2])
+        .unwrap()
+        .unwrap();
+    request[4] = 2;
+    assert_eq!(client.send(&request), Ok(None));
+    let address = [0x80, 0x21, 1, 2, 0, 10, 3, 6, 192, 0, 2, 1];
+    assert_eq!(client.send(&address).unwrap().unwrap()[4], 2);
+
+    let now = Instant::now();
+    let (call, link, mut control) = client.setup.open(now).unwrap();
+    assert_eq!(call.phase(), Phase::Ppp);
+    assert_eq!(link.local, Ipv4Addr::new(192, 0, 2, 2));
+    // After IPCP the same protocols are still rejected, with fresh ids.
+    assert_eq!(
+        control.receive(&IPV6CP),
+        Ok(PppFrame::Reply(protocol_reject(3, &IPV6CP)))
+    );
+    let framed = [&[255, 3][..], &CCP].concat();
+    assert_eq!(
+        control.receive(&framed),
+        Ok(PppFrame::Reply(protocol_reject(4, &CCP)))
+    );
+    // A long frame is cut to the peer MRU (1024).
+    let mut long = vec![0x80, 0x57];
+    long.resize(1500, 7);
+    let PppFrame::Reply(reject) = control.receive(&long).unwrap() else {
+        panic!("expected a Protocol-Reject");
+    };
+    assert_eq!(reject.len() - 2, 1024 + 2);
+    assert_eq!(&reject[6..8], &1024u16.to_be_bytes());
+    // The link still carries IPv4.
+    let ip = [255, 3, 0, 0x21, 0x45, 0];
+    assert_eq!(control.receive(&ip), Ok(PppFrame::Ipv4(&ip[4..])));
+    assert_eq!(control.poll(now), Ok(None));
+}
+
+#[test]
+fn peer_echo_request_is_answered() {
+    let now = Instant::now();
+    let magic = [1, 2, 3, 4];
+    let mut control = PppLinkControl::new(magic, 1024, Ipcp::start(1).0, 0, now);
+    let echo = [0xc0, 0x21, 9, 7, 0, 11, 1, 2, 3, 4, 0xaa, 0xbb, 0xcc];
+    assert_eq!(
+        control.receive(&echo),
+        Ok(PppFrame::Reply(vec![
+            255, 3, 0xc0, 0x21, 10, 7, 0, 11, 0, 0, 0, 0, 0xaa, 0xbb, 0xcc
+        ]))
+    );
+    // Padding past the LCP length is not echoed back.
+    let padded = [&[255, 3][..], &echo, &[0xee, 0xee]].concat();
+    assert_eq!(
+        control.receive(&padded),
+        Ok(PppFrame::Reply(vec![
+            255, 3, 0xc0, 0x21, 10, 7, 0, 11, 0, 0, 0, 0, 0xaa, 0xbb, 0xcc
+        ]))
+    );
+    // A foreign magic (a looped-back link) or a truncated echo is dropped.
+    let foreign = [0xc0, 0x21, 9, 8, 0, 8, 9, 9, 9, 9];
+    assert_eq!(control.receive(&foreign), Ok(PppFrame::Discarded));
+    assert_eq!(control.receive(&echo[..8]), Ok(PppFrame::Discarded));
+    // A large echo is answered within the peer MRU.
+    let mut big = vec![0xc0, 0x21, 9, 9, 0x05, 0xdc, 1, 2, 3, 4];
+    big.resize(2 + 1500, 0x55);
+    let PppFrame::Reply(reply) = control.receive(&big).unwrap() else {
+        panic!("expected an Echo-Reply");
+    };
+    assert_eq!(reply.len(), 4 + 1024);
+    // Termination is acknowledged and ends the link for good.
+    let terminate = [0xc0, 0x21, 5, 1, 0, 4];
+    assert_eq!(
+        control.receive(&terminate),
+        Ok(PppFrame::Terminated(vec![255, 3, 0xc0, 0x21, 6, 1, 0, 4]))
+    );
+    assert_eq!(control.receive(&echo), Err(PppLinkError::Closed));
+}
+
+#[test]
+fn unknown_lcp_codes_get_code_reject_on_the_open_link() {
+    let now = Instant::now();
+    let mut control = PppLinkControl::new([1, 2, 3, 4], 8, Ipcp::start(1).0, 4, now);
+    let identification = [0xc0, 0x21, 12, 3, 0, 8, 0, 0, 0, 0];
+    assert_eq!(
+        control.receive(&identification),
+        Ok(PppFrame::Reply(vec![
+            255, 3, 0xc0, 0x21, 7, 5, 0, 8, 12, 3, 0, 8
+        ])),
+        "the rejected packet is cut to the peer MRU"
+    );
+    let time_remaining = [0xc0, 0x21, 13, 4, 0, 4];
+    assert_eq!(
+        control.receive(&time_remaining),
+        Ok(PppFrame::Reply(vec![
+            255, 3, 0xc0, 0x21, 7, 6, 0, 8, 13, 4, 0, 4
+        ]))
+    );
+    // A renegotiation still ends the link.
+    let request = [0xc0, 0x21, 1, 9, 0, 4];
+    assert_eq!(control.receive(&request), Err(PppLinkError::Closed));
+}
+
+#[test]
+fn three_missed_echo_replies_end_the_link() {
+    let start = Instant::now();
+    let interval = Duration::from_secs(20);
+    let magic = [1, 2, 3, 4];
+    let mut control = PppLinkControl::new(magic, 1500, Ipcp::start(1).0, 0, start);
+    assert_eq!(control.next_poll(), start + interval);
+    assert_eq!(
+        control.poll(start + interval - Duration::from_millis(1)),
+        Ok(None)
+    );
+    let request = |id: u8| Some(vec![255, 3, 0xc0, 0x21, 9, id, 0, 8, 0, 0, 0, 0]);
+
+    // A reply to any outstanding request restores the count.
+    assert_eq!(control.poll(start + interval), Ok(request(1)));
+    assert_eq!(control.poll(start + interval * 2), Ok(request(2)));
+    let reply = [0xc0, 0x21, 10, 1, 0, 8, 1, 2, 3, 4];
+    assert_eq!(control.receive(&reply), Ok(PppFrame::Discarded));
+
+    // A stalled caller gets one request, not a burst, and the next is
+    // scheduled from that poll.
+    let late = start + interval * 10;
+    assert_eq!(control.poll(late), Ok(request(3)));
+    assert_eq!(control.poll(late), Ok(None));
+    assert_eq!(control.next_poll(), late + interval);
+    // A reply with a foreign magic or an unknown id proves nothing.
+    let foreign = [0xc0, 0x21, 10, 3, 0, 8, 9, 9, 9, 9];
+    assert_eq!(control.receive(&foreign), Ok(PppFrame::Discarded));
+    let unknown = [0xc0, 0x21, 10, 4, 0, 8, 1, 2, 3, 4];
+    assert_eq!(control.receive(&unknown), Ok(PppFrame::Discarded));
+    assert_eq!(control.poll(late + interval), Ok(request(4)));
+    assert_eq!(control.poll(late + interval * 2), Ok(request(5)));
+    assert_eq!(
+        control.poll(late + interval * 3),
+        Err(PppLinkError::Unresponsive)
+    );
+    assert_eq!(control.receive(&reply), Err(PppLinkError::Closed));
+    assert_eq!(control.poll(late + interval * 4), Err(PppLinkError::Closed));
+}
+
+#[test]
+fn dns_option_reaches_the_link_and_a_lost_ipcp_ack_is_repeated() {
+    let options = PppOptions {
+        request_dns: true,
+        ..PppOptions::default()
+    };
+    let (mut client, first) = authenticated(options, &[]);
+    assert_eq!(first, Ipcp::with_dns(1).1);
+    let nak = [
+        0x80, 0x21, 3, 1, 0, 22, 3, 6, 192, 0, 2, 2, 129, 6, 198, 51, 100, 1, 131, 6, 198, 51, 100,
+        2,
+    ];
+    let mut request = client.send(&nak).unwrap().unwrap();
+    let retry = client.setup.retransmit().unwrap().unwrap();
+    assert_eq!(client.wire.unwrap_ppp(retry), request);
+    request[4] = 2;
+    assert_eq!(client.send(&request), Ok(None));
+    let address = [0x80, 0x21, 1, 2, 0, 10, 3, 6, 192, 0, 2, 1];
+    let ack = client.send(&address).unwrap().unwrap();
+    let (_, link, mut control) = client.setup.open(Instant::now()).unwrap();
+    assert_eq!(
+        link.dns,
+        [
+            Ipv4Addr::new(198, 51, 100, 1),
+            Ipv4Addr::new(198, 51, 100, 2)
+        ]
+    );
+    // Our Ack was lost: the repeated request gets the same Ack; a repeated
+    // Ack of ours is ignored; any other IPCP is a renegotiation.
+    assert_eq!(control.receive(&address), Ok(PppFrame::Reply(ack)));
+    assert_eq!(control.receive(&request[2..]), Ok(PppFrame::Discarded));
+    let other = [0x80, 0x21, 1, 3, 0, 10, 3, 6, 192, 0, 2, 9];
+    assert_eq!(control.receive(&other), Err(PppLinkError::Closed));
 }

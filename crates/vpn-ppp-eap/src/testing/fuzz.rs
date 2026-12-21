@@ -63,7 +63,7 @@ fn framed<B: AsRef<[u8]>>(items: &[B]) -> Vec<u8> {
 }
 
 /// An EAP-TLS request: flags, the optional total length, then `data`.
-fn tls_request(id: u8, flags: u8, total: Option<u32>, data: &[u8]) -> Vec<u8> {
+pub(crate) fn tls_request(id: u8, flags: u8, total: Option<u32>, data: &[u8]) -> Vec<u8> {
     let mut request = vec![1, id, 0, 0, 13, flags];
     if let Some(total) = total {
         request.extend_from_slice(&total.to_be_bytes());

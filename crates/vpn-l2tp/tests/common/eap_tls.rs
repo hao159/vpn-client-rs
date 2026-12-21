@@ -61,6 +61,16 @@ pub(super) fn identities(mutual: bool) -> (EapTls, ServerConnection) {
 
 pub(super) fn handshake<E>(
     tls: &mut ServerConnection,
+    eap: impl FnMut(&[u8]) -> Result<Vec<u8>, E>,
+) -> Result<u8, E> {
+    handshake_ending_at(tls, None, eap)
+}
+
+/// [handshake], but the last request, the one the EAP-Success follows, takes
+/// the identifier `last` when given, so a test can make the Success id wrap.
+pub(super) fn handshake_ending_at<E>(
+    tls: &mut ServerConnection,
+    last: Option<u8>,
     mut eap: impl FnMut(&[u8]) -> Result<Vec<u8>, E>,
 ) -> Result<u8, E> {
     let mut id = 2;
@@ -94,6 +104,12 @@ pub(super) fn handshake<E>(
         for (n, part) in outgoing.chunks(113).enumerate() {
             id += 1;
             let more = (n + 1) * 113 < outgoing.len();
+            if !more
+                && !tls.is_handshaking()
+                && let Some(last) = last
+            {
+                id = last;
+            }
             let mut request = vec![1, id, 0, 0, 13, if more { 0x40 } else { 0 }];
             if n == 0 && more {
                 request[5] |= 0x80;

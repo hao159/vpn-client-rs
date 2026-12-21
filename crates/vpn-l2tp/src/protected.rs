@@ -79,6 +79,12 @@ impl<T: EspTransport> ProtectedCall<T> {
         self.call.phase()
     }
 
+    /// Whether a control message of ours is still unacknowledged. Drive
+    /// [Self::retransmit] while this holds; Hello, CDN and StopCCN wait for it.
+    pub fn awaiting_ack(&self) -> bool {
+        self.call.pending.is_some()
+    }
+
     #[cfg(feature = "eap-tls")]
     pub(crate) fn call_confirmed(&self) -> bool {
         self.phase() == Phase::Ppp && self.call.pending.is_none()
@@ -120,18 +126,36 @@ impl<T: EspTransport> ProtectedCall<T> {
     }
 
     /// Cancel a pending incoming call before admitting PPP. The next valid
-    /// ICRP is answered with a protected StopCCN rather than ICCN. Outstanding
-    /// ICRQ retransmissions remain reliable until then; the caller must keep
-    /// the original deadline and close locally if the peer never responds.
+    /// ICRP, or the ACK of an outstanding SCCCN, is answered with a protected
+    /// StopCCN rather than ICCN or ICRQ. Outstanding retransmissions remain
+    /// reliable until then; the caller must keep the original deadline and
+    /// close locally if the peer never responds.
     pub fn stop_before_ppp(&mut self) -> Result<(), Error> {
-        if self.phase() != Phase::WaitCall {
+        if !matches!(self.phase(), Phase::WaitAck | Phase::WaitCall) {
             return Err(Error::State);
         }
         self.call.stop_before_ppp = true;
         Ok(())
     }
 
-    /// Initiate a protected StopCCN. Process its final ACK with [Self::receive].
+    /// Send a protected Hello keepalive; see [Call::send_hello].
+    pub fn send_hello(&mut self) -> Result<T::Packet, ProtectedError<T::Failure>> {
+        let frame = self.call.send_hello().map_err(ProtectedError::Call)?;
+        self.use_sa(|sa| sa.seal(&frame))
+    }
+
+    /// Send a protected CDN; see [Call::request_disconnect]. After its ACK,
+    /// finish with [Self::request_stop].
+    pub fn request_disconnect(&mut self) -> Result<T::Packet, ProtectedError<T::Failure>> {
+        let frame = self
+            .call
+            .request_disconnect()
+            .map_err(ProtectedError::Call)?;
+        self.use_sa(|sa| sa.seal(&frame))
+    }
+
+    /// Initiate a protected StopCCN; see [Call::request_stop] for the states
+    /// that allow it. Process its final ACK with [Self::receive].
     pub fn request_stop(&mut self) -> Result<T::Packet, ProtectedError<T::Failure>> {
         let frame = self.call.request_stop().map_err(ProtectedError::Call)?;
         self.use_sa(|sa| sa.seal(&frame))
@@ -149,6 +173,10 @@ impl<T: EspTransport> ProtectedCall<T> {
         };
         let first = frame.first().ok_or(ProtectedError::Call(Error::Format))?;
         if first & 0x80 == 0 {
+            if self.phase() == Phase::Disconnecting {
+                // PPP frames still in flight when the call was disconnected.
+                return Ok(Incoming::Dropped);
+            }
             return self
                 .call
                 .decode_ppp(&frame)

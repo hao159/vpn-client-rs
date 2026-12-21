@@ -28,8 +28,8 @@ use crate::wire::{Notify, Proposal, transform_type};
 /// A rekey time long enough for a test to answer late, and the expiry after it.
 const LIFETIME: Duration = Duration::from_secs(100);
 /// A day: a lifetime no test reaches.
-const NEVER: Duration = Duration::from_secs(86_400);
-const IDLE: Duration = Duration::from_secs(3600);
+pub(crate) const NEVER: Duration = Duration::from_secs(86_400);
+pub(crate) const IDLE: Duration = Duration::from_secs(3600);
 
 /// The protected L2TP flow: our source port to the gateway's port 1701. Only the UDP
 /// framing and checksums use these; ESP-in-UDP runs on the loopback sockets.
@@ -49,8 +49,13 @@ const SUITE: IkeSuite = IkeSuite {
 const SK_D: [u8; 32] = [5; 32];
 
 /// The client rekeys its CHILD SA after `child`, and its IKE SA never.
-fn child_lifetime(child: Duration) -> Lifetimes {
+pub(crate) fn child_lifetime(child: Duration) -> Lifetimes {
     Lifetimes::fixed(child, NEVER)
+}
+
+/// The client rekeys its IKE SA after `ike`, and its CHILD SA never.
+pub(crate) fn ike_lifetime(ike: Duration) -> Lifetimes {
+    Lifetimes::fixed(NEVER, ike)
 }
 
 /// A UDP payload of `len` bytes of `fill`.
@@ -179,7 +184,7 @@ async fn within<T>(wait: Duration, fut: impl std::future::Future<Output = T>) ->
 
 /// What the client sent.
 #[derive(Debug)]
-enum Sent {
+pub(crate) enum Sent {
     Keepalive,
     Ike {
         header: Header,
@@ -206,7 +211,7 @@ struct OtherIke {
 }
 
 /// The gateway side.
-struct Peer {
+pub(crate) struct Peer {
     socket: UdpSocket,
     /// Holds the paused clock while a datagram to or from the client is in flight.
     link: Link,
@@ -252,8 +257,28 @@ impl Peer {
             }
         };
         self.link.gateway_read();
-        let d = &buf[..n];
-        Some(if d == KEEPALIVE {
+        Some(self.decode(&buf[..n]))
+    }
+
+    /// The client's next datagram, however long it takes. Unlike [`Self::recv`] it holds
+    /// no loopback grace, so a caller may race it against other work in a loop: dropping
+    /// it loses no datagram.
+    pub(crate) async fn next(&mut self) -> Sent {
+        let mut buf = vec![0u8; BUF_SIZE];
+        let n = loop {
+            match self.socket.recv(&mut buf).await {
+                Ok(n) => break n,
+                Err(e) if crate::testing::client_closed(&e) => continue,
+                Err(e) => panic!("peer receive: {e}"),
+            }
+        };
+        self.link.gateway_read();
+        self.decode(&buf[..n])
+    }
+
+    /// Opens one datagram from the client.
+    fn decode(&mut self, d: &[u8]) -> Sent {
+        if d == KEEPALIVE {
             Sent::Keepalive
         } else if d[..4] == NON_ESP_MARKER {
             let (h, _) = Header::decode(&d[4..]).unwrap();
@@ -291,7 +316,7 @@ impl Peer {
                     "expected UDP from our port to 1701 with a valid checksum, got {other:?}"
                 ),
             }
-        })
+        }
     }
 
     /// The next IKE message, skipping keepalives and ESP.
@@ -578,7 +603,7 @@ impl Peer {
     }
 
     /// Sends `payload` as transport-mode UDP from 1701 to our port on the current SA.
-    async fn send_udp(&mut self, payload: &[u8]) {
+    pub(crate) async fn send_udp(&mut self, payload: &[u8]) {
         let mut out = Vec::new();
         seal_udp(&mut self.esp, GATEWAY, CLIENT, payload, &mut out).unwrap();
         self.send_raw(&out).await;
@@ -700,6 +725,74 @@ impl Peer {
     }
 }
 
+/// How [`Peer::answer_request`] answered a request of the client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Answered {
+    ChildRekey,
+    IkeRekey,
+    DeleteChild,
+    /// A DELETE of the IKE SA: the one a rekey replaced, or the current one.
+    DeleteIke {
+        current: bool,
+    },
+    /// Any other INFORMATIONAL, such as a liveness check.
+    Informational,
+}
+
+impl Peer {
+    /// Answers a request of the client as a cooperating gateway: a CHILD SA rekey with
+    /// PFS or an IKE SA rekey is accepted and its new SA installed; a DELETE of the old
+    /// CHILD SA is answered with the gateway's SPI of the pair; any other INFORMATIONAL
+    /// gets an empty response.
+    pub(crate) async fn answer_request(&mut self, to: &Header, payloads: &[Payload]) -> Answered {
+        assert!(!to.is_response(), "a request: {to:?}");
+        let nonce = [0x50 + self.rekeys; 32];
+        if to.exchange == exchange::CREATE_CHILD_SA {
+            return match rekey::parse(payloads) {
+                Ok(rekey::Request::Child(_)) => {
+                    let (esp, _) = self.answer_child_rekey(to, payloads, true, nonce).await;
+                    self.install_child(esp);
+                    Answered::ChildRekey
+                }
+                Ok(rekey::Request::Ike(_)) => {
+                    let new = self.answer_ike_rekey(to, payloads, nonce).await;
+                    self.install_ike(new);
+                    Answered::IkeRekey
+                }
+                other => panic!("unexpected CREATE_CHILD_SA request: {other:?}"),
+            };
+        }
+        assert_eq!(to.exchange, exchange::INFORMATIONAL, "{to:?}");
+        match payloads {
+            [
+                Payload::Delete(Delete {
+                    protocol: protocol::ESP,
+                    ..
+                }),
+            ] => {
+                let old = self.old_esp.as_ref().expect("an old CHILD SA");
+                let reply = delete_child(old.inbound_spi());
+                self.respond(to, &reply).await;
+                Answered::DeleteChild
+            }
+            [
+                Payload::Delete(Delete {
+                    protocol: protocol::IKE,
+                    ..
+                }),
+            ] => {
+                let current = (to.spi_i, to.spi_r) == self.spis;
+                self.respond(to, &[]).await;
+                Answered::DeleteIke { current }
+            }
+            _ => {
+                self.respond(to, &[]).await;
+                Answered::Informational
+            }
+        }
+    }
+}
+
 /// The SA proposal, nonce and KE public value of a rekey response. The transport notify
 /// is expected; any other notify is a refusal.
 fn reply_parts(payloads: &[Payload]) -> (Proposal, Vec<u8>, Option<Vec<u8>>) {
@@ -719,17 +812,17 @@ fn reply_parts(payloads: &[Payload]) -> (Proposal, Vec<u8>, Option<Vec<u8>>) {
     (sa.expect("SA"), nonce.expect("Nr"), ke)
 }
 
-struct Rig {
-    peer: Peer,
-    tx: Option<mpsc::Sender<Bytes>>,
-    rx: mpsc::Receiver<Bytes>,
-    events: mpsc::Receiver<SessionEvent>,
-    cancel: CancellationToken,
-    driver: JoinHandle<vpn_core::Result<()>>,
+pub(crate) struct Rig {
+    pub(crate) peer: Peer,
+    pub(crate) tx: Option<mpsc::Sender<Bytes>>,
+    pub(crate) rx: mpsc::Receiver<Bytes>,
+    pub(crate) events: mpsc::Receiver<SessionEvent>,
+    pub(crate) cancel: CancellationToken,
+    pub(crate) driver: JoinHandle<vpn_core::Result<()>>,
 }
 
 /// A driver running the transport child on `CLIENT` and `GATEWAY`, and its gateway peer.
-async fn rig(dpd_interval: Duration, lifetimes: Lifetimes) -> Rig {
+pub(crate) async fn rig(dpd_interval: Duration, lifetimes: Lifetimes) -> Rig {
     let peer_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let ex = Exchanger::connect(
         peer_socket.local_addr().unwrap(),

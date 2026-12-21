@@ -50,6 +50,7 @@ pub(super) enum Message {
     ReplyCall(NonZeroU16),
     ConfirmCall(u32),
     Disconnect(NonZeroU16),
+    SetLinkInfo,
 }
 
 pub(super) struct Control<'a> {
@@ -125,6 +126,8 @@ impl<'a> Control<'a> {
                 }
                 (0, 10, Some(2)) if mandatory && word(value)? != 0 => {}
                 (0, 4, Some(2)) if mandatory && value.len() == 4 => {}
+                // ACCM (RFC 2661 §4.4.6), meaningful to asynchronous framing only.
+                (0, 35, Some(16)) if mandatory && value.len() == 10 => {}
                 (0, 1, Some(4 | 14))
                     if mandatory && !result && (value.len() == 2 || value.len() >= 4) =>
                 {
@@ -142,7 +145,8 @@ impl<'a> Control<'a> {
             (Some(6), 0) => Ok(Message::Hello),
             (Some(11), 1..) => Ok(Message::ReplyCall(assigned.ok_or(Error::Format)?)),
             (Some(14), 1..) if result => Ok(Message::Disconnect(assigned.ok_or(Error::Format)?)),
-            (Some(2 | 4 | 6 | 11 | 14), _) => Err(Error::Format),
+            (Some(16), 1..) => Ok(Message::SetLinkInfo),
+            (Some(2 | 4 | 6 | 11 | 14 | 16), _) => Err(Error::Format),
             _ => Err(Error::Unsupported),
         }
     }
@@ -175,6 +179,7 @@ pub(super) fn encode(tunnel: u16, session: u16, ns: u16, nr: u16, message: Messa
         Message::ReplyCall(_) => 11,
         Message::ConfirmCall(_) => 12,
         Message::Disconnect(_) => 14,
+        Message::SetLinkInfo => 16,
         Message::Ack => 0,
     };
     if message != Message::Ack {
@@ -198,13 +203,15 @@ pub(super) fn encode(tunnel: u16, session: u16, ns: u16, nr: u16, message: Messa
             attribute(&mut out, 19, &SYNC.to_be_bytes());
         }
         Message::Stop(id) | Message::Disconnect(id) => {
-            let ty = if matches!(message, Message::Stop(_)) {
-                9
+            // Result codes: general clear request for StopCCN, administrative
+            // disconnect for CDN (RFC 2661 §4.4.2).
+            let (ty, result) = if matches!(message, Message::Stop(_)) {
+                (9, 1_u16)
             } else {
-                14
+                (14, 3)
             };
             attribute(&mut out, ty, &id.get().to_be_bytes());
-            attribute(&mut out, 1, &1_u16.to_be_bytes());
+            attribute(&mut out, 1, &result.to_be_bytes());
         }
         _ => {}
     }

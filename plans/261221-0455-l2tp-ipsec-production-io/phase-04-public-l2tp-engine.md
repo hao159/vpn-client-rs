@@ -43,6 +43,13 @@ There is no CLI or daemon support (user decision).
 ### Task 4.1 — Engine type
 - Goal: `L2tpEngine::new(config)` for one-shot use and `L2tpEngine::new_rebinding(config)`, mirroring `SstpEngine`. `connect` runs `handshake::establish_child(.., ChildRequest::Transport { local_port })`, then `driver::run_with_kind(params, ChildKind::Transport { local, remote })` (local:`local_port` and gateway:1701, the negotiated selectors) plus `l2tp_session::run`. The driver `mtu` must be at least the inner MTU plus the PPP and L2TP headers plus 28: the driver drops and counts any transport payload where `len + 28 > mtu`, and returns `EstablishedTunnel` with the session's `TunnelConfig`. Capabilities: `ProtocolKind::L2tp`, `Userspace`, `ipv4: true`, `ipv6: false`, `interactive_auth` the same as `IpsecEngine`.
 - `L2tpConfig` fields: `ipsec: IpsecConfig`, `ppp: EapTls`, `routes: Vec<Ipv4Net>` (required, non-empty), `local_port: u16` (default 1701). It has a redacted `Debug`.
+- Prerequisites, from the phase 3 checkpoint:
+  - **MRU first.** Our LCP Configure-Request carries no options, so a stock pppd keeps its default 1500 MTU toward us. The session and the netstack then drop inbound packets of 1401–1500 bytes. Before Task 4.4, add an opt-in `PppOptions` field that requests MRU 1400 in our LCP Configure-Request and handles Ack, Nak and Reject. Opt-in keeps the lab's first LCP bytes unchanged. Add a session test where the scripted LNS sends no MRU option and assert `mtu == 1400`.
+  - **Driver MTU constant.** Take the driver MTU from a constant exported beside `MAX_MTU` (1400 + 4 PPP + 6 L2TP + 28 = 1438), and assert it at engine construction. Do not compute it by hand.
+  - **Session run contract.**
+    - `l2tp_session::run` returns `Result<()>`, and the `TunnelConfig` arrives on a oneshot. A failure before establishment drops the sender, so surface the task's error, not the receive error.
+    - Setup failures can be `TunnelLost` (no SCCRP, control give-up) or `Timeout`; decide how `connect` and `connect_rebinding` classify them. PPP authentication failure is `Rejected` and is never retried.
+    - The caller picks the L2TP `Ids`, and must drop the driver channel after the session returns so the driver sends IKE DELETE.
 - Success criteria: `cargo check -p vpn-ipsec --features l2tp` passes, and a unit test `l2tp_config_debug_is_redacted` passes.
 - Verify: `ak host gate -- cargo test --locked --offline -p vpn-ipsec --lib --features l2tp l2tp_engine::` exits 0 with at least 1 passed.
 
@@ -70,7 +77,7 @@ There is no CLI or daemon support (user decision).
 
 ### Task 4.4 — End-to-end through the public API against the scripted peer
 - Goal: one in-process test connects through `VpnClient::connect_rebinding` to the scripted IKE responder and LNS from `transport_review` (exposed under the `testing` feature if needed). The test then checks:
-  - UDP and TCP echo;
+  - UDP and TCP echo, including one 1400-byte inner packet echoed end to end;
   - `session.resolve()` through IPCP DNS;
   - a forced transport break with one reconnect, the same lease, and the old socket refused;
   - a clean disconnect with CDN, StopCCN and IKE DELETE observed by the peer.
