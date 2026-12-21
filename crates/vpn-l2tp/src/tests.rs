@@ -229,3 +229,188 @@ fn independent_reply_bytes_and_piggyback_ack_progress_the_call() {
     );
     assert_eq!(call.phase(), Phase::WaitCall);
 }
+
+/// An open call whose ICCN the peer has acknowledged: Ns 4, Nr 2 on our side.
+fn confirmed(tunnel: u16, session: u16) -> Call {
+    let mut call = open(tunnel, session);
+    let ack = wire::encode(0x1234, 0, 2, 4, Message::Ack);
+    assert_eq!(call.receive_control(&ack), Ok(None));
+    assert_eq!(call.retransmit(), None);
+    call
+}
+
+#[test]
+fn peer_hello_after_iccn_gets_a_zlb_and_the_call_stays_open() {
+    let mut call = confirmed(5, 6);
+    for ns in [2, 3, 4] {
+        let hello = wire::encode(0x1234, 0, ns, 4, Message::Hello);
+        let zlb = call.receive_control(&hello).unwrap().unwrap();
+        assert_eq!(zlb, wire::encode(5, 0, 4, ns + 1, Message::Ack));
+        assert_eq!(zlb.len(), 12, "a ZLB carries no AVPs");
+        assert_eq!(call.phase(), Phase::Ppp);
+        assert_eq!(call.retransmit(), None, "a ZLB is never retransmitted");
+    }
+    assert_eq!(call.encode_ppp(&[1]).unwrap(), [0, 2, 0, 5, 0, 6, 1]);
+}
+
+#[test]
+fn local_hello_after_iccn_is_reliable_and_retired_by_the_ack() {
+    let mut early = open(5, 6);
+    assert_eq!(
+        early.send_hello(),
+        Err(Error::State),
+        "ICCN still in flight"
+    );
+    let (mut fresh, _) = Call::start(LOCAL, 1, 1);
+    fresh.pending = None;
+    assert_eq!(fresh.send_hello(), Err(Error::State), "no tunnel yet");
+
+    let mut call = confirmed(5, 6);
+    let hello = call.send_hello().unwrap();
+    assert_eq!(hello, wire::encode(5, 0, 4, 2, Message::Hello));
+    assert_eq!(call.send_hello(), Err(Error::State), "one flight at a time");
+    assert_eq!(call.retransmit(), Some(hello));
+    let stale = wire::encode(0x1234, 0, 2, 4, Message::Ack);
+    assert_eq!(call.receive_control(&stale), Ok(None));
+    assert!(
+        call.retransmit().is_some(),
+        "an old Nr does not ack the Hello"
+    );
+    let ack = wire::encode(0x1234, 0, 2, 5, Message::Ack);
+    assert_eq!(call.receive_control(&ack), Ok(None));
+    assert_eq!(call.retransmit(), None);
+    assert_eq!(call.phase(), Phase::Ppp);
+    assert_eq!(
+        call.send_hello().unwrap(),
+        wire::encode(5, 0, 5, 2, Message::Hello)
+    );
+}
+
+fn set_link_info(ns: u16, nr: u16) -> Vec<u8> {
+    let mut packet = wire::encode(0x1234, 0x56, ns, nr, Message::SetLinkInfo);
+    // Mandatory ACCM AVP: reserved, send ACCM, receive ACCM.
+    packet.extend_from_slice(&[
+        0x80, 16, 0, 0, 0, 35, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff,
+    ]);
+    let len = packet.len() as u16;
+    packet[2..4].copy_from_slice(&len.to_be_bytes());
+    packet
+}
+
+#[test]
+fn set_link_info_after_iccn_is_acknowledged_and_keeps_the_call() {
+    let mut call = confirmed(5, 6);
+    assert_eq!(
+        call.receive_control(&set_link_info(2, 4)),
+        Ok(Some(wire::encode(5, 0, 4, 3, Message::Ack)))
+    );
+    assert_eq!(call.phase(), Phase::Ppp);
+    let hello = wire::encode(0x1234, 0, 3, 4, Message::Hello);
+    assert_eq!(
+        call.receive_control(&hello),
+        Ok(Some(wire::encode(5, 0, 4, 4, Message::Ack)))
+    );
+    // Before the call exists it is out of place, and needs a session.
+    let (mut call, _) = Call::start(LOCAL, 1, 1);
+    call.receive_control(&reply(5)).unwrap();
+    assert_eq!(
+        call.receive_control(&set_link_info(1, 2)),
+        Err(Error::State)
+    );
+    let mut tunnel_wide = set_link_info(1, 2);
+    tunnel_wide[6..8].copy_from_slice(&[0, 0]);
+    assert_eq!(
+        Control::parse(&tunnel_wide).unwrap().message(),
+        Err(Error::Format)
+    );
+}
+
+#[test]
+fn disconnect_after_iccn_then_stop_closes_the_tunnel() {
+    let mut early = open(91, 92);
+    assert_eq!(early.request_disconnect(), Err(Error::State));
+
+    let mut call = confirmed(91, 92);
+    let cdn = call.request_disconnect().unwrap();
+    assert_eq!(
+        cdn,
+        wire::encode(91, 92, 4, 2, Message::Disconnect(nz(0x56)))
+    );
+    // The peer sees our session id and an administrative result code.
+    let parsed = Control::parse(&cdn).unwrap();
+    assert_eq!(parsed.message(), Ok(Message::Disconnect(nz(0x56))));
+    assert_eq!(&cdn[cdn.len() - 8..], &[0x80, 8, 0, 0, 0, 1, 0, 3]);
+    assert_eq!(call.phase(), Phase::Disconnecting);
+    assert_eq!(call.encode_ppp(&[1]), Err(Error::State));
+    assert_eq!(call.send_hello(), Err(Error::State));
+    assert_eq!(call.request_disconnect(), Err(Error::State));
+    assert_eq!(call.request_stop(), Err(Error::State), "CDN not yet acked");
+    assert_eq!(call.retransmit(), Some(cdn));
+    // A peer Hello is still answered while the CDN is outstanding.
+    let hello = wire::encode(0x1234, 0, 2, 5, Message::Hello);
+    assert_eq!(
+        call.receive_control(&hello),
+        Ok(Some(wire::encode(91, 0, 5, 3, Message::Ack)))
+    );
+    assert_eq!(call.retransmit(), None, "the Hello acknowledged the CDN");
+    let stop = call.request_stop().unwrap();
+    assert_eq!(stop, wire::encode(91, 0, 5, 3, Message::Stop(nz(0x1234))));
+    assert_eq!(call.phase(), Phase::Stopping);
+    let ack = wire::encode(0x1234, 0, 3, 6, Message::Ack);
+    assert_eq!(call.receive_control(&ack), Ok(None));
+    assert_eq!(call.phase(), Phase::Closed);
+}
+
+/// Opened L2TP bytes in and out, so the protected wrapper is reachable.
+struct Plain;
+
+impl EspTransport for Plain {
+    type Packet = Vec<u8>;
+    type Failure = ();
+
+    fn seal(&mut self, frame: &[u8]) -> Result<Vec<u8>, ()> {
+        Ok(frame.to_vec())
+    }
+
+    fn open(&mut self, packet: &[u8]) -> Result<Option<Vec<u8>>, ()> {
+        Ok(Some(packet.to_vec()))
+    }
+}
+
+#[test]
+fn protected_call_keeps_control_after_iccn_and_drops_data_after_cdn() {
+    let (mut call, _) = ProtectedCall::start(Plain, LOCAL, 7, 1000).unwrap();
+    for frame in [
+        reply(5),
+        wire::encode(0x1234, 0, 1, 2, Message::Ack),
+        wire::encode(0x1234, 0x56, 1, 3, Message::ReplyCall(nz(6))),
+        wire::encode(0x1234, 0, 2, 4, Message::Ack),
+    ] {
+        call.receive(&frame).unwrap();
+    }
+    let hello = wire::encode(0x1234, 0, 2, 4, Message::Hello);
+    assert_eq!(
+        call.receive(&hello),
+        Ok(Incoming::Reply(wire::encode(5, 0, 4, 3, Message::Ack)))
+    );
+    assert_eq!(
+        call.send_hello(),
+        Ok(wire::encode(5, 0, 4, 3, Message::Hello))
+    );
+    let ack = wire::encode(0x1234, 0, 3, 5, Message::Ack);
+    assert_eq!(call.receive(&ack), Ok(Incoming::Consumed));
+    let data = [0, 2, 0x12, 0x34, 0, 0x56, 0xc0, 0x21];
+    assert_eq!(call.receive(&data), Ok(Incoming::Ppp(vec![0xc0, 0x21])));
+    assert_eq!(
+        call.request_disconnect(),
+        Ok(wire::encode(5, 6, 5, 3, Message::Disconnect(nz(0x56))))
+    );
+    assert_eq!(call.receive(&data), Ok(Incoming::Dropped));
+    assert_eq!(call.send_ppp(&[1]), Err(ProtectedError::Call(Error::State)));
+    let ack = wire::encode(0x1234, 0, 3, 6, Message::Ack);
+    assert_eq!(call.receive(&ack), Ok(Incoming::Consumed));
+    assert_eq!(
+        call.request_stop(),
+        Ok(wire::encode(5, 0, 6, 3, Message::Stop(nz(0x1234))))
+    );
+}

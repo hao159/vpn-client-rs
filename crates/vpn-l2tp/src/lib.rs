@@ -40,6 +40,8 @@ pub enum Phase {
     WaitCall,
     /// ICCN emitted. PPP negotiation can start, not necessarily IP traffic.
     Ppp,
+    /// CDN sent; no more PPP. Await its acknowledgement, then send StopCCN.
+    Disconnecting,
     /// StopCCN has been sent; wait for its acknowledgement.
     Stopping,
     /// The peer initiated teardown. Repeat lost acknowledgements only.
@@ -201,6 +203,11 @@ impl Call {
                 self.pending = None;
                 Some((0, Message::Ack))
             }
+            // The link-info AVPs only matter to asynchronous framing; this
+            // call is synchronous. Acknowledge and keep the call.
+            Message::SetLinkInfo if matches!(self.phase, Phase::Ppp | Phase::Disconnecting) => {
+                Some((0, Message::Ack))
+            }
             _ => return Err(Error::State),
         };
         if acked {
@@ -212,11 +219,33 @@ impl Call {
         Ok(reply.map(|(session, message)| self.send(session, message)))
     }
 
-    /// Emit StopCCN for an open call with no outstanding control messages.
-    /// StopCCN closes the entire one-call tunnel and implicitly clears the call.
+    /// Emit a Hello keepalive (RFC 2661 §6.5) for an open call with no
+    /// outstanding control message. It is reliable: retransmit it with
+    /// [Self::retransmit] until the peer acknowledges it.
+    pub fn send_hello(&mut self) -> Result<Vec<u8>, Error> {
+        if self.phase != Phase::Ppp || self.pending.is_some() {
+            return Err(Error::State);
+        }
+        Ok(self.send(0, Message::Hello))
+    }
+
+    /// Emit CDN for an open call with no outstanding control message. PPP
+    /// stops at once; after the acknowledgement, close the tunnel with
+    /// [Self::request_stop].
+    pub fn request_disconnect(&mut self) -> Result<Vec<u8>, Error> {
+        if self.phase != Phase::Ppp || self.pending.is_some() {
+            return Err(Error::State);
+        }
+        self.phase = Phase::Disconnecting;
+        Ok(self.send(self.peer_session, Message::Disconnect(self.local.session)))
+    }
+
+    /// Emit StopCCN for an open or disconnected call with no outstanding
+    /// control messages. StopCCN closes the entire one-call tunnel and
+    /// implicitly clears the call.
     /// To abandon a flight without transmitting another frame, use [Self::close].
     pub fn request_stop(&mut self) -> Result<Vec<u8>, Error> {
-        if self.phase != Phase::Ppp || self.pending.is_some() {
+        if !matches!(self.phase, Phase::Ppp | Phase::Disconnecting) || self.pending.is_some() {
             return Err(Error::State);
         }
         self.phase = Phase::Stopping;
@@ -260,6 +289,6 @@ pub use ipcp::Ipcp;
 #[cfg(feature = "eap-tls")]
 mod ppp;
 #[cfg(feature = "eap-tls")]
-pub use ppp::{PppError, PppLink, PppSetup};
+pub use ppp::{PppError, PppFrame, PppLink, PppLinkControl, PppLinkError, PppOptions, PppSetup};
 #[cfg(feature = "eap-tls")]
 pub use vpn_ppp_eap::{EapTls, Gateway};

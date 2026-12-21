@@ -131,6 +131,22 @@ impl<T: EspTransport> ProtectedCall<T> {
         Ok(())
     }
 
+    /// Send a protected Hello keepalive; see [Call::send_hello].
+    pub fn send_hello(&mut self) -> Result<T::Packet, ProtectedError<T::Failure>> {
+        let frame = self.call.send_hello().map_err(ProtectedError::Call)?;
+        self.use_sa(|sa| sa.seal(&frame))
+    }
+
+    /// Send a protected CDN; see [Call::request_disconnect]. After its ACK,
+    /// finish with [Self::request_stop].
+    pub fn request_disconnect(&mut self) -> Result<T::Packet, ProtectedError<T::Failure>> {
+        let frame = self
+            .call
+            .request_disconnect()
+            .map_err(ProtectedError::Call)?;
+        self.use_sa(|sa| sa.seal(&frame))
+    }
+
     /// Initiate a protected StopCCN. Process its final ACK with [Self::receive].
     pub fn request_stop(&mut self) -> Result<T::Packet, ProtectedError<T::Failure>> {
         let frame = self.call.request_stop().map_err(ProtectedError::Call)?;
@@ -149,6 +165,10 @@ impl<T: EspTransport> ProtectedCall<T> {
         };
         let first = frame.first().ok_or(ProtectedError::Call(Error::Format))?;
         if first & 0x80 == 0 {
+            if self.phase() == Phase::Disconnecting {
+                // PPP frames still in flight when the call was disconnected.
+                return Ok(Incoming::Dropped);
+            }
             return self
                 .call
                 .decode_ppp(&frame)

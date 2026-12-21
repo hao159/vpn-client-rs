@@ -2,14 +2,28 @@
 
 use crate::{EapTls, Error, EspTransport, Incoming, Ipcp, Phase, ProtectedCall, ProtectedError};
 use std::net::Ipv4Addr;
+use std::time::Instant;
 use vpn_ppp_eap::{Action, Peer};
 use zeroize::Zeroizing;
+
+mod link;
+pub use link::{PppFrame, PppLinkControl, PppLinkError};
 
 const LCP: [u8; 2] = [0xc0, 0x21];
 const EAP: [u8; 2] = [0xc2, 0x27];
 const IPCP: [u8; 2] = [0x80, 0x21];
+const IPV4: [u8; 2] = [0x00, 0x21];
 const CONFIGURE: [u8; 8] = [255, 3, 0xc0, 0x21, 1, 1, 0, 4];
 const LIMIT: usize = 1500;
+
+/// LCP Protocol-Reject (RFC 1661 §5.7) of `rejected`, the protocol field and
+/// information of one received frame, truncated to the peer's MRU.
+fn protocol_reject(id: u8, peer_mru: usize, rejected: &[u8]) -> Vec<u8> {
+    // The peer MRU is at least 576, so the LCP header always fits.
+    let rejected = &rejected[..rejected.len().min(peer_mru - 4)];
+    let [hi, lo] = ((4 + rejected.len()) as u16).to_be_bytes();
+    [&[255, 3, 0xc0, 0x21, 8, id, hi, lo][..], rejected].concat()
+}
 
 /// Terminal setup failures. None authorize a weaker authentication method.
 #[derive(Debug, PartialEq, Eq)]
@@ -29,7 +43,7 @@ pub enum PppError<E> {
 }
 
 /// Negotiated IPv4 parameters. This is not a route or a network engine.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PppLink {
     /// Client address.
     pub local: Ipv4Addr,
@@ -37,6 +51,17 @@ pub struct PppLink {
     pub remote: Ipv4Addr,
     /// Maximum information bytes to send, capped at 1500.
     pub peer_mru: usize,
+    /// DNS servers learned through IPCP (RFC 1877), primary first. Empty
+    /// unless requested with [PppOptions::request_dns] and offered by the peer.
+    pub dns: Vec<Ipv4Addr>,
+}
+
+/// Optional negotiation beyond the strict defaults.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PppOptions {
+    /// Ask IPCP for primary and secondary DNS servers (RFC 1877 options 129
+    /// and 131). Off by default, so the first IPCP request carries the address only.
+    pub request_dns: bool,
 }
 
 struct Exchange {
@@ -52,8 +77,10 @@ struct Setup {
     peer: Option<Peer>,
     last: Option<Exchange>,
     ipcp: Option<Ipcp>,
-    pending: Option<[u8; 14]>,
+    pending: Option<Vec<u8>>,
     remaining: u16,
+    options: PppOptions,
+    reject_id: u8,
 }
 
 /// One opt-in negotiation. Requires EAP-TLS 1.3 with mutual certificates,
@@ -62,7 +89,9 @@ struct Setup {
 /// Send each returned packet over the existing ESP path **before** advancing
 /// or calling [Self::finish]. The caller owns timers: call [Self::close] on
 /// deadline expiry, send failure or cancellation. This profile supports no
-/// PAP, CHAP, compression, reauthentication, DNS, IPv6 or data-plane driver.
+/// PAP, CHAP, compression, reauthentication or IPv6: once LCP is open, other
+/// protocols such as CCP and IPV6CP get an LCP Protocol-Reject. DNS is opt-in
+/// through [PppOptions]. Continue an established link with [Self::open].
 /// At most 512 incoming PPP packets and timer retries combined are allowed;
 /// unrelated ESP traffic and L2TP control frames do not consume this budget.
 pub struct PppSetup<T: EspTransport> {
@@ -73,8 +102,17 @@ pub struct PppSetup<T: EspTransport> {
 impl<T: EspTransport> PppSetup<T> {
     /// Consume the call after ICCN and return the protected LCP request.
     pub fn start(
+        call: ProtectedCall<T>,
+        auth: EapTls,
+    ) -> Result<(Self, T::Packet), PppError<T::Failure>> {
+        Self::start_with(call, auth, PppOptions::default())
+    }
+
+    /// [Self::start] with optional negotiation enabled.
+    pub fn start_with(
         mut call: ProtectedCall<T>,
         auth: EapTls,
+        options: PppOptions,
     ) -> Result<(Self, T::Packet), PppError<T::Failure>> {
         if call.phase() != Phase::Ppp {
             return Err(PppError::State);
@@ -91,6 +129,8 @@ impl<T: EspTransport> PppSetup<T> {
             ipcp: None,
             pending: None,
             remaining: 512,
+            options,
+            reject_id: 0,
         };
         Ok((
             Self {
@@ -119,11 +159,13 @@ impl<T: EspTransport> PppSetup<T> {
             return None;
         }
         let setup = self.setup.as_ref()?;
-        let (local, remote) = setup.ipcp.as_ref()?.addresses()?;
+        let ipcp = setup.ipcp.as_ref()?;
+        let (local, remote) = ipcp.addresses()?;
         Some(PppLink {
             local,
             remote,
             peer_mru: setup.peer_mru,
+            dns: ipcp.dns(),
         })
     }
 
@@ -139,6 +181,22 @@ impl<T: EspTransport> PppSetup<T> {
     pub fn finish(self) -> Option<(ProtectedCall<T>, PppLink)> {
         let link = self.link()?;
         Some((self.call, link))
+    }
+
+    /// Like [Self::finish], and also hand over the opened link's LCP state for
+    /// the data phase: echo keepalive from `now`, Protocol-Reject and repeated
+    /// IPCP acknowledgements. Calling early discards the incomplete call.
+    pub fn open(self, now: Instant) -> Option<(ProtectedCall<T>, PppLink, PppLinkControl)> {
+        let link = self.link()?;
+        let setup = self.setup?;
+        let control = PppLinkControl::new(
+            setup.peer_magic,
+            setup.peer_mru,
+            setup.ipcp?,
+            setup.reject_id,
+            now,
+        );
+        Some((self.call, link, control))
     }
 
     /// Process one protected datagram. Invalid ESP packets are discarded by
@@ -221,7 +279,8 @@ impl Setup {
         if body.len() > LIMIT {
             return Err(PppError::Link);
         }
-        // RFC 1661 §§3.4–3.5: discard unrelated traffic before network phase.
+        // RFC 1661 §§3.4–3.5: discard known protocols until their phase.
+        // Once LCP is open, reject unknown ones (§5.7) instead of failing.
         match *proto {
             LCP => self.lcp(body),
             EAP if self.local_acked && self.peer_request.is_some() && self.peer.is_some() => {
@@ -229,15 +288,21 @@ impl Setup {
             }
             IPCP if let Some(ipcp) = &mut self.ipcp => {
                 let reply = ipcp.receive(ppp).map_err(PppError::Address)?;
-                if let Some(request) = reply
+                if let Some(request) = &reply
                     && request[4] == 1
                 {
-                    self.pending = Some(request);
+                    self.pending = Some(request.clone());
                 }
                 if ipcp.local_acked() {
                     self.pending = None;
                 }
-                Ok(reply.map(|bytes| Zeroizing::new(bytes.to_vec())))
+                Ok(reply.map(Zeroizing::new))
+            }
+            EAP | IPCP | IPV4 => Ok(None),
+            _ if self.local_acked && self.peer_request.is_some() => {
+                self.reject_id = self.reject_id.wrapping_add(1);
+                let reject = protocol_reject(self.reject_id, self.peer_mru, ppp);
+                Ok(Some(Zeroizing::new(reject)))
             }
             _ => Ok(None),
         }
@@ -337,10 +402,15 @@ impl Setup {
                 // The exported SSTP key is not used for L2TP. Keep ESP mandatory.
                 self.peer = None;
                 self.last = None;
-                let (ipcp, first) = Ipcp::start(1);
+                let (ipcp, first) = if self.options.request_dns {
+                    Ipcp::with_dns(1)
+                } else {
+                    let (ipcp, first) = Ipcp::start(1);
+                    (ipcp, first.to_vec())
+                };
                 self.ipcp = Some(ipcp);
-                self.pending = Some(first);
-                Ok(Zeroizing::new(first.to_vec()))
+                self.pending = Some(first.clone());
+                Ok(Zeroizing::new(first))
             }
         }
     }
