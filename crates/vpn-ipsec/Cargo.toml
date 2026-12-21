@@ -14,8 +14,9 @@ workspace = true
 [features]
 # Fixed-key builders and fuzz entry points over the real parsers, for the fuzz crate.
 testing = []
-# Experimental L2TP/IPsec: the driver's transport-mode child and its UDP framing.
-l2tp = ["dep:vpn-l2tp", "dep:smoltcp"]
+# Experimental L2TP/IPsec: the driver's transport-mode child and its UDP framing, and
+# the L2TP/PPP session with EAP-TLS that runs over it.
+l2tp = ["dep:vpn-l2tp", "vpn-l2tp/eap-tls", "dep:smoltcp"]
 # Private protected control + bounded lab socket, not an engine or a public connect option.
 l2tp-transport = ["l2tp"]
 l2tp-eap-tls = ["l2tp-transport", "vpn-l2tp/eap-tls"]

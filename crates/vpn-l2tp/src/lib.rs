@@ -291,4 +291,4 @@ mod ppp;
 #[cfg(feature = "eap-tls")]
 pub use ppp::{PppError, PppFrame, PppLink, PppLinkControl, PppLinkError, PppOptions, PppSetup};
 #[cfg(feature = "eap-tls")]
-pub use vpn_ppp_eap::{EapTls, Gateway};
+pub use vpn_ppp_eap::{EapTls, EapTlsPolicy, Gateway};

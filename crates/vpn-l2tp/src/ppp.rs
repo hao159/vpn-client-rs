@@ -3,7 +3,7 @@
 use crate::{EapTls, Error, EspTransport, Incoming, Ipcp, Phase, ProtectedCall, ProtectedError};
 use std::net::Ipv4Addr;
 use std::time::Instant;
-use vpn_ppp_eap::{Action, Peer};
+use vpn_ppp_eap::{Action, EapTlsPolicy, Peer};
 use zeroize::Zeroizing;
 
 mod link;
@@ -62,6 +62,9 @@ pub struct PppOptions {
     /// Ask IPCP for primary and secondary DNS servers (RFC 1877 options 129
     /// and 131). Off by default, so the first IPCP request carries the address only.
     pub request_dns: bool,
+    /// EAP-TLS tolerances for this call's authenticator. Strict by default; see
+    /// [EapTlsPolicy] for what each relaxation admits.
+    pub eap: EapTlsPolicy,
 }
 
 struct Exchange {
@@ -84,7 +87,8 @@ struct Setup {
 }
 
 /// One opt-in negotiation. Requires EAP-TLS 1.3 with mutual certificates,
-/// protected success, matching EAP-Success and two independent IPCP Acks.
+/// protected success, matching EAP-Success and two independent IPCP Acks;
+/// [PppOptions::eap] may admit the documented EAP-TLS tolerances.
 ///
 /// Send each returned packet over the existing ESP path **before** advancing
 /// or calling [Self::finish]. The caller owns timers: call [Self::close] on
@@ -117,7 +121,7 @@ impl<T: EspTransport> PppSetup<T> {
         if call.phase() != Phase::Ppp {
             return Err(PppError::State);
         }
-        let peer = Peer::new(auth).map_err(|_| PppError::Authentication)?;
+        let peer = Peer::with_policy(auth, options.eap).map_err(|_| PppError::Authentication)?;
         let packet = call.send_ppp(&CONFIGURE).map_err(PppError::Protected)?;
         let setup = Setup {
             local_acked: false,

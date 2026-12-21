@@ -32,6 +32,8 @@ mod exchange;
 mod handshake;
 mod keys;
 mod l2tp_policy;
+#[cfg(feature = "l2tp")]
+mod l2tp_session;
 mod legacy_sig;
 mod proposal;
 mod rekey;

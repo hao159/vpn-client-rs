@@ -1805,4 +1805,4 @@ pub(crate) async fn run_with_kind(params: DriverParams, kind: ChildKind) -> vpn_
 #[cfg(test)]
 mod tests;
 #[cfg(all(test, feature = "l2tp"))]
-mod transport_tests;
+pub(crate) mod transport_tests;

@@ -215,6 +215,25 @@ fn no_success_without_protected_indicator_and_matching_identifier() {
 }
 
 #[test]
+fn eap_policy_option_admits_the_incremented_success_id() {
+    let options = PppOptions {
+        eap: EapTlsPolicy {
+            allow_tls12: true,
+            success_id_plus_one: true,
+        },
+        ..PppOptions::default()
+    };
+    let (auth, mut tls) = identities(true);
+    let mut client = Client::with(auth, options);
+    let id = client.tls(&mut tls).unwrap();
+    let first = client
+        .send(&[0xc2, 0x27, 3, id.wrapping_add(1), 0, 4])
+        .unwrap()
+        .unwrap();
+    assert_eq!(first, Ipcp::start(1).1);
+}
+
+#[test]
 fn missing_or_incompatible_auth_and_malformed_lcp_retire_call() {
     for request in [
         &[0xc0, 0x21, 1, 8, 0, 4][..],
@@ -498,7 +517,10 @@ fn three_missed_echo_replies_end_the_link() {
 
 #[test]
 fn dns_option_reaches_the_link_and_a_lost_ipcp_ack_is_repeated() {
-    let options = PppOptions { request_dns: true };
+    let options = PppOptions {
+        request_dns: true,
+        ..PppOptions::default()
+    };
     let (mut client, first) = authenticated(options, &[]);
     assert_eq!(first, Ipcp::with_dns(1).1);
     let nak = [

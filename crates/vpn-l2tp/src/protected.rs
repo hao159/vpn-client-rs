@@ -79,6 +79,12 @@ impl<T: EspTransport> ProtectedCall<T> {
         self.call.phase()
     }
 
+    /// Whether a control message of ours is still unacknowledged. Drive
+    /// [Self::retransmit] while this holds; Hello, CDN and StopCCN wait for it.
+    pub fn awaiting_ack(&self) -> bool {
+        self.call.pending.is_some()
+    }
+
     #[cfg(feature = "eap-tls")]
     pub(crate) fn call_confirmed(&self) -> bool {
         self.phase() == Phase::Ppp && self.call.pending.is_none()
