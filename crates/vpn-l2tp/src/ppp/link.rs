@@ -2,7 +2,9 @@
 //! echo keepalive, answering peer echoes and rejecting unknown protocols.
 //! Sans-I/O: the caller seals replies and supplies the clock.
 
-use super::{EAP, IPCP, IPV4, LCP, code_reject, known_lcp_code, protocol_reject, terminate_ack};
+use super::{
+    EAP, IPCP, IPV4, LCP, code_reject, known_lcp_code, protocol_reject, reply_limit, terminate_ack,
+};
 use crate::Ipcp;
 use std::time::{Duration, Instant};
 
@@ -180,8 +182,8 @@ impl PppLinkControl {
             .map(|_| &packet[8..]);
         match (code, echo) {
             (9, Some(data)) => {
-                // Never exceed the peer's MRU.
-                let data = &data[..data.len().min(self.peer_mru - 8)];
+                // Never exceed the peer's MRU, nor what the link's frames carry.
+                let data = &data[..data.len().min(reply_limit(self.peer_mru) - 8)];
                 let [hi, lo] = ((8 + data.len()) as u16).to_be_bytes();
                 let reply = [&[255, 3, 0xc0, 0x21, 10, id, hi, lo, 0, 0, 0, 0][..], data].concat();
                 Ok(PppFrame::Reply(reply))

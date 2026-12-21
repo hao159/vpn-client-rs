@@ -26,10 +26,33 @@ static LISTED: Mutex<Vec<SocketAddr>> = Mutex::new(Vec::new());
 /// The transport selector addresses for `gateway`, (ours, the gateway's), when it is a
 /// listed scripted gateway; `None` for every other gateway.
 pub(crate) fn transport_selectors(gateway: SocketAddr) -> Option<(Ipv4Addr, Ipv4Addr)> {
-    let listed = LISTED
+    lock_listed()
+        .contains(&gateway)
+        .then_some((*LOCAL.ip(), *GW.ip()))
+}
+
+/// A gateway's entry in [`LISTED`], removed when the peer serving it is dropped: when
+/// the gateway task ends, panics or is dropped with a failing test's runtime.
+struct Listing(SocketAddr);
+
+impl Listing {
+    fn new(gateway: SocketAddr) -> Self {
+        lock_listed().push(gateway);
+        Self(gateway)
+    }
+}
+
+impl Drop for Listing {
+    fn drop(&mut self) {
+        lock_listed().retain(|a| *a != self.0);
+    }
+}
+
+/// [`LISTED`], usable after a test that held it panicked.
+fn lock_listed() -> std::sync::MutexGuard<'static, Vec<SocketAddr>> {
+    LISTED
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    listed.contains(&gateway).then_some((*LOCAL.ip(), *GW.ip()))
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Our L2TP port in the fixed selectors.
@@ -60,6 +83,8 @@ struct Call {
 }
 
 struct Peer {
+    /// Lists the gateway for as long as this peer serves it.
+    _listing: Listing,
     call: Option<Call>,
     calls: mpsc::UnboundedSender<EnginePackets>,
     blackhole: Arc<AtomicBool>,
@@ -113,7 +138,7 @@ impl DataPeer for Peer {
 }
 
 /// Runs `gw` on loopback as an L2TP/IPsec peer, listed for the fixed selectors until the
-/// gateway task ends; see [`serve`].
+/// gateway task ends or is dropped; see [`serve`].
 pub(crate) async fn serve_l2tp(
     gw: Gateway,
 ) -> (
@@ -124,19 +149,32 @@ pub(crate) async fn serve_l2tp(
 ) {
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let addr = socket.local_addr().unwrap();
-    LISTED.lock().unwrap().push(addr);
     let (tx, calls) = mpsc::unbounded_channel();
     let blackhole = Arc::new(AtomicBool::new(false));
     let peer = Peer {
+        _listing: Listing::new(addr),
         call: None,
         calls: tx,
         blackhole: Arc::clone(&blackhole),
     };
     let (addr, task, stop) = serve_with(gw, socket, peer);
-    let task = tokio::spawn(async move {
-        let gw = task.await.unwrap();
-        LISTED.lock().unwrap().retain(|a| *a != addr);
-        gw
-    });
     (addr, task, stop, L2tpPeer { calls, blackhole })
+}
+
+#[tokio::test]
+async fn a_gateway_is_listed_only_while_its_task_lives() {
+    let ca = TestCa::new("listing");
+    for finish in [true, false] {
+        let (addr, task, stop, _peer) = serve_l2tp(Gateway::new(behaviour(true), &ca)).await;
+        assert!(transport_selectors(addr).is_some());
+        if finish {
+            stop.send(()).unwrap();
+            task.await.unwrap();
+        } else {
+            // As when a failing test's runtime drops the gateway task.
+            task.abort();
+            assert!(task.await.is_err_and(|e| e.is_cancelled()));
+        }
+        assert_eq!(transport_selectors(addr), None, "finished: {finish}");
+    }
 }

@@ -323,7 +323,8 @@ pub use ipcp::Ipcp;
 mod ppp;
 #[cfg(feature = "eap-tls")]
 pub use ppp::{
-    PppError, PppFrame, PppLink, PppLinkControl, PppLinkError, PppOptions, PppSetup, Refused,
+    LCP_REPLY_LIMIT, PppError, PppFrame, PppLink, PppLinkControl, PppLinkError, PppOptions,
+    PppSetup, Refused,
 };
 #[cfg(feature = "eap-tls")]
 pub use vpn_ppp_eap::{EapTls, EapTlsPolicy, Gateway, PeerFactory};

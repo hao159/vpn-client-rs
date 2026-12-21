@@ -116,3 +116,52 @@ async fn both_connect_paths_start_ike_toward_the_gateway() {
         assert!(client.sessions().is_empty());
     }
 }
+
+/// `connect` is one-shot for L2TP even when the caller's policy allows more attempts:
+/// every IKE_SA_INIT the silent gateway sees comes from one attempt's socket, and the
+/// session makes no second attempt.
+#[tokio::test]
+async fn one_shot_connect_makes_a_single_attempt_whatever_the_policy() {
+    use std::collections::BTreeSet;
+    use std::time::Duration;
+    let client = VpnClient::new();
+    let gateway = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut cfg = config();
+    cfg.ipsec.gateway = gateway.local_addr().unwrap().to_string();
+    let mut options = ConnectOptions::default();
+    options.session.connect_timeout = Duration::from_secs(2);
+    options.session.reconnect.max_attempts = 3;
+    options.session.reconnect.initial_backoff = Duration::from_millis(10);
+    let connect = client.connect(ConnectConfig::L2tp(cfg), options);
+    tokio::pin!(connect);
+    let mut sources = BTreeSet::new();
+    let mut buf = [0; 2048];
+    let result = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            tokio::select! {
+                result = &mut connect => break result,
+                got = gateway.recv_from(&mut buf) => {
+                    let (n, from) = got.unwrap();
+                    if n > 28 && buf[..4] == [0; 4] && buf[4 + 18] == 34 {
+                        sources.insert(from);
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("the attempt ended in time");
+    assert_eq!(sources.len(), 1, "one attempt, one socket: {sources:?}");
+    // The caller sees that attempt's own failure, not a refused second attempt of the
+    // one-shot engine.
+    assert!(
+        matches!(
+            result,
+            Err(Error::Vpn(
+                VpnError::Timeout { .. } | VpnError::Handshake(_)
+            ))
+        ),
+        "{:?}",
+        result.err()
+    );
+}

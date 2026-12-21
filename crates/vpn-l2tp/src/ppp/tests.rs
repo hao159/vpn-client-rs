@@ -77,6 +77,8 @@ const ADDRESS: [u8; 12] = [0x80, 0x21, 1, 9, 0, 10, 3, 6, 192, 0, 2, 1];
 struct Client {
     setup: PppSetup<Tokens>,
     wire: Tokens,
+    /// The MRU our Configure-Request asks for.
+    mru: Option<u16>,
 }
 
 impl Client {
@@ -101,7 +103,11 @@ impl Client {
         }
         let (setup, token) = PppSetup::start_with(call, auth, options).unwrap();
         assert_eq!(wire.unwrap_ppp(token), configure_request(1, options.mru));
-        Self { setup, wire }
+        Self {
+            setup,
+            wire,
+            mru: options.mru,
+        }
     }
 
     fn send(&mut self, frame: &[u8]) -> Result<Option<Vec<u8>>, PppError<()>> {
@@ -113,14 +119,17 @@ impl Client {
     fn lcp(&mut self) {
         assert_eq!(self.setup.receive(&ADDRESS), Ok(None)); // not a transport token
         let retry = self.setup.retransmit().unwrap().unwrap();
-        assert_eq!(self.wire.unwrap_ppp(retry), CONFIGURE);
+        let ours = configure_request(1, self.mru);
+        assert_eq!(self.wire.unwrap_ppp(retry), ours);
         let mut ack = REQUEST;
         ack[2] = 2;
         for _ in 0..2 {
             assert_eq!(self.send(&REQUEST).unwrap().unwrap()[2..], ack);
         }
         assert_eq!(self.send(&IDENTITY), Ok(None)); // not both directions
-        assert_eq!(self.send(&ACK), Ok(None));
+        let mut our_ack = ours[2..].to_vec();
+        our_ack[2] = 2;
+        assert_eq!(self.send(&our_ack), Ok(None));
         assert_eq!(self.send(&ADDRESS), Ok(None)); // not authenticated
         let response = self.send(&IDENTITY).unwrap().unwrap();
         assert_eq!(&response[9..], b"anonymous");
@@ -685,7 +694,10 @@ fn nak_lowers_the_requested_mru() {
     assert_eq!(requested_mru(&client), (false, Some(1024)));
     let retry = client.setup.retransmit().unwrap().unwrap();
     assert_eq!(client.wire.unwrap_ppp(retry), lowered, "the new request");
-    assert_eq!(client.send(&nak), Err(PppError::Link), "a stale id");
+    assert_eq!(client.send(&nak), Ok(None), "a stale id is discarded");
+    let stale_reject = [0xc0, 0x21, 4, 1, 0, 8, 1, 4, 0x05, 0x78];
+    assert_eq!(client.send(&stale_reject), Ok(None), "so is a stale Reject");
+    assert_eq!(requested_mru(&client), (false, Some(1024)));
 
     let mut client = requesting_mru();
     let ack = [0xc0, 0x21, 2, 2, 0, 8, 1, 4, 4, 0];
@@ -716,13 +728,101 @@ fn reject_drops_the_mru_option() {
     assert_eq!(requesting_mru().send(&other), Err(PppError::Link));
 }
 
+/// The open link of a client that negotiated with `options`.
+fn opened(options: PppOptions) -> PppLinkControl {
+    let (mut client, _) = authenticated(options, &[]);
+    let mut request = client
+        .send(&[0x80, 0x21, 3, 1, 0, 10, 3, 6, 192, 0, 2, 2])
+        .unwrap()
+        .unwrap();
+    request[4] = 2;
+    assert_eq!(client.send(&request), Ok(None));
+    let address = [0x80, 0x21, 1, 2, 0, 10, 3, 6, 192, 0, 2, 1];
+    assert_eq!(client.send(&address).unwrap().unwrap()[4], 2);
+    client.setup.open(Instant::now()).unwrap().2
+}
+
 #[test]
-fn late_ack_of_the_mru_request_is_discarded_on_the_open_link() {
+fn late_ack_of_our_request_is_discarded_on_the_open_link() {
+    let mru = PppOptions {
+        mru: Some(1400),
+        ..PppOptions::default()
+    };
+    for (options, ack) in [
+        (PppOptions::default(), &[0xc0, 0x21, 2, 1, 0, 4][..]),
+        (mru, &[0xc0, 0x21, 2, 1, 0, 8, 1, 4, 0x05, 0x78][..]),
+    ] {
+        let mut control = opened(options);
+        assert_eq!(control.receive(ack), Ok(PppFrame::Discarded), "{ack:?}");
+        // An Ack of anything else is a renegotiation.
+        let other = [0xc0, 0x21, 2, 1, 0, 8, 1, 4, 0x05, 0xdc];
+        assert_eq!(control.receive(&other), Err(PppLinkError::Closed));
+    }
+}
+
+#[test]
+fn a_slow_nak_answered_twice_still_completes_the_negotiation() {
+    let mut client = requesting_mru();
+    // No answer in time: our request goes out again with the same id.
+    let retry = client.setup.retransmit().unwrap().unwrap();
+    assert_eq!(
+        client.wire.unwrap_ppp(retry),
+        [255, 3, 0xc0, 0x21, 1, 1, 0, 8, 1, 4, 0x05, 0x78]
+    );
+    // The peer Naks both copies; the second answers a request we replaced.
+    let nak = [0xc0, 0x21, 3, 1, 0, 8, 1, 4, 4, 0];
+    let lowered = [255, 3, 0xc0, 0x21, 1, 2, 0, 8, 1, 4, 4, 0];
+    assert_eq!(client.send(&nak), Ok(Some(lowered.to_vec())));
+    assert_eq!(client.send(&nak), Ok(None));
+    assert_eq!(client.send(&[0xc0, 0x21, 2, 2, 0, 8, 1, 4, 4, 0]), Ok(None));
+    assert_eq!(requested_mru(&client), (true, Some(1024)));
+    let mut ack = REQUEST;
+    ack[2] = 2;
+    assert_eq!(client.send(&REQUEST).unwrap().unwrap()[2..], ack);
+    assert_eq!(client.setup.phase(), Phase::Ppp);
+}
+
+#[test]
+fn replies_to_a_large_peer_mru_fit_the_link_frame() {
+    // The peer accepts 1500, but our frames carry at most LCP_REPLY_LIMIT.
     let now = Instant::now();
-    let mut control = PppLinkControl::new([1, 2, 3, 4], 1500, Ipcp::start(1).0, 0, now)
-        .acknowledging(vec![2, 1, 0, 8, 1, 4, 0x05, 0x78]);
-    let ack = [0xc0, 0x21, 2, 1, 0, 8, 1, 4, 0x05, 0x78];
-    assert_eq!(control.receive(&ack), Ok(PppFrame::Discarded));
-    let plain = [0xc0, 0x21, 2, 1, 0, 4];
-    assert_eq!(control.receive(&plain), Err(PppLinkError::Closed));
+    let magic = [1, 2, 3, 4];
+    let mut control = PppLinkControl::new(magic, 1500, Ipcp::start(1).0, 0, now);
+    let mut echo = vec![0xc0, 0x21, 9, 7, 0x05, 0xdc];
+    echo.extend(magic);
+    echo.resize(2 + 1500, 0x5a);
+    let Ok(PppFrame::Reply(reply)) = control.receive(&echo) else {
+        panic!("no echo reply");
+    };
+    assert_eq!(reply.len(), 4 + LCP_REPLY_LIMIT);
+    assert_eq!(&reply[..8], &[255, 3, 0xc0, 0x21, 10, 7, 0x05, 0x78]);
+    let mut unknown = vec![0x80, 0xfd];
+    unknown.resize(1500, 0x5a);
+    let Ok(PppFrame::Reply(reject)) = control.receive(&unknown) else {
+        panic!("no protocol reject");
+    };
+    assert_eq!(reject.len(), 4 + LCP_REPLY_LIMIT);
+    let mut code = vec![0xc0, 0x21, 200, 1, 0x05, 0xdc];
+    code.resize(2 + 1500, 0x5a);
+    let Ok(PppFrame::Reply(reject)) = control.receive(&code) else {
+        panic!("no code reject");
+    };
+    assert_eq!(reject.len(), 4 + LCP_REPLY_LIMIT);
+    assert_eq!(&reject[6..8], &[0x05, 0x78]);
+}
+
+#[test]
+fn an_echo_during_setup_is_answered_within_the_link_frame() {
+    let mut client = Client::new(identities(true).0);
+    assert_eq!(client.send(&ACK), Ok(None));
+    // No MRU option: the peer accepts the default 1500.
+    let request = [0xc0, 0x21, 1, 2, 0, 14, 3, 4, 0xc2, 0x27, 5, 6, 1, 2, 3, 4];
+    let mut ack = request.to_vec();
+    ack[2] = 2;
+    assert_eq!(client.send(&request).unwrap().unwrap()[2..], ack);
+    let mut echo = vec![0xc0, 0x21, 9, 7, 0x05, 0xdc, 1, 2, 3, 4];
+    echo.resize(2 + 1500, 0x5a);
+    let reply = client.send(&echo).unwrap().unwrap();
+    assert_eq!(reply.len(), 4 + LCP_REPLY_LIMIT);
+    assert_eq!(&reply[..8], &[255, 3, 0xc0, 0x21, 10, 7, 0x05, 0x78]);
 }

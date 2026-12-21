@@ -75,6 +75,8 @@ pub(crate) const MAX_MTU: usize = 1400;
 /// driver counts against it.
 pub(crate) const DRIVER_MTU: usize =
     MAX_MTU + FRAMED_IPV4.len() + vpn_l2tp::DATA_HEADER_LEN + IPV4_UDP_HEADERS;
+// The LCP replies of the open link carry the same four-byte PPP header as IPv4.
+const _: () = assert!(vpn_l2tp::LCP_REPLY_LIMIT <= MAX_MTU);
 /// IPv4 and UDP headers of a transport-mode payload (RFC 791, RFC 768).
 const IPV4_UDP_HEADERS: usize = 28;
 /// Data payloads that may arrive between ICCN and its ACK; they are replayed into PPP.

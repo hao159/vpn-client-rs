@@ -14,6 +14,17 @@ const EAP: [u8; 2] = [0xc2, 0x27];
 const IPCP: [u8; 2] = [0x80, 0x21];
 const IPV4: [u8; 2] = [0x00, 0x21];
 const CONFIGURE: [u8; 8] = [255, 3, 0xc0, 0x21, 1, 1, 0, 4];
+
+/// The longest LCP packet, code through data, that the link sends of its own: echo
+/// replies and rejects are cut to it as well as to the peer's MRU, so that with the
+/// four-byte PPP address, control and protocol fields they always fit the same frame
+/// as a 1400-byte IPv4 packet.
+pub const LCP_REPLY_LIMIT: usize = 1400;
+
+/// The longest LCP packet the peer with `peer_mru` accepts from us.
+fn reply_limit(peer_mru: usize) -> usize {
+    peer_mru.min(LCP_REPLY_LIMIT)
+}
 const LIMIT: usize = 1500;
 /// The smallest MRU this profile requests or accepts.
 const MIN_MRU: u16 = 576;
@@ -34,7 +45,7 @@ fn configure_request(id: u8, mru: Option<u16>) -> Vec<u8> {
 /// information of one received frame, truncated to the peer's MRU.
 fn protocol_reject(id: u8, peer_mru: usize, rejected: &[u8]) -> Vec<u8> {
     // The peer MRU is at least 576, so the LCP header always fits.
-    let rejected = &rejected[..rejected.len().min(peer_mru - 4)];
+    let rejected = &rejected[..rejected.len().min(reply_limit(peer_mru) - 4)];
     let [hi, lo] = ((4 + rejected.len()) as u16).to_be_bytes();
     [&[255, 3, 0xc0, 0x21, 8, id, hi, lo][..], rejected].concat()
 }
@@ -42,7 +53,7 @@ fn protocol_reject(id: u8, peer_mru: usize, rejected: &[u8]) -> Vec<u8> {
 /// LCP Code-Reject (RFC 1661 §5.6) of the LCP packet `rejected`, truncated to
 /// the peer's MRU.
 fn code_reject(id: u8, peer_mru: usize, rejected: &[u8]) -> Vec<u8> {
-    let rejected = &rejected[..rejected.len().min(peer_mru - 4)];
+    let rejected = &rejected[..rejected.len().min(reply_limit(peer_mru) - 4)];
     let [hi, lo] = ((4 + rejected.len()) as u16).to_be_bytes();
     [&[255, 3, 0xc0, 0x21, 7, id, hi, lo][..], rejected].concat()
 }
@@ -303,8 +314,9 @@ impl<T: EspTransport> PppSetup<T> {
     pub fn open(self, now: Instant) -> Option<(ProtectedCall<T>, PppLink, PppLinkControl)> {
         let link = self.link()?;
         let setup = self.setup?;
-        let mut acked = setup.request[2..].to_vec();
-        acked[2] = 2;
+        // Our request as the peer's Ack carries it: the LCP packet with code 2.
+        let mut acked = setup.request[4..].to_vec();
+        acked[0] = 2;
         let control = PppLinkControl::new(
             setup.peer_magic,
             setup.peer_mru,
@@ -444,7 +456,11 @@ impl Setup {
             let reject = code_reject(self.reject_id, self.peer_mru, packet);
             return Ok(Some(Zeroizing::new(reject)));
         }
-        if (2..=4).contains(&code) && id == self.request[5] {
+        // RFC 1661 §§5.2-5.4: an answer to an earlier request is silently discarded.
+        if (2..=4).contains(&code) && id != self.request[5] {
+            return Ok(None);
+        }
+        if (2..=4).contains(&code) {
             match self.answered(code, options)? {
                 Answer::Acked => return Ok(None),
                 Answer::Resend(request) => return Ok(Some(request)),
@@ -456,8 +472,11 @@ impl Setup {
             if options.len() < 4 || packet.len() > self.peer_mru {
                 return Err(PppError::Link);
             }
-            let mut echo = Zeroizing::new(vec![255, 3, 0xc0, 0x21, 10, id, a, b, 0, 0, 0, 0]);
-            echo.extend_from_slice(&options[4..]);
+            let data = &options[4..];
+            let data = &data[..data.len().min(reply_limit(self.peer_mru) - 8)];
+            let [hi, lo] = ((8 + data.len()) as u16).to_be_bytes();
+            let mut echo = Zeroizing::new(vec![255, 3, 0xc0, 0x21, 10, id, hi, lo, 0, 0, 0, 0]);
+            echo.extend_from_slice(data);
             return Ok(Some(echo));
         }
         if code != 1
