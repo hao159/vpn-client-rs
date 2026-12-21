@@ -908,7 +908,7 @@ impl State {
             },
         };
         let opened = match self.kind {
-            ChildKind::Tunnel => sa.open(datagram, Instant::now().into_std()),
+            ChildKind::Tunnel => sa.open(datagram, Instant::now().into_std()).map(Some),
             #[cfg(feature = "l2tp")]
             ChildKind::Transport { local, remote } => crate::esp::transport::open_udp(
                 sa,
@@ -917,11 +917,7 @@ impl State {
                 datagram,
                 Instant::now().into_std(),
                 crate::esp::transport::Checksum::ZeroAllowed,
-            )
-            .map(|payload| match payload {
-                Some(p) => EspInbound::Packet(p),
-                None => EspInbound::Dummy,
-            }),
+            ),
         };
         match opened {
             Ok(inbound) => {
@@ -941,14 +937,11 @@ impl State {
                     #[cfg(feature = "l2tp")]
                     ChildKind::Transport { .. } => true,
                 };
-                // A transport child reports a datagram with the wrong ports, length or
-                // checksum (and a dummy packet) as Dummy: count it as dropped.
-                #[cfg(feature = "l2tp")]
-                if matches!(self.kind, ChildKind::Transport { .. })
-                    && matches!(inbound, EspInbound::Dummy)
-                {
+                // `None`: authenticated transport UDP with the wrong ports, length or checksum.
+                let Some(inbound) = inbound else {
                     self.dropped_in += 1;
-                }
+                    return;
+                };
                 if let EspInbound::Packet(p) = inbound
                     && (!allowed(&p) || self.to_netstack.try_send(Bytes::from(p)).is_err())
                 {
@@ -1563,14 +1556,19 @@ impl State {
         }
     }
 
-    async fn outbound(&mut self, p: &[u8]) -> vpn_core::Result<()> {
-        let allowed = match self.kind {
+    /// Whether `p` from the netstack may be sealed: an IPv4 packet inside the routes for
+    /// a tunnel; for a transport child an opaque UDP payload (the session above filters
+    /// what it sends) whose IPv4 and UDP headers fit the MTU.
+    fn outbound_ok(&self, p: &[u8]) -> bool {
+        match self.kind {
             ChildKind::Tunnel => vpn_core::outbound_allowed(p, self.mtu, &self.routes),
-            // An opaque UDP payload: the session above filters what it sends.
             #[cfg(feature = "l2tp")]
-            ChildKind::Transport { .. } => p.len() <= vpn_core::MAX_IP_PACKET - 28,
-        };
-        if !allowed {
+            ChildKind::Transport { .. } => p.len() + 28 <= self.mtu,
+        }
+    }
+
+    async fn outbound(&mut self, p: &[u8]) -> vpn_core::Result<()> {
+        if !self.outbound_ok(p) {
             self.dropped_out += 1;
             return Ok(());
         }
@@ -1617,9 +1615,7 @@ impl State {
     /// Flushes what the netstack already queued (typically RSTs), without waiting.
     fn flush_outbound(&mut self, from_netstack: &mut mpsc::Receiver<Bytes>) {
         while let Ok(p) = from_netstack.try_recv() {
-            if vpn_core::outbound_allowed(&p, self.mtu, &self.routes)
-                && self.seal_outbound(&p).is_ok()
-            {
+            if self.outbound_ok(&p) && self.seal_outbound(&p).is_ok() {
                 let _ = self.ex.try_send_raw(&self.out);
             }
         }

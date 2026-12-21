@@ -285,7 +285,12 @@ impl Peer {
                 Checksum::Required,
             )
             .expect("client ESP authenticates as transport-mode UDP");
-            Sent::Esp(opened.expect("UDP from our port to 1701 with a valid checksum"))
+            match opened {
+                Some(crate::esp::EspInbound::Packet(udp)) => Sent::Esp(udp),
+                other => panic!(
+                    "expected UDP from our port to 1701 with a valid checksum, got {other:?}"
+                ),
+            }
         })
     }
 
@@ -590,11 +595,16 @@ impl Peer {
     /// Seals the datagram `udp` as it is, as transport-mode ESP (next header 17) on the
     /// current SA, so a test sets its ports, length and checksum.
     async fn send_udp_raw(&mut self, udp: &[u8]) {
-        let mut plaintext = udp.to_vec();
+        self.send_esp_raw(udp, 17).await;
+    }
+
+    /// Seals `inner` as it is with `next_header` on the current SA.
+    async fn send_esp_raw(&mut self, inner: &[u8], next_header: u8) {
+        let mut plaintext = inner.to_vec();
         // RFC 4303 padding to the AES-GCM block of 4, then pad length and next header.
-        let pad = (4 - (udp.len() + 2) % 4) % 4;
+        let pad = (4 - (inner.len() + 2) % 4) % 4;
         plaintext.extend((1..=pad).map(|i| i as u8));
-        plaintext.extend([pad as u8, 17]);
+        plaintext.extend([pad as u8, next_header]);
         let seq = self.esp.sealed() + 1;
         let packet = seal_raw(&mut self.esp, u32::try_from(seq).unwrap(), &plaintext);
         self.esp.skip_to_sequence(seq + 1);
@@ -1286,6 +1296,97 @@ async fn exit_sends_exactly_one_delete_on_both_paths() {
             "exactly one DELETE (cancel: {cancel})"
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn payloads_queued_before_exit_are_sealed_as_transport_udp_before_the_delete() {
+    let mut r = rig(IDLE, Lifetimes::default()).await;
+    // Queued and cancelled before the driver first runs: only the exit flush sends them.
+    // They are L2TP frames, not IPv4 packets, so a tunnel filter would drop them.
+    let queued = [payload(0x0e, 30), payload(0x0f, 1200)];
+    let tx = r.tx.as_ref().unwrap();
+    for p in &queued {
+        tx.try_send(Bytes::from(p.clone())).unwrap();
+    }
+    r.cancel.cancel();
+    assert!(finished(r.driver).await.is_ok());
+    for p in &queued {
+        // The peer opens them as UDP from our port to 1701 with a valid checksum.
+        match r.peer.recv(Duration::from_secs(1)).await {
+            Some(Sent::Esp(got)) => assert_eq!(&got, p),
+            other => panic!("expected the queued payload before the DELETE, got {other:?}"),
+        }
+        assert_eq!(r.peer.last_esp_spi, GATEWAY_SPI);
+    }
+    let (h, payloads, _) = r
+        .peer
+        .recv_ike(Duration::from_secs(1))
+        .await
+        .expect("DELETE on exit");
+    assert_eq!(
+        (h.exchange, h.message_id),
+        (exchange::INFORMATIONAL, FIRST_DRIVER_ID)
+    );
+    assert!(deletes_ike_sa(&payloads));
+    assert!(
+        r.peer.recv(Duration::from_secs(5)).await.is_none(),
+        "exactly one DELETE"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn our_child_rekey_retried_after_invalid_ke_keeps_transport_mode() {
+    let mut r = rig(IDLE, child_lifetime(LIFETIME)).await;
+    let (h, _) = r
+        .peer
+        .client_request(LIFETIME + Duration::from_secs(1), None)
+        .await
+        .expect("a CHILD SA rekey");
+    let invalid_ke = Notify::new(
+        notify::INVALID_KE_PAYLOAD,
+        DhGroup::Curve25519.id().to_be_bytes().to_vec(),
+    );
+    r.peer.respond(&h, &[Payload::Notify(invalid_ke)]).await;
+    // The rebuilt request goes out at once in the named group, and the peer's receive
+    // checks it still carries the transport mode and the exact selectors.
+    let (again, payloads) = r
+        .peer
+        .client_request(Duration::from_secs(1), Some(&h))
+        .await
+        .expect("the request rebuilt at once");
+    assert_eq!(again.message_id, h.message_id + 1);
+    assert!(rekeys_child(&payloads, CLIENT_SPI), "{payloads:?}");
+    assert_eq!(payloads[1], mode_notify());
+    assert!(
+        payloads
+            .iter()
+            .any(|p| matches!(p, Payload::Ke { group: 31, data } if data.len() == 32))
+    );
+    assert!(payloads.contains(&Payload::TsI(vec![selector(CLIENT)])));
+    assert!(payloads.contains(&Payload::TsR(vec![selector(GATEWAY)])));
+
+    let (esp, _) = r
+        .peer
+        .answer_child_rekey(&again, &payloads, true, [0x46; 32])
+        .await;
+    let new_gateway_spi = esp.inbound_spi();
+    r.peer.install_child(esp);
+    delete_of_child_answered(&mut r, CLIENT_SPI, GATEWAY_SPI).await;
+    assert_eq!(outbound_spi(&mut r).await, new_gateway_spi);
+    let back = payload(0x55, 55);
+    r.peer.send_udp(&back).await;
+    assert!(delivered(&mut r, &back).await);
+    assert!(!r.driver.is_finished());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_authenticated_dummy_packet_is_not_counted_as_a_drop() {
+    let mut r = rig(IDLE, Lifetimes::default()).await;
+    // RFC 4303 §2.6: next header 59 is traffic-flow padding, discarded silently.
+    r.peer.send_esp_raw(&payload(0, 16), 59).await;
+    assert!(within(Duration::from_secs(1), r.rx.recv()).await.is_none());
+    assert_eq!(inbound_drops(&mut r).await, 0);
+    first_child_carries(&mut r, 0x63).await;
 }
 
 #[tokio::test(start_paused = true)]

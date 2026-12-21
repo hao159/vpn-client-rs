@@ -74,6 +74,8 @@ pub(crate) struct Behaviour {
     /// Answer IKE_SA_INIT with NAT detection notifies: the client address the gateway saw,
     /// then its own address.
     natd: Option<(SocketAddr, SocketAddr)>,
+    /// On loopback, answer with NAT detection for the addresses actually seen: no translation.
+    natd_untranslated: bool,
     /// Demand a COOKIE before answering.
     cookie: bool,
     /// Answer INVALID_KE_PAYLOAD unless the KE uses this group.
@@ -836,6 +838,9 @@ pub(crate) async fn serve(
                             send_to(&socket, &link, &echo, from).await;
                         }
                         continue;
+                    }
+                    if gw.b.natd_untranslated && buf[4..n].get(18) == Some(&exchange::IKE_SA_INIT) {
+                        gw.b.natd = Some((from, addr));
                     }
                     if gw.b.observe_natd && buf[4..n].get(18) == Some(&exchange::IKE_SA_INIT) {
                         gw.observed_inits.push((from, addr, buf[4..n].to_vec()));

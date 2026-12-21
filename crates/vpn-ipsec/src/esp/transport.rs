@@ -82,8 +82,8 @@ pub(crate) fn seal_udp(
         .map_err(Failure::Protection)
 }
 
-/// Opens one transport-mode ESP packet. `Ok(None)` is authenticated ESP that is not a
-/// datagram for us: a dummy packet, or UDP with the wrong length, ports or checksum.
+/// Opens one transport-mode ESP packet. `Ok(None)` is authenticated ESP carrying UDP that
+/// is not ours: the wrong length, ports or checksum. A dummy packet is `Dummy`.
 pub(crate) fn open_udp(
     esp: &mut EspSa,
     local: SocketAddrV4,
@@ -91,11 +91,13 @@ pub(crate) fn open_udp(
     packet: &[u8],
     now: std::time::Instant,
     checksum: Checksum,
-) -> Result<Option<Vec<u8>>, super::EspDrop> {
-    match esp.open_as(Payload::TransportUdp, packet, now)? {
-        EspInbound::Packet(udp) => Ok(udp_payload(&udp, local, remote, checksum)),
-        EspInbound::Dummy => Ok(None),
-    }
+) -> Result<Option<EspInbound>, super::EspDrop> {
+    Ok(match esp.open_as(Payload::TransportUdp, packet, now)? {
+        EspInbound::Packet(udp) => {
+            udp_payload(&udp, local, remote, checksum).map(EspInbound::Packet)
+        }
+        EspInbound::Dummy => Some(EspInbound::Dummy),
+    })
 }
 
 /// The payload of a datagram from `remote` to `local`, if its header holds.

@@ -190,6 +190,25 @@ fn fails_closed_before_ike_auth(result: Result<IkeSa, VpnError>, gateway: &Gatew
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_untranslated_path_passes_the_nat_check_on_the_first_attempt() {
+    let (result, gateway) = establish_transport(Behaviour {
+        natd_untranslated: true,
+        ..Behaviour::default()
+    })
+    .await;
+    // The check passed with the real local and gateway addresses; only the loopback
+    // endpoints, which a transport child never accepts, stopped it before IKE_AUTH.
+    match result {
+        Err(VpnError::Config(why)) => assert!(why.contains("endpoints refused"), "{why}"),
+        other => panic!(
+            "expected the loopback endpoints refused, got {:?}",
+            other.err()
+        ),
+    }
+    assert_eq!(gateway.init_count, 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn transport_child_behind_nat_fails_closed() {
     let translated: SocketAddr = "198.51.100.7:4500".parse().unwrap();
     let (result, gateway) = establish_transport(Behaviour {
