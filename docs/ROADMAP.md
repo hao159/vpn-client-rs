@@ -26,9 +26,11 @@ Milestones are ordered; each starts only after the previous one meets its exit c
    recovery passed against [stock ocserv](../scripts/interop/ocserv/README.md#managed-recovery-checkpoint)
    after a reset connection and after a
    [black-holed path](../scripts/interop/ocserv/README.md#black-holed-path-checkpoint)
-   detected by the DPD timer (DNS, echo, old sockets, cleanup, host snapshot). Recheck
-   [SSTP managed recovery](PROTOCOL_MATRIX.md#long-lived-connections) against an
-   independent peer. Neither proves RRAS or Cisco interoperability.
+   detected by the DPD timer (DNS, echo, old sockets, cleanup, host snapshot). SSTP
+   managed recovery passed against [stock SoftEther](../scripts/interop/softether/README.md#managed-recovery-checkpoint)
+   after a reset connection and after a silent path detected by the idle probe
+   (same lease, old sockets refused, UDP echo, cleanup). Neither proves RRAS or
+   Cisco interoperability.
 3. **Keep vendor and release decisions separate.** M4 is closed as blocked
    ([ADR 0008 amendment](adr/0008-fortinet.md#amendment-2026-12-16-live-tests-blocked-milestone-closed));
    a licensed FortiGate reopens its live tests as new work. Each release is a

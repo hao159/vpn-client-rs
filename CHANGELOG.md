@@ -14,6 +14,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - ocserv lab: a `--recovery` case. A managed CSTP session that loses its TLS connection reconnects with a cookie from a fresh stock OpenConnect login, keeps its policy, refuses old sockets and passes DNS and echo again ([ocserv lab](scripts/interop/ocserv/README.md#managed-recovery-checkpoint)).
 - ocserv lab: a `--blackhole` case. The relay goes silent without a reset or close; the managed CSTP session detects it with its dead-peer timer alone, then recovers as in `--recovery` ([ocserv lab](scripts/interop/ocserv/README.md#black-holed-path-checkpoint)).
 
+- SoftEther lab: `--recovery` and `--blackhole` cases. A managed SSTP session behind a loopback relay reconnects with a new HTTPS and EAP-TLS handshake after a reset connection, and after a silent path that only its idle probe detects. It keeps its lease and policy, refuses old sockets and passes UDP echo again; the workflow runs both ([SoftEther lab](scripts/interop/softether/README.md#managed-recovery-checkpoint)).
+
 ### Fixed
 
 - `desktop-stock-peer.py` builds each test suite with its protocol feature; before, cargo refused to build it. On failure it now shows the panic message and both sides of an assertion.
