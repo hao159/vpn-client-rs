@@ -29,7 +29,7 @@ Prove the public `l2tp` engine against **unmodified** strongSwan (kernel XFRM), 
 ## Files to Create / Modify
 
 - Modify: `scripts/interop/l2tp/init`, `run.sh`, `xl2tpd.conf`, `swanctl.conf`, `Dockerfile` (ppp package if phase 1 required it).
-- Create: `scripts/interop/l2tp/pppd-options` (EAP-TLS server, `ms-dns`, `noccp`, no PAP/CHAP/MSCHAP).
+- Create: `scripts/interop/l2tp/pppd-options` (EAP-TLS server, `ms-dns`, no PAP/CHAP/MSCHAP). Do **not** set `noccp`, `novj`, `nobsdcomp`, `nodeflate` or MTU/MRU overrides; the reject paths must meet pppd's defaults. The phase 1 spike's working server setup is: `require-eap`, `name auth.test`, an `/etc/ppp/eaptls-server` line `anonymous auth.test - server.crt ca.crt server.key *`, a client certificate CN equal to the EAP identity, the `ppp_generic`, `ppp_async` and `ppp_synctty` modules, and devpts mounted in the guest.
 - Create: `crates/vpn-client/tests/l2tp_stock.rs` (`#![cfg(feature = "l2tp")]`, ignored tests run only inside the guest).
 - Modify: `.github/workflows/l2tp-lab.yml` (add a stock step).
 - Modify: `scripts/interop/l2tp/README.md`.

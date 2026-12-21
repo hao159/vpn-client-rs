@@ -24,7 +24,7 @@ Give the M7 IKEv2 driver a second child kind: a transport-mode CHILD SA with exa
 - Engine entry: `crates/vpn-ipsec/src/engine.rs` (`IpsecEngine`). The handshake builds a CP request for tunnel mode; transport mode must send none.
 - Regression guard: the existing test file `crates/vpn-ipsec/src/driver/tests.rs` must not change.
 - Phase 1 spike report: read its driver-probe table first.
-- Decision: NAT is refused. If NAT detection (the NAT_DETECTION_* notifies already handled for tunnel mode) reports a translator for a transport child, connect fails with `VpnError::Unsupported("L2TP/IPsec through NAT")`.
+- Decision: address translation is refused. ESP is always UDP-encapsulated, because the client forges its NAT detection source hash (`handshake.rs`, `nat_source: random(rng)?`). No production code reads the gateway's NAT_DETECTION_* notifies today, so Task 2.5 adds that check.
 
 ## Files to Create / Modify
 
@@ -51,7 +51,8 @@ Give the M7 IKEv2 driver a second child kind: a transport-mode CHILD SA with exa
 - Goal: with `ChildKind::Transport`, IKE_AUTH carries `USE_TRANSPORT_MODE`, exact UDP selectors and no CP. A response that lacks `USE_TRANSPORT_MODE`, changes a selector or port, or assigns a virtual IP is refused with an authenticated DELETE. There is no tunnel-mode retry.
 - Target files: `handshake.rs` (child payload building), reusing the selector and notify builders in `l2tp_policy.rs` rather than duplicating them.
 - Steps:
-  1. Move or reuse the `l2tp_policy.rs` offer and acceptance helpers so the production handshake calls them for `Transport`.
+  1. Move or reuse the `l2tp_policy.rs` offer and selector helpers so the production handshake calls them for `Transport`.
+     - Do not reuse `Offer::confirm` verbatim. It refuses `AUTH_LIFETIME`, but the production path must accept it and end the tunnel at 90 % of the lifetime, as in tunnel mode.
   2. Leave the `Tunnel` branch byte-identical.
 - Success criteria: new unit tests in `transport_tests.rs`:
   - `transport_child_is_offered_with_mode_notify_and_exact_selectors`;
@@ -66,6 +67,10 @@ Give the M7 IKEv2 driver a second child kind: a transport-mode CHILD SA with exa
   - **Inbound:** open, check the selectors, and pass the UDP payload up.
   - **Checksums:** checksum 0 is accepted on inbound (user decision). A non-zero wrong checksum is dropped and counted. Outbound always sets a correct checksum.
 - Target files: `driver.rs` (`outbound()` and the inbound ESP branch, behind a `match` on the kind), `esp/transport.rs`.
+- Design notes:
+  - The child kind lives in the driver `State`. There is one seal site (`seal_outbound`) and one open site (`inbound_esp`), so do not use a global or a per-SA flag.
+  - `Transport` owns its `EspSa` by value. Turn the UDP framing into functions over `&mut EspSa` so that current, previous and redundant children share them.
+  - The test peer must open strictly as UDP (next header 17). A child that seals as tunnel (4) after a rekey must then fail the test, not pass silently.
 - Steps:
   1. In `esp/transport.rs`, replace the `udp.checksum() == 0` refusal with acceptance, and document that ESP integrity already covers the datagram.
   2. Keep the non-zero verification.
@@ -91,17 +96,28 @@ Give the M7 IKEv2 driver a second child kind: a transport-mode CHILD SA with exa
   - `silent_gateway_is_declared_lost_after_the_retransmits`;
   - `exit_sends_exactly_one_delete_on_both_paths`.
   
-  Add two refusals:
+  Add four refusals:
   - `a_gateway_rekey_dropping_transport_mode_is_refused`;
-  - `a_gateway_rekey_changing_selectors_is_refused`.
+  - `a_gateway_rekey_changing_selectors_is_refused`;
+  - `a_rekey_answer_without_transport_mode_is_declined`;
+  - `a_rekey_answer_with_other_selectors_is_declined`.
+
+  For the last two: `rekey::collect` drops status notifies today, and `complete_child` only checks that selectors are present. The answer check must require the transport notify and the exact selectors. On failure it returns `Declined::Malformed`, so the driver deletes the new SPI and retries as it already does.
 - Success criteria: all mirrored and new tests pass.
-- Verify: same command as 2.2, at least 17 passed and `0 failed`.
+- Verify: same command as 2.2, at least 19 passed and `0 failed`.
 
 ### Task 2.5 — NAT refusal
-- Goal: a transport child with NAT detected fails connect with `VpnError::Unsupported("L2TP/IPsec through NAT")` after sending DELETE.
-- Target files: `engine.rs` or `handshake.rs`, wherever NAT detection results are read today.
-- Success criteria: test `transport_child_behind_nat_fails_closed` passes.
-- Verify: same command as 2.2, at least 18 passed.
+- Goal: for a transport child, read the gateway's NAT detection notifies in the IKE_SA_INIT reply. Two checks:
+  - `NAT_DETECTION_DESTINATION_IP` must equal the hash of `ex.local_addr()`;
+  - `NAT_DETECTION_SOURCE_IP` must equal the hash of the configured gateway address.
+
+  A missing notify or a mismatch fails connect with `VpnError::Unsupported("L2TP/IPsec through NAT")`. The check runs after IKE_SA_INIT and before IKE_AUTH, so no credential is sent and no SA exists to delete. The responder's AUTH later covers its IKE_SA_INIT bytes, so the check cannot be bypassed undetected. Tunnel mode is unchanged.
+- Target files: `handshake.rs` (`InitExchange` reply handling) and the transport connect path.
+- Success criteria: these tests pass:
+  - `transport_child_behind_nat_fails_closed`;
+  - `transport_child_with_missing_nat_detection_fails_closed`;
+  - `transport_child_without_translation_proceeds_to_ike_auth`.
+- Verify: same command as 2.2, at least 22 passed.
 
 ### Task 2.6 — Regression gate
 - Goal: nothing regressed for tunnel mode, and feature combinations build.

@@ -61,13 +61,17 @@ Build a long-lived L2TP/PPP session task that sits between the phase 2 driver ch
   - `l2tp_policy_rejects_success_before_tls_completes`;
   - `default_policy_refuses_tls12`;
   - `l2tp_policy_negotiates_tls12_without_protected_success`;
-  - `tls13_without_protected_success_is_rejected_under_any_policy`.
+  - `tls13_without_protected_success_is_rejected_under_any_policy`;
+  - `l2tp_policy_rejects_tls12_server_without_client_certificate_request`;
+  - `l2tp_policy_rejects_success_without_a_prior_response_id`.
+
+  The policy never resumes TLS sessions. A missing last id refuses the Success; the spike's `unwrap_or(0)` must not be copied. Under TLS 1.2 the key material comes from the RFC 5216 §2.3 label `client EAP encryption` with no context.
 - Verify:
   - `ak host gate -- cargo test --locked --offline -p vpn-ppp-eap` exits 0 with `0 failed`;
   - `ak host gate -- cargo test --locked --offline -p vpn-client-rs --no-default-features --features sstp --test sstp` exits 0, which proves SSTP is unchanged.
 
 ### Task 3.2 — LCP robustness against stock pppd
-- Goal: unknown LCP options get Config-Reject. Unknown PPP protocols (CCP 0x80FD, IPV6CP 0x8057 and others) get LCP Protocol-Reject instead of ending the call. LCP Echo-Request is answered. Our own Echo-Request runs every 20 s, and 3 unanswered requests end the session with `TunnelLost`.
+- Goal: unknown LCP options get Config-Reject. Unknown PPP protocols (CCP 0x80FD, IPV6CP 0x8057 and others) get LCP Protocol-Reject instead of ending the call. This holds from LCP Opened onward, including before IPCP completes: stock pppd sends IPV6CP right after IPCP, and CCP may arrive earlier. LCP Echo-Request is answered. Our own Echo-Request runs every 20 s, and 3 unanswered requests end the session with `TunnelLost`.
 - Target files: `crates/vpn-l2tp/src/ppp.rs`, `crates/vpn-l2tp/src/ppp/tests.rs`.
 - Success criteria: these tests exist:
   - `ccp_and_ipv6cp_get_protocol_reject_and_the_link_stays`;
@@ -82,7 +86,10 @@ Build a long-lived L2TP/PPP session task that sits between the phase 2 driver ch
 - Success criteria: these tests exist:
   - `ipcp_learns_dns_from_nak`;
   - `ipcp_without_dns_offer_completes_with_empty_dns`;
-  - `ipcp_rejecting_dns_options_retries_without_them`.
+  - `ipcp_rejecting_dns_options_retries_without_them`;
+  - `ipcp_config_rejects_vj_and_other_peer_options_in_any_order`.
+
+  Stock pppd 2.5.2 puts VJ compression (option 2) before the address in its first ConfReq. The phase 1 client failed on it, and only `novj` got the spike through. Configure-Reject every peer IPCP option except the address, in any order.
 - Verify: same command as 3.2.
 
 ### Task 3.4 — Session task with no deadline and no packet cap
@@ -94,6 +101,11 @@ Build a long-lived L2TP/PPP session task that sits between the phase 2 driver ch
   1. Copy the sequencing from the lab code (`handshake/transport/control.rs`, `control/ppp.rs`, `control/ppp/ipv4.rs`) without its `BUDGET`, `MAX_PACKETS` and echo cap.
   2. Do not modify the lab files.
   3. Teardown on cancel: CDN, then StopCCN, wait at most 2 s for ACK, then return so the driver sends IKE DELETE.
+- The scripted LNS must replay the stock pppd behaviors the spike observed, so phase 5 is not their first run:
+  - an LCP ConfReq with `asyncmap`, `pcomp` and `accomp`;
+  - an EAP-Success with id = last + 1, including 255 → 0;
+  - an IPCP ConfReq with VJ before the address;
+  - an IPV6CP and a CCP ConfReq.
 - Success criteria: these tests exist, driven against the scripted LNS from `transport_review` over an in-memory driver-channel pair:
   - `session_reaches_ipcp_and_echoes_udp_and_tcp`;
   - `session_carries_2000_packets_over_ten_paused_minutes` (start_paused, more than 1,024 packets, 600 virtual seconds);
