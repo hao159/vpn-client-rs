@@ -24,9 +24,10 @@ mod eap_tls;
 #[path = "../handshake/tests/transport_review/lns.rs"]
 mod lns;
 
+use crate::esp::l2tp::{ICRP, SCCRP, ack};
 use lns::{
-    Behaviour, CLIENT_HEADER, DNS, LOCAL, Lns, MRU, REMOTE, SERVER_HEADER, SuccessId, control_type,
-    message,
+    Behaviour, CLIENT_HEADER, DNS, LOCAL, Lns, MRU, REMOTE, SERVER_HEADER, Stage, SuccessId,
+    control_type, ipcp_ack, ipcp_nak, ipcp_request, message,
 };
 
 /// Outside the routes.
@@ -477,4 +478,264 @@ async fn session_keeps_echoing_across_child_and_ike_rekey() {
             .unwrap()
             .is_ok()
     );
+}
+
+/// The next control message of the client, checked against `kind`.
+async fn expect_control(peer: &mut EnginePackets, kind: u16) -> Vec<u8> {
+    let p = peer.from_netstack.recv().await.expect("a control message");
+    assert_eq!(control_type(&p), Some(kind), "{p:?}");
+    p.to_vec()
+}
+
+async fn answer(peer: &EnginePackets, frame: &[u8]) {
+    peer.to_netstack
+        .send(Bytes::copy_from_slice(frame))
+        .await
+        .unwrap();
+}
+
+/// The next payload of the client, as PPP.
+async fn ppp_from(lns: &mut Lns) -> Vec<u8> {
+    let p = lns.recv().await.expect("a payload");
+    p.strip_prefix(&SERVER_HEADER)
+        .unwrap_or_else(|| panic!("PPP for the call: {p:?}"))
+        .to_vec()
+}
+
+/// Serves the LNS to the end of the client's teardown, which must be CDN then StopCCN,
+/// and returns the session's result.
+async fn torn_down(s: Session, lns: Lns) -> vpn_core::Result<()> {
+    let (_remote, net) = packet_channel(1);
+    let log = lns.serve(net).await;
+    assert_eq!(log.control, [message::CDN, message::STOP_CCN], "in order");
+    s.finished().await
+}
+
+#[tokio::test(start_paused = true)]
+async fn setup_waiting_after_a_zlb_sends_hello_and_gives_up() {
+    // The LNS acknowledges the ICRQ with a ZLB and never answers it.
+    let (driver, mut peer) = packet_channel(16);
+    let s = start(driver, eap_tls::identities(true).0);
+    expect_control(&mut peer, message::SCCRQ).await;
+    answer(&peer, SCCRP).await;
+    expect_control(&mut peer, 3).await;
+    answer(&peer, &ack(1, 2)).await;
+    expect_control(&mut peer, 10).await;
+    answer(&peer, &ack(1, 3)).await;
+    let since = Instant::now();
+    let mut sent = Vec::new();
+    for at in [60, 61, 63, 67] {
+        sent.push(expect_control(&mut peer, message::HELLO).await);
+        assert_eq!(since.elapsed(), Duration::from_secs(at));
+    }
+    assert!(
+        sent.iter().all(|p| *p == sent[0]),
+        "one Hello, retransmitted"
+    );
+    let result = s.task.await.unwrap();
+    assert_eq!(since.elapsed(), Duration::from_secs(75));
+    assert!(
+        matches!(&result, Err(VpnError::TunnelLost(why)) if why.contains("acknowledge")),
+        "{result:?}"
+    );
+    // The call never opened, and the lost peer gets no StopCCN.
+    assert!(peer.from_netstack.recv().await.is_none());
+
+    // A ZLB for the SCCRQ: without the peer's tunnel id no Hello can be addressed, so
+    // the session gives up at the same idle limit.
+    let (driver, mut peer) = packet_channel(16);
+    let s = start(driver, eap_tls::identities(true).0);
+    expect_control(&mut peer, message::SCCRQ).await;
+    answer(&peer, &ack(0, 1)).await;
+    let since = Instant::now();
+    let result = s.task.await.unwrap();
+    assert_eq!(since.elapsed(), HELLO_IDLE);
+    assert!(matches!(result, Err(VpnError::TunnelLost(_))), "{result:?}");
+    assert!(peer.from_netstack.recv().await.is_none(), "nothing more");
+}
+
+#[tokio::test(start_paused = true)]
+async fn our_lost_ipcp_request_is_resent_while_the_peer_keeps_retransmitting() {
+    let (mut s, lns) = pair(Behaviour::default());
+    // The LNS read the client's first IPCP request and lost it.
+    let mut lns = lns.set_up_until(Stage::Success).await;
+    let lost = Instant::now();
+    // The LNS repeats its own request every second, faster than the restart timer.
+    let resent = 'resent: loop {
+        assert!(
+            lost.elapsed() < PPP_RESTART * 3,
+            "our IPCP request was never resent"
+        );
+        lns.send(&[CLIENT_HEADER.as_slice(), &ipcp_request(1)].concat())
+            .await;
+        let window = Instant::now() + Duration::from_secs(1);
+        while let Ok(p) = tokio::time::timeout_at(window, ppp_from(&mut lns)).await {
+            if p == ipcp_ack(1) {
+                continue;
+            }
+            assert_eq!(p, vpn_l2tp::Ipcp::with_dns(1).1, "our request, resent");
+            break 'resent lost.elapsed();
+        }
+    };
+    assert_eq!(resent, PPP_RESTART, "the timer ran from our request");
+    lns.send(&[CLIENT_HEADER.as_slice(), &ipcp_nak()].concat())
+        .await;
+    let mut request = ppp_from(&mut lns).await;
+    while request == ipcp_ack(1) {
+        request = ppp_from(&mut lns).await;
+    }
+    assert_eq!(&request[..6], &[255, 3, 0x80, 0x21, 1, 2]);
+    request[4] = 2;
+    lns.send(&[CLIENT_HEADER.as_slice(), &request[2..]].concat())
+        .await;
+    assert_eq!(s.established().await, expected_config());
+    s.cancel.cancel();
+    assert!(torn_down(s, lns).await.is_ok());
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancel_during_eap_sends_cdn_and_stopccn() {
+    let (s, lns) = pair(Behaviour::default());
+    let lns = lns.set_up_until(Stage::Identity).await;
+    s.cancel.cancel();
+    let result = torn_down(s, lns).await;
+    assert!(matches!(result, Err(VpnError::Cancelled)), "{result:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancel_before_the_call_is_open_sends_only_stopccn() {
+    // Cancelled before SCCRP: the peer knows no tunnel, so nothing is sent.
+    let (driver, mut peer) = packet_channel(16);
+    let s = start(driver, eap_tls::identities(true).0);
+    expect_control(&mut peer, message::SCCRQ).await;
+    s.cancel.cancel();
+    assert!(matches!(s.finished().await, Err(VpnError::Cancelled)));
+    assert!(peer.from_netstack.recv().await.is_none(), "nothing sent");
+
+    // Cancelled with the ICRQ in flight: StopCCN once it is acknowledged, never ICCN.
+    let (driver, mut peer) = packet_channel(16);
+    let s = start(driver, eap_tls::identities(true).0);
+    expect_control(&mut peer, message::SCCRQ).await;
+    answer(&peer, SCCRP).await;
+    expect_control(&mut peer, 3).await;
+    answer(&peer, &ack(1, 2)).await;
+    expect_control(&mut peer, 10).await;
+    s.cancel.cancel();
+    tokio::task::yield_now().await;
+    answer(&peer, ICRP).await;
+    expect_control(&mut peer, message::STOP_CCN).await;
+    answer(&peer, &ack(2, 4)).await;
+    assert!(matches!(s.finished().await, Err(VpnError::Cancelled)));
+    assert!(peer.from_netstack.recv().await.is_none(), "nothing more");
+}
+
+#[tokio::test(start_paused = true)]
+async fn ppp_failure_after_iccn_sends_cdn_and_stopccn() {
+    let (s, lns) = pair(Behaviour::default());
+    let mut lns = lns.set_up_until(Stage::Call).await;
+    assert_eq!(ppp_from(&mut lns).await, [255, 3, 0xc0, 0x21, 1, 1, 0, 4]);
+    // PAP instead of EAP: this profile refuses the link.
+    let pap = [0xc0, 0x21, 1, 8, 0, 8, 3, 4, 0xc0, 0x23];
+    lns.send(&[CLIENT_HEADER.as_slice(), &pap].concat()).await;
+    let result = torn_down(s, lns).await;
+    assert!(matches!(result, Err(VpnError::Rejected(_))), "{result:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn peer_terminate_request_is_acked_then_the_call_is_torn_down() {
+    let (mut s, lns) = pair(Behaviour::default());
+    let mut lns = lns.set_up().await;
+    s.established().await;
+    let terminate = [0xc0, 0x21, 5, 7, 0, 4];
+    lns.send(&[CLIENT_HEADER.as_slice(), &terminate].concat())
+        .await;
+    assert_eq!(ppp_from(&mut lns).await, [255, 3, 0xc0, 0x21, 6, 7, 0, 4]);
+    let result = torn_down(s, lns).await;
+    assert!(
+        matches!(&result, Err(VpnError::TunnelLost(why)) if why.contains("terminated")),
+        "{result:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn unknown_lcp_code_gets_code_reject_and_the_link_stays() {
+    let (mut s, lns) = pair(Behaviour::default());
+    let mut lns = lns.set_up().await;
+    s.established().await;
+    for unknown in [
+        &[0xc0, 0x21, 12, 3, 0, 10, 0, 0, 0, 0, b'h', b'i'][..],
+        &[0xc0, 0x21, 13, 4, 0, 4],
+    ] {
+        lns.send(&[CLIENT_HEADER.as_slice(), unknown].concat())
+            .await;
+        let reject = ppp_from(&mut lns).await;
+        assert_eq!(&reject[..5], &[255, 3, 0xc0, 0x21, 7], "{reject:?}");
+        assert_eq!(&reject[8..], &unknown[2..], "the whole packet comes back");
+    }
+    let good = udp(REMOTE, LOCAL, b"in");
+    lns.send(&Lns::ipv4(&good)).await;
+    assert_eq!(s.netstack.rx.recv().await.unwrap(), good, "the link stays");
+    assert!(!s.task.is_finished());
+    s.cancel.cancel();
+    assert!(torn_down(s, lns).await.is_ok());
+}
+
+#[tokio::test(start_paused = true)]
+async fn peer_cdn_is_followed_by_our_stopccn() {
+    let (mut s, lns) = pair(Behaviour::default());
+    let mut lns = lns.set_up().await;
+    s.established().await;
+    let cdn = lns.cdn();
+    lns.send(&cdn).await;
+    let (_remote, net) = packet_channel(1);
+    let log = lns.serve(net).await;
+    assert_eq!(
+        log.control,
+        [message::STOP_CCN],
+        "StopCCN, and no CDN of ours"
+    );
+    let result = s.finished().await;
+    assert!(
+        matches!(&result, Err(VpnError::TunnelLost(why)) if why.contains("closed the call")),
+        "{result:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn peer_stopccn_is_reacked_through_a_bounded_drain() {
+    let (mut s, lns) = pair(Behaviour::default());
+    let mut lns = lns.set_up().await;
+    s.established().await;
+    let stop = lns.stop_ccn();
+    let start = Instant::now();
+    for _ in 0..2 {
+        // The first ZLB is lost; the retransmission is acknowledged again.
+        lns.send(&stop).await;
+        let zlb = lns.recv().await.unwrap();
+        assert_eq!(zlb.len(), 12, "a ZLB: {zlb:?}");
+        assert_eq!(u16::from_be_bytes([zlb[10], zlb[11]]), lns.next_ns());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    let result = s.finished().await;
+    assert_eq!(start.elapsed(), TEARDOWN, "the drain is bounded");
+    assert!(matches!(result, Err(VpnError::TunnelLost(_))), "{result:?}");
+    assert!(lns.recv().await.is_none(), "no StopCCN of ours");
+}
+
+#[tokio::test(start_paused = true)]
+async fn teardown_is_bounded_when_the_driver_channel_is_full() {
+    let (mut s, lns) = pair(Behaviour::default());
+    let _lns = lns.set_up().await;
+    s.established().await;
+    // The LNS stops reading: more packets than the driver channel holds.
+    for i in 0..300_u32 {
+        let out = udp(LOCAL, REMOTE, &i.to_be_bytes());
+        s.netstack.tx.send(out.into()).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert!(!s.task.is_finished(), "a full channel drops packets");
+    s.cancel.cancel();
+    let start = Instant::now();
+    assert!(s.finished().await.is_ok());
+    assert_eq!(start.elapsed(), TEARDOWN, "the CDN never fit");
 }

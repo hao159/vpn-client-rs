@@ -110,6 +110,19 @@ impl Behaviour {
     }
 }
 
+/// How far [`Lns::setup_until`] takes the script.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Stage {
+    /// The ICCN is acknowledged; the client's LCP Configure-Request is not read yet.
+    Call,
+    /// The client sent its EAP identity; TLS has not started.
+    Identity,
+    /// EAP-Success is sent and the client's first IPCP Configure-Request read.
+    Success,
+    /// IPCP is complete.
+    Done,
+}
+
 /// What the LNS saw from the client in the data phase.
 #[derive(Debug, Default)]
 pub(crate) struct Log {
@@ -121,6 +134,31 @@ pub(crate) struct Log {
     pub(crate) rejected: Vec<[u8; 2]>,
     /// IPv4 packets.
     pub(crate) ipv4: usize,
+}
+
+/// The LNS's IPCP Configure-Request for its own address.
+pub(crate) fn ipcp_request(id: u8) -> Vec<u8> {
+    [&[0x80, 0x21, 1, id, 0, 10, 3, 6][..], &REMOTE.octets()].concat()
+}
+
+/// The client's Configure-Ack of [`ipcp_request`], as the LNS receives it.
+pub(crate) fn ipcp_ack(id: u8) -> Vec<u8> {
+    [
+        &[255, 3, 0x80, 0x21, 2, id, 0, 10, 3, 6][..],
+        &REMOTE.octets(),
+    ]
+    .concat()
+}
+
+/// The LNS's Configure-Nak of the client's first IPCP request: the lease and DNS.
+pub(crate) fn ipcp_nak() -> Vec<u8> {
+    let mut nak = vec![0x80, 0x21, 3, 1, 0, 22, 3, 6];
+    nak.extend(LOCAL.octets());
+    for (kind, server) in [129, 131].into_iter().zip(DNS) {
+        nak.extend([kind, 6]);
+        nak.extend(server.octets());
+    }
+    nak
 }
 
 /// The type of a control message, `None` for a ZLB or a data payload.
@@ -215,9 +253,14 @@ impl Lns {
     }
 
     /// Runs `setup` on a blocking task and returns the LNS once IPCP is complete.
-    pub(crate) async fn set_up(mut self) -> Self {
+    pub(crate) async fn set_up(self) -> Self {
+        self.set_up_until(Stage::Done).await
+    }
+
+    /// Runs `setup_until(stage)` on a blocking task.
+    pub(crate) async fn set_up_until(mut self, stage: Stage) -> Self {
         tokio::task::spawn_blocking(move || {
-            self.setup();
+            self.setup_until(stage);
             self
         })
         .await
@@ -226,6 +269,11 @@ impl Lns {
 
     /// The tunnel, the call, LCP, mutual EAP-TLS and IPCP, through the client's link.
     pub(crate) fn setup(&mut self) {
+        self.setup_until(Stage::Done);
+    }
+
+    /// The script of [`Self::setup`], through `stage`.
+    pub(crate) fn setup_until(&mut self, stage: Stage) {
         let b = self.behaviour;
         let pipe = &mut self.pipe;
         for (sent, reply) in [
@@ -237,6 +285,9 @@ impl Lns {
             let control = pipe.read();
             assert_eq!(control_type(&control), Some(sent), "{control:?}");
             pipe.write(reply);
+        }
+        if stage == Stage::Call {
+            return;
         }
         assert_eq!(pipe.reply(), [255, 3, 0xc0, 0x21, 1, 1, 0, 4]);
         if b.lcp_compression {
@@ -251,6 +302,9 @@ impl Lns {
         pipe.ppp(&[0xc0, 0x21, 2, 1, 0, 4]);
         pipe.ppp(&[0xc2, 0x27, 1, 1, 0, 5, 1]);
         assert_eq!(&pipe.reply()[9..], b"anonymous");
+        if stage == Stage::Identity {
+            return;
+        }
         let last = (b.success == SuccessId::Wraps).then_some(255);
         let id = eap_tls::handshake_ending_at(&mut self.tls, last, |eap| {
             pipe.ppp(&[&[0xc2, 0x27][..], eap].concat());
@@ -269,6 +323,9 @@ impl Lns {
         }
         pipe.ppp(&[0xc2, 0x27, 3, success, 0, 4]);
         assert_eq!(pipe.reply(), vpn_l2tp::Ipcp::with_dns(1).1);
+        if stage == Stage::Success {
+            return;
+        }
         if b.ccp_and_ipv6cp {
             pipe.ppp(&CCP);
             pipe.rejected(&CCP);
@@ -279,18 +336,9 @@ impl Lns {
             assert_eq!(pipe.reply(), VJ_REJECT);
             own = 2;
         }
-        let [a, b2, c, d] = REMOTE.octets();
-        pipe.ppp(&[0x80, 0x21, 1, own, 0, 10, 3, 6, a, b2, c, d]);
-        assert_eq!(
-            pipe.reply(),
-            [255, 3, 0x80, 0x21, 2, own, 0, 10, 3, 6, a, b2, c, d]
-        );
-        let mut nak = vec![0x80, 0x21, 3, 1, 0, 22, 3, 6];
-        nak.extend(LOCAL.octets());
-        for (kind, server) in [129, 131].into_iter().zip(DNS) {
-            nak.extend([kind, 6]);
-            nak.extend(server.octets());
-        }
+        pipe.ppp(&ipcp_request(own));
+        assert_eq!(pipe.reply(), ipcp_ack(own));
+        let nak = ipcp_nak();
         pipe.ppp(&nak);
         let mut request = pipe.reply();
         assert_eq!(&request[..6], &[255, 3, 0x80, 0x21, 1, 2]);
@@ -344,10 +392,33 @@ impl Lns {
 
     /// A new Hello from the LNS.
     pub(crate) fn hello(&mut self) -> Vec<u8> {
-        let mut frame = vec![0xc8, 2, 0, 20, 0x12, 0x34, 0, 0];
+        self.control(0, message::HELLO, &[])
+    }
+
+    /// A new CDN from the LNS, clearing the client's session (RFC 2661 §6.13).
+    pub(crate) fn cdn(&mut self) -> Vec<u8> {
+        // Result code 3, administrative; the LNS's assigned session id, 7.
+        let avps = [0x80, 8, 0, 0, 0, 1, 0, 3, 0x80, 8, 0, 0, 0, 14, 0, 7];
+        self.control(0x56, message::CDN, &avps)
+    }
+
+    /// A new StopCCN from the LNS, closing the tunnel (RFC 2661 §6.4).
+    pub(crate) fn stop_ccn(&mut self) -> Vec<u8> {
+        // The LNS's assigned tunnel id, 5; result code 1, general clear.
+        let avps = [0x80, 8, 0, 0, 0, 9, 0, 5, 0x80, 8, 0, 0, 0, 1, 0, 1];
+        self.control(0, message::STOP_CCN, &avps)
+    }
+
+    fn control(&mut self, session: u16, kind: u16, avps: &[u8]) -> Vec<u8> {
+        let mut frame = vec![0xc8, 2, 0, 0, 0x12, 0x34];
+        frame.extend(session.to_be_bytes());
         frame.extend(self.ns.to_be_bytes());
         frame.extend(self.nr.to_be_bytes());
-        frame.extend([0x80, 8, 0, 0, 0, 0, 0, message::HELLO as u8]);
+        frame.extend([0x80, 8, 0, 0, 0, 0]);
+        frame.extend(kind.to_be_bytes());
+        frame.extend(avps);
+        let len = u16::try_from(frame.len()).expect("a short control message");
+        frame[2..4].copy_from_slice(&len.to_be_bytes());
         self.ns += 1;
         frame
     }

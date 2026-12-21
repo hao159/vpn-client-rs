@@ -2,7 +2,7 @@
 //! echo keepalive, answering peer echoes and rejecting unknown protocols.
 //! Sans-I/O: the caller seals replies and supplies the clock.
 
-use super::{EAP, IPCP, IPV4, LCP, protocol_reject};
+use super::{EAP, IPCP, IPV4, LCP, code_reject, known_lcp_code, protocol_reject, terminate_ack};
 use crate::Ipcp;
 use std::time::{Duration, Instant};
 
@@ -18,9 +18,12 @@ const FRAMED_IPV4: [u8; 4] = [255, 3, 0x00, 0x21];
 pub enum PppFrame<'a> {
     /// An IPv4 datagram, not yet checked against any packet policy.
     Ipv4(&'a [u8]),
-    /// A PPP frame to send back: an Echo-Reply, a Protocol-Reject or a
-    /// repeated IPCP Configure-Ack.
+    /// A PPP frame to send back: an Echo-Reply, a Protocol-Reject, a
+    /// Code-Reject or a repeated IPCP Configure-Ack.
     Reply(Vec<u8>),
+    /// The peer terminated the link (RFC 1661 §5.5): send this Terminate-Ack,
+    /// then end the call. Every later call fails with [PppLinkError::Closed].
+    Terminated(Vec<u8>),
     /// Nothing to deliver or answer.
     Discarded,
 }
@@ -116,7 +119,7 @@ impl PppLinkControl {
             return Err(PppLinkError::Closed);
         }
         let result = self.input(ppp);
-        if result.is_err() {
+        if matches!(result, Err(_) | Ok(PppFrame::Terminated(_))) {
             self.retired = true;
         }
         result
@@ -185,12 +188,21 @@ impl PppLinkControl {
             (9..=11, _) => Ok(PppFrame::Discarded),
             // A late duplicate Ack of our only Configure-Request.
             (2, _) if packet == [2, 1, 0, 4] => Ok(PppFrame::Discarded),
+            (5, _) => Ok(PppFrame::Terminated(terminate_ack(id))),
+            _ if !known_lcp_code(code) => {
+                self.reject_id = self.reject_id.wrapping_add(1);
+                Ok(PppFrame::Reply(code_reject(
+                    self.reject_id,
+                    self.peer_mru,
+                    packet,
+                )))
+            }
             // The peer refuses IPCP or IPv4: the link cannot carry traffic.
             (8, _) => match packet.get(4..6) {
                 Some(protocol) if protocol == IPCP || protocol == IPV4 => Err(PppLinkError::Closed),
                 _ => Ok(PppFrame::Discarded),
             },
-            // Terminate, renegotiation, Code-Reject: not supported once open.
+            // Renegotiation, Terminate-Ack, Code-Reject: not supported once open.
             _ => Err(PppLinkError::Closed),
         }
     }

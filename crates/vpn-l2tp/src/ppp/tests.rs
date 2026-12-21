@@ -332,6 +332,51 @@ fn invalid_profile_and_early_start_refused() {
     ));
 }
 
+#[test]
+fn peer_terminate_during_setup_is_acked_and_the_call_comes_back() {
+    let mut client = Client::new(identities(true).0);
+    client.lcp();
+    let terminate = [0xc0, 0x21, 5, 3, 0, 4];
+    assert_eq!(
+        client.send(&terminate),
+        Ok(Some(vec![255, 3, 0xc0, 0x21, 6, 3, 0, 4]))
+    );
+    assert_eq!(client.setup.phase(), Phase::Closed);
+    assert_eq!(client.send(&IDENTITY), Err(PppError::State));
+    assert_eq!(client.setup.retransmit(), Err(PppError::State));
+    let mut call = client.setup.into_call();
+    assert_eq!(call.phase(), Phase::Ppp, "the call itself stays open");
+    assert!(call.request_disconnect().is_ok());
+}
+
+#[test]
+fn unknown_lcp_code_during_setup_gets_code_reject_and_setup_goes_on() {
+    let mut client = Client::new(identities(true).0);
+    let unknown = [0xc0, 0x21, 12, 4, 0, 6, 0xaa, 0xbb];
+    assert_eq!(
+        client.send(&unknown),
+        Ok(Some(vec![
+            255, 3, 0xc0, 0x21, 7, 1, 0, 10, 12, 4, 0, 6, 0xaa, 0xbb
+        ]))
+    );
+    client.lcp();
+    assert_ne!(client.setup.phase(), Phase::Closed);
+}
+
+#[test]
+fn a_refused_start_hands_the_call_back() {
+    let client = Client::new(identities(true).0);
+    let mut auth = identities(true).0;
+    auth.identity.clear();
+    let Err((mut call, error)) =
+        PppSetup::try_start(client.setup.into_call(), auth, PppOptions::default())
+    else {
+        panic!("an empty identity is refused");
+    };
+    assert_eq!(error, PppError::Authentication);
+    assert!(call.request_disconnect().is_ok());
+}
+
 const CCP: [u8; 10] = [0x80, 0xfd, 1, 1, 0, 8, 18, 4, 0, 1];
 const IPV6CP: [u8; 16] = [0x80, 0x57, 1, 1, 0, 14, 1, 10, 1, 2, 3, 4, 5, 6, 7, 8];
 
@@ -469,10 +514,37 @@ fn peer_echo_request_is_answered() {
         panic!("expected an Echo-Reply");
     };
     assert_eq!(reply.len(), 4 + 1024);
-    // Renegotiation or termination ends the link for good.
+    // Termination is acknowledged and ends the link for good.
     let terminate = [0xc0, 0x21, 5, 1, 0, 4];
-    assert_eq!(control.receive(&terminate), Err(PppLinkError::Closed));
+    assert_eq!(
+        control.receive(&terminate),
+        Ok(PppFrame::Terminated(vec![255, 3, 0xc0, 0x21, 6, 1, 0, 4]))
+    );
     assert_eq!(control.receive(&echo), Err(PppLinkError::Closed));
+}
+
+#[test]
+fn unknown_lcp_codes_get_code_reject_on_the_open_link() {
+    let now = Instant::now();
+    let mut control = PppLinkControl::new([1, 2, 3, 4], 8, Ipcp::start(1).0, 4, now);
+    let identification = [0xc0, 0x21, 12, 3, 0, 8, 0, 0, 0, 0];
+    assert_eq!(
+        control.receive(&identification),
+        Ok(PppFrame::Reply(vec![
+            255, 3, 0xc0, 0x21, 7, 5, 0, 8, 12, 3, 0, 8
+        ])),
+        "the rejected packet is cut to the peer MRU"
+    );
+    let time_remaining = [0xc0, 0x21, 13, 4, 0, 4];
+    assert_eq!(
+        control.receive(&time_remaining),
+        Ok(PppFrame::Reply(vec![
+            255, 3, 0xc0, 0x21, 7, 6, 0, 8, 13, 4, 0, 4
+        ]))
+    );
+    // A renegotiation still ends the link.
+    let request = [0xc0, 0x21, 1, 9, 0, 4];
+    assert_eq!(control.receive(&request), Err(PppLinkError::Closed));
 }
 
 #[test]

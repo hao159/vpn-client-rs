@@ -414,3 +414,97 @@ fn protected_call_keeps_control_after_iccn_and_drops_data_after_cdn() {
         Ok(wire::encode(5, 0, 6, 3, Message::Stop(nz(0x1234))))
     );
 }
+
+/// A call whose ICRQ the peer acknowledged with a ZLB but has not answered.
+fn waiting_for_reply(tunnel: u16) -> Call {
+    let (mut call, _) = Call::start(LOCAL, 1, 1);
+    call.receive_control(&reply(tunnel)).unwrap();
+    let ack = wire::encode(0x1234, 0, 0, 2, Message::Ack);
+    assert!(call.receive_control(&ack).unwrap().is_some(), "the ICRQ");
+    let ack = wire::encode(0x1234, 0, 0, 3, Message::Ack);
+    assert_eq!(call.receive_control(&ack), Ok(None));
+    assert_eq!(call.phase(), Phase::WaitCall);
+    assert_eq!(call.retransmit(), None);
+    call
+}
+
+#[test]
+fn hello_while_the_icrq_waits_for_its_reply_holds_back_a_crossing_icrp() {
+    let (mut fresh, _) = Call::start(LOCAL, 1, 1);
+    fresh.pending = None;
+    assert_eq!(fresh.request_stop(), Err(Error::State), "no tunnel yet");
+
+    let mut call = waiting_for_reply(7);
+    let hello = call.send_hello().unwrap();
+    assert_eq!(hello, wire::encode(7, 0, 3, 1, Message::Hello));
+    // The ICRP crossed our Hello: drop it unacknowledged, keep the Hello in flight.
+    let crossing = wire::encode(0x1234, 0x56, 1, 3, Message::ReplyCall(nz(8)));
+    assert_eq!(call.receive_control(&crossing), Ok(None));
+    assert_eq!(call.phase(), Phase::WaitCall);
+    assert_eq!(call.retransmit(), Some(hello));
+    // Its retransmission acknowledges the Hello and opens the call.
+    let repeated = wire::encode(0x1234, 0x56, 1, 4, Message::ReplyCall(nz(8)));
+    assert_eq!(
+        call.receive_control(&repeated),
+        Ok(Some(wire::encode(7, 8, 4, 2, Message::ConfirmCall(1))))
+    );
+    assert_eq!(call.phase(), Phase::Ppp);
+}
+
+#[test]
+fn stop_is_allowed_once_the_peer_knows_the_tunnel() {
+    let mut call = waiting_for_reply(7);
+    assert_eq!(
+        call.request_stop(),
+        Ok(wire::encode(7, 0, 3, 1, Message::Stop(nz(0x1234))))
+    );
+    assert_eq!(call.phase(), Phase::Stopping);
+    let mut hello = waiting_for_reply(7);
+    hello.send_hello().unwrap();
+    assert_eq!(hello.request_stop(), Err(Error::State), "Hello in flight");
+}
+
+#[test]
+fn peer_cdn_still_allows_our_stop_but_peer_stop_does_not() {
+    let mut call = confirmed(5, 6);
+    let cdn = wire::encode(0x1234, 0x56, 2, 4, Message::Disconnect(nz(6)));
+    assert!(call.receive_control(&cdn).unwrap().is_some());
+    assert_eq!(call.phase(), Phase::Draining);
+    assert_eq!(
+        call.request_stop(),
+        Ok(wire::encode(5, 0, 4, 3, Message::Stop(nz(0x1234))))
+    );
+    assert_eq!(call.phase(), Phase::Stopping);
+
+    let mut call = confirmed(5, 6);
+    let stop = wire::encode(0x1234, 0, 2, 4, Message::Stop(nz(5)));
+    assert!(call.receive_control(&stop).unwrap().is_some());
+    assert_eq!(call.phase(), Phase::Draining);
+    assert_eq!(call.request_stop(), Err(Error::State));
+    assert_eq!(
+        call.receive_control(&stop),
+        Ok(Some(wire::encode(5, 0, 4, 3, Message::Ack))),
+        "a repeated StopCCN is re-acknowledged while draining"
+    );
+}
+
+#[test]
+fn stop_before_ppp_while_scccn_is_unacked_answers_its_ack_with_stop() {
+    let (mut call, _) = ProtectedCall::start(Plain, LOCAL, 1, 1).unwrap();
+    assert_eq!(call.stop_before_ppp(), Err(Error::State), "no tunnel yet");
+    call.receive(&reply(7)).unwrap();
+    assert_eq!(call.phase(), Phase::WaitAck);
+    call.stop_before_ppp().unwrap();
+    let ack = wire::encode(0x1234, 0, 0, 2, Message::Ack);
+    assert_eq!(
+        call.receive(&ack),
+        Ok(Incoming::Reply(wire::encode(
+            7,
+            0,
+            2,
+            1,
+            Message::Stop(nz(0x1234))
+        )))
+    );
+    assert_eq!(call.phase(), Phase::Stopping);
+}

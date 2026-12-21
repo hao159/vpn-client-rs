@@ -126,11 +126,12 @@ impl<T: EspTransport> ProtectedCall<T> {
     }
 
     /// Cancel a pending incoming call before admitting PPP. The next valid
-    /// ICRP is answered with a protected StopCCN rather than ICCN. Outstanding
-    /// ICRQ retransmissions remain reliable until then; the caller must keep
-    /// the original deadline and close locally if the peer never responds.
+    /// ICRP, or the ACK of an outstanding SCCCN, is answered with a protected
+    /// StopCCN rather than ICCN or ICRQ. Outstanding retransmissions remain
+    /// reliable until then; the caller must keep the original deadline and
+    /// close locally if the peer never responds.
     pub fn stop_before_ppp(&mut self) -> Result<(), Error> {
-        if self.phase() != Phase::WaitCall {
+        if !matches!(self.phase(), Phase::WaitAck | Phase::WaitCall) {
             return Err(Error::State);
         }
         self.call.stop_before_ppp = true;
@@ -153,7 +154,8 @@ impl<T: EspTransport> ProtectedCall<T> {
         self.use_sa(|sa| sa.seal(&frame))
     }
 
-    /// Initiate a protected StopCCN. Process its final ACK with [Self::receive].
+    /// Initiate a protected StopCCN; see [Call::request_stop] for the states
+    /// that allow it. Process its final ACK with [Self::receive].
     pub fn request_stop(&mut self) -> Result<T::Packet, ProtectedError<T::Failure>> {
         let frame = self.call.request_stop().map_err(ProtectedError::Call)?;
         self.use_sa(|sa| sa.seal(&frame))

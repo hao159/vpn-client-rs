@@ -44,7 +44,8 @@ pub enum Phase {
     Disconnecting,
     /// StopCCN has been sent; wait for its acknowledgement.
     Stopping,
-    /// The peer initiated teardown. Repeat lost acknowledgements only.
+    /// The peer initiated teardown. Repeat lost acknowledgements only; after
+    /// the peer's CDN, [Call::request_stop] still closes the one-call tunnel.
     Draining,
     /// This context no longer originates frames.
     Closed,
@@ -73,6 +74,10 @@ pub struct Call {
     ns: u16,
     nr: u16,
     pending: Option<Vec<u8>>,
+    /// The outstanding message is a Hello.
+    hello_pending: bool,
+    /// The peer cleared the call with CDN; the tunnel still needs a StopCCN.
+    cleared: bool,
     stop_before_ppp: bool,
 }
 
@@ -90,6 +95,8 @@ impl Call {
             ns: 0,
             nr: 0,
             pending: None,
+            hello_pending: false,
+            cleared: false,
             stop_before_ppp: false,
         };
         let start = call.send(0, Message::Start(local.tunnel));
@@ -106,6 +113,7 @@ impl Call {
         if message != Message::Ack {
             self.ns = self.ns.wrapping_add(1);
             self.pending = Some(bytes.clone());
+            self.hello_pending = message == Message::Hello;
         }
         bytes
     }
@@ -164,7 +172,11 @@ impl Call {
                 if self.peer_tunnel == 0 && incoming == Message::Hello {
                     return Err(Error::State);
                 }
-                if acked && self.phase == Phase::WaitAck {
+                if acked && self.phase == Phase::WaitAck && self.stop_before_ppp {
+                    // The tunnel is up but no call was requested: close it.
+                    self.phase = Phase::Stopping;
+                    Some((0, Message::Stop(self.local.tunnel)))
+                } else if acked && self.phase == Phase::WaitAck {
                     self.phase = Phase::WaitCall;
                     Some((0, Message::RequestCall(self.local.session, self.serial)))
                 } else if acked && self.phase == Phase::Stopping {
@@ -180,6 +192,13 @@ impl Call {
                 self.peer_tunnel = tunnel.get();
                 self.phase = Phase::WaitAck;
                 Some((0, Message::ConfirmTunnel))
+            }
+            // Sent before our Hello reached the peer: discard it unacknowledged, so the
+            // peer repeats it once it has seen the Hello, and keep our flight intact.
+            Message::ReplyCall(_)
+                if self.phase == Phase::WaitCall && !acked && self.hello_pending =>
+            {
+                return Ok(None);
             }
             Message::ReplyCall(session) if self.phase == Phase::WaitCall && acked => {
                 self.peer_session = session.get();
@@ -201,6 +220,7 @@ impl Call {
             Message::Disconnect(session) if session.get() == self.peer_session => {
                 self.phase = Phase::Draining;
                 self.pending = None;
+                self.cleared = true;
                 Some((0, Message::Ack))
             }
             // The link-info AVPs only matter to asynchronous framing; this
@@ -212,6 +232,7 @@ impl Call {
         };
         if acked {
             self.pending = None;
+            self.hello_pending = false;
         }
         if incoming != Message::Ack {
             self.nr = self.nr.wrapping_add(1);
@@ -219,11 +240,12 @@ impl Call {
         Ok(reply.map(|(session, message)| self.send(session, message)))
     }
 
-    /// Emit a Hello keepalive (RFC 2661 §6.5) for an open call with no
-    /// outstanding control message. It is reliable: retransmit it with
-    /// [Self::retransmit] until the peer acknowledges it.
+    /// Emit a Hello keepalive (RFC 2661 §6.5) with no outstanding control
+    /// message, once the call is open or while an acknowledged ICRQ waits for
+    /// its reply. It is reliable: retransmit it with [Self::retransmit] until
+    /// the peer acknowledges it.
     pub fn send_hello(&mut self) -> Result<Vec<u8>, Error> {
-        if self.phase != Phase::Ppp || self.pending.is_some() {
+        if !matches!(self.phase, Phase::WaitCall | Phase::Ppp) || self.pending.is_some() {
             return Err(Error::State);
         }
         Ok(self.send(0, Message::Hello))
@@ -240,12 +262,17 @@ impl Call {
         Ok(self.send(self.peer_session, Message::Disconnect(self.local.session)))
     }
 
-    /// Emit StopCCN for an open or disconnected call with no outstanding
-    /// control messages. StopCCN closes the entire one-call tunnel and
-    /// implicitly clears the call.
+    /// Emit StopCCN with no outstanding control message, from any state in
+    /// which the peer knows the tunnel: after SCCCN, while the call is being
+    /// set up, open, disconnected by us, or cleared by the peer's CDN. StopCCN
+    /// closes the entire one-call tunnel and implicitly clears the call.
     /// To abandon a flight without transmitting another frame, use [Self::close].
     pub fn request_stop(&mut self) -> Result<Vec<u8>, Error> {
-        if !matches!(self.phase, Phase::Ppp | Phase::Disconnecting) || self.pending.is_some() {
+        let open = matches!(
+            self.phase,
+            Phase::WaitAck | Phase::WaitCall | Phase::Ppp | Phase::Disconnecting
+        );
+        if !(open || self.phase == Phase::Draining && self.cleared) || self.pending.is_some() {
             return Err(Error::State);
         }
         self.phase = Phase::Stopping;
@@ -257,6 +284,7 @@ impl Call {
     pub fn close(&mut self) {
         self.phase = Phase::Closed;
         self.pending = None;
+        self.hello_pending = false;
     }
 
     /// Frame a single PPP payload for the peer. No HDLC flags or checksum.
@@ -289,6 +317,8 @@ pub use ipcp::Ipcp;
 #[cfg(feature = "eap-tls")]
 mod ppp;
 #[cfg(feature = "eap-tls")]
-pub use ppp::{PppError, PppFrame, PppLink, PppLinkControl, PppLinkError, PppOptions, PppSetup};
+pub use ppp::{
+    PppError, PppFrame, PppLink, PppLinkControl, PppLinkError, PppOptions, PppSetup, Refused,
+};
 #[cfg(feature = "eap-tls")]
 pub use vpn_ppp_eap::{EapTls, EapTlsPolicy, Gateway};
