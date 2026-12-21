@@ -1,8 +1,11 @@
 //! EAP-TLS 1.3 peer, fresh mutually authenticated handshakes only (RFC 9190).
+//! An explicit [`EapTlsPolicy`] may also allow TLS 1.2 (RFC 5216) and one
+//! authenticator quirk; the default policy allows neither.
 //! Internal to the workspace. The parent link owns timeouts and retransmissions.
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::{
-    ClientConfig, ClientConnection, RootCertStore, SignatureScheme,
+    CipherSuite, ClientConfig, ClientConnection, ProtocolVersion, RootCertStore, SignatureScheme,
+    SupportedCipherSuite,
     client::{ResolvesClientCert, WebPkiServerVerifier},
     crypto::CryptoProvider,
     pki_types::ServerName,
@@ -18,6 +21,9 @@ use zeroize::Zeroizing;
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub mod testing;
+
+#[cfg(test)]
+mod tests;
 
 /// The expected TLS identity and its *only* trust anchor. No DNS lookup is
 /// performed.
@@ -41,6 +47,33 @@ pub struct EapTls {
     pub private_key: PrivateKeyDer<'static>,
 }
 
+/// Tolerances for EAP-TLS authenticators that depart from RFC 9190. Both are off
+/// by default, which keeps the peer to mutual TLS 1.3 with the protected success
+/// indication and an EAP-Success id equal to the last response id. TLS sessions
+/// are never resumed under any policy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EapTlsPolicy {
+    /// Also offer TLS 1.2 (RFC 5216), restricted to ECDHE suites with AEAD
+    /// ciphers. Under TLS 1.2 the server must request a client certificate,
+    /// there is no protected success indication, and keys come from the
+    /// `client EAP encryption` label. TLS 1.3 still requires the indication.
+    pub allow_tls12: bool,
+    /// Also accept an EAP-Success whose id is the last response id plus one,
+    /// modulo 256, as pppd sends it. Only after mutual TLS has completed.
+    pub success_id_plus_one: bool,
+}
+
+/// TLS 1.2 suites offered under [`EapTlsPolicy::allow_tls12`]: ephemeral ECDH
+/// key exchange and AEAD record protection only.
+const TLS12_SUITES: [CipherSuite; 6] = [
+    CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+    CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+    CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+    CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+    CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+    CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+];
+
 const BAD: ErrorKind = ErrorKind::InvalidData;
 const L: u8 = 0x80;
 const M: u8 = 0x40;
@@ -53,9 +86,15 @@ const CHUNK: usize = 512;
 /// installs the process-wide default (which panics when both rustls providers are
 /// compiled in). rustls deprecates ring for lacking post-quantum key exchange; the
 /// workspace keeps it to avoid the aws-lc-rs C toolchain (ADR 0006).
+/// TLS 1.2 suites outside [`TLS12_SUITES`] are removed whatever the policy.
 #[expect(deprecated, reason = "workspace uses the ring provider; see ADR 0006")]
 fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    let mut provider = rustls::crypto::ring::default_provider();
+    provider.cipher_suites.retain(|suite| match suite {
+        SupportedCipherSuite::Tls13(_) => true,
+        SupportedCipherSuite::Tls12(suite) => TLS12_SUITES.contains(&suite.common.suite),
+    });
+    Arc::new(provider)
 }
 
 // Require the server to request a usable client certificate, not merely to
@@ -97,8 +136,10 @@ pub struct Peer {
     identity: String,
     tls: ClientConnection,
     resolver: Arc<Resolver>,
+    policy: EapTlsPolicy,
     started: bool,
     last_id: Option<u8>,
+    // Mutual TLS has completed and only an EAP-Success may follow.
     success: bool,
     incoming: Vec<u8>,
     expected: Option<usize>,
@@ -113,11 +154,18 @@ pub struct PeerFactory {
     identity: String,
     name: ServerName<'static>,
     config: ClientConfig,
+    policy: EapTlsPolicy,
 }
 
 impl PeerFactory {
-    /// Validate the identities, trust root and signing key once.
+    /// Validate the identities, trust root and signing key once, under the
+    /// strict default [`EapTlsPolicy`].
     pub fn new(auth: EapTls) -> Result<Self> {
+        Self::with_policy(auth, EapTlsPolicy::default())
+    }
+
+    /// Validate the identities, trust root and signing key once, under `policy`.
+    pub fn with_policy(auth: EapTls, policy: EapTlsPolicy) -> Result<Self> {
         if auth.identity.is_empty()
             || auth.identity.len() > 253
             || auth.identity.chars().any(char::is_control)
@@ -132,8 +180,13 @@ impl PeerFactory {
             WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
                 .build()
                 .map_err(|_| Error::from(BAD))?;
+        let versions: &[&rustls::SupportedProtocolVersion] = if policy.allow_tls12 {
+            &[&rustls::version::TLS13, &rustls::version::TLS12]
+        } else {
+            &[&rustls::version::TLS13]
+        };
         let mut cfg = ClientConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS13])
+            .with_protocol_versions(versions)
             .map_err(|_| Error::from(BAD))?
             .with_webpki_verifier(verifier)
             .with_client_auth_cert(auth.chain, auth.private_key)
@@ -143,6 +196,7 @@ impl PeerFactory {
             identity: auth.identity,
             name,
             config: cfg,
+            policy,
         })
     }
 
@@ -160,6 +214,7 @@ impl PeerFactory {
             identity: self.identity.clone(),
             tls,
             resolver,
+            policy: self.policy,
             started: false,
             last_id: None,
             success: false,
@@ -172,9 +227,42 @@ impl PeerFactory {
 }
 
 impl Peer {
-    /// Validate identities and prepare a fresh TLS 1.3 session.
+    /// Validate identities and prepare a fresh TLS 1.3 session under the strict
+    /// default [`EapTlsPolicy`].
     pub fn new(auth: EapTls) -> Result<Self> {
         PeerFactory::new(auth)?.start()
+    }
+
+    /// Validate identities and prepare a fresh TLS session under `policy`.
+    pub fn with_policy(auth: EapTls, policy: EapTlsPolicy) -> Result<Self> {
+        PeerFactory::with_policy(auth, policy)?.start()
+    }
+
+    // RFC 3748 §4.2 gives the Success the id of the last response. A missing
+    // last id is refused, never defaulted.
+    fn success_id_matches(&self, id: u8) -> bool {
+        self.last_id.is_some_and(|last| {
+            id == last || (self.policy.success_id_plus_one && id == last.wrapping_add(1))
+        })
+    }
+
+    // Exported keying material, of which links use the first 32 bytes of the MSK.
+    fn key_material(&self) -> Result<Zeroizing<[u8; 128]>> {
+        let mut material = Zeroizing::new([0; 128]);
+        let (label, context): (&[u8], Option<&[u8]>) = match self.tls.protocol_version() {
+            // RFC 9190 §2.3: length is part of TLS 1.3 exporter derivation.
+            Some(ProtocolVersion::TLSv1_3) => (b"EXPORTER_EAP_TLS_Key_Material", Some(&[TYPE])),
+            // RFC 5216 §2.3: TLS-PRF(master secret, label, client.random ||
+            // server.random), which is the exporter with no context.
+            Some(ProtocolVersion::TLSv1_2) if self.policy.allow_tls12 => {
+                (b"client EAP encryption", None)
+            }
+            _ => return Err(Error::from(BAD)),
+        };
+        self.tls
+            .export_keying_material(&mut material[..], label, context)
+            .map_err(|_| Error::from(BAD))?;
+        Ok(material)
     }
 
     // RFC 5216 §2.1.5: each more-fragments flag requires one empty reply.
@@ -213,19 +301,11 @@ impl Peer {
         }
         let id = request[1];
         if self.success {
-            if request != [3, id, 0, 4] || self.last_id != Some(id) {
+            if request != [3, id, 0, 4] || !self.success_id_matches(id) {
                 return Err(Error::from(BAD));
             }
-            // RFC 9190 §2.3: length is part of TLS 1.3 exporter derivation.
             // Client-to-authenticator key: the first 32 bytes of the MSK.
-            let mut material = Zeroizing::new([0; 128]);
-            self.tls
-                .export_keying_material(
-                    &mut material[..],
-                    b"EXPORTER_EAP_TLS_Key_Material",
-                    Some(&[TYPE]),
-                )
-                .map_err(|_| Error::from(BAD))?;
+            let material = self.key_material()?;
             let mut hlak = Zeroizing::new([0; 32]);
             hlak.copy_from_slice(&material[..32]);
             return Ok(Action::Authenticated(hlak));
@@ -304,8 +384,10 @@ impl Peer {
             }
             if state.plaintext_bytes_to_read() > 0 {
                 let mut byte = [1];
+                // RFC 9190 §2.1.1 protected success indication; TLS 1.2 has none.
                 if !client_finished
                     || self.success
+                    || self.tls.protocol_version() != Some(ProtocolVersion::TLSv1_3)
                     || state.plaintext_bytes_to_read() != 1
                     || !input.is_empty()
                     || !self.resolver.selected.load(Ordering::Relaxed)
@@ -319,6 +401,22 @@ impl Peer {
                 }
                 self.success = true;
             }
+        }
+        // RFC 5216: the server's Finished ends a TLS 1.2 handshake, with no
+        // protected success indication. It counts only if the server requested,
+        // and this peer sent, a client certificate.
+        if !client_finished
+            && !self.tls.is_handshaking()
+            && self.tls.protocol_version() == Some(ProtocolVersion::TLSv1_2)
+        {
+            if !self.policy.allow_tls12
+                || self.success
+                || !self.resolver.selected.load(Ordering::Relaxed)
+                || self.tls.wants_write()
+            {
+                return Err(Error::from(BAD));
+            }
+            self.success = true;
         }
         self.incoming.clear();
         self.flush(id)

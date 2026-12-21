@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock};
 use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::WebPkiClientVerifier;
-use rustls::{RootCertStore, ServerConfig, ServerConnection};
+use rustls::{RootCertStore, ServerConfig, ServerConnection, SupportedProtocolVersion};
 
 use crate::{EapTls, Gateway};
 
@@ -71,14 +71,26 @@ pub fn credentials() -> EapTls {
 /// A TLS 1.3 authentication server that requires the [`credentials`] client certificate
 /// and issues no session tickets.
 pub fn server() -> ServerConnection {
+    server_with(&rustls::version::TLS13, true)
+}
+
+/// An authentication server for `version` alone that issues no session tickets. When
+/// `mutual`, it requires the [`credentials`] client certificate; otherwise it requests
+/// none.
+pub fn server_with(version: &'static SupportedProtocolVersion, mutual: bool) -> ServerConnection {
     let pki = pki();
-    let mut roots = RootCertStore::empty();
-    roots.add(pki.ca.clone()).expect("trust the test CA");
-    let verifier = WebPkiClientVerifier::builder(Arc::new(roots))
-        .build()
-        .expect("client certificate verifier");
-    let mut config = ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-        .with_client_cert_verifier(verifier)
+    let builder = ServerConfig::builder_with_protocol_versions(&[version]);
+    let builder = if mutual {
+        let mut roots = RootCertStore::empty();
+        roots.add(pki.ca.clone()).expect("trust the test CA");
+        let verifier = WebPkiClientVerifier::builder(Arc::new(roots))
+            .build()
+            .expect("client certificate verifier");
+        builder.with_client_cert_verifier(verifier)
+    } else {
+        builder.with_no_client_auth()
+    };
+    let mut config = builder
         .with_single_cert(vec![pki.server.0.clone()], pki.server.1.clone_key())
         .expect("server certificate");
     config.send_tls13_tickets = 0;
