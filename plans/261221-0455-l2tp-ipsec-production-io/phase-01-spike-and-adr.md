@@ -1,7 +1,7 @@
 ---
 phase: 1
 title: "Spike and ADR 0012"
-status: pending
+status: completed
 priority: P1
 effort: "16h"
 dependencies: []

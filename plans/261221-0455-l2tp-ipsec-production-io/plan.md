@@ -1,7 +1,7 @@
 ---
 title: "L2TP/IPsec production I/O"
 description: "Turn the private, 30-second L2TP/IPsec lab path into an experimental library engine on the M7 IKEv2 driver, with sustained I/O, rekey, lifecycle, IPCP DNS and stock xl2tpd + pppd interop."
-status: pending
+status: in-progress
 priority: P1
 effort: 120h
 branch: plan/l2tp-production-io
@@ -42,7 +42,7 @@ flowchart LR
 
 | # | Phase | Status |
 |---|-------|--------|
-| 1 | [Spike and ADR 0012](./phase-01-spike-and-adr.md) | Pending |
+| 1 | [Spike and ADR 0012](./phase-01-spike-and-adr.md) | Completed |
 | 2 | [Driver transport child](./phase-02-driver-transport-child.md) | Pending |
 | 3 | [L2TP/PPP session layer](./phase-03-l2tp-ppp-session-layer.md) | Pending |
 | 4 | [Public L2TP engine](./phase-04-public-l2tp-engine.md) | Pending |
@@ -51,7 +51,7 @@ flowchart LR
 
 ## Success Criteria
 
-- [ ] ADR 0012 Accepted, with the spike's per-stage results.
+- [x] ADR 0012 Accepted, with the spike's per-stage results.
 - [ ] `crates/vpn-ipsec/src/driver/tests.rs` unchanged and green after phase 2; the `Linux peer lab` workflow stays green.
 - [ ] A paused-time test carries more than 1,024 packets over 10 virtual minutes across a CHILD and an IKE rekey.
 - [ ] `ConnectConfig::L2tp`, `ProtocolKind::L2tp` and a TOML profile exist behind `l2tp` only. `connect_rebinding` accepts L2TP, and a detected NAT fails closed.
