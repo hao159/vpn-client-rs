@@ -66,8 +66,17 @@ const PPP_RESTART: Duration = Duration::from_secs(3);
 const PPP_MAX_RESTARTS: u8 = 10;
 /// The longest a teardown takes, including waits for room in the driver channel.
 const TEARDOWN: Duration = Duration::from_secs(2);
-/// The tunnel MTU never exceeds this, whatever MRU the peer negotiates.
-const MAX_MTU: usize = 1400;
+/// The tunnel MTU never exceeds this, whatever MRU the peer negotiates. It is also the
+/// MRU our LCP Configure-Request asks for, so a peer with the default MRU of 1500 sends
+/// no inbound packet larger than the tunnel MTU.
+pub(crate) const MAX_MTU: usize = 1400;
+/// The driver MTU for the transport child: the largest L2TP data message the session
+/// sends, a [`MAX_MTU`] packet in PPP and L2TP framing, plus the IPv4 and UDP headers the
+/// driver counts against it.
+pub(crate) const DRIVER_MTU: usize =
+    MAX_MTU + FRAMED_IPV4.len() + vpn_l2tp::DATA_HEADER_LEN + IPV4_UDP_HEADERS;
+/// IPv4 and UDP headers of a transport-mode payload (RFC 791, RFC 768).
+const IPV4_UDP_HEADERS: usize = 28;
 /// Data payloads that may arrive between ICCN and its ACK; they are replayed into PPP.
 const EARLY_PAYLOADS: usize = 8;
 /// Call serial number and transmit speed in the ICRQ and ICCN.
@@ -77,7 +86,7 @@ const SPEED: u32 = 10_000_000;
 const FRAMED_IPV4: [u8; 4] = [255, 3, 0x00, 0x21];
 /// The EAP-TLS tolerances ADR 0012 approves for the L2TP path only: TLS 1.2 beside 1.3,
 /// and an EAP-Success id one past the last response id, after mutual TLS.
-const L2TP_EAP_POLICY: EapTlsPolicy = EapTlsPolicy {
+pub(crate) const L2TP_EAP_POLICY: EapTlsPolicy = EapTlsPolicy {
     allow_tls12: true,
     success_id_plus_one: true,
 };
@@ -163,6 +172,7 @@ pub(crate) async fn run(
     let options = PppOptions {
         request_dns: true,
         eap: L2TP_EAP_POLICY,
+        mru: Some(MAX_MTU as u16),
     };
     let (mut setup, first) = match PppSetup::try_start(call, auth, options) {
         Ok(started) => started,
@@ -186,7 +196,9 @@ pub(crate) async fn run(
             "incomplete L2TP PPP negotiation".into(),
         ));
     };
-    let mtu = link.peer_mru.min(MAX_MTU);
+    // One MTU for both directions, for the session's filters and the netstack alike: no
+    // more than the peer may receive, nor than it agreed to send us.
+    let mtu = link.peer_mru.min(link.mru).min(MAX_MTU);
     let mut session = Data {
         wire,
         call,

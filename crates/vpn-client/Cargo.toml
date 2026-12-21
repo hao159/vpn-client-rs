@@ -28,6 +28,8 @@ wireguard = ["dep:vpn-wireguard"]
 openvpn = ["dep:vpn-openvpn"]
 # Experimental IKEv2/IPsec (EAP-MSCHAPv2, UDP-encapsulated ESP); not in `default`.
 ipsec = ["dep:vpn-ipsec"]
+# Library only: IKEv2 transport-mode L2TP with PPP EAP-TLS and explicit IPv4 routes.
+l2tp = ["ipsec", "vpn-ipsec/l2tp"]
 # Only the offline strongSwan + scripted LNS interoperability guest.
 l2tp-lab = ["ipsec", "vpn-ipsec/l2tp-lab"]
 # Experimental Fortinet SSL VPN tunnel mode (PPP over TLS); not in `default`.

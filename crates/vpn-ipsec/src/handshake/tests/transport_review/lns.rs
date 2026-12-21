@@ -49,6 +49,8 @@ const MAGIC: [u8; 4] = [1, 2, 3, 4];
 const SETUP_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 const FRAMED_IPV4: [u8; 4] = [255, 3, 0, 0x21];
 pub(crate) const LCP: [u8; 4] = [255, 3, 0xc0, 0x21];
+/// The client's LCP Configure-Request: MRU 1400 and nothing else.
+pub(crate) const CLIENT_LCP: [u8; 12] = [255, 3, 0xc0, 0x21, 1, 1, 0, 8, 1, 4, 0x05, 0x78];
 /// Our ZLB ACK numbers once the call is up: `ack(2, 4)` acknowledged the ICCN.
 const NS_AFTER_SETUP: u16 = 2;
 const NR_AFTER_SETUP: u16 = 4;
@@ -96,6 +98,10 @@ pub(crate) struct Behaviour {
     pub(crate) success: SuccessId,
     pub(crate) ipcp_vj: bool,
     pub(crate) ccp_and_ipv6cp: bool,
+    /// The LNS's LCP request carries no MRU, so it may receive the default 1500.
+    pub(crate) omit_mru: bool,
+    /// The LNS answers the client's MRU with a Configure-Nak for this one.
+    pub(crate) nak_mru: Option<u16>,
 }
 
 impl Behaviour {
@@ -106,6 +112,8 @@ impl Behaviour {
             success,
             ipcp_vj: true,
             ccp_and_ipv6cp: true,
+            omit_mru: false,
+            nak_mru: None,
         }
     }
 }
@@ -289,17 +297,30 @@ impl Lns {
         if stage == Stage::Call {
             return;
         }
-        assert_eq!(pipe.reply(), [255, 3, 0xc0, 0x21, 1, 1, 0, 4]);
+        assert_eq!(pipe.reply(), CLIENT_LCP);
+        let mut client_lcp = CLIENT_LCP.to_vec();
+        if let Some(mru) = b.nak_mru {
+            let [hi, lo] = mru.to_be_bytes();
+            pipe.ppp(&[0xc0, 0x21, 3, 1, 0, 8, 1, 4, hi, lo]);
+            client_lcp = vec![255, 3, 0xc0, 0x21, 1, 2, 0, 8, 1, 4, hi, lo];
+            assert_eq!(pipe.reply(), client_lcp, "the request with the lowered MRU");
+        }
         if b.lcp_compression {
             pipe.ppp(&STOCK_LCP);
             assert_eq!(pipe.reply(), STOCK_LCP_REJECT);
         }
         // A nonzero magic; the client requested none.
-        pipe.ppp(&[
-            0xc0, 0x21, 1, 2, 0, 18, 1, 4, 4, 0, 3, 4, 0xc2, 0x27, 5, 6, 1, 2, 3, 4,
-        ]);
+        let mut request = vec![0xc0, 0x21, 1, 2, 0, 0];
+        if !b.omit_mru {
+            request.extend([1, 4, 4, 0]);
+        }
+        request.extend([3, 4, 0xc2, 0x27, 5, 6, 1, 2, 3, 4]);
+        request[5] = u8::try_from(request.len() - 2).expect("a short request");
+        pipe.ppp(&request);
         assert_eq!(&pipe.reply()[..6], &[255, 3, 0xc0, 0x21, 2, 2]);
-        pipe.ppp(&[0xc0, 0x21, 2, 1, 0, 4]);
+        let mut ack = client_lcp[2..].to_vec();
+        ack[2] = 2;
+        pipe.ppp(&ack);
         pipe.ppp(&[0xc2, 0x27, 1, 1, 0, 5, 1]);
         assert_eq!(&pipe.reply()[9..], b"anonymous");
         if stage == Stage::Identity {

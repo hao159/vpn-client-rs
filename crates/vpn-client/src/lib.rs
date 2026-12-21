@@ -38,7 +38,7 @@
 //!   [`ConnectConfig`]; other protocols build their `ConnectConfig` variant directly.
 //! - [`VpnClient::connect`] establishes the tunnel and returns a [`Session`];
 //!   [`VpnClient::connect_rebinding`] also replaces a lost WireGuard, OpenVPN, IPsec,
-//!   certificate-based SSTP or fresh-cookie-enabled CSTP
+//!   certificate-based SSTP, L2TP/IPsec or fresh-cookie-enabled CSTP
 //!   tunnel on the same session. [`ConnectOptions`] carries timeouts, retries, cancellation and the
 //!   [`Prompter`] for interactive authentication.
 //! - A [`Session`] opens [`TcpStream`]s and [`UdpSocket`]s through its tunnel, resolves
@@ -56,6 +56,7 @@
 //! | `fortissl` | no | Fortinet SSL VPN tunnel mode | experimental |
 //! | `anyconnect` | no | IPv4 or dual-stack split CSTP over TLS, caller-authorized cookie | experimental |
 //! | `sstp` | no | SSTP TOML profiles, verified TLS, EAP-TLS 1.3 and IPv4 split routes | experimental |
+//! | `l2tp` | no | L2TP/IPsec library engine: IKEv2 transport mode, PPP EAP-TLS, IPv4 split routes | experimental |
 //! | `mock` | no | In-process mock engine for tests | test surface, no promise |
 //!
 //! [`protocols`] lists the compiled-in engines. The stability classes come from ADR 0009
@@ -132,6 +133,8 @@ pub use vpn_fortissl::{
 };
 #[cfg(feature = "ipsec")]
 pub use vpn_ipsec::{EapPassword, IpsecConfig};
+#[cfg(feature = "l2tp")]
+pub use vpn_ipsec::{L2tpConfig, L2tpEapTls, L2tpGateway};
 #[cfg(feature = "l2tp-lab")]
 #[doc(hidden)]
 pub use vpn_ipsec::{L2tpLabAuth, L2tpLabGateway};
@@ -149,7 +152,7 @@ pub use vpn_wireguard::{PeerConfig, PresharedKey, PrivateKey, PublicKey, WireGua
 /// `wireguard`), OpenVPN (feature `openvpn`, experimental), IPsec (feature `ipsec`,
 /// experimental), Fortinet SSL VPN (feature `fortissl`, experimental),
 /// IPv4 or dual-stack CSTP (feature `anyconnect`, experimental), SSTP (feature `sstp`, experimental),
-/// then Mock
+/// L2TP/IPsec (feature `l2tp`, experimental), then Mock
 /// (feature `mock`).
 pub fn protocols() -> Vec<Capabilities> {
     Vec::from([
@@ -165,6 +168,8 @@ pub fn protocols() -> Vec<Capabilities> {
         vpn_anyconnect::AnyConnectEngine::static_capabilities(),
         #[cfg(feature = "sstp")]
         vpn_sstp::SstpEngine::static_capabilities(),
+        #[cfg(feature = "l2tp")]
+        vpn_ipsec::L2tpEngine::static_capabilities(),
         #[cfg(feature = "mock")]
         vpn_core::mock::MockEngine::static_capabilities(),
     ])

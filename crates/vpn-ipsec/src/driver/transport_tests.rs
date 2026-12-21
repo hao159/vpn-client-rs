@@ -881,7 +881,7 @@ pub(crate) async fn rig(dpd_interval: Duration, lifetimes: Lifetimes) -> Rig {
             packets: engine,
             routes: vec![IpNet::from(IpAddr::V4(*GATEWAY.ip()))],
             local: IpAddr::V4(*CLIENT.ip()),
-            mtu: 1400,
+            mtu: crate::l2tp_session::DRIVER_MTU,
             dpd_interval,
             lifetimes,
             events: events_tx,

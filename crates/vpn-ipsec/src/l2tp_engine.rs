@@ -1,0 +1,415 @@
+//! [`vpn_core::VpnEngine`] for L2TP/IPsec (experimental): an IKEv2 transport-mode CHILD SA
+//! for UDP between our local port and the gateway's port 1701 (RFC 3193), and over it one
+//! L2TP tunnel and call carrying PPP with EAP-TLS and IPCP.
+//!
+//! Each connect attempt runs IKE_SA_INIT and IKE_AUTH with the IPsec section's gateway
+//! certificate and EAP credentials, starts the driver on the transport child, and then
+//! the L2TP/PPP session over the driver's packet channel. The PPP layer authenticates
+//! separately, with its own EAP-TLS identities; neither layer stands in for the other.
+//! The tunnel is published once IPCP completes.
+//!
+//! Errors of a connect attempt: PPP authentication and other refusals are
+//! [`VpnError::Rejected`] and are never retried; a peer that stops answering during L2TP
+//! setup is a [`VpnError::Handshake`], and a PPP negotiation that does not converge a
+//! [`VpnError::Timeout`], both retried under the session's policy. Once established, a
+//! lost transport, a lost L2TP peer or a PPP link the peer terminates ends the tunnel
+//! with [`VpnError::TunnelLost`], which a managed session rebinds.
+
+use std::fmt;
+use std::net::{IpAddr, SocketAddrV4};
+use std::num::NonZeroU16;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use ipnet::{IpNet, Ipv4Net};
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+use vpn_core::{
+    Capabilities, EngineContext, EstablishedTunnel, OperatingMode, ProtocolKind, SessionEvent,
+    VpnEngine, VpnError, packet_channel,
+};
+use vpn_l2tp::{EapTls, Gateway, Ids, PeerFactory};
+
+use crate::config::IpsecConfig;
+use crate::driver::{self, BUF_SIZE, ChildKind, DriverParams, Lifetimes};
+use crate::engine::{CONNECT_MARGIN, interactive, reach};
+use crate::esp::{ESP_OVERHEAD, EspSa};
+use crate::handshake::{ChildRequest, IkeSa, establish_child};
+use crate::l2tp_session::{self, DRIVER_MTU, L2TP_EAP_POLICY, SessionConfig, SessionContext};
+use crate::wire::TrafficSelector;
+
+/// The L2TP port of the gateway, and our default local one (RFC 2661 §8.1).
+const L2TP_PORT: u16 = 1701;
+/// How long the driver may take to delete the IKE SA once the session has returned.
+const DRIVER_STOP: Duration = Duration::from_secs(5);
+
+/// Settings of one L2TP/IPsec connection.
+pub struct L2tpConfig {
+    /// The IKEv2 gateway and its EAP-MSCHAPv2 credentials, as for [`crate::IpsecEngine`].
+    /// Its `mtu` is not used: the transport child is sized for the L2TP tunnel.
+    pub ipsec: IpsecConfig,
+    /// The PPP EAP-TLS identities: the authentication server's name and CA, and our
+    /// certificate chain and key.
+    pub ppp: EapTls,
+    /// IPv4 networks routed through the tunnel: 1 to 64 canonical networks, none of them
+    /// a default route. IPCP assigns an address and DNS, never routes.
+    pub routes: Vec<Ipv4Net>,
+    /// Our UDP port for L2TP, by default 1701; never 0.
+    pub local_port: u16,
+}
+
+impl L2tpConfig {
+    /// A configuration with the default local port.
+    pub fn new(ipsec: IpsecConfig, ppp: EapTls, routes: Vec<Ipv4Net>) -> Self {
+        Self {
+            ipsec,
+            ppp,
+            routes,
+            local_port: L2TP_PORT,
+        }
+    }
+
+    /// Checks every field; fails on anything unusable.
+    pub fn validate(&self) -> Result<(), VpnError> {
+        self.ipsec.validate()?;
+        if !(1..=64).contains(&self.routes.len())
+            || self
+                .routes
+                .iter()
+                .any(|r| *r != r.trunc() || r.prefix_len() == 0)
+            || Ipv4Net::aggregate(&self.routes)
+                .iter()
+                .any(|r| r.prefix_len() == 0)
+        {
+            return Err(VpnError::Config(
+                "L2TP requires 1–64 explicit IPv4 split networks".into(),
+            ));
+        }
+        if self.local_port == 0 {
+            return Err(VpnError::Config("L2TP local_port must not be 0".into()));
+        }
+        PeerFactory::with_policy(copy_auth(&self.ppp), L2TP_EAP_POLICY)
+            .map_err(|_| VpnError::Config("invalid L2TP PPP EAP-TLS configuration".into()))?;
+        Ok(())
+    }
+}
+
+impl fmt::Debug for L2tpConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("L2tpConfig")
+            .field("ipsec", &self.ipsec)
+            .field("ppp_identity", &self.ppp.identity)
+            .field("ppp_server_name", &self.ppp.server.name)
+            .field("ppp_certificates", &self.ppp.chain.len())
+            .field("ppp_private_key", &"<redacted>")
+            .field("routes", &self.routes)
+            .field("local_port", &self.local_port)
+            .finish()
+    }
+}
+
+/// A fresh copy of the PPP identities for one attempt: each attempt starts its own
+/// EAP-TLS peer, and no TLS state is shared between attempts.
+fn copy_auth(auth: &EapTls) -> EapTls {
+    EapTls {
+        identity: auth.identity.clone(),
+        server: Gateway {
+            name: auth.server.name.clone(),
+            ca: auth.server.ca.clone(),
+        },
+        chain: auth.chain.clone(),
+        private_key: auth.private_key.clone_key(),
+    }
+}
+
+/// Userspace L2TP/IPsec client engine for one gateway (experimental).
+///
+/// [`Self::new`] is single-use, like the other certificate-based engines: a second
+/// attempt fails with [`VpnError::Rejected`]. [`Self::new_rebinding`] authenticates
+/// afresh on every attempt of a managed session.
+pub struct L2tpEngine {
+    pending: Mutex<Option<L2tpConfig>>,
+    reusable: Option<Box<L2tpConfig>>,
+    lifetimes: Lifetimes,
+}
+
+impl fmt::Debug for L2tpEngine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("L2tpEngine")
+            .field("rebinding", &self.reusable.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl L2tpEngine {
+    /// Validates `config` for one connect attempt.
+    pub fn new(config: L2tpConfig) -> Result<Self, VpnError> {
+        Self::checked(&config)?;
+        Ok(Self {
+            pending: Mutex::new(Some(config)),
+            reusable: None,
+            lifetimes: Lifetimes::default(),
+        })
+    }
+
+    /// Validates `config` for every attempt of a managed session. No IKE, L2TP, PPP or
+    /// TLS state is reused between attempts.
+    pub fn new_rebinding(config: L2tpConfig) -> Result<Self, VpnError> {
+        Self::checked(&config)?;
+        Ok(Self {
+            pending: Mutex::new(None),
+            reusable: Some(Box::new(config)),
+            lifetimes: Lifetimes::default(),
+        })
+    }
+
+    fn checked(config: &L2tpConfig) -> Result<(), VpnError> {
+        // The driver's buffers must hold the largest payload the session sends, sealed.
+        const { assert!(DRIVER_MTU + ESP_OVERHEAD < BUF_SIZE) };
+        config.validate()
+    }
+
+    /// Capabilities of every L2TP engine; needs no instance.
+    pub fn static_capabilities() -> Capabilities {
+        Capabilities {
+            protocol: ProtocolKind::L2tp,
+            modes: vec![OperatingMode::Userspace],
+            ipv4: true,
+            ipv6: false,
+            interactive_auth: true,
+        }
+    }
+
+    /// The configuration of this attempt: the shared one of a rebinding engine, or the
+    /// single-use one, taken here.
+    fn config<'a>(&'a self, once: &'a mut Option<L2tpConfig>) -> Result<&'a L2tpConfig, VpnError> {
+        if self.reusable.is_none() {
+            *once = self
+                .pending
+                .lock()
+                .map_err(|_| VpnError::Rejected("L2TP unavailable".into()))?
+                .take();
+        }
+        self.reusable
+            .as_deref()
+            .or(once.as_ref())
+            .ok_or_else(|| VpnError::Rejected("L2TP requires a fresh configuration".into()))
+    }
+}
+
+/// The single UDP endpoint of a transport-mode selector.
+fn endpoint(ts: &TrafficSelector) -> Option<SocketAddrV4> {
+    match (ts.start, ts.end) {
+        (IpAddr::V4(start), IpAddr::V4(end))
+            if start == end && ts.start_port == ts.end_port && ts.ip_protocol == 17 =>
+        {
+            Some(SocketAddrV4::new(start, ts.start_port))
+        }
+        _ => None,
+    }
+}
+
+/// Our endpoint and the gateway's in the negotiated transport selectors.
+fn endpoints(ike: &IkeSa) -> Result<(SocketAddrV4, SocketAddrV4), VpnError> {
+    match (
+        ike.tunnel.local_selectors.as_slice(),
+        ike.tunnel.routes.as_slice(),
+    ) {
+        ([local], [remote]) => endpoint(local).zip(endpoint(remote)),
+        _ => None,
+    }
+    .ok_or_else(|| VpnError::Engine("L2TP transport selectors are not one UDP flow".into()))
+}
+
+/// Random nonzero L2TP tunnel and session ids for one attempt.
+fn fresh_ids() -> Result<Ids, VpnError> {
+    let id = || loop {
+        let mut bytes = [0; 2];
+        getrandom::fill(&mut bytes)
+            .map_err(|_| VpnError::Engine("system random generator".into()))?;
+        if let Some(id) = NonZeroU16::new(u16::from_be_bytes(bytes)) {
+            return Ok::<_, VpnError>(id);
+        }
+    };
+    Ok(Ids {
+        tunnel: id()?,
+        session: id()?,
+    })
+}
+
+/// A setup failure of the session, as a connect error: a tunnel that was never up is not
+/// lost, so a peer that stopped answering is a handshake failure.
+fn setup_failure(e: VpnError) -> VpnError {
+    match e {
+        VpnError::TunnelLost(why) => VpnError::Handshake(format!("L2TP setup: {why}")),
+        other => other,
+    }
+}
+
+fn joined(result: Result<vpn_core::Result<()>, tokio::task::JoinError>) -> vpn_core::Result<()> {
+    result.unwrap_or_else(|_| Err(VpnError::Engine("L2TP task panicked".into())))
+}
+
+/// Runs the session to its end, then lets the driver delete the IKE SA. The session
+/// returning drops its side of the driver channel, which is what stops the driver.
+/// The driver's own error wins when it stopped first: the session then only saw the
+/// transport go away.
+async fn supervise(
+    session: impl Future<Output = vpn_core::Result<()>>,
+    mut driver: JoinHandle<vpn_core::Result<()>>,
+    driver_cancel: CancellationToken,
+) -> vpn_core::Result<()> {
+    // Aborting this task must not leave the driver running.
+    let _stop = driver_cancel.clone().drop_guard();
+    tokio::pin!(session);
+    let (result, driver_result) = tokio::select! {
+        r = &mut session => (r, None),
+        d = &mut driver => (session.await, Some(joined(d))),
+    };
+    let driver_result = match driver_result {
+        Some(d) => d,
+        None => match tokio::time::timeout(DRIVER_STOP, &mut driver).await {
+            Ok(d) => joined(d),
+            Err(_) => {
+                tracing::debug!("L2TP driver did not stop in time; cancelling it");
+                driver_cancel.cancel();
+                joined(driver.await)
+            }
+        },
+    };
+    match (result, driver_result) {
+        (Err(VpnError::TunnelLost(_)), Err(driver)) => Err(driver),
+        (result, _) => result,
+    }
+}
+
+#[async_trait::async_trait]
+impl VpnEngine for L2tpEngine {
+    fn capabilities(&self) -> Capabilities {
+        Self::static_capabilities()
+    }
+
+    /// IKE_SA_INIT and IKE_AUTH for a transport-mode child, then the L2TP tunnel and
+    /// call, LCP, EAP-TLS and IPCP. Fails with its own error `CONNECT_MARGIN` before
+    /// `ctx.deadline`.
+    async fn connect(&self, ctx: EngineContext) -> vpn_core::Result<EstablishedTunnel> {
+        if ctx.packet_capacity == 0 {
+            return Err(VpnError::Config("empty L2TP packet queue".into()));
+        }
+        let mut once = None;
+        let config = self.config(&mut once)?;
+        let local_port = NonZeroU16::new(config.local_port)
+            .ok_or_else(|| VpnError::Config("L2TP local_port must not be 0".into()))?;
+        let ipsec = &config.ipsec;
+        let interactive = interactive(ipsec, &ctx).await?;
+        let deadline = ctx.deadline.with_margin(CONNECT_MARGIN);
+        let (gateway, ex) = reach(ipsec, &ctx, deadline.clone()).await?;
+        let mut ike: IkeSa = tokio::select! {
+            biased;
+            _ = ctx.cancel.cancelled() => return Err(VpnError::Cancelled),
+            r = establish_child(
+                ipsec,
+                &ex,
+                gateway,
+                rustls_pki_types::UnixTime::now,
+                interactive,
+                ChildRequest::Transport { local_port },
+            ) => r?,
+        };
+        let ready = endpoints(&ike).and_then(|flow| {
+            let esp =
+                EspSa::new(&ike.child).map_err(|e| VpnError::Engine(format!("esp keys: {e}")))?;
+            Ok((flow, esp, fresh_ids()?))
+        });
+        let ((local, remote), esp, ids) = match ready {
+            Ok(r) => r,
+            Err(e) => {
+                // The gateway holds an established IKE SA for us.
+                driver::send_delete(
+                    &ex,
+                    ike.spi_i,
+                    ike.spi_r,
+                    &mut ike.crypto,
+                    &mut ike.next_request_id,
+                );
+                return Err(e);
+            }
+        };
+        tracing::debug!(
+            attempts = ike.stats.attempts,
+            "ikev2 handshake for the L2TP transport child completed"
+        );
+
+        let (session_side, driver_side) = packet_channel(ctx.packet_capacity);
+        let driver_cancel = CancellationToken::new();
+        let driver = tokio::spawn(driver::run_with_kind(
+            DriverParams {
+                exchanger: ex,
+                ike,
+                esp,
+                packets: driver_side,
+                routes: vec![IpNet::from(IpAddr::V4(*remote.ip()))],
+                local: IpAddr::V4(*local.ip()),
+                mtu: DRIVER_MTU,
+                dpd_interval: ipsec.dpd_interval,
+                lifetimes: self.lifetimes,
+                events: ctx.events.clone(),
+                // Its own token: on cancellation the session still needs the driver to
+                // carry CDN and StopCCN, and stops it by returning.
+                cancel: driver_cancel.clone(),
+            },
+            ChildKind::Transport { local, remote },
+        ));
+        let (packets, netstack) = packet_channel(ctx.packet_capacity);
+        let session_cancel = ctx.cancel.child_token();
+        let (established, published) = oneshot::channel();
+        let session = l2tp_session::run(
+            session_side,
+            netstack,
+            SessionConfig {
+                ids,
+                auth: copy_auth(&config.ppp),
+                routes: config.routes.iter().copied().map(IpNet::V4).collect(),
+            },
+            SessionContext {
+                cancel: session_cancel.clone(),
+                established,
+            },
+        );
+        let mut task = tokio::spawn(supervise(session, driver, driver_cancel));
+        // Dropping this future before the tunnel is up tears the attempt down.
+        let abandon = session_cancel.clone().drop_guard();
+        let tunnel = tokio::select! {
+            biased;
+            published = published => match published {
+                Ok(tunnel) => tunnel,
+                // The session ended before IPCP completed: its error is the reason.
+                Err(_) => {
+                    let result = joined((&mut task).await);
+                    return Err(setup_failure(result.err().unwrap_or_else(|| {
+                        VpnError::Engine("L2TP session ended before IPCP completed".into())
+                    })));
+                }
+            },
+            _ = tokio::time::sleep_until(deadline.instant()) => {
+                session_cancel.cancel();
+                let _ = (&mut task).await;
+                return Err(VpnError::Timeout {
+                    operation: "L2TP connect",
+                    after: deadline.timeout(),
+                });
+            }
+        };
+        abandon.disarm();
+        let _ = ctx.events.try_send(SessionEvent::HandshakeCompleted);
+        Ok(EstablishedTunnel {
+            config: tunnel,
+            packets,
+            driver: task,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;

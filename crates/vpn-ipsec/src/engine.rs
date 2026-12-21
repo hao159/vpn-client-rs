@@ -35,8 +35,8 @@ use ipnet::{IpNet, Ipv4Net, Ipv4Subnets};
 use secrecy::ExposeSecret;
 use tokio::time::Instant;
 use vpn_core::{
-    Capabilities, EngineContext, EstablishedTunnel, OperatingMode, OtpMode, PromptRequest,
-    ProtocolKind, SessionEvent, TunnelConfig, VpnEngine, VpnError, packet_channel,
+    Capabilities, ConnectDeadline, EngineContext, EstablishedTunnel, OperatingMode, OtpMode,
+    PromptRequest, ProtocolKind, SessionEvent, TunnelConfig, VpnEngine, VpnError, packet_channel,
 };
 
 use crate::config::IpsecConfig;
@@ -217,6 +217,63 @@ pub(crate) fn tunnel_config(
     Ok((config, warnings))
 }
 
+/// The prompted credentials of one connect attempt, asked for before the IKE SA exists,
+/// so the wait opens nothing on the gateway: the password first, then the one-time code.
+pub(crate) async fn interactive(
+    config: &IpsecConfig,
+    ctx: &EngineContext,
+) -> Result<Interactive, VpnError> {
+    let password = match config.eap_password {
+        Some(_) => None,
+        None => {
+            let label = format!("IPsec password for {}", config.eap_identity);
+            let answer = ctx.prompt(PromptRequest::Secret { label }).await?;
+            if answer.expose_secret().is_empty() {
+                // Terminal: the same answer would fail every retry.
+                return Err(VpnError::Rejected("entered password is empty".into()));
+            }
+            Some(answer)
+        }
+    };
+    let otp = match config.otp {
+        OtpMode::Append => Some(
+            ctx.prompt(PromptRequest::Otp {
+                message: "One-time code for the VPN".into(),
+            })
+            .await?,
+        ),
+        OtpMode::None => None,
+    };
+    Ok(Interactive {
+        password,
+        otp,
+        events: Some(ctx.events.clone()),
+    })
+}
+
+/// Resolves the gateway and opens the IKE socket to it by `deadline`, naming the address
+/// in use once per attempt, before the first datagram.
+pub(crate) async fn reach(
+    config: &IpsecConfig,
+    ctx: &EngineContext,
+    deadline: ConnectDeadline,
+) -> Result<(SocketAddr, Exchanger), VpnError> {
+    let gateway = tokio::select! {
+        biased;
+        _ = ctx.cancel.cancelled() => return Err(VpnError::Cancelled),
+        r = resolve(&config.gateway, deadline.instant()) => r?,
+    };
+    let _ = ctx
+        .events
+        .try_send(SessionEvent::RemoteSelected { remote: gateway });
+    let ex = tokio::select! {
+        biased;
+        _ = ctx.cancel.cancelled() => return Err(VpnError::Cancelled),
+        r = Exchanger::connect(gateway, deadline) => r?,
+    };
+    Ok((gateway, ex))
+}
+
 #[async_trait::async_trait]
 impl VpnEngine for IpsecEngine {
     fn capabilities(&self) -> Capabilities {
@@ -228,44 +285,9 @@ impl VpnEngine for IpsecEngine {
     /// gateway and policy refusals are [`VpnError::Rejected`].
     async fn connect(&self, ctx: EngineContext) -> vpn_core::Result<EstablishedTunnel> {
         let started = Instant::now();
-        // Prompted before the IKE SA exists, so the wait opens nothing on the gateway:
-        // the password first, then the one-time code.
-        let password = match self.config.eap_password {
-            Some(_) => None,
-            None => {
-                let label = format!("IPsec password for {}", self.config.eap_identity);
-                let answer = ctx.prompt(PromptRequest::Secret { label }).await?;
-                if answer.expose_secret().is_empty() {
-                    // Terminal: the same answer would fail every retry.
-                    return Err(VpnError::Rejected("entered password is empty".into()));
-                }
-                Some(answer)
-            }
-        };
-        let otp = match self.config.otp {
-            OtpMode::Append => Some(
-                ctx.prompt(PromptRequest::Otp {
-                    message: "One-time code for the VPN".into(),
-                })
-                .await?,
-            ),
-            OtpMode::None => None,
-        };
+        let interactive = interactive(&self.config, &ctx).await?;
         let deadline = ctx.deadline.with_margin(CONNECT_MARGIN);
-        let gateway = tokio::select! {
-            biased;
-            _ = ctx.cancel.cancelled() => return Err(VpnError::Cancelled),
-            r = resolve(&self.config.gateway, deadline.instant()) => r?,
-        };
-        // Once per attempt, before the first datagram: names the gateway address in use.
-        let _ = ctx
-            .events
-            .try_send(SessionEvent::RemoteSelected { remote: gateway });
-        let ex = tokio::select! {
-            biased;
-            _ = ctx.cancel.cancelled() => return Err(VpnError::Cancelled),
-            r = Exchanger::connect(gateway, deadline) => r?,
-        };
+        let (gateway, ex) = reach(&self.config, &ctx, deadline).await?;
         let ike: IkeSa = tokio::select! {
             biased;
             _ = ctx.cancel.cancelled() => return Err(VpnError::Cancelled),
@@ -274,7 +296,7 @@ impl VpnEngine for IpsecEngine {
                 &ex,
                 gateway,
                 rustls_pki_types::UnixTime::now,
-                Interactive { password, otp, events: Some(ctx.events.clone()) },
+                interactive,
             ) => r?,
         };
         let mut ike = ike;

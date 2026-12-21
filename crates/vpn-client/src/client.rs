@@ -95,6 +95,10 @@ pub enum ConnectConfig {
     /// Experimental SSTP with EAP-TLS and IPv4 split routes.
     #[cfg(feature = "sstp")]
     Sstp(vpn_sstp::SstpConfig),
+    /// Experimental L2TP/IPsec: IKEv2 transport mode, PPP with EAP-TLS and IPv4 split
+    /// routes.
+    #[cfg(feature = "l2tp")]
+    L2tp(vpn_ipsec::L2tpConfig),
     /// An in-process mock tunnel for tests.
     #[cfg(feature = "mock")]
     Mock(vpn_core::mock::MockEngine),
@@ -166,6 +170,8 @@ impl fmt::Debug for ConnectConfig {
             ConnectConfig::AnyConnect(_) => f.write_str("ConnectConfig::AnyConnect(<redacted>)"),
             #[cfg(feature = "sstp")]
             ConnectConfig::Sstp(_) => f.write_str("ConnectConfig::Sstp(<redacted>)"),
+            #[cfg(feature = "l2tp")]
+            ConnectConfig::L2tp(_) => f.write_str("ConnectConfig::L2tp(<redacted>)"),
             #[cfg(feature = "mock")]
             ConnectConfig::Mock(_) => f.write_str("ConnectConfig::Mock"),
         }
@@ -189,6 +195,8 @@ impl ConnectConfig {
             ConnectConfig::AnyConnect(_) => false,
             #[cfg(feature = "sstp")]
             ConnectConfig::Sstp(_) => false,
+            #[cfg(feature = "l2tp")]
+            ConnectConfig::L2tp(ref c) => c.ipsec.needs_prompter(),
             #[cfg(feature = "mock")]
             ConnectConfig::Mock(ref engine) => engine.needs_prompter(),
         }
@@ -210,6 +218,8 @@ impl ConnectConfig {
             ConnectConfig::AnyConnect(ref c) => c.supports_rebinding(),
             #[cfg(feature = "sstp")]
             ConnectConfig::Sstp(_) => true,
+            #[cfg(feature = "l2tp")]
+            ConnectConfig::L2tp(_) => true,
             #[cfg(feature = "mock")]
             ConnectConfig::Mock(ref engine) => engine.rebinds(),
         }
@@ -237,6 +247,8 @@ fn rebinding_engine(config: ConnectConfig) -> Result<Arc<dyn VpnEngine>, Error> 
         )),
         #[cfg(feature = "sstp")]
         ConnectConfig::Sstp(c) => Ok(Arc::new(vpn_sstp::SstpEngine::new_rebinding(c))),
+        #[cfg(feature = "l2tp")]
+        ConnectConfig::L2tp(c) => Ok(Arc::new(vpn_ipsec::L2tpEngine::new_rebinding(c)?)),
         #[cfg(feature = "mock")]
         ConnectConfig::Mock(engine) if engine.rebinds() => Ok(Arc::new(engine)),
         #[cfg(feature = "mock")]
@@ -323,13 +335,17 @@ impl VpnClient {
         events: Option<mpsc::Sender<SessionEvent>>,
     ) -> Result<Session, Error> {
         check_prompter(&config, &options)?;
-        // Retain one-shot SSTP/CSTP semantics outside connect_rebinding,
+        // Retain one-shot SSTP/CSTP/L2TP semantics outside connect_rebinding,
         // even if the caller provided credentials for managed recovery.
-        #[cfg(any(feature = "anyconnect", feature = "sstp"))]
+        #[cfg(any(feature = "anyconnect", feature = "sstp", feature = "l2tp"))]
         let options = {
             let mut options = options;
             #[cfg(feature = "sstp")]
             if matches!(&config, ConnectConfig::Sstp(_)) {
+                options.session.reconnect.max_attempts = 1;
+            }
+            #[cfg(feature = "l2tp")]
+            if matches!(&config, ConnectConfig::L2tp(_)) {
                 options.session.reconnect.max_attempts = 1;
             }
             #[cfg(feature = "anyconnect")]
@@ -356,6 +372,8 @@ impl VpnClient {
             ConnectConfig::AnyConnect(c) => Arc::new(vpn_anyconnect::AnyConnectEngine::new(c)),
             #[cfg(feature = "sstp")]
             ConnectConfig::Sstp(c) => Arc::new(vpn_sstp::SstpEngine::new(c)),
+            #[cfg(feature = "l2tp")]
+            ConnectConfig::L2tp(c) => Arc::new(vpn_ipsec::L2tpEngine::new(c)?),
             #[cfg(feature = "mock")]
             ConnectConfig::Mock(engine) => Arc::new(engine),
         };
@@ -397,7 +415,7 @@ impl VpnClient {
 
     /// Establishes a tunnel with automatic bounded session rebinding on the same
     /// [`Session`]. Accepts WireGuard, OpenVPN, IPsec, certificate-based SSTP,
-    /// and CSTP with an asynchronous fresh-cookie provider
+    /// L2TP/IPsec, and CSTP with an asynchronous fresh-cookie provider
     /// ([`ConnectConfig::supports_rebinding`]); others fail with
     /// [`VpnError::Unsupported`](vpn_core::VpnError::Unsupported).
     ///

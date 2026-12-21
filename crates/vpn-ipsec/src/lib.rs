@@ -31,6 +31,8 @@ mod esp;
 mod exchange;
 mod handshake;
 mod keys;
+#[cfg(feature = "l2tp")]
+mod l2tp_engine;
 mod l2tp_policy;
 #[cfg(feature = "l2tp")]
 mod l2tp_session;
@@ -47,6 +49,10 @@ pub mod testing;
 
 pub use config::{DEFAULT_DPD_INTERVAL, DEFAULT_MTU, EapPassword, IpsecConfig};
 pub use engine::IpsecEngine;
+#[cfg(feature = "l2tp")]
+pub use l2tp_engine::{L2tpConfig, L2tpEngine};
+#[cfg(feature = "l2tp")]
+pub use vpn_l2tp::{EapTls as L2tpEapTls, Gateway as L2tpGateway};
 
 /// Entry points for the ignored live tests against the lab gateway. Not a stable API.
 #[doc(hidden)]

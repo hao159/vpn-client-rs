@@ -566,6 +566,95 @@ async fn session_carries_over_1024_echoes_for_ten_minutes_across_child_and_ike_r
     assert!(driver_result.is_ok(), "{driver_result:?}");
 }
 
+/// A stock pppd requests no MRU and may send 1500 bytes; ours asks for 1400 instead.
+#[tokio::test(start_paused = true)]
+async fn session_requests_mru_1400_so_a_peer_without_one_gets_mtu_1400() {
+    let behaviour = Behaviour {
+        omit_mru: true,
+        ..Behaviour::stock_pppd(SuccessId::Next)
+    };
+    let (mut s, lns) = pair(behaviour);
+    // The script checks that our request carries MRU 1400 and acknowledges it.
+    let lns = lns.set_up().await;
+    let config = s.established().await;
+    assert_eq!(usize::from(config.mtu), MAX_MTU);
+    assert_eq!(config.mtu, 1400);
+    s.cancel.cancel();
+    assert!(torn_down(s, lns).await.is_ok());
+}
+
+/// The MRU the peer agreed to send us bounds the tunnel MTU as well as its own MRU.
+#[tokio::test(start_paused = true)]
+async fn a_nak_lowers_the_mru_and_the_tunnel_mtu_with_it() {
+    let behaviour = Behaviour {
+        omit_mru: true,
+        nak_mru: Some(1200),
+        ..Behaviour::default()
+    };
+    let (mut s, lns) = pair(behaviour);
+    let lns = lns.set_up().await;
+    assert_eq!(s.established().await.mtu, 1200);
+    s.cancel.cancel();
+    assert!(torn_down(s, lns).await.is_ok());
+}
+
+/// A full-size inner packet, both ways, over the real driver and transport child.
+#[tokio::test(start_paused = true)]
+async fn a_1400_byte_inner_packet_is_echoed_both_ways_over_the_driver() {
+    assert_eq!(DRIVER_MTU, 1400 + 4 + 6 + 28);
+    let Rig {
+        peer,
+        tx,
+        rx,
+        events: _events,
+        cancel: _driver_cancel,
+        driver,
+    } = rig(IDLE, ike_lifetime(Duration::from_secs(3600))).await;
+    let (gateway_side, lns_side) = packet_channel(256);
+    let behaviour = Behaviour {
+        omit_mru: true,
+        ..Behaviour::default()
+    };
+    let (lns, auth) = Lns::new(lns_side, behaviour);
+    let mut s = start(
+        NetstackPackets {
+            tx: tx.unwrap(),
+            rx,
+        },
+        auth,
+    );
+    let scenario = async {
+        let lns = lns.set_up().await;
+        assert_eq!(s.established().await.mtu, 1400);
+        let (remote, net) = packet_channel(64);
+        let serve = tokio::spawn(lns.serve(net));
+        tokio::spawn(reflect(remote));
+        let out = udp(LOCAL, REMOTE, &[0x5a; 1400 - 28]);
+        assert_eq!(out.len(), 1400);
+        assert_eq!(round_trip(&mut s, &out).await, swapped(&out));
+        // One byte more never leaves the session.
+        let over = udp(LOCAL, REMOTE, &[0x5a; 1401 - 28]);
+        s.netstack.tx.send(over.into()).await.unwrap();
+        let next = udp(LOCAL, REMOTE, b"after");
+        assert_eq!(round_trip(&mut s, &next).await, swapped(&next));
+        s.cancel.cancel();
+        let log = serve.await.unwrap();
+        assert_eq!(log.ipv4, 2, "the oversized packet was dropped");
+        s.finished().await
+    };
+    let (answered, result) = tokio::join!(gateway(peer, gateway_side), scenario);
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(
+        answered.last(),
+        Some(&Answered::DeleteIke { current: true })
+    );
+    let driver_result = tokio::time::timeout(Duration::from_secs(5), driver)
+        .await
+        .expect("the driver stopped")
+        .unwrap();
+    assert!(driver_result.is_ok(), "{driver_result:?}");
+}
+
 /// The next control message of the client, checked against `kind`.
 async fn expect_control(peer: &mut EnginePackets, kind: u16) -> Vec<u8> {
     let p = peer.from_netstack.recv().await.expect("a control message");
@@ -719,7 +808,7 @@ async fn cancel_before_the_call_is_open_sends_only_stopccn() {
 async fn ppp_failure_after_iccn_sends_cdn_and_stopccn() {
     let (s, lns) = pair(Behaviour::default());
     let mut lns = lns.set_up_until(Stage::Call).await;
-    assert_eq!(ppp_from(&mut lns).await, [255, 3, 0xc0, 0x21, 1, 1, 0, 4]);
+    assert_eq!(ppp_from(&mut lns).await, lns::CLIENT_LCP);
     // PAP instead of EAP: this profile refuses the link.
     let pap = [0xc0, 0x21, 1, 8, 0, 8, 3, 4, 0xc0, 0x23];
     lns.send(&[CLIENT_HEADER.as_slice(), &pap].concat()).await;
