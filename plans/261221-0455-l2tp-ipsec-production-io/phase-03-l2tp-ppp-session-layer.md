@@ -1,7 +1,7 @@
 ---
 phase: 3
 title: "L2TP/PPP session layer"
-status: pending
+status: completed
 priority: P1
 effort: "32h"
 dependencies: [2]
@@ -146,7 +146,8 @@ kongming reviewed these at the phase checkpoint (2026-12-21) and found no confli
 7. **Session MTU.** The session MTU is min(MRU, 1400). The driver contract (`len + 28 <= mtu`) then needs a driver MTU of at least 1438 (1400 + 4 PPP + 6 L2TP + 28). Phase 4 owns this, and also the missing MRU option in our LCP request; see Task 4.1.
 8. **Before SCCCN.** A cancel before SCCCN sends nothing; the LNS's half-open tunnel ages out through its own retransmit limit. After a ZLB for our SCCRQ no Hello can be addressed, because the LNS tunnel id is still unknown, so setup gives up at 60 s with `TunnelLost`.
 9. **One mutation not caught.** Removing the "Success only after TLS completes" guard leaves `l2tp_policy_rejects_success_before_tls_completes` passing, because the key exporter also refuses an early Success. The behaviour is enforced; the guard is defence in depth.
-10. **Peer StopCCN drain.** After a peer StopCCN, the session re-acks its retransmits for at most 2 s before returning, so that error returns up to 2 s later.
+10. **Plan criterion.** `session_carries_over_1024_echoes_for_ten_minutes_across_child_and_ike_rekeys` covers it in one run: 1,200 echoes, all answered, over 600 virtual seconds across 6 CHILD and 2 IKE rekeys, with one lease and one L2TP tunnel and call.
+11. **Peer StopCCN drain.** After a peer StopCCN, the session re-acks its retransmits for at most 2 s before returning, so that error returns up to 2 s later.
 
 ## Risk Assessment
 
