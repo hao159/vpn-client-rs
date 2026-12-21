@@ -191,7 +191,7 @@ OpenSSL 3 và GNU coreutils. Không dùng lệnh `--lab` ở trên cho ocserv.
 
 | Đường kết nối | Đã kiểm tra | Chưa đủ bằng chứng |
 | --- | --- | --- |
-| [SSTP](../research/sstp-transport.md) | [SoftEther Linux](../../scripts/interop/softether/README.md): hai phiên IPv4, UDP hai chiều, ngắt phiên. TCP, DNS, hồi phục sau mất mạng: peer mô phỏng | Chưa thử Windows RRAS, tải IPv6 hay reconnect với SoftEther. AAAA không đồng nghĩa với đường truyền IPv6 |
+| [SSTP](../research/sstp-transport.md) | [SoftEther Linux](../../scripts/interop/softether/README.md): hai phiên IPv4, UDP hai chiều, ngắt phiên; `--recovery` và `--blackhole`: phiên managed tự nối lại sau khi kết nối bị reset hoặc đường truyền im lặng, giữ lease, từ chối socket cũ, echo UDP lại được. TCP, DNS: peer mô phỏng | Chưa thử Windows RRAS, tải IPv6, TCP hay DNS qua SoftEther. AAAA không đồng nghĩa với đường truyền IPv6 |
 | [AnyConnect/CSTP](../../crates/vpn-anyconnect/README.md) | [ocserv Linux](https://github.com/hao159/vpn-client-rs/actions/runs/49137916570): OpenConnect đăng nhập, Rust nhận IPv4 và dual stack, DNS, TCP/UDP, từ chối tuyến không khớp, ngắt phiên | Chưa chạy Cisco, DTLS, SSO, tự đăng nhập bằng Rust hay phục hồi lâu dài với ocserv |
 | [L2TP/IPsec](../../scripts/interop/l2tp/README.md) | strongSwan + LNS mô phỏng: UDP 996 byte, TCP 4.096 byte, StopCCN và DELETE | xl2tpd nguyên bản bị từ chối do thiếu UDP checksum. Chưa có engine công khai, DNS, NAT, đổi khóa định kỳ hay kiểm thử trọn phiên với máy chủ chuẩn |
 | [Fortinet](../adr/0008-fortinet.md) | IPsec và SSL có bài thử cục bộ riêng | Đợi licence full-encryption và FortiGate lab được phép; phải thử riêng IPsec và firmware có hỗ trợ SSL VPN tunnel mode |
