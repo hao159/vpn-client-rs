@@ -480,6 +480,92 @@ async fn session_keeps_echoing_across_child_and_ike_rekey() {
     );
 }
 
+/// The plan's success criterion in one run: over the real driver, more than 1,024 echoes
+/// across ten virtual minutes, every one answered, across CHILD SA and IKE SA rekeys,
+/// on one lease and one L2TP tunnel and call.
+#[tokio::test(start_paused = true)]
+async fn session_carries_over_1024_echoes_for_ten_minutes_across_child_and_ike_rekeys() {
+    const ECHOES: u32 = 1200;
+    const EVERY: Duration = Duration::from_millis(500);
+    let lifetimes = Lifetimes {
+        child: Duration::from_secs(90),
+        ..ike_lifetime(Duration::from_secs(250))
+    };
+    let Rig {
+        peer,
+        tx,
+        rx,
+        events: _events,
+        cancel: _driver_cancel,
+        driver,
+    } = rig(IDLE, lifetimes).await;
+    let (gateway_side, lns_side) = packet_channel(256);
+    let (lns, auth) = Lns::new(lns_side, Behaviour::stock_pppd(SuccessId::Next));
+    let mut s = start(
+        NetstackPackets {
+            tx: tx.unwrap(),
+            rx,
+        },
+        auth,
+    );
+    let scenario = async {
+        let lns = lns.set_up().await;
+        assert_eq!(s.established().await, expected_config(), "the lease");
+        let (remote, net) = packet_channel(64);
+        // The serve loop panics on any payload of the client that does not name the
+        // LNS's tunnel 5 and session 7, and the client drops any that does not name its
+        // own tunnel and session: every answered echo crossed the same tunnel and call.
+        let serve = tokio::spawn(lns.serve(net));
+        tokio::spawn(reflect(remote));
+        let start = Instant::now();
+        let mut unanswered = Vec::new();
+        for i in 0..ECHOES {
+            tokio::time::sleep(EVERY).await;
+            // The lease's address, both ways: the session admits nothing else.
+            let out = udp(LOCAL, REMOTE, &i.to_be_bytes());
+            s.netstack.tx.send(out.clone().into()).await.unwrap();
+            match tokio::time::timeout(EVERY, s.netstack.rx.recv()).await {
+                Ok(Some(back)) => assert_eq!(back, swapped(&out), "echo {i}"),
+                Ok(None) => panic!("the session closed its netstack channel at echo {i}"),
+                Err(_) => unanswered.push(i),
+            }
+        }
+        let elapsed = start.elapsed();
+        assert!(!s.task.is_finished(), "still up after {elapsed:?}");
+        s.cancel.cancel();
+        let log = serve.await.unwrap();
+        (elapsed, unanswered, log, s.finished().await)
+    };
+    let (answered, (elapsed, unanswered, log, result)) =
+        tokio::join!(gateway(peer, gateway_side), scenario);
+    assert!(elapsed >= Duration::from_secs(600), "{elapsed:?}");
+    assert_eq!(unanswered, Vec::<u32>::new(), "every echo answered");
+    assert_eq!(log.ipv4, ECHOES as usize);
+    // A clean cancel: CDN then StopCCN, the only control messages of the whole run
+    // apart from Hellos, and the session returns Ok.
+    let teardown: Vec<_> = log
+        .control
+        .iter()
+        .copied()
+        .filter(|kind| *kind != message::HELLO)
+        .collect();
+    assert_eq!(teardown, [message::CDN, message::STOP_CCN], "{log:?}");
+    assert!(result.is_ok(), "{result:?}");
+    let count = |a: Answered| answered.iter().filter(|x| **x == a).count();
+    assert!(count(Answered::ChildRekey) >= 1, "{answered:?}");
+    assert!(count(Answered::IkeRekey) >= 1, "{answered:?}");
+    assert_eq!(
+        answered.last(),
+        Some(&Answered::DeleteIke { current: true }),
+        "the driver deleted the IKE SA after the session returned"
+    );
+    let driver_result = tokio::time::timeout(Duration::from_secs(5), driver)
+        .await
+        .expect("the driver stopped")
+        .unwrap();
+    assert!(driver_result.is_ok(), "{driver_result:?}");
+}
+
 /// The next control message of the client, checked against `kind`.
 async fn expect_control(peer: &mut EnginePackets, kind: u16) -> Vec<u8> {
     let p = peer.from_netstack.recv().await.expect("a control message");
