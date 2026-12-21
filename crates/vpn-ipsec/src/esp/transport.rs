@@ -49,56 +49,108 @@ impl Transport {
     }
 }
 
+/// Whether an inbound UDP datagram may carry no checksum (zero).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Checksum {
+    Required,
+    /// Accept zero, as stock xl2tpd sends: RFC 768 allows it for IPv4, and the ESP
+    /// integrity check already covers the datagram. A non-zero wrong checksum still drops it.
+    ZeroAllowed,
+}
+
+/// Seals `payload` into `out` (cleared first) as transport-mode UDP from `local` to
+/// `remote`, with a correct checksum. RFC 4303 transport-mode plaintext starts with the
+/// UDP header, not an IP header.
+pub(crate) fn seal_udp(
+    esp: &mut EspSa,
+    local: SocketAddrV4,
+    remote: SocketAddrV4,
+    payload: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<(), Failure> {
+    let len = u16::try_from(8 + payload.len()).map_err(|_| Failure::Size)?;
+    let mut udp = UdpPacket::new_unchecked(vec![0; usize::from(len)]);
+    udp.set_src_port(local.port());
+    udp.set_dst_port(remote.port());
+    udp.set_len(len);
+    udp.payload_mut().copy_from_slice(payload);
+    udp.fill_checksum(
+        &IpAddress::Ipv4(*local.ip()),
+        &IpAddress::Ipv4(*remote.ip()),
+    );
+    esp.seal_as(Payload::TransportUdp, udp.as_ref(), out)
+        .map_err(Failure::Protection)
+}
+
+/// Opens one transport-mode ESP packet. `Ok(None)` is authenticated ESP carrying UDP that
+/// is not ours: the wrong length, ports or checksum. A dummy packet is `Dummy`.
+pub(crate) fn open_udp(
+    esp: &mut EspSa,
+    local: SocketAddrV4,
+    remote: SocketAddrV4,
+    packet: &[u8],
+    now: std::time::Instant,
+    checksum: Checksum,
+) -> Result<Option<EspInbound>, super::EspDrop> {
+    Ok(match esp.open_as(Payload::TransportUdp, packet, now)? {
+        EspInbound::Packet(udp) => {
+            udp_payload(&udp, local, remote, checksum).map(EspInbound::Packet)
+        }
+        EspInbound::Dummy => Some(EspInbound::Dummy),
+    })
+}
+
+/// The payload of a datagram from `remote` to `local`, if its header holds.
+fn udp_payload(
+    bytes: &[u8],
+    local: SocketAddrV4,
+    remote: SocketAddrV4,
+    checksum: Checksum,
+) -> Option<Vec<u8>> {
+    let udp = UdpPacket::new_checked(bytes).ok()?;
+    if usize::from(udp.len()) != bytes.len()
+        || udp.src_port() != remote.port()
+        || udp.dst_port() != local.port()
+    {
+        return None;
+    }
+    if udp.checksum() == 0 {
+        #[cfg(test)]
+        if checksum == Checksum::Required {
+            super::l2tp::observe_missing_checksum(udp.payload());
+        }
+        return (checksum == Checksum::ZeroAllowed).then(|| udp.payload().to_vec());
+    }
+    udp.verify_checksum(
+        &IpAddress::Ipv4(*remote.ip()),
+        &IpAddress::Ipv4(*local.ip()),
+    )
+    .then(|| udp.payload().to_vec())
+}
+
 impl EspTransport for Transport {
     type Packet = Vec<u8>;
     type Failure = Failure;
 
     fn seal(&mut self, frame: &[u8]) -> Result<Vec<u8>, Failure> {
-        // RFC 4303 transport-mode plaintext starts with UDP, not an IP header.
-        let len = u16::try_from(8 + frame.len()).map_err(|_| Failure::Size)?;
-        let mut udp = UdpPacket::new_unchecked(vec![0; usize::from(len)]);
-        udp.set_src_port(self.local.port());
-        udp.set_dst_port(self.remote.port());
-        udp.set_len(len);
-        udp.payload_mut().copy_from_slice(frame);
-        udp.fill_checksum(
-            &IpAddress::Ipv4(*self.local.ip()),
-            &IpAddress::Ipv4(*self.remote.ip()),
-        );
         let mut packet = Vec::new();
-        self.esp
-            .seal_as(Payload::TransportUdp, udp.as_ref(), &mut packet)
-            .map_err(Failure::Protection)?;
+        seal_udp(&mut self.esp, self.local, self.remote, frame, &mut packet)?;
         Ok(packet)
     }
 
     fn open(&mut self, packet: &[u8]) -> Result<Option<Vec<u8>>, Failure> {
-        let Ok(EspInbound::Packet(bytes)) =
+        // The private lab path still refuses a zero checksum; see `Checksum`.
+        let Ok(EspInbound::Packet(udp)) =
             self.esp
                 .open_as(Payload::TransportUdp, packet, Instant::now())
         else {
             return Ok(None);
         };
-        let Ok(udp) = UdpPacket::new_checked(bytes.as_slice()) else {
-            return Ok(None);
-        };
-        if usize::from(udp.len()) != bytes.len()
-            || udp.src_port() != self.remote.port()
-            || udp.dst_port() != self.local.port()
-        {
-            return Ok(None);
-        }
-        if udp.checksum() == 0 {
-            #[cfg(test)]
-            super::l2tp::observe_missing_checksum(udp.payload());
-            return Ok(None);
-        }
-        if !udp.verify_checksum(
-            &IpAddress::Ipv4(*self.remote.ip()),
-            &IpAddress::Ipv4(*self.local.ip()),
-        ) {
-            return Ok(None);
-        }
-        Ok(Some(udp.payload().to_vec()))
+        Ok(udp_payload(
+            &udp,
+            self.local,
+            self.remote,
+            Checksum::Required,
+        ))
     }
 }

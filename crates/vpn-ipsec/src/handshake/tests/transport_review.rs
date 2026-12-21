@@ -5,18 +5,20 @@ use super::*;
 use crate::handshake::transport::{ReviewTransport, Step};
 use std::net::SocketAddrV4;
 
-const LOCAL: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 4), 45020);
-const GW: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 5), 4500);
-const MODE: u16 = 16391;
+pub(super) const LOCAL: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 4), 45020);
+pub(super) const GW: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 5), 4500);
+pub(super) const MODE: u16 = 16391;
 
 #[derive(Clone, Copy)]
 pub(super) enum Reply {
     Confirm,
     Decline,
     OtherPort,
+    /// Confirm, but keep the configuration reply with its virtual address.
+    WithAddress,
 }
 
-fn udp(ip: Ipv4Addr, port: u16) -> TrafficSelector {
+pub(super) fn udp(ip: Ipv4Addr, port: u16) -> TrafficSelector {
     TrafficSelector {
         ip_protocol: 17,
         start_port: port,
@@ -29,7 +31,12 @@ fn udp(ip: Ipv4Addr, port: u16) -> TrafficSelector {
 impl Reply {
     // Choose independent fixed traffic selectors; do not echo the client's offer.
     pub(super) fn select(self, payloads: &mut Vec<Payload>) {
-        payloads.retain(|p| !matches!(p, Payload::Cp(_) | Payload::TsI(_) | Payload::TsR(_)));
+        let keep_cp = matches!(self, Self::WithAddress);
+        payloads.retain(|p| match p {
+            Payload::Cp(_) => keep_cp,
+            Payload::TsI(_) | Payload::TsR(_) => false,
+            _ => true,
+        });
         if !matches!(self, Self::Decline) {
             payloads.push(Payload::Notify(Notify::new(MODE, vec![])));
         }
@@ -43,7 +50,7 @@ impl Reply {
     }
 }
 
-fn pair(b: Behaviour, compat: bool) -> (AuthSession, Gateway) {
+pub(super) fn pair(b: Behaviour, compat: bool) -> (AuthSession, Gateway) {
     let ca = TestCa::new("temporary transport review");
     let mut peer = Gateway::new(b, &ca);
     let mut cfg = config(GW.into(), ca.pem.clone());
@@ -71,7 +78,7 @@ fn pair(b: Behaviour, compat: bool) -> (AuthSession, Gateway) {
 
 // Decrypt the first request on the responder side and check the ordered prefix
 // separately from the four payloads that choose the child SA.
-fn child_offer(peer: &Gateway, request: &[u8]) -> Vec<Payload> {
+pub(super) fn child_offer(peer: &Gateway, request: &[u8]) -> Vec<Payload> {
     let (h, payloads) = peer.sa.as_ref().unwrap().crypto.open(request).unwrap();
     assert_eq!(h.message_id, 1);
     assert_eq!(h.exchange, exchange::IKE_AUTH);

@@ -204,6 +204,17 @@ pub(crate) fn inbound_spi(rng: &dyn SecureRandom) -> Result<[u8; 4], VpnError> {
     }
 }
 
+/// The data of every notify of `kind`, in order.
+fn notify_data(payloads: &[Payload], kind: u16) -> Vec<Vec<u8>> {
+    payloads
+        .iter()
+        .filter_map(|p| match p {
+            Payload::Notify(n) if n.kind == kind => Some(n.data.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 /// `NAT_DETECTION_DESTINATION_IP` data: SHA-1(SPIi | SPIr | IP | port) (RFC 7296 §2.23).
 fn nat_hash(spi_i: &[u8; 8], spi_r: &[u8; 8], addr: SocketAddr) -> Vec<u8> {
     let mut ctx = digest::Context::new(&digest::SHA1_FOR_LEGACY_USE_ONLY);
@@ -255,6 +266,10 @@ pub(crate) struct InitReply {
     raw: Vec<u8>,
     /// The reply carried `FRAGMENTATION_SUPPORTED`.
     fragmentation: bool,
+    /// The gateway's `NAT_DETECTION_SOURCE_IP` hashes, and its
+    /// `NAT_DETECTION_DESTINATION_IP` hash if it sent exactly one.
+    nat_sources: Vec<Vec<u8>>,
+    nat_destination: Option<Vec<u8>>,
 }
 
 /// Everything `IKE_AUTH` needs from `IKE_SA_INIT`.
@@ -460,7 +475,27 @@ impl InitExchange {
             fragmentation: payloads.iter().any(
                 |p| matches!(p, Payload::Notify(n) if n.kind == notify::FRAGMENTATION_SUPPORTED),
             ),
+            nat_sources: notify_data(payloads, notify::NAT_DETECTION_SOURCE_IP),
+            nat_destination: Some(notify_data(payloads, notify::NAT_DETECTION_DESTINATION_IP))
+                .filter(|d| d.len() == 1)
+                .and_then(|mut d| d.pop()),
         })
+    }
+
+    /// The gateway's NAT detection (RFC 7296 §2.23) shows no address translation: it saw
+    /// our datagram come from `local`, and one of its source hashes names `gateway`, the
+    /// address we sent to. Missing notifies count as translation. The reply is not yet
+    /// authenticated; the gateway's AUTH later covers these bytes.
+    #[cfg(feature = "l2tp")]
+    pub(crate) fn untranslated(
+        &self,
+        reply: &InitReply,
+        local: SocketAddr,
+        gateway: SocketAddr,
+    ) -> bool {
+        let hash = |addr| nat_hash(&self.spi_i, &reply.spi_r, addr);
+        reply.nat_destination.as_deref() == Some(hash(local).as_slice())
+            && reply.nat_sources.iter().any(|s| *s == hash(gateway))
     }
 
     /// Computes the IKE SA keys from a reply. Consumes the key share.
@@ -578,6 +613,9 @@ pub(crate) struct AuthSession {
     /// Fragments of the awaited response, when fragmentation was negotiated; emptied
     /// with every new request.
     fragments: Option<Reassembly>,
+    /// The transport-mode CHILD SA asked for instead of a tunnel, if any.
+    #[cfg(feature = "l2tp")]
+    transport: Option<crate::l2tp_policy::Offer>,
 }
 
 impl AuthSession {
@@ -630,7 +668,31 @@ impl AuthSession {
             phase: Phase::GatewayAuth,
             idr: None,
             msk: None,
+            #[cfg(feature = "l2tp")]
+            transport: None,
         })
+    }
+
+    /// Asks for a transport-mode CHILD SA on UDP from `local` to the gateway's port 1701
+    /// (RFC 3193) instead of a tunnel: no configuration request, no virtual address.
+    /// Only before the first request, and never with the legacy CBC offer.
+    #[cfg(feature = "l2tp")]
+    pub(crate) fn request_transport(
+        &mut self,
+        local: std::net::SocketAddrV4,
+        gateway: Ipv4Addr,
+    ) -> Result<(), VpnError> {
+        if self.phase != Phase::GatewayAuth || self.next_id != 1 || self.compat {
+            return Err(VpnError::Config(
+                "L2TP/IPsec needs AES-GCM (fortigate_compat off)".into(),
+            ));
+        }
+        let port = std::num::NonZeroU16::new(local.port())
+            .ok_or_else(|| VpnError::Config("L2TP/IPsec local port 0".into()))?;
+        let offer = crate::l2tp_policy::Offer::new(*local.ip(), gateway, port, self.inbound_spi)
+            .map_err(|r| VpnError::Config(format!("L2TP/IPsec endpoints refused: {r:?}")))?;
+        self.transport = Some(offer);
+        Ok(())
     }
 
     fn seal(&mut self, payloads: &[Payload]) -> Result<Vec<u8>, Failure> {
@@ -671,6 +733,12 @@ impl AuthSession {
     /// The first `IKE_AUTH` request: identities, configuration request and child SA
     /// proposal, without AUTH (EAP follows).
     pub(crate) fn first_request(&mut self) -> Result<Vec<u8>, Failure> {
+        #[cfg(feature = "l2tp")]
+        if let Some(offer) = &self.transport {
+            let mut payloads = self.identity_payloads();
+            payloads.extend(offer.payloads());
+            return self.seal(&payloads);
+        }
         let any = TrafficSelector {
             ip_protocol: 0,
             start_port: 0,
@@ -919,6 +987,26 @@ impl AuthSession {
             return Err(fail("gateway AUTH after EAP does not verify".into()));
         }
 
+        #[cfg(feature = "l2tp")]
+        if let Some(offer) = &self.transport {
+            let agreed = offer
+                .accept(&payloads)
+                .map_err(|r| fail(format!("L2TP/IPsec child: {r:?}")))?;
+            let auth_lifetime = payloads.iter().find_map(|p| match p {
+                Payload::Notify(n) if n.kind == notify::AUTH_LIFETIME => {
+                    parse_auth_lifetime(&n.data)
+                }
+                _ => None,
+            });
+            let tunnel = TunnelParams {
+                address: *agreed.local.ip(),
+                dns: Vec::new(),
+                routes: vec![crate::l2tp_policy::selector(agreed.peer)],
+                local_selectors: vec![crate::l2tp_policy::selector(agreed.local)],
+                subnets: Vec::new(),
+            };
+            return self.finish(agreed.esp, tunnel, auth_lifetime);
+        }
         let (mut cp, mut sa, mut tsi, mut tsr) = (None, None, None, None);
         let mut auth_lifetime = None;
         for p in payloads {
@@ -936,6 +1024,17 @@ impl AuthSession {
         let tunnel = tunnel_params(cp, tsi, tsr).map_err(fail)?;
         let esp = proposal::select_esp(sa.as_deref().unwrap_or_default(), self.compat)
             .map_err(|e| fail(format!("child SA: {e}")))?;
+        self.finish(esp, tunnel, auth_lifetime)
+    }
+
+    /// Hands over the established IKE SA with the CHILD SA the final response chose.
+    fn finish(
+        &mut self,
+        esp: proposal::EspSuite,
+        tunnel: TunnelParams,
+        auth_lifetime: Option<Duration>,
+    ) -> Result<AuthStep, Failure> {
+        let prf = self.init.suite.prf;
         let keys = keys::derive_child_keys(
             prf,
             esp.cipher,
@@ -1077,6 +1176,29 @@ pub(crate) async fn establish_with(
     now: impl Fn() -> UnixTime,
     interactive: Interactive,
 ) -> Result<IkeSa, VpnError> {
+    establish_child(config, ex, gateway, now, interactive, ChildRequest::Tunnel).await
+}
+
+/// The CHILD SA the handshake asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChildRequest {
+    /// A tunnel with a virtual address from the configuration reply.
+    Tunnel,
+    /// Transport mode for UDP from this local port to the gateway's port 1701, between
+    /// the IKE addresses, with no address translation between them.
+    #[cfg(feature = "l2tp")]
+    Transport { local_port: std::num::NonZeroU16 },
+}
+
+/// [`establish_with`] for the CHILD SA `child`.
+pub(crate) async fn establish_child(
+    config: &IpsecConfig,
+    ex: &Exchanger,
+    gateway: SocketAddr,
+    now: impl Fn() -> UnixTime,
+    interactive: Interactive,
+    #[cfg_attr(not(feature = "l2tp"), allow(unused_variables))] child: ChildRequest,
+) -> Result<IkeSa, VpnError> {
     let password = match (interactive.password, &config.eap_password) {
         (Some(prompted), _) => prompted,
         (None, Some(configured)) => configured.secret(),
@@ -1130,6 +1252,16 @@ pub(crate) async fn establish_with(
             }
         };
         let stats = init.stats(attempt);
+        #[cfg(feature = "l2tp")]
+        if let ChildRequest::Transport { .. } = child
+            && !init.untranslated(&reply, ex.local_addr()?, gateway)
+        {
+            // Unauthenticated: a forged reply must not end the session, so restart; a
+            // real translator fails every attempt the same way.
+            tracing::debug!("NAT detection reports address translation; restarting");
+            last = Some(VpnError::Unsupported("L2TP/IPsec through NAT"));
+            continue;
+        }
         let done = match init.complete(reply) {
             Ok(d) => d,
             Err(Failure::Unauthenticated(e)) => {
@@ -1148,6 +1280,14 @@ pub(crate) async fn establish_with(
             &password,
             interactive.otp.as_ref(),
         )?;
+        #[cfg(feature = "l2tp")]
+        if let ChildRequest::Transport { local_port } = child {
+            let (SocketAddr::V4(local), SocketAddr::V4(gw)) = (ex.local_addr()?, gateway) else {
+                return Err(VpnError::Unsupported("L2TP/IPsec requires IPv4"));
+            };
+            let local = std::net::SocketAddrV4::new(*local.ip(), local_port.get());
+            session.request_transport(local, *gw.ip())?;
+        }
         let mut request = match session.first_request() {
             Ok(r) => r,
             Err(Failure::Final(e) | Failure::Unauthenticated(e)) => return Err(e),

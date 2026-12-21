@@ -140,29 +140,43 @@ impl Offer {
     /// Require explicit agreement in the authenticated final response. On
     /// refusal the owner must delete any child created, not run tunnel mode.
     pub(crate) fn confirm(self, answer: FinalAnswer) -> Result<Agreement, Refusal> {
+        // This short-lived control profile cannot renew authentication.
+        let first = answer.0.iter().find_map(|p| match p {
+            Payload::Notify(n) if n.is_error() => Some(Refusal::Peer),
+            Payload::Notify(n) if n.kind == crate::wire::notify::AUTH_LIFETIME => {
+                Some(Refusal::Reauthentication)
+            }
+            _ => None,
+        });
+        if let Some(refusal) = first {
+            return Err(refusal);
+        }
+        self.accept(&answer.0)
+    }
+
+    /// The same agreement check on the payloads of a final IKE_AUTH response whose
+    /// gateway AUTH the caller already verified. An `AUTH_LIFETIME` is left to the
+    /// caller, which ends the tunnel when it runs out.
+    pub(crate) fn accept(&self, payloads: &[Payload]) -> Result<Agreement, Refusal> {
         let (mut confirmed, mut local, mut peer) = (false, false, false);
         let mut esp = None;
-        for payload in answer.0 {
+        for payload in payloads {
             match payload {
                 Payload::Notify(n) if n.is_error() => return Err(Refusal::Peer),
-                // This short-lived control profile cannot renew authentication.
-                Payload::Notify(n) if n.kind == crate::wire::notify::AUTH_LIFETIME => {
-                    return Err(Refusal::Reauthentication);
-                }
                 Payload::Notify(n) if n.kind == USE_TRANSPORT_MODE => {
-                    if confirmed || n != Notify::new(USE_TRANSPORT_MODE, vec![]) {
+                    if confirmed || *n != Notify::new(USE_TRANSPORT_MODE, vec![]) {
                         return Err(Refusal::Mode);
                     }
                     confirmed = true;
                 }
                 Payload::Sa(proposals) if esp.is_none() => {
                     esp = Some(
-                        proposal::select_esp(&proposals, false).map_err(|_| Refusal::Proposal)?,
+                        proposal::select_esp(proposals, false).map_err(|_| Refusal::Proposal)?,
                     );
                 }
                 Payload::Sa(_) => return Err(Refusal::Proposal),
-                Payload::TsI(ts) if !local && ts == [selector(self.local)] => local = true,
-                Payload::TsR(ts) if !peer && ts == [selector(self.peer)] => peer = true,
+                Payload::TsI(ts) if !local && *ts == [selector(self.local)] => local = true,
+                Payload::TsR(ts) if !peer && *ts == [selector(self.peer)] => peer = true,
                 Payload::TsI(_) | Payload::TsR(_) | Payload::Cp(_) => {
                     return Err(Refusal::Selectors);
                 }
