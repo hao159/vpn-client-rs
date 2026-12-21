@@ -6,3 +6,5 @@ target/interop/
 fuzz/artifacts/
 fuzz/target/
 fuzz/coverage/
+__pycache__/
+*.pyc

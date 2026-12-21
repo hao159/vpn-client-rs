@@ -45,7 +45,7 @@ flowchart LR
 | 1 | [Spike and ADR 0012](./phase-01-spike-and-adr.md) | Completed |
 | 2 | [Driver transport child](./phase-02-driver-transport-child.md) | Completed |
 | 3 | [L2TP/PPP session layer](./phase-03-l2tp-ppp-session-layer.md) | Completed |
-| 4 | [Public L2TP engine](./phase-04-public-l2tp-engine.md) | Pending |
+| 4 | [Public L2TP engine](./phase-04-public-l2tp-engine.md) | Completed |
 | 5 | [Stock guest interop](./phase-05-stock-guest-interop.md) | Pending |
 | 6 | [Retire lab path and docs](./phase-06-retire-lab-path-and-docs.md) | Pending |
 
@@ -54,7 +54,7 @@ flowchart LR
 - [x] ADR 0012 Accepted, with the spike's per-stage results.
 - [x] `crates/vpn-ipsec/src/driver/tests.rs` unchanged and green after phase 2; the `Linux peer lab` workflow stays green.
 - [x] A paused-time test carries more than 1,024 packets over 10 virtual minutes across a CHILD and an IKE rekey.
-- [ ] `ConnectConfig::L2tp`, `ProtocolKind::L2tp` and a TOML profile exist behind `l2tp` only. `connect_rebinding` accepts L2TP, and a detected NAT fails closed.
+- [x] `ConnectConfig::L2tp`, the engine and a TOML profile exist behind `l2tp` only. `ProtocolKind::L2tp` is ungated and documented as experimental, like `Sstp`, in a `#[non_exhaustive]` enum. `connect_rebinding` accepts L2TP, and a detected NAT fails closed.
 - [ ] The guest lab passes against unmodified strongSwan, xl2tpd and pppd. The run covers echo, IPCP DNS, idle, disconnect, gateway- and client-initiated CHILD rekey, IKE rekey and rebinding, with cleanup and an unchanged host snapshot. Otherwise the fallback outcome is recorded.
 - [ ] `connect_l2tp_lab` and the `l2tp-*` lab features are removed. The matrix, roadmap, expansion table and ADR 0009 feature policy are updated.
 
