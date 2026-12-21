@@ -64,7 +64,10 @@ stock server enforces.
 On 2026-12-20 the `--recovery` and `--blackhole` cases each passed three times
 in a row with stock SoftEther DE 5.2.5192 from the pinned release. The plain
 two-client case passed again with the same binary. These runs used the dev
-host's local Docker with `run.sh` unchanged. This is not a hosted CI result.
+host's local Docker with `run.sh` unchanged. The
+[hosted run](https://github.com/hao159/vpn-client-rs/actions/runs/50726624287/job/156530846029)
+at `b201e02` on Ubuntu 24.04 then passed all three modes once, with no inbound
+drops.
 
 - **Setup:** user `one` is the managed client (`connect_rebinding` from a
   checked profile). It reaches the server through a loopback TCP relay inside
