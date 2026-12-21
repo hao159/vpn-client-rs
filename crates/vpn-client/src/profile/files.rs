@@ -279,3 +279,46 @@ pub(crate) fn read_private_file(
         .map_err(context)?;
     Ok(raw)
 }
+
+// Typed PEM iterators skip other sections. Account for every BEGIN line so
+// mixed files are not silently accepted. Reject duplicate keys before decoding.
+/// The PEM objects of type `T` in the file `path` (the value of `field`), refusing
+/// a file that holds anything else, and a private key file with more than one key.
+#[cfg(any(feature = "sstp", feature = "l2tp"))]
+pub(crate) fn pem<T: rustls::pki_types::pem::PemObject>(
+    files: &mut super::NamedFiles<'_, '_>,
+    path: &Path,
+    field: &str,
+    kind: FileKind,
+) -> Result<Vec<T>, Error> {
+    let (_, bytes) = files.read(path, field, kind)?;
+    let invalid = || files.invalid(format_args!("{field}: invalid or unexpected PEM material"));
+    let blocks = bytes
+        .split(|&b| b == b'\n')
+        .filter(|line| line.starts_with(b"-----BEGIN "))
+        .count();
+    if blocks == 0 || (kind == FileKind::PrivateKey && blocks != 1) {
+        return Err(invalid());
+    }
+    let values = T::pem_slice_iter(&bytes)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| invalid())?;
+    if values.len() != blocks {
+        return Err(invalid());
+    }
+    Ok(values)
+}
+
+/// The one PEM object of type `T` in the file `path`, as [`pem`] reads it.
+#[cfg(any(feature = "sstp", feature = "l2tp"))]
+pub(crate) fn one<T: rustls::pki_types::pem::PemObject>(
+    files: &mut super::NamedFiles<'_, '_>,
+    path: &Path,
+    field: &str,
+    kind: FileKind,
+) -> Result<T, Error> {
+    let [value] = pem(files, path, field, kind)?
+        .try_into()
+        .map_err(|_| files.invalid(format_args!("{field}: expected exactly one PEM object")))?;
+    Ok(value)
+}

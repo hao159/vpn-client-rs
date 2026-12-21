@@ -31,6 +31,8 @@ pub(crate) mod acl;
 mod files;
 #[cfg(feature = "ipsec")]
 mod ipsec;
+#[cfg(feature = "l2tp")]
+mod l2tp;
 #[cfg(feature = "openvpn")]
 mod openvpn;
 #[cfg(feature = "openvpn")]
@@ -51,9 +53,13 @@ pub(crate) use files::password_text;
 ))]
 use files::read_named_file;
 pub(crate) use files::{FileKind, read_private_file};
+#[cfg(any(feature = "sstp", feature = "l2tp"))]
+use files::{one, pem};
 
 #[cfg(feature = "ipsec")]
 pub use ipsec::IpsecSection;
+#[cfg(feature = "l2tp")]
+pub use l2tp::L2tpSection;
 #[cfg(feature = "openvpn")]
 pub use openvpn::{OpenVpnSection, UserAuthSection};
 #[cfg(feature = "sstp")]
@@ -105,6 +111,9 @@ pub enum ProfileSection {
     /// `protocol = "sstp"` with a certificate-only `[sstp]` table.
     #[cfg(feature = "sstp")]
     Sstp(SstpSection),
+    /// `protocol = "l2tp"` with an `[l2tp]` table (experimental).
+    #[cfg(feature = "l2tp")]
+    L2tp(L2tpSection),
 }
 
 impl ProfileSection {
@@ -119,6 +128,8 @@ impl ProfileSection {
             ProfileSection::Ipsec(_) => "ipsec",
             #[cfg(feature = "sstp")]
             ProfileSection::Sstp(_) => "sstp",
+            #[cfg(feature = "l2tp")]
+            ProfileSection::L2tp(_) => "l2tp",
         }
     }
 }
@@ -148,6 +159,7 @@ profile_file!(WireGuardFile, wireguard, WireGuardSection, "wireguard");
 profile_file!(OpenVpnFile, openvpn, OpenVpnSection, "openvpn");
 profile_file!(IpsecFile, ipsec, IpsecSection, "ipsec");
 profile_file!(SstpFile, sstp, SstpSection, "sstp");
+profile_file!(L2tpFile, l2tp, L2tpSection, "l2tp");
 
 /// `[wireguard]` table.
 #[doc(hidden)]
@@ -251,6 +263,12 @@ impl Profile {
                     .sstp
                     .ok_or_else(|| missing_table(name, "sstp"))?,
             )),
+            #[cfg(feature = "l2tp")]
+            "l2tp" => Some(ProfileSection::L2tp(
+                parse::<L2tpFile>(name, text)?
+                    .l2tp
+                    .ok_or_else(|| missing_table(name, "l2tp"))?,
+            )),
             _ => None,
         };
         let Some(section) = section else {
@@ -309,6 +327,8 @@ impl Profile {
             ProfileSection::Ipsec(section) => ipsec::connect_config(files, section),
             #[cfg(feature = "sstp")]
             ProfileSection::Sstp(section) => sstp::connect_config(files, section),
+            #[cfg(feature = "l2tp")]
+            ProfileSection::L2tp(section) => l2tp::connect_config(files, section),
         }
     }
 }
@@ -453,7 +473,7 @@ fn missing_table(name: &str, table: &str) -> Error {
 /// The error for a protocol this build cannot load.
 fn unknown_protocol(protocol: &str) -> Error {
     Error::Profile(match protocol {
-        "wireguard" | "openvpn" | "ipsec" | "sstp" => {
+        "wireguard" | "openvpn" | "ipsec" | "sstp" | "l2tp" => {
             format!("protocol `{protocol}` is not enabled in this build")
         }
         _ => format!("unsupported protocol {protocol:?}"),
@@ -793,7 +813,7 @@ mod tests {
 
     #[test]
     fn known_protocols_compiled_out_are_named_and_others_are_unsupported() {
-        for protocol in ["wireguard", "openvpn", "ipsec", "sstp"] {
+        for protocol in ["wireguard", "openvpn", "ipsec", "sstp", "l2tp"] {
             let text = super::unknown_protocol(protocol).to_string();
             assert!(
                 text.contains(&format!(

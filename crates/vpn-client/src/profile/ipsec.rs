@@ -1,6 +1,6 @@
 //! The `[ipsec]` profile table and its conversion into an [`IpsecConfig`].
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -51,6 +51,30 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
+/// Reads the EAP password from `password_file`; `None` without one, so it is prompted.
+pub(super) fn eap_password(
+    files: &mut NamedFiles<'_, '_>,
+    password_file: Option<&Path>,
+) -> Result<Option<EapPassword>, Error> {
+    let Some(file) = password_file else {
+        return Ok(None);
+    };
+    let kind = FileKind::Password {
+        max: MAX_PASSWORD_LEN,
+    };
+    let (path, raw) = files.read(file, "password_file", kind)?;
+    Ok(Some(EapPassword::new(password_text(
+        &raw,
+        &path,
+        MAX_PASSWORD_LEN,
+    )?)))
+}
+
+/// The dead-peer-detection interval of `dpd_interval_secs`, or the default.
+pub(super) fn dpd_interval(secs: Option<u64>) -> Duration {
+    secs.map_or(DEFAULT_DPD_INTERVAL, Duration::from_secs)
+}
+
 /// Reads the files `section` names and builds the configuration; every field is checked
 /// by [`IpsecConfig::validate`], and errors name the field.
 pub(super) fn connect_config(
@@ -63,20 +87,7 @@ pub(super) fn connect_config(
         Some(_) => return Err(files.invalid("otp must be \"none\" or \"append\"")),
     };
     let ca_pem = files.read_text(&section.ca_file, "ca_file")?;
-    let eap_password = match &section.password_file {
-        Some(file) => {
-            let kind = FileKind::Password {
-                max: MAX_PASSWORD_LEN,
-            };
-            let (path, raw) = files.read(file, "password_file", kind)?;
-            Some(EapPassword::new(password_text(
-                &raw,
-                &path,
-                MAX_PASSWORD_LEN,
-            )?))
-        }
-        None => None,
-    };
+    let eap_password = eap_password(&mut files, section.password_file.as_deref())?;
     let config = IpsecConfig {
         gateway: section.gateway,
         ca_pem,
@@ -84,9 +95,7 @@ pub(super) fn connect_config(
         eap_identity: section.eap_identity,
         eap_password,
         mtu: section.mtu.unwrap_or(DEFAULT_MTU),
-        dpd_interval: section
-            .dpd_interval_secs
-            .map_or(DEFAULT_DPD_INTERVAL, Duration::from_secs),
+        dpd_interval: dpd_interval(section.dpd_interval_secs),
         fortigate_compat: section.fortigate_compat,
         otp,
         push_wait: section.push_wait_secs.map(Duration::from_secs),

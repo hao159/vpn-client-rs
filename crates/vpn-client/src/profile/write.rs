@@ -247,6 +247,11 @@ fn profile_text(section: &ProfileSection) -> Result<String, Error> {
             protocol,
             sstp: Some(s.clone()),
         }),
+        #[cfg(feature = "l2tp")]
+        ProfileSection::L2tp(ref s) => toml::to_string(&super::L2tpFile {
+            protocol,
+            l2tp: Some(s.clone()),
+        }),
     };
     text.map_err(|e| Error::Profile(format!("cannot write the profile: {e}")))
 }

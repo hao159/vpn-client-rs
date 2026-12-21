@@ -101,6 +101,9 @@ pub use error::{DnsError, Error};
 #[cfg(feature = "ipsec")]
 #[doc(hidden)]
 pub use profile::IpsecSection;
+#[cfg(feature = "l2tp")]
+#[doc(hidden)]
+pub use profile::L2tpSection;
 pub use profile::Profile;
 #[cfg(feature = "sstp")]
 #[doc(hidden)]

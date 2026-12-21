@@ -11,6 +11,8 @@ use vpn_core::VpnError;
 #[allow(dead_code)]
 #[path = "../../vpn-l2tp/tests/common/eap_tls.rs"]
 mod eap_tls;
+#[path = "l2tp/profile.rs"]
+mod profile;
 
 const PASSWORD: &str = "not-a-real-password";
 

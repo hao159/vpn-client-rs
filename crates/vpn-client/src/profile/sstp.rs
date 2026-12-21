@@ -1,16 +1,12 @@
 //! Certificate-only SSTP profiles. Trust decisions stay separate for HTTPS and EAP.
-use std::{
-    fmt,
-    net::SocketAddr,
-    path::{Path, PathBuf},
-};
+use std::{fmt, net::SocketAddr, path::PathBuf};
 
 use ipnet::Ipv4Net;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde::{Deserialize, Serialize};
 use vpn_sstp::{EapTls, Gateway, SstpConfig};
 
-use super::{FileKind, NamedFiles};
+use super::{FileKind, NamedFiles, one, pem};
 use crate::{ConnectConfig, Error};
 
 /// `[sstp]` table. Only paths, never inline key material.
@@ -42,44 +38,6 @@ impl fmt::Debug for SstpSection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("SstpSection(<redacted>)")
     }
-}
-
-// Typed PEM iterators skip other sections. Account for every BEGIN line so
-// mixed files are not silently accepted. Reject duplicate keys before decoding.
-fn pem<T: PemObject>(
-    files: &mut NamedFiles<'_, '_>,
-    path: &Path,
-    field: &str,
-    kind: FileKind,
-) -> Result<Vec<T>, Error> {
-    let (_, bytes) = files.read(path, field, kind)?;
-    let invalid = || files.invalid(format_args!("{field}: invalid or unexpected PEM material"));
-    let blocks = bytes
-        .split(|&b| b == b'\n')
-        .filter(|line| line.starts_with(b"-----BEGIN "))
-        .count();
-    if blocks == 0 || (kind == FileKind::PrivateKey && blocks != 1) {
-        return Err(invalid());
-    }
-    let values = T::pem_slice_iter(&bytes)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| invalid())?;
-    if values.len() != blocks {
-        return Err(invalid());
-    }
-    Ok(values)
-}
-
-fn one<T: PemObject>(
-    files: &mut NamedFiles<'_, '_>,
-    path: &Path,
-    field: &str,
-    kind: FileKind,
-) -> Result<T, Error> {
-    let [value] = pem(files, path, field, kind)?
-        .try_into()
-        .map_err(|_| files.invalid(format_args!("{field}: expected exactly one PEM object")))?;
-    Ok(value)
 }
 
 pub(super) fn connect_config(
