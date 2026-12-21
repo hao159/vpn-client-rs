@@ -49,6 +49,8 @@ pub struct PppLinkControl {
     peer_mru: usize,
     ipcp: Ipcp,
     reject_id: u8,
+    /// The peer's Configure-Ack of our last LCP request, unframed.
+    acked: Vec<u8>,
     echo_id: u8,
     missed: u8,
     due: Instant,
@@ -68,11 +70,18 @@ impl PppLinkControl {
             peer_mru,
             ipcp,
             reject_id,
+            acked: vec![2, 1, 0, 4],
             echo_id: 0,
             missed: 0,
             due: now + ECHO_INTERVAL,
             retired: false,
         }
+    }
+
+    /// Discard late duplicates of `acked`, the Configure-Ack of our last LCP
+    /// request, rather than ending the link.
+    pub(super) fn acknowledging(self, acked: Vec<u8>) -> Self {
+        Self { acked, ..self }
     }
 
     /// The latest instant at which [Self::poll] must run next.
@@ -186,8 +195,8 @@ impl PppLinkControl {
             }
             // Echoes with a foreign magic, and Discard-Requests.
             (9..=11, _) => Ok(PppFrame::Discarded),
-            // A late duplicate Ack of our only Configure-Request.
-            (2, _) if packet == [2, 1, 0, 4] => Ok(PppFrame::Discarded),
+            // A late duplicate Ack of our last Configure-Request.
+            (2, _) if packet == self.acked.as_slice() => Ok(PppFrame::Discarded),
             (5, _) => Ok(PppFrame::Terminated(terminate_ack(id))),
             _ if !known_lcp_code(code) => {
                 self.reject_id = self.reject_id.wrapping_add(1);

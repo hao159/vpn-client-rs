@@ -15,6 +15,20 @@ const IPCP: [u8; 2] = [0x80, 0x21];
 const IPV4: [u8; 2] = [0x00, 0x21];
 const CONFIGURE: [u8; 8] = [255, 3, 0xc0, 0x21, 1, 1, 0, 4];
 const LIMIT: usize = 1500;
+/// The smallest MRU this profile requests or accepts.
+const MIN_MRU: u16 = 576;
+
+/// Our LCP Configure-Request `id`, asking for `mru` when set; without it, the
+/// strict profile's request with no options.
+fn configure_request(id: u8, mru: Option<u16>) -> Vec<u8> {
+    match mru {
+        None => [&CONFIGURE[..5], &[id, 0, 4]].concat(),
+        Some(mru) => {
+            let [hi, lo] = mru.to_be_bytes();
+            vec![255, 3, 0xc0, 0x21, 1, id, 0, 8, 1, 4, hi, lo]
+        }
+    }
+}
 
 /// LCP Protocol-Reject (RFC 1661 §5.7) of `rejected`, the protocol field and
 /// information of one received frame, truncated to the peer's MRU.
@@ -69,6 +83,9 @@ pub struct PppLink {
     pub remote: Ipv4Addr,
     /// Maximum information bytes to send, capped at 1500.
     pub peer_mru: usize,
+    /// Maximum information bytes the peer may send us: the MRU it acknowledged
+    /// through [PppOptions::mru], or the default 1500.
+    pub mru: usize,
     /// DNS servers learned through IPCP (RFC 1877), primary first. Empty
     /// unless requested with [PppOptions::request_dns] and offered by the peer.
     pub dns: Vec<Ipv4Addr>,
@@ -83,6 +100,21 @@ pub struct PppOptions {
     /// EAP-TLS tolerances for this call's authenticator. Strict by default; see
     /// [EapTlsPolicy] for what each relaxation admits.
     pub eap: EapTlsPolicy,
+    /// Ask the peer for this MRU (RFC 1661 §6.1) in our LCP Configure-Request,
+    /// 576 to 1500. Off by default, so the request carries no options. A
+    /// Configure-Nak may lower it to no less than 576; a larger suggestion fails
+    /// the link. A Configure-Reject falls back to the default 1500.
+    pub mru: Option<u16>,
+}
+
+/// How the peer answered our LCP Configure-Request.
+enum Answer {
+    /// It acknowledged the request as sent.
+    Acked,
+    /// It asked for a change: send this new request.
+    Resend(Zeroizing<Vec<u8>>),
+    /// Not a valid answer to the request, which fails the link.
+    Other,
 }
 
 struct Exchange {
@@ -91,6 +123,10 @@ struct Exchange {
 }
 
 struct Setup {
+    /// Our current LCP Configure-Request, framed.
+    request: Vec<u8>,
+    /// The MRU it asks for, if any.
+    mru: Option<u16>,
     local_acked: bool,
     peer_request: Option<Vec<u8>>,
     peer_magic: [u8; 4],
@@ -160,15 +196,24 @@ impl<T: EspTransport> PppSetup<T> {
         if call.phase() != Phase::Ppp {
             return Err((call, PppError::State));
         }
+        if options
+            .mru
+            .is_some_and(|mru| !(MIN_MRU..=LIMIT as u16).contains(&mru))
+        {
+            return Err((call, PppError::Link));
+        }
         let peer = match Peer::with_policy(auth, options.eap) {
             Ok(peer) => peer,
             Err(_) => return Err((call, PppError::Authentication)),
         };
-        let packet = match call.send_ppp(&CONFIGURE) {
+        let request = configure_request(1, options.mru);
+        let packet = match call.send_ppp(&request) {
             Ok(packet) => packet,
             Err(e) => return Err((call, PppError::Protected(e))),
         };
         let setup = Setup {
+            request,
+            mru: options.mru,
             local_acked: false,
             peer_request: None,
             peer_magic: [0; 4],
@@ -233,6 +278,7 @@ impl<T: EspTransport> PppSetup<T> {
             local,
             remote,
             peer_mru: setup.peer_mru,
+            mru: usize::from(setup.mru.unwrap_or(LIMIT as u16)),
             dns: ipcp.dns(),
         })
     }
@@ -257,13 +303,16 @@ impl<T: EspTransport> PppSetup<T> {
     pub fn open(self, now: Instant) -> Option<(ProtectedCall<T>, PppLink, PppLinkControl)> {
         let link = self.link()?;
         let setup = self.setup?;
+        let mut acked = setup.request[2..].to_vec();
+        acked[2] = 2;
         let control = PppLinkControl::new(
             setup.peer_magic,
             setup.peer_mru,
             setup.ipcp?,
             setup.reject_id,
             now,
-        );
+        )
+        .acknowledging(acked);
         Some((self.call, link, control))
     }
 
@@ -324,7 +373,7 @@ impl<T: EspTransport> PppSetup<T> {
             return Ok(Some(packet));
         }
         let request: &[u8] = if !setup.local_acked {
-            &CONFIGURE
+            &setup.request
         } else if let Some(packet) = &setup.pending {
             packet
         } else {
@@ -395,9 +444,12 @@ impl Setup {
             let reject = code_reject(self.reject_id, self.peer_mru, packet);
             return Ok(Some(Zeroizing::new(reject)));
         }
-        if code == 2 && id == 1 && options.is_empty() {
-            self.local_acked = true;
-            return Ok(None);
+        if (2..=4).contains(&code) && id == self.request[5] {
+            match self.answered(code, options)? {
+                Answer::Acked => return Ok(None),
+                Answer::Resend(request) => return Ok(Some(request)),
+                Answer::Other => {}
+            }
         }
         if code == 9 && self.local_acked && self.peer_request.is_some() {
             // RFC 1661 §5.8. No local Magic-Number was negotiated.
@@ -458,6 +510,36 @@ impl Setup {
         let mut ack = Zeroizing::new(vec![255, 3, 0xc0, 0x21, 2]);
         ack.extend_from_slice(&packet[1..]);
         Ok(Some(ack))
+    }
+
+    /// The peer's Configure-Ack, -Nak or -Reject of our current request
+    /// (RFC 1661 §§5.2–5.4).
+    fn answered<E>(&mut self, code: u8, options: &[u8]) -> Result<Answer, PppError<E>> {
+        let ours = &self.request[8..];
+        let mru = match (code, self.mru) {
+            (2, _) if options == ours => {
+                self.local_acked = true;
+                return Ok(Answer::Acked);
+            }
+            // A smaller MRU is always safe to receive; never raise ours.
+            (3, Some(requested)) if !self.local_acked => match options {
+                [1, 4, a, b] => {
+                    let suggested = u16::from_be_bytes([*a, *b]);
+                    if !(MIN_MRU..=requested).contains(&suggested) {
+                        return Err(PppError::Link);
+                    }
+                    Some(suggested)
+                }
+                _ => return Ok(Answer::Other),
+            },
+            // Without the option the peer may send the default 1500.
+            (4, Some(_)) if !self.local_acked && options == ours => None,
+            _ => return Ok(Answer::Other),
+        };
+        let id = self.request[5].wrapping_add(1);
+        self.mru = mru;
+        self.request = configure_request(id, mru);
+        Ok(Answer::Resend(Zeroizing::new(self.request.clone())))
     }
 
     fn authenticate<E>(&mut self, packet: &[u8]) -> Result<Zeroizing<Vec<u8>>, PppError<E>> {

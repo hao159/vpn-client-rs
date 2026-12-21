@@ -508,3 +508,12 @@ fn stop_before_ppp_while_scccn_is_unacked_answers_its_ack_with_stop() {
     );
     assert_eq!(call.phase(), Phase::Stopping);
 }
+
+#[test]
+fn data_header_len_matches_the_encoded_data_message() {
+    let call = confirmed(5, 6);
+    let ppp = [0xff, 3, 0, 0x21, 0x45];
+    let frame = call.encode_ppp(&ppp).unwrap();
+    assert_eq!(frame.len(), DATA_HEADER_LEN + ppp.len());
+    assert_eq!(&frame[DATA_HEADER_LEN..], ppp);
+}

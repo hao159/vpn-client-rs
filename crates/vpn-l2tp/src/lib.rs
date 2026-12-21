@@ -305,6 +305,11 @@ impl Call {
     }
 }
 
+/// Bytes of the L2TP header on every data message this client sends: flags
+/// and version, tunnel id and session id, with no length, sequence or offset
+/// fields ([Call::encode_ppp]).
+pub const DATA_HEADER_LEN: usize = 6;
+
 #[cfg(test)]
 mod tests;
 
@@ -321,4 +326,4 @@ pub use ppp::{
     PppError, PppFrame, PppLink, PppLinkControl, PppLinkError, PppOptions, PppSetup, Refused,
 };
 #[cfg(feature = "eap-tls")]
-pub use vpn_ppp_eap::{EapTls, EapTlsPolicy, Gateway};
+pub use vpn_ppp_eap::{EapTls, EapTlsPolicy, Gateway, PeerFactory};

@@ -221,10 +221,10 @@ pub(super) fn encode(tunnel: u16, session: u16, ns: u16, nr: u16, message: Messa
 }
 
 pub(super) fn data(tunnel: u16, session: u16, ppp: &[u8]) -> Result<Vec<u8>, Error> {
-    if ppp.is_empty() || ppp.len() > usize::from(u16::MAX) - 6 {
+    if ppp.is_empty() || ppp.len() > usize::from(u16::MAX) - crate::DATA_HEADER_LEN {
         return Err(Error::Format);
     }
-    let mut out = Vec::with_capacity(6 + ppp.len());
+    let mut out = Vec::with_capacity(crate::DATA_HEADER_LEN + ppp.len());
     for n in [VERSION, tunnel, session] {
         write(&mut out, n);
     }

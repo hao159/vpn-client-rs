@@ -100,7 +100,7 @@ impl Client {
             call.receive(&wire.issue(frame)).unwrap();
         }
         let (setup, token) = PppSetup::start_with(call, auth, options).unwrap();
-        assert_eq!(wire.unwrap_ppp(token), CONFIGURE);
+        assert_eq!(wire.unwrap_ppp(token), configure_request(1, options.mru));
         Self { setup, wire }
     }
 
@@ -175,6 +175,7 @@ fn mutual_tls_then_matched_success_then_two_way_ipcp() {
             local: Ipv4Addr::new(192, 0, 2, 2),
             remote: Ipv4Addr::new(192, 0, 2, 1),
             peer_mru: 1024,
+            mru: 1500,
             dns: Vec::new(),
         }
     );
@@ -620,4 +621,108 @@ fn dns_option_reaches_the_link_and_a_lost_ipcp_ack_is_repeated() {
     assert_eq!(control.receive(&request[2..]), Ok(PppFrame::Discarded));
     let other = [0x80, 0x21, 1, 3, 0, 10, 3, 6, 192, 0, 2, 9];
     assert_eq!(control.receive(&other), Err(PppLinkError::Closed));
+}
+
+/// Our LCP request asking for MRU 1400, and the client that sent it.
+fn requesting_mru() -> Client {
+    let options = PppOptions {
+        mru: Some(1400),
+        ..PppOptions::default()
+    };
+    let client = Client::with(identities(true).0, options);
+    assert_eq!(
+        configure_request(1, options.mru),
+        [255, 3, 0xc0, 0x21, 1, 1, 0, 8, 1, 4, 0x05, 0x78]
+    );
+    client
+}
+
+fn requested_mru(client: &Client) -> (bool, Option<u16>) {
+    let setup = client.setup.setup.as_ref().unwrap();
+    (setup.local_acked, setup.mru)
+}
+
+#[test]
+fn default_request_carries_no_options() {
+    assert_eq!(configure_request(1, None), CONFIGURE);
+    let ack = [0xc0, 0x21, 2, 1, 0, 8, 1, 4, 0x05, 0x78];
+    let mut client = Client::new(identities(true).0);
+    assert_eq!(
+        client.send(&ack),
+        Err(PppError::Link),
+        "not what we asked for"
+    );
+}
+
+#[test]
+fn requested_mru_is_acked() {
+    let mut client = requesting_mru();
+    // An Ack must repeat our options exactly (RFC 1661 §5.2).
+    let short = [0xc0, 0x21, 2, 1, 0, 4];
+    assert_eq!(requesting_mru().send(&short), Err(PppError::Link));
+    let ack = [0xc0, 0x21, 2, 1, 0, 8, 1, 4, 0x05, 0x78];
+    assert_eq!(client.send(&ack), Ok(None));
+    assert_eq!(requested_mru(&client), (true, Some(1400)));
+    assert_eq!(client.send(&ack), Ok(None), "a duplicate Ack is harmless");
+    assert_eq!(client.setup.retransmit(), Ok(None), "nothing outstanding");
+    let invalid = PppOptions {
+        mru: Some(575),
+        ..PppOptions::default()
+    };
+    let call = requesting_mru().setup.into_call();
+    assert!(matches!(
+        PppSetup::try_start(call, identities(true).0, invalid),
+        Err((_, PppError::Link))
+    ));
+}
+
+#[test]
+fn nak_lowers_the_requested_mru() {
+    let mut client = requesting_mru();
+    let nak = [0xc0, 0x21, 3, 1, 0, 8, 1, 4, 4, 0];
+    let lowered = [255, 3, 0xc0, 0x21, 1, 2, 0, 8, 1, 4, 4, 0];
+    assert_eq!(client.send(&nak), Ok(Some(lowered.to_vec())));
+    assert_eq!(requested_mru(&client), (false, Some(1024)));
+    let retry = client.setup.retransmit().unwrap().unwrap();
+    assert_eq!(client.wire.unwrap_ppp(retry), lowered, "the new request");
+    assert_eq!(client.send(&nak), Err(PppError::Link), "a stale id");
+
+    let mut client = requesting_mru();
+    let ack = [0xc0, 0x21, 2, 2, 0, 8, 1, 4, 4, 0];
+    assert_eq!(client.send(&nak), Ok(Some(lowered.to_vec())));
+    assert_eq!(client.send(&ack), Ok(None));
+    assert_eq!(requested_mru(&client), (true, Some(1024)));
+
+    // We never raise our MRU, nor go below 576.
+    for mru in [1401_u16, 575] {
+        let [hi, lo] = mru.to_be_bytes();
+        let nak = [0xc0, 0x21, 3, 1, 0, 8, 1, 4, hi, lo];
+        assert_eq!(requesting_mru().send(&nak), Err(PppError::Link), "{mru}");
+    }
+}
+
+#[test]
+fn reject_drops_the_mru_option() {
+    let mut client = requesting_mru();
+    let reject = [0xc0, 0x21, 4, 1, 0, 8, 1, 4, 0x05, 0x78];
+    let plain = [255, 3, 0xc0, 0x21, 1, 2, 0, 4];
+    assert_eq!(client.send(&reject), Ok(Some(plain.to_vec())));
+    assert_eq!(requested_mru(&client), (false, None));
+    assert_eq!(client.send(&[0xc0, 0x21, 2, 2, 0, 4]), Ok(None));
+    assert_eq!(requested_mru(&client), (true, None));
+
+    // A Reject must name only options we sent.
+    let other = [0xc0, 0x21, 4, 1, 0, 8, 1, 4, 0x05, 0xdc];
+    assert_eq!(requesting_mru().send(&other), Err(PppError::Link));
+}
+
+#[test]
+fn late_ack_of_the_mru_request_is_discarded_on_the_open_link() {
+    let now = Instant::now();
+    let mut control = PppLinkControl::new([1, 2, 3, 4], 1500, Ipcp::start(1).0, 0, now)
+        .acknowledging(vec![2, 1, 0, 8, 1, 4, 0x05, 0x78]);
+    let ack = [0xc0, 0x21, 2, 1, 0, 8, 1, 4, 0x05, 0x78];
+    assert_eq!(control.receive(&ack), Ok(PppFrame::Discarded));
+    let plain = [0xc0, 0x21, 2, 1, 0, 4];
+    assert_eq!(control.receive(&plain), Err(PppLinkError::Closed));
 }
