@@ -94,6 +94,26 @@ There is no CLI or daemon support (user decision).
   - `bash scripts/interop/check-features.sh`. First add `l2tp` to its `for feature in ...` list, and add the L2TP entry to `protocols_lists_compiled_engines_in_order` in `crates/vpn-client/tests/registry.rs`, after `Sstp` in enum order.
   - `cargo fmt --all -- --check`
 
+## Decisions recorded during the phase
+
+- **Task 4.4 test location (the user approved this on 2026-12-21, on kongming's recommendation).**
+  - The scripted IKE responder, its test CA and the L2TP fixtures compile only inside `vpn-ipsec` unit tests. Exporting them would have cost about 1,700 lines, optional certificate dependencies, and a test surface the fuzz crate (which enables `testing`) would compile.
+  - So `managed_l2tp_session_echoes_resolves_and_recovers` and `a_detected_nat_fails_closed_with_unsupported` run in `crates/vpn-ipsec/src/l2tp_engine/tests.rs`, through `TunnelSession::connect_managed` under paused time. This follows the IPsec precedent in `engine/tests.rs`.
+  - The loopback seam is `#[cfg(all(test, feature = "l2tp"))]`, not a `testing` feature, and applies only to an exactly listed gateway address. The NAT check keeps the real socket addresses, and `Offer::new` is unchanged.
+  - `crates/vpn-client/tests/l2tp.rs` keeps the profile tests and gets one wiring test: `connect` and `connect_rebinding` against a silent loopback socket reach IKE_SA_INIT.
+  - `Session::resolve` and old-socket refusal through `VpnClient` are proven for L2TP in phase 5 Task 5.2.
+  - Files changed outside the phase's list: `handshake.rs` (the seam), `handshake/tests.rs`, `handshake/tests/transport_review/lns.rs`, `crates/vpn-l2tp/tests/common/eap_tls.rs`, and `l2tp_engine/tests.rs`.
+- **Verify for 4.4**, which replaces the count gate above (that gate already passes without the 4.4 tests):
+  - `ak host gate -- cargo test --locked --offline -p vpn-ipsec --lib --features l2tp l2tp_engine::` exits 0, and both named tests pass;
+  - `ak host gate -- cargo test --locked --offline -p vpn-client-rs --no-default-features --features l2tp --test l2tp` exits 0 with at least 7 passed;
+  - `cargo test -p vpn-ipsec --lib` still builds and passes without `l2tp`.
+- **Forced break.** The forced break is a silent blackhole under the paused clock; a gateway IKE DELETE is the fallback.
+- **NAT classification.** `Unsupported` stays retryable, because the NAT detection reply is unauthenticated. That means 3 IKE_SA_INIT attempts per connect, times 1 through `connect` or times 3 through `connect_rebinding`; no identity is sent on any of them.
+- **MTU and keys.**
+  - Nak to a larger MRU fails the link.
+  - The tunnel MTU follows a peer MRU below 1400. pppd sets its own interface MTU to the same value, so it does not send larger packets.
+  - Each attempt copies the PPP EAP-TLS identity, including its private key, because `PppSetup` takes it by value. Avoiding the copy needs a `vpn-l2tp` API change, which is not in scope.
+
 ## Risk Assessment
 
 - **API surface creep.** Signal: `cargo public-api` or a rustdoc diff shows new items outside `#[cfg(feature = "l2tp")]`. Response: gate them, then re-run 4.5.

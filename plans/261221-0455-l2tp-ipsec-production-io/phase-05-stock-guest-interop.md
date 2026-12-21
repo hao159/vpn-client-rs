@@ -65,8 +65,13 @@ Prove the public `l2tp` engine against **unmodified** strongSwan (kernel XFRM), 
   - the guest gateway offers tunnel mode only: connect fails, no cleartext L2TP is seen by the guest's 1701 counter;
   - an L2TP reply with a wrong non-zero UDP checksum: dropped and counted, call setup times out;
   - pppd configured to require a client certificate from another CA: EAP-TLS fails, and the session ends with an auth error, not `TunnelLost` retries.
+  - **Translation between the client and charon (the user added this on 2026-12-21):**
+    - put a guest-side SNAT or port-rewrite rule in front of charon, so the client's source address or port is translated on the way in;
+    - the connect must fail with `Unsupported("L2TP/IPsec through NAT")` through the public API;
+    - charon must log no IKE_AUTH, and the 1701 counter must stay at zero;
+    - no SA may be left.
 - Replace the old xl2tpd "SCCRP refused because checksum 0" diagnostic with the wrong-checksum case. State this in the README.
-- Verify: `ak host gate -- bash scripts/interop/l2tp/run.sh --stock` still exits 0 and prints `negative: tunnel-only refused`, `negative: bad checksum dropped` and `negative: wrong client CA refused`.
+- Verify: `ak host gate -- bash scripts/interop/l2tp/run.sh --stock` still exits 0 and prints `negative: tunnel-only refused`, `negative: bad checksum dropped`, `negative: wrong client CA refused` and `negative: nat refused`.
 
 ### Task 5.4 — Repeat and hosted run
 - Goal: three consecutive local passes and one hosted pass.
