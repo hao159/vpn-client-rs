@@ -18,7 +18,9 @@ Milestones are ordered; each starts only after the previous one meets its exit c
    covers dual-stack loopback; [Linux daemon recovery](reports/ci-matrix-2026-12.md#linux-daemon-recovery)
    covers pause/resume and a [peer process restart](reports/ci-matrix-2026-12.md#linux-peer-process-restart).
    IKEv2 and WireGuard passed [through a real Linux address translator](reports/ci-matrix-2026-12.md#linux-nat-lab),
-   including a WireGuard NAT rebinding. Next: independent OpenVPN/strongSwan tests with macOS and Windows clients.
+   including a WireGuard NAT rebinding. macOS and Windows clients passed echo, DNS and a rebind against
+   [stock OpenVPN and strongSwan](reports/ci-matrix-2026-12.md#desktop-stock-peers) in an emulated Debian
+   guest on the runner. Every item this gate listed now has a run.
 2. **Finish the application paths.** Follow the [expansion gates](PROTOCOL_EXPANSION.md)
    for L2TP/IPsec production I/O, stock PPP, lifecycle and rekey. CSTP managed
    recovery passed against [stock ocserv](../scripts/interop/ocserv/README.md#managed-recovery-checkpoint)

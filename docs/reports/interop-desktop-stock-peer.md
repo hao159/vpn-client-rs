@@ -1,33 +1,84 @@
-# Desktop client checks with independent OpenVPN/IKEv2 peers
+# Desktop clients against stock OpenVPN and strongSwan
 
-This runbook exercises the public `VpnClient` using a stock peer. It is not an OS VPN-client or driver test. Hosted Desktop interop currently runs WireGuard only; passing those jobs does not prove these two protocols.
+The public `VpnClient` on macOS and Windows connects to stock OpenVPN 2.6.14 and
+strongSwan 6.0.1 and passes echo, tunnel DNS and a rebind for each protocol. This tests the
+library's userspace session on those systems. It does not test an OS VPN client, a native
+driver or the host's routes and DNS.
 
-## Evidence and gaps
+## How it runs
 
-| Case | Stock peers on Linux | macOS client | Windows client |
-| --- | --- | --- | --- |
-| OpenVPN 2.6.23 / strongSwan 6.0.1 handshake, IPv4 lease and TCP payload | Reported PASS | **NOT RUN** | **NOT RUN** |
-| UDP payload and tunneled DNS A/AAAA | Reported PASS | **NOT RUN** | **NOT RUN** |
-| Long OpenVPN key-expiry rebind / IKEv2 AUTH_LIFETIME rebind with echo before/after | Reported PASS | **NOT RUN** | **NOT RUN** |
-| Rekey, gateway SA cleanup and Linux leak/host-snapshot audit | Reported PASS on applicable M7 cases | **NOT RUN** (Linux audit is not portable) | **NOT RUN** (Linux audit is not portable) |
-| IPv6-inner TCP/UDP payload, default-route and actual host DNS/route/socket cleanup on desktop | Not established by dual DNS records or a printed route list | **NOT RUN** | **NOT RUN** |
+Hosted runners cannot reach the lab VM, run Linux containers or start a hypervisor. The
+[workflow](../../.github/workflows/desktop-stock-peer.yml) therefore starts the peers in a
+disposable Debian 13 cloud guest under QEMU's emulator (TCG) on the same runner. QEMU
+forwards only three loopback ports to the guest: OpenVPN UDP 1194, IKE/ESP UDP 4500 and a
+control port.
 
-References: [M7 Linux evidence](interop-openvpn-ipsec-m7-2026-12.md), [desktop WireGuard workflow](../../.github/workflows/interop-desktop.yml), [OpenVPN public cases](../../crates/vpn-client/tests/live_openvpn.rs), [IKEv2 public cases](../../crates/vpn-client/tests/live_ipsec.rs).
+- [`run.py`](../../scripts/interop/desktop-guest/run.py) downloads the pinned image and
+  checks its SHA-512. It serves the cloud-init seed on loopback, boots the guest, takes the
+  client's files and runs each case. At the end it stops QEMU and deletes the client key and
+  passwords.
+- [`peer-setup.sh`](../../scripts/interop/desktop-guest/peer-setup.sh) installs Debian's
+  packages in the guest and makes a throwaway PKI and EAP passwords. It configures the peers
+  from the Linux labs' own files: `m2-server.conf`, `m3-swanctl.conf`, and
+  `m3-strongswan.conf` with kernel-libipsec ESP. It also starts the echo services and the
+  `m1-dns-peer.py` responders.
+- [`control.py`](../../scripts/interop/desktop-guest/control.py) restarts OpenVPN per case.
+  For the rebind case it drops the server's first renegotiation, as `run-m2.sh tran-window`
+  does. It answers the host's checks with counts and never returns a log.
+- [`desktop-stock-peer.py`](../../scripts/interop/desktop-stock-peer.py) runs one exact
+  ignored test per case. A case passes only if its exact name and `1 passed; 0 failed`
+  appear in the output.
 
-## Run only in a disposable desktop lab
+`run.py` then checks the peer's side of each case:
 
-1. On a disposable desktop/VM, install Python 3 and the repository Rust toolchain. Provision the versioned stock peer and echo/DNS responder in a local guest/container; expose only the loopback ports required by the selected case. For IKEv2, verify the chosen peer publishing forwards both IKE and the negotiated encapsulated data path, not just an initial UDP listener. Transport a fresh, fixture-only CA/client credential into the host with restrictive local permissions. Never copy production configurations or accounts. The existing [M2 fixture runner](../../scripts/interop/run-m2.sh) and [M3 fixture runner](../../scripts/interop/run-m3.sh) define the peer variants; their Linux namespace controls are not installed by this desktop script.
-2. Set the environment documented by the linked Rust cases. Use `echo` for the normal lease/payload test, `dns`/`udp-dns` for DNS, `tran-window` for OpenVPN long rebind and `reauth` for strongSwan long rebind. The selected peer must include its independent echo/resolver. For the long OpenVPN scenario, reproduce the unanswered-renegotiation injection in a **Linux guest on the peer side**, not on the desktop host.
-3. Run these individually, with the matching fixture installed. An unmatched or skipped test cannot count as a passing run:
+| Case | Test | Peer evidence |
+| --- | --- | --- |
+| `openvpn-echo` | `live_openvpn_echo` | `vpnrs-proto` connected and sent its exit notification |
+| `openvpn-dns` | `live_openvpn_udp_dns` | As above, and the responder counted UDP A and AAAA queries plus the TCP fallback |
+| `openvpn-rebind` | `live_openvpn_key_expiry_rebind` | The dropped renegotiation failed, then `vpnrs-proto` connected a second time |
+| `ikev2-echo` | `live_ipsec_echo` | One new IKE SA of `rw-proto`, none left after the disconnect |
+| `ikev2-dns` | `live_ipsec_udp_dns` | One new IKE SA of `rw-dns`, none left, and A and AAAA queries for the run's name |
+| `ikev2-rebind` | `live_reauth_rebind` | Two IKE SAs of `rw-reauth`, from the `AUTH_LIFETIME` reconnect, none left |
 
-   ```text
-   python scripts/interop/desktop-stock-peer.py openvpn-echo --disposable-loopback-fixture
-   python scripts/interop/desktop-stock-peer.py openvpn-dns --disposable-loopback-fixture
-   python scripts/interop/desktop-stock-peer.py openvpn-rebind --disposable-loopback-fixture
-   python scripts/interop/desktop-stock-peer.py ikev2-echo --disposable-loopback-fixture
-   python scripts/interop/desktop-stock-peer.py ikev2-dns --disposable-loopback-fixture
-   python scripts/interop/desktop-stock-peer.py ikev2-rebind --disposable-loopback-fixture
-   ```
+## Results
 
-   Use `python3` if the local launcher requires it. `--preflight` validates opt-in plus the literal loopback endpoint and prints **NOT RUN**; it does not build or connect. A PASS only certifies the exact client case, not peer-log cleanup.
-4. Record client OS/build/version, peer version, fixture variant, and sanitized gateway lifecycle. Compare host routes, DNS configuration, interfaces and **test process** socket inventory before/after. Watch the stock peer for its clean disconnect/SA removal and stop local fixture services. Do not count a userspace `session.tcp_connect` echo as a native application routing or host socket test; exercise the adapter/CLI on a separate disposable case and require measured results. Do not count a returned AAAA record as an inner IPv6 payload.
+[Run 50581470011 at `e5a5da1`](https://github.com/hao159/vpn-client-rs/actions/runs/50581470011):
+
+| Client OS | Guest ready | Cases | Job time |
+| --- | ---: | --- | ---: |
+| [macOS 26 (arm64)](https://github.com/hao159/vpn-client-rs/actions/runs/50581470011/job/156075369591) | 193 s | 6/6 PASS, all peer checks passed | 8 min 19 s |
+| [Windows Server 2025](https://github.com/hao159/vpn-client-rs/actions/runs/50581470011/job/156075369452) | 126 s | 6/6 PASS, all peer checks passed | 7 min 24 s |
+
+Earlier runs gave the same macOS result at
+[`f1d791f`](https://github.com/hao159/vpn-client-rs/actions/runs/50575443985) and
+[`3d17504`](https://github.com/hao159/vpn-client-rs/actions/runs/50578428248). Windows
+failed in both: a Windows checkout gives the setup script CRLF line endings, so cloud-init
+could not run it. `run.py` now sends the guest files with LF line endings and stops as
+soon as cloud-init's final stage fails. Before CI, the same six cases passed with a Linux
+client against the guest on the lab VM.
+
+## Limits
+
+- The peers run on the same machine, behind QEMU's user-mode network, which translates
+  addresses. The path is loopback, not a routed network or the internet.
+- Only the library's userspace session is tested. Host routes, DNS settings, adapters, the
+  CLI and the daemon are not tested on macOS or Windows.
+- The client's IPv6 inner traffic is not tested; an AAAA answer is not an IPv6 payload.
+- The Linux leak audit (strace) does not run on these systems.
+- The job runs when the guest scripts, the shared lab files or the two test suites change,
+  and weekly. A change to the OpenVPN or IKEv2 engine alone waits for the weekly run.
+- The image is a dated Debian build; when cloud.debian.org removes it, update the name
+  and SHA-512 in `run.py`.
+
+## Running it locally
+
+On a disposable machine with QEMU and the Rust toolchain:
+
+```text
+python3 scripts/interop/desktop-guest/run.py --disposable-loopback-fixture \
+    --work-dir <new dir> --cache-dir <image cache> [case ...]
+```
+
+`--qemu-dir` names QEMU's directory when it is not on `PATH`. With no case named, all six
+run. `desktop-stock-peer.py` alone still runs one case against a peer you provide on a
+literal loopback endpoint, with the variables the linked tests document.

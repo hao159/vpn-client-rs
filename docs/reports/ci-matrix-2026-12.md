@@ -77,6 +77,18 @@ of `wireguard`, `openvpn`, `ipsec`, `fortissl`, `sstp`, `anyconnect` or `mock`:
 **21/21 builds**, not 21 gateway tests. This predates the new SSTP resolver
 cases and opt-in CSTP dual stack.
 
+## Desktop stock peers
+
+[Run 50581470011 at `e5a5da1`](https://github.com/hao159/vpn-client-rs/actions/runs/50581470011)
+passed all six cases on [macOS 26](https://github.com/hao159/vpn-client-rs/actions/runs/50581470011/job/156075369591)
+and [Windows Server 2025](https://github.com/hao159/vpn-client-rs/actions/runs/50581470011/job/156075369452).
+The peers are stock OpenVPN 2.6.14 and strongSwan 6.0.1 in a Debian 13 guest under QEMU's
+emulator on the same runner. The cases are `live_openvpn_echo`, `live_openvpn_udp_dns`,
+`live_openvpn_key_expiry_rebind`, `live_ipsec_echo`, `live_ipsec_udp_dns` and
+`live_reauth_rebind`. After each case the server's log, the gateway's SA list or the DNS
+counters confirmed the peer's side. The guest was ready in 193 s on macOS and 126 s on
+Windows. Method and limits: [desktop stock peers](interop-desktop-stock-peer.md).
+
 ## Linux daemon recovery
 
 [`53ef176`, Ubuntu 24.04](https://github.com/hao159/vpn-client-rs/actions/runs/49125491830/job/151116175155)

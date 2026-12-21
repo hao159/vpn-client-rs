@@ -108,6 +108,20 @@ macOS 26 và Windows Server 2025 mỗi bên 5/5 tại `2e4c1de`; Linux daemon
 `53ef176` phục hồi sau khi tạm dừng peer, không phải khởi động lại peer.
 Không chạy script POSIX này trong PowerShell.
 
+OpenVPN và IKEv2 trên macOS hoặc Windows dùng
+[`desktop-guest/run.py`](../../scripts/interop/desktop-guest/run.py). Script chạy
+OpenVPN 2.6.14 và strongSwan 6.0.1 gốc trong một máy ảo Debian bằng QEMU, không cần
+hypervisor, rồi chạy sáu ca: echo, DNS và kết nối lại cho mỗi giao thức. Cần QEMU,
+Python 3, Rust và mạng để tải ảnh máy ảo lần đầu. Chỉ chạy trên máy dùng một lần:
+
+```text
+python3 scripts/interop/desktop-guest/run.py --disposable-loopback-fixture --work-dir <thư mục mới> --cache-dir <cache ảnh>
+```
+
+[Kết quả CI](../reports/interop-desktop-stock-peer.md): macOS 26 và Windows Server 2025
+mỗi bên 6/6 tại `e5a5da1`. Đây chỉ là phiên userspace của thư viện; route, DNS của máy,
+CLI và daemon chưa được thử trên hai hệ điều hành này.
+
 ## 4. Lab peer thật trên Linux dùng một lần
 
 **Không phải chế độ offline thuần.** Chỉ chạy khi chủ máy chủ động chọn trên

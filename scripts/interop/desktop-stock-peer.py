@@ -5,17 +5,25 @@ from ipaddress import ip_address
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 
 CASES = {
-    "openvpn-echo": ("live_openvpn", "live_openvpn_echo", "VPNRS_OVPN_REMOTE", 60),
-    "openvpn-dns": ("live_openvpn", "live_openvpn_udp_dns", "VPNRS_OVPN_REMOTE", 60),
-    "openvpn-rebind": ("live_openvpn", "live_openvpn_key_expiry_rebind", "VPNRS_OVPN_REMOTE", 210),
-    "ikev2-echo": ("live_ipsec", "live_ipsec_echo", "VPNRS_IPSEC_GATEWAY", 60),
-    "ikev2-dns": ("live_ipsec", "live_ipsec_udp_dns", "VPNRS_IPSEC_GATEWAY", 60),
-    "ikev2-rebind": ("live_ipsec", "live_reauth_rebind", "VPNRS_IPSEC_GATEWAY", 150),
+    "openvpn-echo": ("live_openvpn", "live_openvpn_echo", "VPNRS_OVPN_REMOTE", 90),
+    "openvpn-dns": ("live_openvpn", "live_openvpn_udp_dns", "VPNRS_OVPN_REMOTE", 90),
+    "openvpn-rebind": ("live_openvpn", "live_openvpn_key_expiry_rebind", "VPNRS_OVPN_REMOTE", 270),
+    "ikev2-echo": ("live_ipsec", "live_ipsec_echo", "VPNRS_IPSEC_GATEWAY", 90),
+    "ikev2-dns": ("live_ipsec", "live_ipsec_udp_dns", "VPNRS_IPSEC_GATEWAY", 90),
+    "ikev2-rebind": ("live_ipsec", "live_reauth_rebind", "VPNRS_IPSEC_GATEWAY", 180),
 }
+# Each suite is built only with its protocol's feature (crates/vpn-client/Cargo.toml).
+FEATURES = {"live_openvpn": "openvpn", "live_ipsec": "ipsec"}
+# On failure, only these lines of the test output are shown: results, the panic
+# location and the line after it (the assertion or the client's error), both sides of
+# an assertion and the tests' own progress lines, never the captured engine logs.
+EXCERPT = re.compile(r"^(test |thread '|assertion| *left:| *right:|failures:|state |tcp echo|"
+                     r"udp echo|dns ok|resolved)")
 
 
 def loopback_socket(value):
@@ -47,7 +55,8 @@ def main():
         return 0
 
     root = Path(__file__).resolve().parents[2]
-    cargo = ["cargo", "test", "--locked", "-p", "vpn-client-rs", "--test", suite]
+    cargo = ["cargo", "test", "--locked", "-p", "vpn-client-rs", "--features", FEATURES[suite],
+             "--test", suite]
     try:
         # Building is separate from peer timeout. Never dump build/test logs
         # from this wrapper: the peer fixture credentials must remain local.
@@ -56,19 +65,35 @@ def main():
                           timeout=900).returncode:
             print(f"{sys.platform} {args.case}: BUILD FAILED", file=sys.stderr)
             return 1
-        result = subprocess.run(
+        # Its own process group on Unix, so a timeout stops the test as well as cargo;
+        # on Windows cargo's job object already ends the test with it.
+        proc = subprocess.Popen(
             cargo + ["--", "--ignored", "--exact", "--test-threads=1", "--format", "pretty",
                      "--color", "never", case],
             cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, encoding="utf-8", errors="replace", timeout=timeout,
+            text=True, encoding="utf-8", errors="replace", start_new_session=os.name != "nt",
         )
+        try:
+            stdout, _ = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            if os.name != "nt":
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.kill()
+            proc.communicate()
+            raise
     except (OSError, subprocess.TimeoutExpired):
         print(f"{sys.platform} {args.case}: runner failed or timed out", file=sys.stderr)
         return 1
-    ok = (result.returncode == 0
-          and f"test {case} ... ok" in result.stdout.splitlines()
-          and re.search(r"^test result: ok\. 1 passed; 0 failed;", result.stdout, re.MULTILINE))
+    ok = (proc.returncode == 0
+          and f"test {case} ... ok" in stdout.splitlines()
+          and re.search(r"^test result: ok\. 1 passed; 0 failed;", stdout, re.MULTILINE))
     print(f"{sys.platform} {args.case}: {'PASS' if ok else 'FAIL (missing exact successful case)'}")
+    if not ok:
+        after_panic = False
+        for line in stdout.splitlines():
+            if EXCERPT.match(line) or after_panic:
+                print(f"  {line}")
+            after_panic = line.startswith("thread '") and "panicked at" in line
     return 0 if ok else 1
 
 
