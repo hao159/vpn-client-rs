@@ -49,7 +49,7 @@ Prove the public `l2tp` engine against **unmodified** strongSwan (kernel XFRM), 
   - `stock_l2tp_echo_dns_idle_disconnect`:
     - connect with a profile;
     - check the lease and that DNS comes from IPCP;
-    - UDP echo, TCP echo and `resolve()`;
+    - UDP echo, TCP echo and `resolve()`, including one 1372-byte UDP payload echo (a full 1400-byte inner packet) under pppd's default MRU;
     - idle for 30 s, then echo again;
     - disconnect.
   - `stock_l2tp_survives_gateway_and_client_rekeys`:
