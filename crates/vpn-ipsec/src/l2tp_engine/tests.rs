@@ -184,3 +184,355 @@ async fn a_driver_that_does_not_stop_is_cancelled_after_the_bound() {
     assert_eq!(start.elapsed(), DRIVER_STOP);
     assert!(cancel.is_cancelled());
 }
+
+/// End-to-end composition against the scripted gateway as an L2TP/IPsec peer on loopback.
+mod scripted_peer {
+    use std::net::{IpAddr, SocketAddr};
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    use bytes::Bytes;
+    use rustls::{ServerConfig, ServerConnection};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::mpsc;
+    use tokio::time::timeout;
+    use vpn_core::{
+        GenerationHandler, NetstackPackets, SessionOptions, SessionState, TunnelConfig,
+        TunnelSession,
+    };
+    use vpn_netstack::NetStack;
+
+    use super::*;
+    use crate::handshake::tests::Gateway;
+    use crate::handshake::tests::l2tp_peer::{self, serve_l2tp};
+    use crate::l2tp_session::tests::lns::{self, DNS, LOCAL as LEASE, Lns, REMOTE, message};
+    use crate::l2tp_session::tests::netstack;
+
+    /// Upper bound of each step, in paused time.
+    const STEP: Duration = Duration::from_secs(60);
+
+    fn peer_config(gateway: SocketAddr, ca: &TestCa, ppp: EapTls) -> L2tpConfig {
+        let mut ipsec = config(gateway, ca.pem.clone());
+        ipsec.gateway_id = GATEWAY.into();
+        let mut cfg = L2tpConfig::new(ipsec, ppp, vec!["198.51.100.0/24".parse().unwrap()]);
+        cfg.local_port = l2tp_peer::LOCAL_PORT;
+        cfg
+    }
+
+    /// Hands each installed generation's configuration and packet channel to the test.
+    struct Generations(mpsc::UnboundedSender<(TunnelConfig, NetstackPackets)>);
+
+    #[async_trait::async_trait]
+    impl GenerationHandler for Generations {
+        async fn install(
+            &self,
+            config: &TunnelConfig,
+            packets: NetstackPackets,
+        ) -> vpn_core::Result<()> {
+            self.0
+                .send((config.clone(), packets))
+                .map_err(|_| VpnError::Engine("test stopped".into()))
+        }
+
+        async fn retire(&self) {}
+    }
+
+    /// Runs the LNS script for every call the gateway opens, each with its own TLS
+    /// server under the one authority, and hands each set-up LNS to the test.
+    fn answer_calls(
+        mut calls: mpsc::UnboundedReceiver<vpn_core::EnginePackets>,
+        authority: Arc<ServerConfig>,
+    ) -> mpsc::UnboundedReceiver<Lns> {
+        let (tx, ready) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(call) = calls.recv().await {
+                let tls = ServerConnection::new(Arc::clone(&authority)).unwrap();
+                let behaviour = lns::Behaviour {
+                    omit_mru: true,
+                    ..lns::Behaviour::default()
+                };
+                let lns = Lns::with_tls(call, behaviour, tls).set_up().await;
+                if tx.send(lns).is_err() {
+                    break;
+                }
+            }
+        });
+        ready
+    }
+
+    /// Relays between a generation's channel and the client stack, and returns the
+    /// generation's channel once the session closed it.
+    fn relay(mut generation: NetstackPackets) -> (NetstackPackets, JoinHandle<NetstackPackets>) {
+        let (stack, mut inner) = vpn_core::packet_channel(64);
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    p = generation.rx.recv() => match p {
+                        Some(p) => { let _ = inner.to_netstack.send(p).await; }
+                        None => return generation,
+                    },
+                    Some(p) = inner.from_netstack.recv() => {
+                        let _ = generation.tx.send(p).await;
+                    }
+                }
+            }
+        });
+        (stack, task)
+    }
+
+    /// The far side of the LNS.
+    struct FarSide {
+        /// A stack holding the LNS end of the link.
+        stack: NetStack,
+        /// The client's packets to the first IPCP DNS server, which the stack never sees.
+        dns: mpsc::UnboundedReceiver<Bytes>,
+        lns: JoinHandle<lns::Log>,
+    }
+
+    fn far_side(config: &TunnelConfig, lns: Lns) -> FarSide {
+        let (tap, net) = vpn_core::packet_channel(64);
+        let (packets, mut stack_end) = vpn_core::packet_channel(64);
+        let (to_dns, dns) = mpsc::unbounded_channel();
+        let NetstackPackets { tx, mut rx } = tap;
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    p = rx.recv() => {
+                        let Some(p) = p else { break };
+                        if p.len() >= 24 && p[16..20] == DNS[0].octets() && p[22..24] == [0, 53] {
+                            let _ = to_dns.send(p);
+                        } else if stack_end.to_netstack.send(p).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(p) = stack_end.from_netstack.recv() => {
+                        if tx.send(p).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        let far = TunnelConfig {
+            addresses: vec![IpNet::from(IpAddr::V4(REMOTE))],
+            routes: vec![],
+            dns: vec![],
+            ..config.clone()
+        };
+        FarSide {
+            stack: netstack(&far, packets),
+            dns,
+            lns: tokio::spawn(lns.serve(net)),
+        }
+    }
+
+    /// UDP of `len` bytes each way, echoed by the far side.
+    async fn udp_echo(client: &NetStack, server: &NetStack, len: usize) {
+        let endpoint = SocketAddr::new(REMOTE.into(), 9000);
+        let source = SocketAddr::new(LEASE.into(), 9100);
+        let listener = server.udp_bind(endpoint).unwrap();
+        let app = client.udp_bind(source).unwrap();
+        let bytes: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        app.send_to(&bytes, endpoint).await.unwrap();
+        let mut buf = vec![0; 2048];
+        let (n, from) = listener.recv_from(&mut buf).await.unwrap();
+        assert_eq!((&buf[..n], from), (&bytes[..], source));
+        listener.send_to(&buf[..n], from).await.unwrap();
+        let (n, from) = app.recv_from(&mut buf).await.unwrap();
+        assert_eq!((&buf[..n], from), (&bytes[..], endpoint));
+    }
+
+    async fn tcp_echo(client: &NetStack, server: &NetStack) {
+        let mut listener = server.tcp_listen(9001).await.unwrap();
+        let far = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 4096];
+            stream.read_exact(&mut buf).await.unwrap();
+            stream.write_all(&buf).await.unwrap();
+        };
+        let near = async {
+            let mut stream = client
+                .tcp_connect(SocketAddr::new(REMOTE.into(), 9001))
+                .await
+                .unwrap();
+            let payload: [u8; 4096] = std::array::from_fn(|i| (i % 239) as u8);
+            stream.write_all(&payload).await.unwrap();
+            let mut echo = [0; 4096];
+            stream.read_exact(&mut echo).await.unwrap();
+            assert_eq!(echo, payload);
+        };
+        tokio::join!(far, near);
+    }
+
+    /// A datagram to the first IPCP DNS server reaches its port 53 through the tunnel.
+    async fn dns_reaches(client: &NetStack, dns: &mut mpsc::UnboundedReceiver<Bytes>) {
+        let resolver = SocketAddr::new(DNS[0].into(), 53);
+        let app = client
+            .udp_bind(SocketAddr::new(LEASE.into(), 9153))
+            .unwrap();
+        app.send_to(b"query", resolver).await.unwrap();
+        let packet = dns.recv().await.unwrap();
+        assert_eq!(packet[12..16], LEASE.octets());
+        assert_eq!(&packet[28..], b"query");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn managed_l2tp_session_echoes_resolves_and_recovers() {
+        let ca = TestCa::new("l2tp engine ca");
+        let (addr, gateway, stop, peer) =
+            serve_l2tp(Gateway::new(l2tp_peer::behaviour(true), &ca)).await;
+        let (auth, authority) = eap_tls::repeatable(true);
+        let mut ready = answer_calls(peer.calls, authority);
+        let engine = L2tpEngine::new_rebinding(peer_config(addr, &ca, auth)).unwrap();
+        let (tx, mut generations) = mpsc::unbounded_channel();
+        let mut session = timeout(
+            STEP,
+            TunnelSession::connect_managed(
+                Arc::new(engine),
+                SessionOptions::default(),
+                Arc::new(Generations(tx)),
+            ),
+        )
+        .await
+        .expect("connected in time")
+        .unwrap();
+        let mut events = session.take_events().unwrap();
+        let (config, first) = generations.recv().await.unwrap();
+        assert_eq!(&config, session.tunnel_config());
+        assert_eq!(config.addresses, [IpNet::from(IpAddr::V4(LEASE))]);
+        assert_eq!(config.mtu, 1400);
+        let ipcp_dns: Vec<IpAddr> = DNS.iter().copied().map(IpAddr::V4).collect();
+        assert_eq!(config.dns, ipcp_dns);
+
+        let (stack, relayed) = relay(first);
+        let client =
+            NetStack::spawn(vpn_netstack::NetStackConfig::from_tunnel(&config), stack).unwrap();
+        let FarSide {
+            stack: server,
+            mut dns,
+            lns: first_lns,
+        } = far_side(&config, ready.recv().await.unwrap());
+        timeout(STEP, async {
+            udp_echo(&client, &server, 996).await;
+            // 1372 bytes of UDP payload: a full 1400-byte inner packet.
+            udp_echo(&client, &server, 1400 - 28).await;
+            tcp_echo(&client, &server).await;
+            dns_reaches(&client, &mut dns).await;
+        })
+        .await
+        .expect("UDP, TCP and DNS through the first generation");
+
+        // The path goes silent; the session loses the tunnel and reconnects once.
+        peer.blackhole.store(true, Ordering::SeqCst);
+        let (again, second) = timeout(STEP * 5, generations.recv())
+            .await
+            .expect("a second generation")
+            .unwrap();
+        assert_eq!(again, config, "the same lease and settings");
+        let mut state = session.watch_state();
+        timeout(STEP, state.wait_for(|s| *s == SessionState::Connected))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !peer.blackhole.load(Ordering::SeqCst),
+            "a new IKE_SA_INIT ended it"
+        );
+        let mut first = timeout(STEP, relayed).await.unwrap().unwrap();
+        assert!(first.rx.recv().await.is_none());
+        assert!(first.tx.send(Bytes::from_static(&[0x45])).await.is_err());
+        let first_log = timeout(STEP, first_lns).await.unwrap().unwrap();
+        assert!(first_log.ipv4 > 3, "{first_log:?}");
+        client.shutdown().await;
+        server.shutdown().await;
+        let mut reconnects = 0;
+        while let Ok(e) = events.try_recv() {
+            if matches!(
+                e,
+                SessionEvent::StateChanged(SessionState::Reconnecting { .. })
+            ) {
+                reconnects += 1;
+            }
+        }
+        assert_eq!(reconnects, 1);
+
+        let client =
+            NetStack::spawn(vpn_netstack::NetStackConfig::from_tunnel(&again), second).unwrap();
+        let FarSide {
+            stack: server,
+            lns: second_lns,
+            ..
+        } = far_side(&again, ready.recv().await.unwrap());
+        timeout(STEP, async {
+            udp_echo(&client, &server, 1400 - 28).await;
+            tcp_echo(&client, &server).await;
+        })
+        .await
+        .expect("UDP and TCP through the second generation");
+
+        timeout(STEP, session.disconnect()).await.unwrap().unwrap();
+        let log = timeout(STEP, second_lns).await.unwrap().unwrap();
+        assert_eq!(log.control, [message::CDN, message::STOP_CCN]);
+        client.shutdown().await;
+        server.shutdown().await;
+        stop.send(()).unwrap();
+        let gw = gateway.await.unwrap();
+        assert_eq!(gw.init_count, 2, "one IKE SA per generation");
+        assert_eq!(gw.deletes, 1, "the second IKE SA was deleted on disconnect");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_detected_nat_fails_closed_with_unsupported() {
+        let ca = TestCa::new("l2tp engine ca");
+        let nat = "L2TP/IPsec through NAT";
+
+        // One attempt, as a one-shot connect makes.
+        let (addr, gateway, stop, _peer) =
+            serve_l2tp(Gateway::new(l2tp_peer::behaviour(false), &ca)).await;
+        let (auth, _) = eap_tls::repeatable(true);
+        let cancel = CancellationToken::new();
+        let (events, _events) = mpsc::channel(64);
+        let ctx = EngineContext {
+            cancel: cancel.clone(),
+            events,
+            packet_capacity: 64,
+            deadline: vpn_core::ConnectDeadline::new(Duration::from_secs(15), Duration::ZERO),
+            prompter: None,
+        };
+        let result = L2tpEngine::new(peer_config(addr, &ca, auth))
+            .unwrap()
+            .connect(ctx)
+            .await;
+        assert!(
+            matches!(result, Err(VpnError::Unsupported(why)) if why == nat),
+            "{:?}",
+            result.err()
+        );
+        stop.send(()).unwrap();
+        let gw = gateway.await.unwrap();
+        assert_eq!(gw.init_count, 3, "every IKE_SA_INIT try of the attempt");
+        assert!(!gw.established);
+
+        // A managed session retries under its default policy, and fails the same way.
+        let (addr, gateway, stop, _peer) =
+            serve_l2tp(Gateway::new(l2tp_peer::behaviour(false), &ca)).await;
+        let (auth, _) = eap_tls::repeatable(true);
+        let engine = L2tpEngine::new_rebinding(peer_config(addr, &ca, auth)).unwrap();
+        let (tx, _generations) = mpsc::unbounded_channel();
+        let result = TunnelSession::connect_managed(
+            Arc::new(engine),
+            SessionOptions::default(),
+            Arc::new(Generations(tx)),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(VpnError::Unsupported(why)) if why == nat),
+            "{:?}",
+            result.err()
+        );
+        stop.send(()).unwrap();
+        let gw = gateway.await.unwrap();
+        assert_eq!(gw.init_count, 9, "three attempts of three tries");
+        assert!(!gw.established);
+    }
+}

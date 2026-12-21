@@ -22,7 +22,7 @@ use crate::driver::transport_tests::{Answered, IDLE, Peer, Rig, Sent, ike_lifeti
 #[path = "../../../vpn-l2tp/tests/common/eap_tls.rs"]
 mod eap_tls;
 #[path = "../handshake/tests/transport_review/lns.rs"]
-mod lns;
+pub(crate) mod lns;
 
 use crate::esp::l2tp::{ICRP, SCCRP, ack};
 use lns::{
@@ -139,7 +139,7 @@ async fn round_trip(s: &mut Session, ip: &[u8]) -> Bytes {
         .expect("netstack channel open")
 }
 
-fn netstack(config: &TunnelConfig, packets: NetstackPackets) -> NetStack {
+pub(crate) fn netstack(config: &TunnelConfig, packets: NetstackPackets) -> NetStack {
     NetStack::spawn(NetStackConfig::from_tunnel(config), packets).unwrap()
 }
 

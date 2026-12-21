@@ -770,4 +770,4 @@ fn link_lost(e: PppLinkError) -> VpnError {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

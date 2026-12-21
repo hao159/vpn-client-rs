@@ -1285,8 +1285,15 @@ pub(crate) async fn establish_child(
             let (SocketAddr::V4(local), SocketAddr::V4(gw)) = (ex.local_addr()?, gateway) else {
                 return Err(VpnError::Unsupported("L2TP/IPsec requires IPv4"));
             };
-            let local = std::net::SocketAddrV4::new(*local.ip(), local_port.get());
-            session.request_transport(local, *gw.ip())?;
+            let selectors = (*local.ip(), *gw.ip());
+            // Unit tests only: a listed scripted gateway on loopback gets fixed
+            // selectors, which the transport policy accepts; every other gateway keeps
+            // the real addresses.
+            #[cfg(test)]
+            let selectors = tests::l2tp_peer::transport_selectors(gateway).unwrap_or(selectors);
+            let (local_ip, gw_ip) = selectors;
+            let local = std::net::SocketAddrV4::new(local_ip, local_port.get());
+            session.request_transport(local, gw_ip)?;
         }
         let mut request = match session.first_request() {
             Ok(r) => r,

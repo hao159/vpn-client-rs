@@ -26,6 +26,13 @@ fn credential(
 }
 
 pub(super) fn identities(mutual: bool) -> (EapTls, ServerConnection) {
+    let (auth, server) = repeatable(mutual);
+    (auth, ServerConnection::new(server).unwrap())
+}
+
+/// The client identities and the authenticator's configuration, from which each call
+/// starts its own server connection under the same authority.
+pub(super) fn repeatable(mutual: bool) -> (EapTls, Arc<ServerConfig>) {
     let key = KeyPair::generate().unwrap();
     let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -56,7 +63,7 @@ pub(super) fn identities(mutual: bool) -> (EapTls, ServerConnection) {
         chain: vec![client],
         private_key,
     };
-    (auth, ServerConnection::new(Arc::new(server)).unwrap())
+    (auth, Arc::new(server))
 }
 
 pub(super) fn handshake<E>(

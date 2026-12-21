@@ -68,3 +68,51 @@ async fn an_invalid_configuration_fails_before_any_attempt() {
         );
     }
 }
+
+/// Both connect paths reach the engine's IKE exchange: a silent loopback gateway sees an
+/// IKE_SA_INIT and the attempt fails as a handshake that got no answer, not as a
+/// configuration or policy refusal.
+#[tokio::test]
+async fn both_connect_paths_start_ike_toward_the_gateway() {
+    use std::time::Duration;
+    let client = VpnClient::new();
+    for rebinding in [false, true] {
+        let gateway = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = config();
+        cfg.ipsec.gateway = gateway.local_addr().unwrap().to_string();
+        let mut options = ConnectOptions::default();
+        options.session.connect_timeout = Duration::from_secs(3);
+        options.session.reconnect.max_attempts = 1;
+        let connect = async {
+            if rebinding {
+                client
+                    .connect_rebinding(ConnectConfig::L2tp(cfg), options)
+                    .await
+            } else {
+                client.connect(ConnectConfig::L2tp(cfg), options).await
+            }
+        };
+        let listen = async {
+            let mut buf = [0; 2048];
+            let n = gateway.recv(&mut buf).await.unwrap();
+            // Non-ESP marker, then an IKE header whose exchange type is IKE_SA_INIT.
+            assert!(n > 28 && buf[..4] == [0; 4] && buf[4 + 18] == 34, "{n}");
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(connect, listen)
+        })
+        .await
+        .expect("the attempt ended in time");
+        assert!(
+            matches!(
+                result,
+                Err(Error::Vpn(
+                    VpnError::Timeout { .. } | VpnError::Handshake(_)
+                ))
+            ),
+            "{:?}",
+            result.err()
+        );
+        assert!(client.sessions().is_empty());
+    }
+}

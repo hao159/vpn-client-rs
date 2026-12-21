@@ -23,6 +23,8 @@ use crate::verifier::tests::{GATEWAY, Leaf, TestCa};
 use crate::wire::{Proposal, Transform, payload_type, protocol, transform_type};
 
 #[cfg(feature = "l2tp")]
+pub(crate) mod l2tp_peer;
+#[cfg(feature = "l2tp")]
 mod transport_child;
 mod transport_review;
 
@@ -75,7 +77,7 @@ pub(crate) struct Behaviour {
     /// then its own address.
     natd: Option<(SocketAddr, SocketAddr)>,
     /// On loopback, answer with NAT detection for the addresses actually seen: no translation.
-    natd_untranslated: bool,
+    pub(crate) natd_untranslated: bool,
     /// Demand a COOKIE before answering.
     cookie: bool,
     /// Answer INVALID_KE_PAYLOAD unless the KE uses this group.
@@ -793,16 +795,58 @@ impl Gateway {
     }
 }
 
+/// What the scripted gateway does with the datagrams that are not IKE.
+pub(crate) trait DataPeer: Send + 'static {
+    /// Called after each IKE message the gateway handled.
+    fn after_ike(&mut self, _gw: &mut Gateway) {}
+
+    /// Whether to drop this datagram unread; `ike_sa_init` tells a new IKE_SA_INIT.
+    fn drops(&mut self, _ike_sa_init: bool) -> bool {
+        false
+    }
+
+    /// The answer to a non-IKE datagram, if any.
+    fn on_datagram(&mut self, gw: &mut Gateway, datagram: &[u8]) -> Option<Vec<u8>>;
+
+    /// The next datagram the peer sends of its own accord.
+    fn outbound(&mut self) -> impl std::future::Future<Output = Vec<u8>> + Send {
+        std::future::pending()
+    }
+}
+
+/// The tunnel-mode default: ESP packets are echoed once the child SA exists.
+struct Echo;
+
+impl DataPeer for Echo {
+    fn on_datagram(&mut self, gw: &mut Gateway, datagram: &[u8]) -> Option<Vec<u8>> {
+        gw.esp_echo(datagram)
+    }
+}
+
 /// Runs the gateway on a loopback socket; returns its address and a handle that yields
 /// the gateway after the test. ESP packets are echoed once the child SA exists.
 pub(crate) async fn serve(
-    mut gw: Gateway,
+    gw: Gateway,
 ) -> (
     SocketAddr,
     tokio::task::JoinHandle<Gateway>,
     tokio::sync::oneshot::Sender<()>,
 ) {
-    let socket = std::sync::Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    serve_with(gw, socket, Echo)
+}
+
+/// [`serve`] on `socket`, with `peer` handling the datagrams that are not IKE.
+pub(crate) fn serve_with(
+    mut gw: Gateway,
+    socket: UdpSocket,
+    mut peer: impl DataPeer,
+) -> (
+    SocketAddr,
+    tokio::task::JoinHandle<Gateway>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let socket = std::sync::Arc::new(socket);
     let addr = socket.local_addr().unwrap();
     let (stop_tx, mut stop) = tokio::sync::oneshot::channel::<()>();
     // Virtual time stands still while a datagram between the client and the gateway is in
@@ -811,6 +855,8 @@ pub(crate) async fn serve(
     let task = tokio::spawn(async move {
         let mut buf = vec![0u8; 65_536];
         let mut stopping = false;
+        // Where the client's datagrams last came from, for what the peer sends unasked.
+        let mut client = None;
         loop {
             // After the stop the gateway keeps answering until the socket has been quiet
             // for `QUIET` of real time, so a client's last DELETE, sent just before, is
@@ -833,8 +879,15 @@ pub(crate) async fn serve(
                         Err(e) => panic!("scripted gateway receive: {e}"),
                     };
                     link.gateway_read();
+                    let ike_sa_init = n >= 4
+                        && buf[..4] == [0; 4]
+                        && buf[4..n].get(18) == Some(&exchange::IKE_SA_INIT);
+                    if peer.drops(ike_sa_init) {
+                        continue;
+                    }
+                    client = Some(from);
                     if n < 4 || buf[..4] != [0; 4] {
-                        if let Some(echo) = gw.esp_echo(&buf[..n]) {
+                        if let Some(echo) = peer.on_datagram(&mut gw, &buf[..n]) {
                             send_to(&socket, &link, &echo, from).await;
                         }
                         continue;
@@ -850,6 +903,7 @@ pub(crate) async fn serve(
                         .into_iter()
                         .map(|resp| [&[0u8; 4][..], &resp].concat())
                         .collect();
+                    peer.after_ike(&mut gw);
                     match gw.hold.take() {
                         Some(delay) => {
                             let socket = std::sync::Arc::clone(&socket);
@@ -866,6 +920,11 @@ pub(crate) async fn serve(
                                 send_to(&socket, &link, &d, from).await;
                             }
                         }
+                    }
+                }
+                out = peer.outbound(), if client.is_some() => {
+                    if let Some(to) = client {
+                        send_to(&socket, &link, &out, to).await;
                     }
                 }
                 _ = &mut stop, if !stopping => stopping = true,
