@@ -12,6 +12,7 @@
 /ip ipsec proposal remove [find name~"^vpnrs-"]
 /interface ovpn-server server remove [find comment~$tag]
 /interface sstp-server server set enabled=no port=443 certificate=none authentication=pap,chap,mschap1,mschap2 default-profile=default
+/interface l2tp-server server set enabled=no use-ipsec=no authentication=pap,chap,mschap1,mschap2 default-profile=default-encryption
 /ppp secret remove [find comment~$tag]
 /ppp profile remove [find comment~$tag]
 /radius remove [find comment~$tag]

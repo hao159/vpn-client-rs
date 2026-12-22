@@ -701,3 +701,41 @@ mod sstp {
         wan_outage("sstp-split", Duration::from_secs(180)).await;
     }
 }
+
+/// L2TP in an IKEv2 transport-mode child, with NAT on both sides of the path. RouterOS has
+/// only MS-CHAPv2 for its PPP users, so the profiles opt in to it.
+#[cfg(feature = "l2tp")]
+mod l2tp {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the RouterOS lab"]
+    async fn ikev2_transport_through_nat_carries_traffic() {
+        split_suite("l2tp-ike2").await;
+        assert_eq!(
+            legacy_warnings("l2tp-ike2").await,
+            [
+                LegacyMechanism::IkePresharedKey,
+                LegacyMechanism::PppMschapv2
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the RouterOS lab"]
+    async fn wrong_secrets_are_refused() {
+        refused(&["l2tp-ike2-wrong-password", "l2tp-ike2-wrong-psk"]).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the RouterOS lab"]
+    async fn idle_session_stays_up() {
+        idle("l2tp-ike2", 75).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the RouterOS lab; disrupts its WAN"]
+    async fn survives_a_pppoe_wan_outage() {
+        wan_outage("l2tp-ike2", Duration::from_secs(180)).await;
+    }
+}

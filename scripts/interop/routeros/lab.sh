@@ -2,7 +2,7 @@
 # Drives the MikroTik RouterOS interop lab (README.md beside this file).
 #
 #   lab.sh keys                  create missing client keys and passwords
-#   lab.sh provision <part>...   base, certs, wireguard, openvpn, radius, ipsec, sstp, in that order
+#   lab.sh provision <part>...   base, certs, wireguard, openvpn, radius, ipsec, sstp, l2tp, in that order
 #   lab.sh profiles              write the client profiles the live tests load
 #   lab.sh backup                export both routers into $LAB_DIR/backups
 #   lab.sh cleanup               remove every "vpnrs:" object from both routers
@@ -166,7 +166,7 @@ cmd_provision() {
         case "$part" in
             base) push ips-lab "$here/ips-lab.rsc"; push vpn-lab "$here/vpn-lab-base.rsc" ;;
             certs) upload_certs ;;
-            wireguard|openvpn|ipsec|sstp) push vpn-lab "$here/vpn-lab-$part.rsc" ;;
+            wireguard|openvpn|ipsec|sstp|l2tp) push vpn-lab "$here/vpn-lab-$part.rsc" ;;
             radius) provision_radius ;;
             *) echo "unknown part $part" >&2; exit 2 ;;
         esac
@@ -286,6 +286,23 @@ sstp_profile() {
     } | write_file 644 "$PROFILES/$1.toml"
 }
 
+l2tp_profile() {
+    # l2tp_profile NAME PSK_FILE PASSWORD_FILE [ALLOW_LEGACY]: IKEv2, both secrets legacy
+    {
+        echo 'protocol = "l2tp"'
+        echo
+        echo '[l2tp]'
+        echo "gateway = \"$ENDPOINT:4500\""
+        echo 'gateway_id = "vpn.vpnrs.test"'
+        echo 'eap_identity = "l2tp@vpnrs.test"'
+        echo "psk_file = \"$2\""
+        echo 'ppp_username = "vpnrs-l2tp"'
+        echo "ppp_password_file = \"$3\""
+        echo "allow_legacy = [${4-\"ike-preshared-key\", \"ppp-mschapv2\"}]"
+        echo 'routes = ["172.30.50.0/24"]'
+    } | write_file 644 "$PROFILES/$1.toml"
+}
+
 cmd_profiles() {
     mkdir -p "$PROFILES" && chmod 700 "$PROFILES"
     local split='"10.77.10.0/24", "172.30.50.0/24"'
@@ -353,6 +370,14 @@ cmd_profiles() {
         sstp_profile sstp-wrong-password lab-ca.pem vpn.vpnrs.test wrong.pass '"ppp-mschapv2"'
         sstp_profile sstp-rogue-ca rogue-ca.pem vpn.vpnrs.test ovpn.pass '"ppp-mschapv2"'
         sstp_profile sstp-wrong-name lab-ca.pem other.vpnrs.test ovpn.pass '"ppp-mschapv2"'
+    fi
+    if ros vpn-lab ':put [/interface l2tp-server server get enabled]' | grep -q true; then
+        cp "$SECRETS/IKE_PSK" "$PROFILES/ike.psk"
+        cp "$SECRETS/OVPN_PASSWORD" "$PROFILES/ovpn.pass"; cp "$SECRETS/WRONG_PASSWORD" "$PROFILES/wrong.pass"
+        chmod 600 "$PROFILES/ike.psk" "$PROFILES/ovpn.pass" "$PROFILES/wrong.pass"
+        l2tp_profile l2tp-ike2 ike.psk ovpn.pass
+        l2tp_profile l2tp-ike2-wrong-password ike.psk wrong.pass
+        l2tp_profile l2tp-ike2-wrong-psk wrong.pass ovpn.pass
     fi
     echo "profiles in $PROFILES"
 }
