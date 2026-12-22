@@ -265,7 +265,7 @@ fn a_repeated_lcp_request_with_a_new_identifier_is_acknowledged_again() {
 
 /// pppd starts over with another magic number when its Ack to us was lost.
 #[test]
-fn the_peer_may_change_its_request_until_ours_is_acknowledged() {
+fn the_peer_may_start_over_until_authentication_begins() {
     let mut client = Client::new(identities(true).0);
     let request = |id: u8, magic: u8, auth: u8| {
         let mut out = vec![0xc0, 0x21, 1, id, 0, 14, 3, 4, 0xc2, auth];
@@ -276,19 +276,27 @@ fn the_peer_may_change_its_request_until_ours_is_acknowledged() {
         request[2] = 2;
         Ok(Some([&[255, 3][..], &request].concat()))
     };
-    for (id, magic) in [(1, 7), (2, 8)] {
-        let request = request(id, magic, 0x27);
-        assert_eq!(client.send(&request), ack(request.clone()));
-    }
     let mut ours = configure_request(1, None)[2..].to_vec();
     ours[2] = 2;
+    let first = request(1, 7, 0x27);
+    assert_eq!(client.send(&first), ack(first.clone()));
+    // It asks for compression again, which we reject; nothing else goes on meanwhile.
+    let mut compressed = request(2, 8, 0x27);
+    compressed[5] += 2;
+    compressed.extend([7, 2]);
+    let reject = vec![255, 3, 0xc0, 0x21, 4, 2, 0, 6, 7, 2];
+    assert_eq!(client.send(&compressed), Ok(Some(reject)));
     assert_eq!(client.send(&ours), Ok(None));
+    assert_eq!(client.send(&IDENTITY), Ok(None), "no agreed request");
+    // Our request is acknowledged already when the reduced one arrives.
+    let second = request(3, 8, 0x27);
+    assert_eq!(client.send(&second), ack(second.clone()));
     assert_eq!(
         client.setup.setup.as_ref().unwrap().peer_magic,
         [8, 0, 0, 1]
     );
     assert!(client.send(&IDENTITY).unwrap().is_some(), "EAP begins");
-    assert_eq!(client.send(&request(3, 9, 0x27)), Err(PppError::Link));
+    assert_eq!(client.send(&request(4, 9, 0x27)), Err(PppError::Link));
 
     // Starting over does not open the way to another authentication method.
     let mut client = Client::new(identities(true).0);
