@@ -233,7 +233,7 @@ impl ControlChannel {
             return Ok(());
         }
         let key_id = self.fresh_key_id();
-        let slot = KeySlot::new(
+        let mut slot = KeySlot::new(
             self.tls_config.clone(),
             self.server,
             self.local_sid,
@@ -242,6 +242,8 @@ impl ControlChannel {
             self.auth.overhead(),
             now,
         )?;
+        slot.policy = self.policy;
+        slot.derivation = self.current.derivation;
         self.rekey.next_key_id = next_key_id(key_id);
         self.rekey.reneg_at = None;
         if self.current.must_die.is_none() {

@@ -217,6 +217,7 @@ fn config(pki: &Pki, remotes: Vec<String>) -> OpenVpnConfig {
         mtu: crate::DEFAULT_MTU,
         reneg_sec: crate::DEFAULT_RENEG_SEC,
         control_auth: crate::ControlAuthConfig::None,
+        security: vpn_core::SecurityPolicy::STRICT,
     }
 }
 

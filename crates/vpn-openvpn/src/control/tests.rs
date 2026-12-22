@@ -351,9 +351,10 @@ fn push_request_is_retried_until_a_reply_arrives() {
 
 #[test]
 fn key_method_2_layout() {
-    let (m, sent_token) = key_method_2(None).unwrap();
+    let (m, sent_token) = key_method_2(None, &[9; 112]);
     assert!(!sent_token);
     assert_eq!(&m[..5], &[0, 0, 0, 0, 2]);
+    assert_eq!(m[5..5 + 112], [9; 112]);
     let mut r = Reader(&m[5 + 112..]);
     let opts_len = usize::from(r.u16().unwrap());
     let opts = r.take(opts_len).unwrap();
@@ -369,13 +370,20 @@ fn key_method_2_layout() {
 }
 
 #[test]
-fn server_key_method_2_needs_all_four_strings() {
+fn server_key_method_2_ends_with_the_record_after_a_whole_string() {
     let mut m = vec![0, 0, 0, 0, 2];
     m.extend_from_slice(&[0; 64]);
-    m.extend_from_slice(&[0, 2, b'x', 0, 0, 0, 0, 0]);
-    assert_eq!(server_key_method_2_len(&m).unwrap(), None);
-    m.extend_from_slice(&[0, 0]);
+    assert_eq!(server_key_method_2_len(&m).unwrap(), None, "no options");
+    m.extend_from_slice(&[0, 2, b'x']);
+    assert_eq!(server_key_method_2_len(&m).unwrap(), None, "cut options");
+    m.push(0);
     assert_eq!(server_key_method_2_len(&m).unwrap(), Some(m.len()));
+    m.push(0);
+    assert_eq!(server_key_method_2_len(&m).unwrap(), None, "cut length");
+    m.extend_from_slice(&[0, 0, 0, 0, 0]);
+    let whole = m.len();
+    m.extend_from_slice(b"PUSH");
+    assert_eq!(server_key_method_2_len(&m).unwrap(), Some(whole));
     m[4] = 1;
     assert!(server_key_method_2_len(&m).is_err());
 }
@@ -784,6 +792,124 @@ fn renegotiation_over_tls12_replaces_the_key() {
     exchange(&mut c, &mut s, t0).unwrap();
     assert_eq!(key_events(&mut c, &s), [("install", 1)]);
     assert_eq!(c.current_key_id(), 1);
+}
+
+/// A server older than TLS-EKM key derivation: its push does not mention it.
+fn old_server(pki: &Pki) -> TestServer {
+    let mut s = TestServer::new(pki.server_config(&[&TLS12], None));
+    s.push_reply =
+        crate::testing::PUSH_REPLY.replace(",protocol-flags cc-exit tls-ekm dyn-tls-crypt", "");
+    assert!(!s.push_reply.contains("tls-ekm"));
+    s
+}
+
+#[test]
+fn a_server_without_tls_ekm_is_refused_unless_its_own_opt_in_is_set() {
+    let pki = Pki::new();
+    // The other opt-in does not imply this one.
+    for policy in [
+        SecurityPolicy::STRICT,
+        SecurityPolicy::STRICT.allow(LegacyMechanism::OpenVpnTls12WithoutEms),
+    ] {
+        let mut c = client(&pki);
+        c.set_security_policy(policy);
+        let err = run_handshake(&mut c, &mut old_server(&pki), 0, 100)
+            .err()
+            .unwrap();
+        expect_rejected(err, "openvpn-tls1-prf-data-keys");
+    }
+}
+
+#[test]
+fn allowed_prf_keys_match_the_server_through_renegotiations_and_are_reported() {
+    let pki = Pki::new();
+    let mut c = client(&pki);
+    c.set_rekey_timers(no_client_timer());
+    c.set_security_policy(SecurityPolicy::STRICT.allow(LegacyMechanism::OpenVpnTls1PrfDataKeys));
+    let mut s = old_server(&pki);
+    let mut now = run_handshake(&mut c, &mut s, 5, 200).unwrap();
+    let est = c.take_established().unwrap();
+    assert_eq!(est.legacy, [LegacyMechanism::OpenVpnTls1PrfDataKeys]);
+    assert_eq!(Some(&est.keys), s.keys.as_ref());
+    let mut previous = est.keys;
+    for _ in 0..3 {
+        let key_id = s.start_renegotiation();
+        exchange(&mut c, &mut s, now).unwrap();
+        let event = c.poll_key_event();
+        let Some(KeyEvent::Install {
+            key_id: installed,
+            keys,
+        }) = event
+        else {
+            panic!("no key installed")
+        };
+        assert_eq!(installed, key_id);
+        assert_eq!(Some(&*keys), s.keys_for(key_id));
+        assert_ne!(*keys, previous, "every renegotiation has fresh keys");
+        previous = *keys;
+        now += TRAN_WINDOW;
+        exchange(&mut c, &mut s, now).unwrap();
+        while c.poll_key_event().is_some() {}
+    }
+}
+
+#[test]
+fn a_cipher_named_only_in_the_options_needs_the_prf_opt_in_and_our_cipher() {
+    const OURS: &str = "V4,dev-type tun,cipher AES-256-GCM,auth [null-digest],tls-server";
+    let pki = Pki::new();
+    let prf = SecurityPolicy::STRICT.allow(LegacyMechanism::OpenVpnTls1PrfDataKeys);
+    let connect = |policy, options, ekm: bool| {
+        let mut c = client(&pki);
+        c.set_security_policy(policy);
+        let mut s = old_server(&pki);
+        s.options = options;
+        s.short_key_method = true;
+        s.push_reply = s.push_reply.replace(",cipher AES-256-GCM", "");
+        if ekm {
+            s.push_reply.push_str(",key-derivation tls-ekm");
+        }
+        run_handshake(&mut c, &mut s, 0, 100)
+            .map(|_| c.take_established().unwrap().keys == s.keys.unwrap())
+    };
+    assert!(connect(prf, OURS, false).unwrap());
+    expect_rejected(
+        connect(SecurityPolicy::STRICT, OURS, false).unwrap_err(),
+        "openvpn-tls1-prf-data-keys",
+    );
+    // A server that takes TLS-EKM negotiates, so it must push the cipher.
+    expect_rejected(
+        connect(prf, OURS, true).unwrap_err(),
+        "pushed no data-channel cipher",
+    );
+    for other in [
+        "V4,dev-type tun,tls-server",
+        "V4,cipher BF-CBC,tls-server",
+        "V4,cipher AES-256-GCM,cipher BF-CBC",
+        "V4,cipher AES-256-GCM2",
+    ] {
+        expect_rejected(
+            connect(prf, other, false).unwrap_err(),
+            "pushed no data-channel cipher",
+        );
+    }
+}
+
+#[test]
+fn a_modern_server_keeps_tls_ekm_when_legacy_mechanisms_are_allowed() {
+    let pki = Pki::new();
+    for version in [&TLS12, &TLS13] {
+        let mut c = client(&pki);
+        c.set_security_policy(
+            SecurityPolicy::STRICT
+                .allow(LegacyMechanism::OpenVpnTls1PrfDataKeys)
+                .allow(LegacyMechanism::OpenVpnTls12WithoutEms),
+        );
+        let mut s = TestServer::new(pki.server_config(&[version], None));
+        run_handshake(&mut c, &mut s, 0, 100).unwrap();
+        let est = c.take_established().unwrap();
+        assert_eq!(est.legacy, [], "nothing legacy was used");
+        assert_eq!(Some(&est.keys), s.keys.as_ref());
+    }
 }
 
 /// A server-started renegotiation that the server then abandons: its soft reset reaches

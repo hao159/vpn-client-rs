@@ -17,6 +17,7 @@ mod control_auth;
 mod data;
 mod driver;
 mod engine;
+mod legacy_keys;
 mod push;
 mod reliable;
 mod static_key;

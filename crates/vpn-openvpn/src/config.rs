@@ -6,7 +6,7 @@ use std::time::Duration;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use secrecy::{ExposeSecret, SecretBox, SecretString};
-use vpn_core::VpnError;
+use vpn_core::{LegacyMechanism, SecurityPolicy, VpnError};
 
 use crate::static_key::StaticKey;
 
@@ -168,6 +168,11 @@ pub struct OpenVpnConfig {
     /// match the server's: with another key or mode every server packet is dropped and
     /// the connect fails with a handshake timeout.
     pub control_auth: ControlAuthConfig,
+    /// The legacy mechanisms this connection may use; none by default. OpenVPN knows
+    /// [`LegacyMechanism::OpenVpnTls12WithoutEms`] and
+    /// [`LegacyMechanism::OpenVpnTls1PrfDataKeys`], which are independent: an old server
+    /// may need either or both.
+    pub security: SecurityPolicy,
 }
 
 impl OpenVpnConfig {
@@ -183,6 +188,13 @@ impl OpenVpnConfig {
         for remote in &self.remotes {
             validate_remote(remote)?;
         }
+        self.security.only(
+            &[
+                LegacyMechanism::OpenVpnTls12WithoutEms,
+                LegacyMechanism::OpenVpnTls1PrfDataKeys,
+            ],
+            "OpenVPN",
+        )?;
         parse_certs(&self.ca_pem, "ca")?;
         if let Some(cert) = &self.client_cert {
             parse_certs(&cert.cert_chain_pem, "client certificate")?;
@@ -326,6 +338,7 @@ mod tests {
             mtu: DEFAULT_MTU,
             reneg_sec: DEFAULT_RENEG_SEC,
             control_auth: ControlAuthConfig::None,
+            security: vpn_core::SecurityPolicy::STRICT,
         }
     }
 
@@ -344,6 +357,15 @@ mod tests {
     }
 
     #[test]
+    fn only_openvpn_mechanisms_can_be_allowed() {
+        let mut cfg = valid(&crate::testing::Pki::new());
+        cfg.security = LegacyMechanism::ALL.into_iter().take(2).collect();
+        cfg.validate().unwrap();
+        cfg.security = SecurityPolicy::STRICT.allow(LegacyMechanism::PppMschapv2);
+        assert!(config_error(&cfg).contains("does not apply to OpenVPN"));
+    }
+
+    #[test]
     fn garbage_is_rejected() {
         let cfg = OpenVpnConfig {
             remotes: vec!["127.0.0.1:1194".into()],
@@ -358,6 +380,7 @@ mod tests {
             mtu: DEFAULT_MTU,
             reneg_sec: DEFAULT_RENEG_SEC,
             control_auth: ControlAuthConfig::None,
+            security: vpn_core::SecurityPolicy::STRICT,
         };
         assert!(matches!(cfg.validate(), Err(VpnError::Config(_))));
     }

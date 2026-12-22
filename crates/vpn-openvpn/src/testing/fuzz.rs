@@ -51,7 +51,7 @@ fn fuzz_client_config() -> Arc<ClientConfig> {
     static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
     CONFIG
         .get_or_init(|| {
-            client_config(&[], None, None)
+            client_config(&[], None, None, vpn_core::SecurityPolicy::STRICT)
                 .expect("the fixed TLS policy builds with the ring provider")
         })
         .clone()

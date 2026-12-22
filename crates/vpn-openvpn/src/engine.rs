@@ -90,6 +90,7 @@ impl OpenVpnEngine {
             &parse_certs(&config.ca_pem, "ca")?,
             client_cert,
             config.verify_x509_name.clone(),
+            config.security,
         )?;
         let rekey = RekeyTimers::new(config.reneg_sec);
         Ok(Self {
@@ -223,6 +224,7 @@ impl OpenVpnEngine {
         let auth = ControlAuth::new(&self.config.control_auth, unix_time());
         let mut control = ControlChannel::new(self.tls.clone(), remote.ip(), auth)?;
         control.set_rekey_timers(self.rekey);
+        control.set_security_policy(self.config.security);
         if let Some(c) = credentials {
             control.set_credentials(c);
         }
@@ -394,6 +396,9 @@ impl VpnEngine for OpenVpnEngine {
             "openvpn handshake completed"
         );
         let _ = ctx.events.try_send(SessionEvent::HandshakeCompleted);
+        for mechanism in est.legacy {
+            ctx.warn_legacy(mechanism);
+        }
         let (packets, engine_packets) = packet_channel(ctx.packet_capacity);
         let driver = tokio::spawn(driver::run(DriverParams {
             control,

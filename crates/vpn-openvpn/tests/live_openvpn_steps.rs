@@ -56,6 +56,7 @@ fn trace_engine() {
 /// The lab server's settings with the client certificate and the given remotes.
 fn lab_config(remotes: &[SocketAddr]) -> OpenVpnConfig {
     OpenVpnConfig {
+        security: vpn_core::SecurityPolicy::STRICT,
         remotes: remotes.iter().map(ToString::to_string).collect(),
         ca_pem: String::from_utf8(read(&env("VPNRS_OVPN_CA"))).unwrap(),
         client_cert: Some(ClientCert {
@@ -442,6 +443,7 @@ async fn live_password_only_token() {
     let remote = live_remote();
     let (username, password) = lab_credentials();
     let config = OpenVpnConfig {
+        security: vpn_core::SecurityPolicy::STRICT,
         remotes: vec![remote.to_string()],
         ca_pem: String::from_utf8(read(&env("VPNRS_OVPN_CA"))).unwrap(),
         client_cert: None,

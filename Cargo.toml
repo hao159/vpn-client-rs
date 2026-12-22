@@ -29,6 +29,7 @@ ctr = { version = "0.10", features = ["zeroize"] }
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 getrandom = "0.4"
 md4 = "0.11"
+md-5 = "0.11"
 des = "0.9"
 # Heap profiling in the memory_profile test only; never in a shipped build.
 dhat = "0.3.3"

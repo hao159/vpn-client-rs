@@ -950,6 +950,7 @@ impl Importer {
             tls_auth_digest,
             reneg_sec: self.reneg_sec,
             mtu: self.mtu,
+            allow_legacy: Vec::new(),
             user_auth,
         };
         check_loads(name, &section, &files, &origins)?;

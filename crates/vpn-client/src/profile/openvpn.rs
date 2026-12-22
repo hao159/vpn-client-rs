@@ -49,6 +49,9 @@ pub struct OpenVpnSection {
     /// Tunnel MTU when the server pushes none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mtu: Option<u16>,
+    /// Legacy mechanisms this connection may use, by name; none when absent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_legacy: Vec<String>,
     /// Username and password authentication.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_auth: Option<UserAuthSection>,
@@ -131,6 +134,7 @@ pub(super) fn connect_config(
         None => None,
     };
     let config = OpenVpnConfig {
+        security: files.security_policy(&section.allow_legacy)?,
         remotes: section.remotes,
         ca_pem,
         client_cert,

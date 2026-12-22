@@ -104,6 +104,11 @@ pub(crate) struct PushOptions {
     pub(crate) ping_restart: Option<u32>,
     /// `tun-mtu`, if pushed.
     pub(crate) tun_mtu: Option<u16>,
+    /// The server takes the data keys from the TLS exporter. Without this it derives them
+    /// with the TLS 1.0 PRF, which the caller must refuse unless the connection allows it.
+    pub(crate) tls_ekm: bool,
+    /// The push names the data-channel cipher, always the one we offered.
+    pub(crate) cipher_pushed: bool,
     /// `auth-token` and `auth-token-user`, if pushed.
     pub(crate) auth_token: AuthTokenPush,
 }
@@ -298,12 +303,7 @@ pub(crate) fn parse(message: &str) -> Result<PushOptions, PushError> {
     match cipher.as_deref() {
         Some(CIPHER) => {}
         Some(_) => return Err(refused("server pushed a cipher this client did not offer")),
-        None => return Err(refused("server pushed no data-channel cipher")),
-    }
-    if !ekm {
-        return Err(refused(
-            "server did not agree to TLS-EKM key derivation (OpenVPN 2.5 or later required)",
-        ));
+        None => {}
     }
     if topology.as_deref() != Some("subnet") {
         return Err(refused("only `topology subnet` is supported"));
@@ -326,6 +326,8 @@ pub(crate) fn parse(message: &str) -> Result<PushOptions, PushError> {
         route_gateway,
         dns,
         peer_id,
+        tls_ekm: ekm,
+        cipher_pushed: cipher.is_some(),
         ping,
         ping_restart,
         tun_mtu,
@@ -433,6 +435,20 @@ mod tests {
     }
 
     #[test]
+    fn a_push_without_ekm_or_cipher_says_so() {
+        assert!(!parse(&without("cipher")).unwrap().cipher_pushed);
+        assert!(parse(&with("ping-exit 5")).unwrap().cipher_pushed);
+        assert!(parse(&with("ping-exit 5")).unwrap().tls_ekm);
+        for s in [
+            without("protocol-flags"),
+            without("protocol-flags") + ",protocol-flags cc-exit",
+            without("protocol-flags") + ",key-derivation other",
+        ] {
+            assert!(!parse(&s).unwrap().tls_ekm, "{s}");
+        }
+    }
+
+    #[test]
     fn refusals_and_invalid_values() {
         let refused_cases = [
             with("comp-lzo no"),
@@ -442,10 +458,7 @@ mod tests {
             with("push-continuation 2"),
             with("redirect-gateway def1"),
             with("redirect-gateway def1 bypass-dhcp"),
-            without("cipher"),
             without("cipher") + ",cipher AES-128-GCM",
-            without("protocol-flags"),
-            without("protocol-flags") + ",protocol-flags cc-exit",
             without("topology"),
             without("topology") + ",topology net30",
         ];

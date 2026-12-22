@@ -61,6 +61,7 @@ fn lab_server() -> (SocketAddr, OpenVpnConfig) {
         .parse()
         .expect("VPNRS_OVPN_REMOTE is ip:port");
     let config = OpenVpnConfig {
+        security: vpn_core::SecurityPolicy::STRICT,
         remotes: vec![remote.to_string()],
         ca_pem: String::from_utf8(read(&env("VPNRS_OVPN_CA"))).unwrap(),
         client_cert: None,

@@ -24,6 +24,7 @@ bytes.workspace = true
 ctr.workspace = true
 getrandom.workspace = true
 ipnet.workspace = true
+md-5.workspace = true
 ring.workspace = true
 rustls.workspace = true
 rustls-webpki.workspace = true

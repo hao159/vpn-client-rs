@@ -31,12 +31,14 @@ use std::time::{Duration, Instant};
 
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection};
-use vpn_core::VpnError;
+use vpn_core::{LegacyMechanism, SecurityPolicy, VpnError};
 use zeroize::Zeroizing;
 
 use crate::control_auth::{ControlAuth, UnwrapError};
+use crate::legacy_keys::{self, CLIENT_RANDOM_LEN, SERVER_RANDOM_LEN};
 use crate::push::{self, AuthTokenPush, CIPHER, PushOptions};
 use crate::reliable::{Received, Reliable};
+use crate::tls::EmsWatch;
 use crate::wire::{
     ACK_V1, CONTROL_V1, ControlPacket, HARD_RESET_CLIENT_V2, HARD_RESET_SERVER_V2, Reader,
     SOFT_RESET_V1, SessionId,
@@ -61,7 +63,7 @@ const MAX_CONTROL_PAYLOAD: usize = 1100;
 /// Interval between `PUSH_REQUEST` retries.
 const PUSH_REQUEST_INTERVAL: Duration = Duration::from_secs(2);
 /// Key method 2 header: u32 zero, method byte, server random1 and random2.
-const KM2_SERVER_HEADER: usize = 4 + 1 + 32 + 32;
+const KM2_SERVER_HEADER: usize = 4 + 1 + SERVER_RANDOM_LEN;
 /// Longest server reason kept in an error message.
 const MAX_REASON: usize = 128;
 /// Options string sent for openvpn's consistency check; informational on 2.6 servers.
@@ -80,6 +82,8 @@ pub(crate) struct Established {
     pub(crate) push: PushOptions,
     /// TLS-EKM output for the data channel.
     pub(crate) keys: KeyMaterial,
+    /// The legacy mechanisms in use, for the engine to report.
+    pub(crate) legacy: Vec<LegacyMechanism>,
     /// Negotiated TLS version, for diagnostics.
     pub(crate) tls_version: Option<rustls::ProtocolVersion>,
 }
@@ -97,6 +101,17 @@ enum Phase {
     Push,
     /// Keys exported: after the push for key id 0, after key method 2 for a renegotiation.
     Established,
+}
+
+/// Where a session's data-channel keys come from. The server settles it in the push of
+/// key id 0, for every later key too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum KeyDerivation {
+    /// The TLS exporter (RFC 5705).
+    #[default]
+    Exporter,
+    /// The TLS 1.0 PRF over the key method 2 randoms.
+    Tls1Prf,
 }
 
 /// Packets dropped by the control channel, for diagnostics.
@@ -148,6 +163,16 @@ struct KeySlot {
     tls: ClientConnection,
     /// Largest TLS payload per `CONTROL_V1` message, after the wrapping overhead.
     max_payload: usize,
+    /// The legacy mechanisms this connection may use.
+    policy: SecurityPolicy,
+    derivation: KeyDerivation,
+    /// The randoms of our key method 2 message, once sent, kept until the keys exist.
+    client_randoms: Option<Zeroizing<[u8; CLIENT_RANDOM_LEN]>>,
+    /// The randoms of the server's, likewise.
+    server_randoms: Option<Zeroizing<[u8; SERVER_RANDOM_LEN]>>,
+    ems: EmsWatch,
+    /// The server's options string names our cipher.
+    options_cipher: bool,
     /// Plaintext received from TLS and not yet parsed.
     plaintext: Vec<u8>,
     /// In-order messages consumed so far (message 0 is the server's reset).
@@ -217,16 +242,17 @@ fn write_string(out: &mut Vec<u8>, s: &str) {
 
 /// The client's key method 2 message (openvpn `key_method_2_write`): u32 zero, method
 /// 2, pre-master 48, random1 32, random2 32, options, username and password, peer info.
-/// The randoms are unused with TLS-EKM but must be present. Without credentials the
-/// username and password are absent: length 0 and no bytes. Also returns whether the
-/// password string carried the `auth-token`.
-fn key_method_2(credentials: Option<&Credentials>) -> Result<(Zeroizing<Vec<u8>>, bool), VpnError> {
-    let mut randoms = Zeroizing::new([0u8; 48 + 32 + 32]);
-    getrandom::fill(randoms.as_mut()).map_err(|e| VpnError::Engine(format!("rng: {e}")))?;
+/// `randoms` are those three values, unused with TLS-EKM but always present. Without
+/// credentials the username and password are absent: length 0 and no bytes. Also returns
+/// whether the password string carried the `auth-token`.
+fn key_method_2(
+    credentials: Option<&Credentials>,
+    randoms: &[u8; CLIENT_RANDOM_LEN],
+) -> (Zeroizing<Vec<u8>>, bool) {
     let mut m = Zeroizing::new(Vec::with_capacity(512));
     m.extend_from_slice(&0u32.to_be_bytes());
     m.push(2);
-    m.extend_from_slice(randoms.as_ref());
+    m.extend_from_slice(randoms);
     write_string(&mut m, OCC_OPTIONS);
     let sent_token = match credentials {
         Some(c) => c.write(&mut m),
@@ -237,11 +263,16 @@ fn key_method_2(credentials: Option<&Credentials>) -> Result<(Zeroizing<Vec<u8>>
         }
     };
     write_string(&mut m, &peer_info());
-    Ok((m, sent_token))
+    (m, sent_token)
 }
 
 /// Length of a complete server key method 2 message at the start of `buf`, `Ok(None)`
-/// when more bytes are needed.
+/// when more bytes are needed. `buf` ends where a TLS record ended.
+///
+/// The username, password and peer info after the options are optional: openvpn reads
+/// what the record holds, and MikroTik RouterOS ends its message after the options. A
+/// record that ends there therefore ends the message. Should the empty strings follow in
+/// a record of their own, they read as empty text messages, which are ignored.
 pub(crate) fn server_key_method_2_len(buf: &[u8]) -> Result<Option<usize>, VpnError> {
     let mut r = Reader(buf);
     let Ok(head) = r.take(KM2_SERVER_HEADER) else {
@@ -251,13 +282,31 @@ pub(crate) fn server_key_method_2_len(buf: &[u8]) -> Result<Option<usize>, VpnEr
         return Err(VpnError::Handshake("server key method is not 2".into()));
     }
     // options, username, password, peer info
-    for _ in 0..4 {
+    for i in 0..4 {
+        if i > 0 && r.0.is_empty() {
+            break;
+        }
         let Ok(len) = r.u16() else { return Ok(None) };
         if r.take(usize::from(len)).is_err() {
             return Ok(None);
         }
     }
     Ok(Some(buf.len() - r.0.len()))
+}
+
+/// Whether the options string of the complete server key method 2 message `m` names the
+/// one cipher this client uses. Servers without cipher negotiation push no cipher and
+/// say only here which one they use (openvpn's options consistency check).
+fn options_name_our_cipher(m: &[u8]) -> bool {
+    let mut r = Reader(m.get(KM2_SERVER_HEADER..).unwrap_or_default());
+    let Ok(options) = r.u16().and_then(|len| r.take(usize::from(len))) else {
+        return false;
+    };
+    let options = options.strip_suffix(&[0]).unwrap_or(options);
+    let mut ciphers = options
+        .split(|b| *b == b',')
+        .filter_map(|o| o.strip_prefix(b"cipher "));
+    ciphers.next() == Some(CIPHER.as_bytes()) && ciphers.next().is_none()
 }
 
 fn oversized() -> VpnError {
@@ -296,6 +345,12 @@ impl KeySlot {
             reliable,
             tls,
             max_payload: MAX_CONTROL_PAYLOAD - wrap_overhead,
+            policy: SecurityPolicy::STRICT,
+            derivation: KeyDerivation::default(),
+            client_randoms: None,
+            server_randoms: None,
+            ems: EmsWatch::default(),
+            options_cipher: false,
             plaintext: Vec::new(),
             delivered: 0,
             opened: now,
@@ -343,6 +398,7 @@ impl KeySlot {
                 }
                 continue;
             }
+            self.ems.feed(&payload);
             let mut rd = &payload[..];
             while !rd.is_empty() {
                 self.tls
@@ -363,7 +419,11 @@ impl KeySlot {
             }
         }
         if self.phase == Phase::Tls && !self.tls.is_handshaking() {
-            let (km2, sent_token) = key_method_2(credentials)?;
+            let mut randoms = Zeroizing::new([0u8; CLIENT_RANDOM_LEN]);
+            getrandom::fill(randoms.as_mut_slice())
+                .map_err(|e| VpnError::Engine(format!("rng: {e}")))?;
+            let (km2, sent_token) = key_method_2(credentials, &randoms);
+            self.client_randoms = Some(randoms);
             self.tls
                 .writer()
                 .write_all(&km2)
@@ -407,6 +467,13 @@ impl KeySlot {
                         }
                         return Ok(());
                     };
+                    let mut randoms = Zeroizing::new([0u8; SERVER_RANDOM_LEN]);
+                    randoms.copy_from_slice(
+                        &self.plaintext[KM2_SERVER_HEADER - SERVER_RANDOM_LEN..KM2_SERVER_HEADER],
+                    );
+                    self.server_randoms = Some(randoms);
+                    self.options_cipher = options_name_our_cipher(&self.plaintext[..len]);
+                    self.plaintext[..len].fill(0);
                     self.plaintext.drain(..len);
                     if self.key_id == 0 {
                         self.phase = Phase::Push;
@@ -414,7 +481,7 @@ impl KeySlot {
                     } else {
                         // A renegotiation sends no PUSH_REQUEST: the options stay, and
                         // the keys come from the new TLS session.
-                        self.keys = Some(self.export_keys()?);
+                        self.keys = Some(self.derive_keys()?);
                         self.phase = Phase::Established;
                     }
                 }
@@ -436,6 +503,38 @@ impl KeySlot {
         }
     }
 
+    /// The data-channel keys of this key id, by the session's derivation. The randoms
+    /// are dropped either way.
+    fn derive_keys(&mut self) -> Result<KeyMaterial, VpnError> {
+        let randoms = (self.client_randoms.take(), self.server_randoms.take());
+        match (self.derivation, randoms) {
+            (KeyDerivation::Exporter, _) => self.export_keys(),
+            (KeyDerivation::Tls1Prf, (Some(client), Some(server))) => {
+                let (local, remote) = self
+                    .reliable
+                    .sessions()
+                    .ok_or_else(|| VpnError::Engine("keys before the server session".into()))?;
+                Ok(legacy_keys::derive(&client, &server, local, remote))
+            }
+            (KeyDerivation::Tls1Prf, _) => Err(VpnError::Engine("keys before key method 2".into())),
+        }
+    }
+
+    /// The legacy mechanisms this key's TLS session and key derivation use.
+    fn legacy(&self) -> Vec<LegacyMechanism> {
+        // Without the opt-in rustls already refused such a server.
+        let without_ems = self.policy.allows(LegacyMechanism::OpenVpnTls12WithoutEms)
+            && self.tls.protocol_version() == Some(rustls::ProtocolVersion::TLSv1_2)
+            && self.ems.acknowledged() != Some(true);
+        let mut used = Vec::new();
+        used.extend(without_ems.then_some(LegacyMechanism::OpenVpnTls12WithoutEms));
+        used.extend(
+            (self.derivation == KeyDerivation::Tls1Prf)
+                .then_some(LegacyMechanism::OpenVpnTls1PrfDataKeys),
+        );
+        used
+    }
+
     fn export_keys(&self) -> Result<KeyMaterial, VpnError> {
         self.tls
             .export_keying_material(Zeroizing::new([0u8; KEY_MATERIAL_LEN]), EKM_LABEL, None)
@@ -447,11 +546,31 @@ impl KeySlot {
         match name {
             "PUSH_REPLY" if self.phase == Phase::Push => {
                 let mut push = push::parse(text).map_err(VpnError::from)?;
+                if !push.tls_ekm {
+                    if !self.policy.allows(LegacyMechanism::OpenVpnTls1PrfDataKeys) {
+                        return Err(VpnError::Rejected(format!(
+                            "server did not agree to TLS-EKM key derivation (OpenVPN 2.5 or \
+                             later required, or the {} opt-in)",
+                            LegacyMechanism::OpenVpnTls1PrfDataKeys
+                        ))
+                        .into());
+                    }
+                    self.derivation = KeyDerivation::Tls1Prf;
+                }
+                // Only a server too old for TLS-EKM may leave the cipher out of the push.
+                let named = push.cipher_pushed
+                    || (self.derivation == KeyDerivation::Tls1Prf && self.options_cipher);
+                if !named {
+                    return Err(
+                        VpnError::Rejected("server pushed no data-channel cipher".into()).into(),
+                    );
+                }
                 self.auth_token = Some(std::mem::take(&mut push.auth_token));
-                let keys = self.export_keys()?;
+                let keys = self.derive_keys()?;
                 self.established = Some(Established {
                     push,
                     keys,
+                    legacy: self.legacy(),
                     tls_version: self.tls.protocol_version(),
                 });
                 self.phase = Phase::Established;
@@ -605,6 +724,8 @@ pub(crate) struct ControlChannel {
     drops: ControlDrops,
     /// Username and password or token for every key method 2; `None` sends none.
     credentials: Option<Credentials>,
+    /// The legacy mechanisms every key of this session may use.
+    policy: SecurityPolicy,
 }
 
 impl ControlChannel {
@@ -680,12 +801,19 @@ impl ControlChannel {
             rekey: rekey::Rekey::new(),
             drops: ControlDrops::default(),
             credentials: None,
+            policy: SecurityPolicy::STRICT,
         })
     }
 
     /// Sends `credentials` in every key method 2 from now on; call before the handshake.
     pub(crate) fn set_credentials(&mut self, credentials: Credentials) {
         self.credentials = Some(credentials);
+    }
+
+    /// Allows the legacy mechanisms of `policy`; call before the handshake.
+    pub(crate) fn set_security_policy(&mut self, policy: SecurityPolicy) {
+        self.policy = policy;
+        self.current.policy = policy;
     }
 
     /// The session's credentials, for tests.

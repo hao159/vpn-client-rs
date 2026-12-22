@@ -14,7 +14,7 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, TrustAnchor, UnixTime};
 use rustls::{CertificateError, ClientConfig, DigitallySignedStruct, OtherError, SignatureScheme};
-use vpn_core::VpnError;
+use vpn_core::{LegacyMechanism, SecurityPolicy, VpnError};
 use webpki::{EndEntityCert, KeyUsage};
 
 /// DER contents of the serverAuth key purpose OID 1.3.6.1.5.5.7.3.1.
@@ -214,7 +214,8 @@ fn common_name(mut name: &[u8]) -> Option<&[u8]> {
 }
 
 /// TLS client configuration for one OpenVPN connection: ring provider, TLS 1.3 and
-/// 1.2, Extended Master Secret required for 1.2, no resumption (every key negotiation
+/// 1.2, Extended Master Secret required for 1.2 unless `policy` allows a server without
+/// it, no resumption (every key negotiation
 /// authenticates in full), and [`ServerVerifier`]. With `client_cert` (chain and key)
 /// the client authenticates with that certificate; without it, a server that requests
 /// a certificate gets an empty one, as from openvpn without `cert` and `key`.
@@ -222,6 +223,7 @@ pub(crate) fn client_config(
     ca: &[CertificateDer<'static>],
     client_cert: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>,
     expected_cn: Option<String>,
+    policy: SecurityPolicy,
 ) -> Result<Arc<ClientConfig>, VpnError> {
     let provider = provider();
     let verifier = Arc::new(ServerVerifier::new(ca, expected_cn, &provider)?);
@@ -237,9 +239,76 @@ pub(crate) fn client_config(
         None => builder.with_no_client_auth(),
     };
     cfg.resumption = Resumption::disabled();
-    cfg.require_ems = true;
+    cfg.require_ems = !policy.allows(LegacyMechanism::OpenVpnTls12WithoutEms);
     cfg.enable_sni = false;
     Ok(Arc::new(cfg))
+}
+
+/// Watches the start of the server's first TLS flight for whether its ServerHello
+/// acknowledges the Extended Master Secret, which rustls does not report. The answer is
+/// only as good as the handshake: use it after the handshake completed, which proves the
+/// ServerHello was not altered.
+#[derive(Debug, Default)]
+pub(crate) struct EmsWatch {
+    seen: Vec<u8>,
+    acknowledged: Option<bool>,
+}
+
+impl EmsWatch {
+    /// Most bytes kept while waiting for the end of the ServerHello.
+    const LIMIT: usize = 2048;
+
+    /// Takes the next bytes the server sent.
+    pub(crate) fn feed(&mut self, data: &[u8]) {
+        if self.acknowledged.is_some() || self.seen.len() >= Self::LIMIT {
+            return;
+        }
+        self.seen.extend_from_slice(data);
+        self.acknowledged = server_hello_ems(&self.seen);
+    }
+
+    /// Whether the ServerHello carried the extension; `None` if it was not understood.
+    pub(crate) fn acknowledged(&self) -> Option<bool> {
+        self.acknowledged
+    }
+}
+
+/// Whether the ServerHello at the start of `flight` (TLS records) has the
+/// extended_master_secret extension (RFC 7627 §5.1); `None` until it is complete.
+fn server_hello_ems(flight: &[u8]) -> Option<bool> {
+    const HANDSHAKE: u8 = 22;
+    const SERVER_HELLO: u8 = 2;
+    const EXTENDED_MASTER_SECRET: u16 = 23;
+    let u16_at = |b: &[u8]| Some(u16::from_be_bytes(*b.first_chunk()?));
+    // A ServerHello may span records: join their payloads.
+    let (mut handshake, mut rest) = (Vec::new(), flight);
+    while let [HANDSHAKE, _, _, hi, lo, tail @ ..] = rest {
+        let len = usize::from(u16::from_be_bytes([*hi, *lo]));
+        handshake.extend_from_slice(tail.get(..len)?);
+        rest = &tail[len..];
+        let [SERVER_HELLO, a, b, c, body @ ..] = handshake.as_slice() else {
+            continue;
+        };
+        let len = usize::try_from(u32::from_be_bytes([0, *a, *b, *c])).ok()?;
+        let Some(body) = body.get(..len) else {
+            continue;
+        };
+        // legacy_version 2, random 32, session id, cipher suite 2, compression 1.
+        let after_id = body.get(35 + usize::from(*body.get(34)?)..)?;
+        let extensions = after_id.get(3..)?;
+        if extensions.is_empty() {
+            return Some(false);
+        }
+        let mut list = extensions.get(2..2 + usize::from(u16_at(extensions)?))?;
+        while !list.is_empty() {
+            if u16_at(list)? == EXTENDED_MASTER_SECRET {
+                return Some(true);
+            }
+            list = list.get(4 + usize::from(u16_at(list.get(2..)?)?)..)?;
+        }
+        return Some(false);
+    }
+    None
 }
 
 #[cfg(test)]
@@ -451,5 +520,130 @@ pub(crate) mod tests {
         assert_eq!(common_name(&name), Some(&b"abc"[..]));
         assert_eq!(common_name(&name[..12]), None);
         assert_eq!(common_name(&name[..20]), None);
+    }
+
+    /// Runs `config` against `openssl s_server` over TLS 1.2 with `extra` options: the
+    /// handshake result, and what the ServerHello said about the Extended Master Secret.
+    #[cfg(unix)]
+    fn against_openssl(policy: SecurityPolicy, extra: &[&str]) -> (Result<(), String>, EmsWatch) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::process::{Command, Stdio};
+
+        let ca = TestCa::new("ca");
+        let leaf = ca.server();
+        let dir =
+            std::env::temp_dir().join(format!("vpnrs-ems-{}-{}", std::process::id(), extra.len()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (cert, key) = (dir.join("cert.pem"), dir.join("key.pem"));
+        std::fs::write(&cert, &leaf.pem).unwrap();
+        std::fs::write(&key, leaf.key.serialize_pem()).unwrap();
+        let mut server = Command::new("openssl")
+            .args([
+                "s_server",
+                "-accept",
+                "127.0.0.1:0",
+                "-tls1_2",
+                "-naccept",
+                "1",
+            ])
+            .args(extra)
+            .arg("-cert")
+            .arg(&cert)
+            .arg("-key")
+            .arg(&key)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("openssl is installed");
+        let mut lines = BufReader::new(server.stdout.take().unwrap()).lines();
+        let port = lines
+            .by_ref()
+            .map_while(Result::ok)
+            .find_map(|l| {
+                l.strip_prefix("ACCEPT ")?
+                    .rsplit(':')
+                    .next()?
+                    .parse::<u16>()
+                    .ok()
+            })
+            .expect("the listening port");
+
+        let config = client_config(
+            std::slice::from_ref(&ca.cert),
+            None,
+            Some("server".into()),
+            policy,
+        )
+        .unwrap();
+        let name = ServerName::IpAddress(std::net::IpAddr::from([127, 0, 0, 1]).into());
+        let mut tls = rustls::ClientConnection::new(config, name).unwrap();
+        let mut tcp = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut watch = EmsWatch::default();
+        let mut run = || {
+            while tls.is_handshaking() {
+                let mut out = Vec::new();
+                while tls.wants_write() {
+                    tls.write_tls(&mut out).unwrap();
+                }
+                tcp.write_all(&out).map_err(|e| e.to_string())?;
+                let mut buf = [0; 997];
+                let n = tcp.read(&mut buf).map_err(|e| e.to_string())?;
+                if n == 0 {
+                    return Err("closed".to_owned());
+                }
+                watch.feed(&buf[..n]);
+                let mut rd = &buf[..n];
+                while !rd.is_empty() {
+                    tls.read_tls(&mut rd).unwrap();
+                    tls.process_new_packets().map_err(|e| e.to_string())?;
+                }
+            }
+            Ok(())
+        };
+        let result = run();
+        drop(tcp);
+        let _ = server.kill();
+        let _ = server.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        (result, watch)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tls12_server_without_ems_needs_the_opt_in() {
+        let allowed = SecurityPolicy::STRICT.allow(LegacyMechanism::OpenVpnTls12WithoutEms);
+        let other = SecurityPolicy::STRICT.allow(LegacyMechanism::OpenVpnTls1PrfDataKeys);
+        for refused in [SecurityPolicy::STRICT, other] {
+            let error = against_openssl(refused, &["-no_ems"]).0.unwrap_err();
+            assert!(error.contains("ExtendedMasterSecret"), "{error}");
+        }
+        let (result, watch) = against_openssl(allowed, &["-no_ems"]);
+        assert_eq!(result, Ok(()));
+        assert_eq!(watch.acknowledged(), Some(false));
+        // With the opt-in a server that can do better still does.
+        let (result, watch) = against_openssl(allowed, &[]);
+        assert_eq!(result, Ok(()));
+        assert_eq!(watch.acknowledged(), Some(true));
+    }
+
+    #[test]
+    fn a_partial_or_foreign_flight_says_nothing_about_ems() {
+        for flight in [
+            &[][..],
+            &[22, 3, 3],
+            &[22, 3, 3, 0, 4, 1, 0, 0, 0],
+            &[21, 3, 3, 0, 2, 2, 40],
+        ] {
+            let mut watch = EmsWatch::default();
+            watch.feed(flight);
+            assert_eq!(watch.acknowledged(), None, "{flight:?}");
+        }
+        let mut watch = EmsWatch::default();
+        for _ in 0..100 {
+            watch.feed(&[22; 100]);
+        }
+        assert!(watch.seen.len() <= EmsWatch::LIMIT + 100);
     }
 }
