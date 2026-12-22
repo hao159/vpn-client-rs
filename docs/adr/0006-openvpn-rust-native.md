@@ -26,7 +26,7 @@ The roadmap asks whether and how to support OpenVPN, comparing a Rust-native imp
   - TLS 1.3, and TLS 1.2 only with the Extended Master Secret extension. A TLS 1.2 server that does not negotiate EMS is refused, because without EMS the TLS 1.2 exporter is not bound to the full handshake (RFC 7627).
   - Data-channel keys from TLS keying material export (TLS-EKM) only. The client aborts the connect when the server does not agree to EKM.
   - AES-256-GCM as the only data-channel cipher.
-  - `DATA_V2` packets with the pushed peer-id.
+  - `DATA_V2` packets with the pushed peer-id. (Amended 2026-12: `DATA_V1` when the server pushes none; same cipher, keys and replay window.)
   - A 64-packet replay window.
   - `ping` keepalives and `ping-restart` detection.
   - Compression is refused: any pushed `comp-lzo` or `compress` option fails the connect.

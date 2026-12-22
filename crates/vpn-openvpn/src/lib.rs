@@ -1,6 +1,6 @@
 //! Experimental OpenVPN backend for vpn-client-rs: UDP transport, certificate and
 //! username/password authentication, TLS-EKM data keys and AES-256-GCM `DATA_V2`
-//! packets, in userspace.
+//! packets (`DATA_V1` when the server assigns no peer id), in userspace.
 //!
 //! The control channel (`control`) is sans-I/O; the engine owns the UDP socket and
 //! moves decrypted IP packets over the packet channel to an in-process network stack.

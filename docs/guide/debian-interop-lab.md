@@ -11,17 +11,17 @@ names. `lab.sh` creates them in `$VPNRS_LAB_DIR` (default `~/vpnrs-lab`, mode 07
 
 ```text
                        management LAN                       private LAN 172.30.54.0/24
-client host ── router ── 10.222.1.0/24 ──┬─ vpn-strongswan .245 ── .110 ─┐
-                                         ├─ vpn-openvpn    .246 ── .111 ─┤
-                                         ├─ vpn-wireguard  .247 ── .112 ─┤
-                                         ├─ vpn-softether  .248 ── .113 ─┼── target .10
-                                         ├─ vpn-ocserv     .249 ── .114 ─┤   echo 7, HTTP 80,
-                                         ├─ vpn-libreswan  .252 ── .115 ─┤   DNS 53, iperf3 5201
-                                         └─ vpn-l2tp       .251 ── .116 ─┘
+client host ── router ───────────────────┬─ vpn-strongswan ───── .110 ─┐
+                                         ├─ vpn-openvpn    ───── .111 ─┤
+                                         ├─ vpn-wireguard  ───── .112 ─┤
+                                         ├─ vpn-softether  ───── .113 ─┼── target .10
+                                         ├─ vpn-ocserv     ───── .114 ─┤   echo 7, HTTP 80,
+                                         ├─ vpn-libreswan  ───── .115 ─┤   DNS 53, iperf3 5201
+                                         └─ vpn-l2tp       ───── .116 ─┘
 ```
 
-- The client reaches only the management addresses. The path carries 1420 bytes, less than
-  Ethernet, which the MTU tests depend on.
+- The client reaches only the management addresses, which the OpenSSH config
+  names. The path carries 1420 bytes, less than Ethernet, which the MTU tests depend on.
 - A server forwards between its tunnels and the private LAN, nothing else, and translates
   nothing. The target sees the tunnel address and routes back by itself.
 - The target has one interface per lab LAN and accepts a packet only on the interface that
@@ -45,7 +45,7 @@ hosts `vpn-SERVER` and `lab-target`. The host that runs `lab.sh` needs Docker to
 SoftEther and to run the stock clients; no server uses it.
 
 ```sh
-cd scripts/interop/debian-lab
+cd scripts/interop/debian-lab            # the commands on this page start here
 ./lab.sh check                             # changes nothing
 ./lab.sh keys                              # passwords, keys, lab CA
 ssh -F ~/.ssh/config.vpnrs-debian lab-target sh -s < target-networks.sh
@@ -92,4 +92,6 @@ process of its own. `ipv6::` shares the WireGuard server. `together::` uses all 
 run it alone; `VPNRS_SOAK_SECS` and `VPNRS_CYCLES` make it longer.
 
 [path.sh](../../scripts/interop/debian-lab/path.sh) runs `together::one_session_over_the_given_path` behind `netem` and two
-address translations, inside a container.
+address translations, inside a container, and needs the compiled test binary; its header shows the
+command. With `VPNRS_RATE=1`, `reference.sh` also measures a download of 64 MiB, which
+`together::download_rate` does for the library.

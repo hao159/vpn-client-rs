@@ -97,6 +97,20 @@ $ref --device /dev/ppp vpnrs-routeros-ref /ref/sstp.sh
 $ref vpnrs-routeros-ref /ref/radius-eap.sh                             # needs a RADIUS client entry for this host
 ```
 
+## RouterOS 6
+
+A second router with RouterOS 6.49 sits beside VPN-LAB and is reached through the same
+port forwards on IPS-LAB, on other ports.
+
+```sh
+scripts/interop/routeros/lab.sh provision v6 && scripts/interop/routeros/lab.sh profiles-v6
+export VPNRS_ROUTEROS6_PROFILES=~/vpnrs-lab/profiles-v6 VPNRS_ROUTEROS_SSH_CONFIG=~/.ssh/config.vpnrs-lab
+cargo test -p vpn-client-rs --features testing,openvpn,ipsec,sstp,l2tp,anyconnect --test routeros6_lab -- --ignored --test-threads=1
+scripts/interop/routeros/lab.sh cleanup-v6
+```
+
+Results: [Debian interop report](../../../docs/reports/interop-debian-lab-2026-12.md).
+
 ## Clean up
 
 ```sh

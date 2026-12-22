@@ -49,7 +49,7 @@ Restart=on-failure
 # SoftEther registers with a public dynamic DNS and relay service by default. It may talk
 # to private addresses only.
 IPAddressDeny=any
-IPAddressAllow=localhost 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16
+IPAddressAllow=localhost 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 fc00::/7
 [Install]
 WantedBy=multi-user.target
 UNIT

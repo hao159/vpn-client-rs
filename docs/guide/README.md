@@ -10,6 +10,8 @@ How to build, configure and run vpn-client-rs, and how to use it as a library. T
 | [library.md](library.md) | Connecting from Rust: TCP, UDP, DNS, events, rebinding, interactive authentication, timeouts, many sessions |
 | [troubleshooting.md](troubleshooting.md) | Handshake timeouts, permission refusals, DNS, MTU, daemon problems, collecting logs safely |
 
+Maintainers with a lab: [debian-interop-lab.md](debian-interop-lab.md) sets up seven stock VPN servers and runs the live tests.
+
 Design records live next to this guide: [ARCHITECTURE](../ARCHITECTURE.md), [SECURITY_MODEL](../SECURITY_MODEL.md) and the [ADRs](../adr/). The API reference is the rustdoc, built locally with `cargo doc --workspace --all-features --no-deps --open`.
 
 Each page ends with the commit its commands were last checked on.
