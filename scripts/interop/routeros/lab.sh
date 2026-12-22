@@ -202,7 +202,10 @@ wg_profile() {
 }
 
 ovpn_profile() {
-    # ovpn_profile NAME PORT CA_FILE SERVER_NAME PASSWORD_FILE
+    # ovpn_profile NAME PORT CA_FILE SERVER_NAME PASSWORD_FILE [LEGACY_MECHANISM...]
+    # RouterOS 7 needs both OpenVPN mechanisms; they are the default here, `none` allows none.
+    local legacy='"openvpn-tls12-without-ems", "openvpn-tls1-prf-data-keys"'
+    case "${6:-}" in none) legacy= ;; ?*) legacy="\"$6\"" ;; esac
     {
         echo 'protocol = "openvpn"'
         echo
@@ -210,6 +213,7 @@ ovpn_profile() {
         echo "remotes = [\"$ENDPOINT:$2\"]"
         echo "ca_file = \"$3\""
         echo "verify_x509_name = \"$4\""
+        echo "allow_legacy = [$legacy]"
         echo
         echo '[openvpn.user_auth]'
         echo 'username = "vpnrs-ovpn"'
@@ -218,7 +222,7 @@ ovpn_profile() {
 }
 
 ipsec_profile() {
-    # ipsec_profile NAME CA_FILE GATEWAY_ID PASSWORD_FILE [EXTRA_LINE]
+    # ipsec_profile NAME CA_FILE GATEWAY_ID PASSWORD_FILE
     {
         echo 'protocol = "ipsec"'
         echo
@@ -229,10 +233,6 @@ ipsec_profile() {
         echo 'eap_identity = "alice@vpnrs.test"'
         echo "password_file = \"$4\""
         echo 'dpd_interval_secs = 15'
-        # Diagnostic only: RouterOS has no AES-GCM IKE SA, and the default offer has
-        # nothing else. This adds AES-CBC/HMAC-SHA2 (and FortiGate's RSA-SHA1 AUTH).
-        [ -z "${VPNRS_LAB_IPSEC_COMPAT:-}" ] || echo 'fortigate_compat = true'
-        [ -z "${5:-}" ] || echo "$5"
     } | write_file 644 "$PROFILES/$1.toml"
 }
 
@@ -250,6 +250,8 @@ cmd_profiles() {
         cp "$SECRETS/OVPN_PASSWORD" "$PROFILES/ovpn.pass"; cp "$SECRETS/WRONG_PASSWORD" "$PROFILES/wrong.pass"
         chmod 600 "$PROFILES/ovpn.pass" "$PROFILES/wrong.pass"
         ovpn_profile ovpn-split 1194 lab-ca.pem vpn.vpnrs.test ovpn.pass
+        ovpn_profile ovpn-strict 1194 lab-ca.pem vpn.vpnrs.test ovpn.pass none
+        ovpn_profile ovpn-ems-only 1194 lab-ca.pem vpn.vpnrs.test ovpn.pass openvpn-tls12-without-ems
         ovpn_profile ovpn-full 1195 lab-ca.pem vpn.vpnrs.test ovpn.pass
         ovpn_profile ovpn-wrong-password 1194 lab-ca.pem vpn.vpnrs.test wrong.pass
         ovpn_profile ovpn-rogue-ca 1194 rogue-ca.pem vpn.vpnrs.test ovpn.pass

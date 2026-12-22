@@ -78,11 +78,6 @@ cargo test -p vpn-client-rs --features sstp      --test routeros_lab -- --ignore
 The outage tests disable VPN-LAB's `pppoe-wan` for `VPNRS_ROUTEROS_CUT_SECS`
 (default 20) and enable it again, even when the test fails.
 
-`VPNRS_LAB_IPSEC_COMPAT=1 VPNRS_LAB_PROFILES=~/vpnrs-lab/profiles-diag lab.sh profiles`
-writes IKEv2 profiles with `fortigate_compat`, which adds AES-CBC/HMAC-SHA2 to
-the IKE offer and also accepts RSA-SHA1 AUTH. They are a diagnostic only, not
-a supported configuration; see the report.
-
 Reference clients run in a Docker image built from [reference/Dockerfile](reference/Dockerfile):
 
 ```sh

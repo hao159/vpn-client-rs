@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::{sleep, timeout};
 use vpn_client::{
-    ConnectConfig, ConnectOptions, Profile, ReconnectPolicy, Session, SessionState, VpnClient,
+    ConnectConfig, ConnectOptions, LegacyMechanism, Profile, ReconnectPolicy, Session,
+    SessionEvent, SessionState, VpnClient,
 };
 use vpn_core::SessionOptions;
 
@@ -87,6 +88,21 @@ fn lab(host: &str, command: &str) -> String {
     String::from_utf8_lossy(&out.stdout).replace('\r', "")
 }
 
+/// The legacy mechanisms a session of `profile` reports, in order.
+async fn legacy_warnings(profile: &str) -> Vec<LegacyMechanism> {
+    let mut session = connect(profile).await;
+    let mut events = session.take_events().expect("events");
+    session.disconnect().await.expect("disconnect");
+    let mut seen = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let SessionEvent::SecurityWarning(warning) = event {
+            println!("{profile}: {warning}");
+            seen.push(warning.mechanism);
+        }
+    }
+    seen
+}
+
 fn nonce() -> String {
     format!(
         "{:x}",
@@ -141,21 +157,27 @@ async fn tcp_echo(session: &Session, payload: &[u8]) -> Result<(), String> {
 }
 
 async fn udp_echo(session: &Session, payload: &[u8]) -> Result<(), String> {
+    // One lost datagram on a 1 Mbps CHR link is not a failure; three are.
+    udp_echo_within(session, payload, 3).await.map(|_| ())
+}
+
+/// Sends `payload` to the UDP echo service until it comes back intact, at most `tries`
+/// times; the number of datagrams lost before that.
+async fn udp_echo_within(session: &Session, payload: &[u8], tries: u32) -> Result<u32, String> {
     let socket = session
         .udp_bind("0.0.0.0:0".parse().unwrap())
         .map_err(|e| e.to_string())?;
     let peer = SocketAddr::new(TARGET.into(), 7);
     let mut buf = vec![0u8; 2048];
-    // One lost datagram on a 1 Mbps CHR link is not a failure; three are.
-    for _ in 0..3 {
+    for lost in 0..tries {
         socket
             .send_to(payload, peer)
             .await
             .map_err(|e| e.to_string())?;
-        if let Ok(Ok((n, from))) = timeout(Duration::from_secs(3), socket.recv_from(&mut buf)).await
+        if let Ok(Ok((n, from))) = timeout(Duration::from_secs(2), socket.recv_from(&mut buf)).await
         {
             return if from == peer && &buf[..n] == payload {
-                Ok(())
+                Ok(lost)
             } else {
                 Err("udp reply differs".into())
             };
@@ -228,12 +250,23 @@ async fn assert_unrouted(session: &Session, addr: SocketAddr) {
 }
 
 /// The largest UDP payload that fits the tunnel MTU crosses intact; one byte more is refused.
+///
+/// The path from the test host to the lab carries 1420 bytes, less than such a datagram
+/// needs once encapsulated. The gateway and the target each learn that from an ICMP error
+/// that costs them one datagram, and forget it after ten minutes, so the first datagrams
+/// may be lost. Once the path is known, none may be.
 async fn assert_mtu(session: &Session) {
     let mtu = usize::from(session.tunnel_config().mtu);
     let fits = vec![b'm'; mtu - 28];
-    udp_echo(session, &fits)
+    let lost = udp_echo_within(session, &fits, 6)
         .await
         .unwrap_or_else(|e| panic!("udp at mtu {mtu}: {e}"));
+    println!("udp at mtu {mtu}: {lost} datagrams lost while the path MTU was learned");
+    for _ in 0..5 {
+        udp_echo_within(session, &fits, 2)
+            .await
+            .unwrap_or_else(|e| panic!("udp at mtu {mtu} on a known path: {e}"));
+    }
     let socket = session.udp_bind("0.0.0.0:0".parse().unwrap()).unwrap();
     let too_big = vec![b'm'; mtu - 27];
     assert!(
@@ -478,6 +511,26 @@ mod openvpn {
         refused(&["ovpn-wrong-password", "ovpn-rogue-ca", "ovpn-wrong-name"]).await;
     }
 
+    /// RouterOS needs both legacy mechanisms; each is refused without its own opt-in, and
+    /// both are reported when used.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the RouterOS lab"]
+    async fn legacy_mechanisms_need_their_opt_ins_and_are_reported() {
+        let errors = refused(&["ovpn-strict", "ovpn-ems-only"]).await;
+        assert!(errors[0].contains("ExtendedMasterSecret"), "{errors:?}");
+        assert!(
+            errors[1].contains("openvpn-tls1-prf-data-keys"),
+            "{errors:?}"
+        );
+        assert_eq!(
+            legacy_warnings("ovpn-split").await,
+            [
+                LegacyMechanism::OpenVpnTls12WithoutEms,
+                LegacyMechanism::OpenVpnTls1PrfDataKeys
+            ]
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs the RouterOS lab"]
     async fn two_concurrent_sessions() {
@@ -514,6 +567,33 @@ mod ipsec {
     #[ignore = "needs the RouterOS lab"]
     async fn split_tunnel_traffic_mtu_and_host_untouched() {
         split_suite("ipsec-split").await;
+    }
+
+    /// With a tunnel MTU that fits the path once encapsulated, no datagram is lost even
+    /// when neither the gateway nor the target knows the path yet.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the RouterOS lab"]
+    async fn a_tunnel_mtu_that_fits_the_path_loses_nothing() {
+        tracing();
+        let ConnectConfig::Ipsec(mut config) = config("ipsec-split") else {
+            panic!("not an IPsec profile")
+        };
+        config.mtu = 1350;
+        let session = VpnClient::new()
+            .connect(ConnectConfig::Ipsec(config), ConnectOptions::default())
+            .await
+            .expect("connect");
+        lab("lab-target", "ip route flush cache");
+        for i in 0..20 {
+            let lost = udp_echo_within(&session, &[b'p'; 1350 - 28], 1).await;
+            assert_eq!(lost, Ok(0), "datagram {i}");
+        }
+        let learned = lab("lab-target", "ip route show cache");
+        assert!(
+            !learned.contains("mtu"),
+            "the path was too narrow: {learned}"
+        );
+        session.disconnect().await.expect("disconnect");
     }
 
     #[tokio::test(flavor = "multi_thread")]
