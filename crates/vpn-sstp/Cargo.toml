@@ -32,5 +32,6 @@ tokio.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+vpn-ppp-eap = { path = "../vpn-ppp-eap", version = "0.1.0", features = ["testing"] }
 rcgen.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

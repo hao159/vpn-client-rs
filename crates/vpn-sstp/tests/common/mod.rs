@@ -255,11 +255,6 @@ pub(super) async fn eap(io: &mut impl Socket, tls: &mut ServerConnection, retry:
 }
 
 pub(super) async fn verify_binding(io: &mut impl Socket, tls: &ServerConnection, leaf: [u8; 32]) {
-    let mut pkt = frame(io).await;
-    assert_eq!(pkt.len(), 112);
-    assert_eq!(&pkt[..8], &[16, 1, 0, 112, 0, 4, 0, 1]);
-    assert_eq!(&pkt[16..48], &[0x91; 32]);
-    assert_eq!(&pkt[48..80], &leaf);
     let mut exporter = Zeroizing::new([0; 128]);
     tls.export_keying_material(
         &mut exporter[..],
@@ -267,7 +262,16 @@ pub(super) async fn verify_binding(io: &mut impl Socket, tls: &ServerConnection,
         Some(&[13]),
     )
     .unwrap();
-    let hlak = hmac::Key::new(hmac::HMAC_SHA256, &exporter[..32]);
+    assert_binding(frame(io).await, &exporter[..32], leaf);
+}
+
+/// `pkt` is the Call Connected message keyed with the higher-layer key `hlak`.
+pub(super) fn assert_binding(mut pkt: Vec<u8>, hlak: &[u8], leaf: [u8; 32]) {
+    assert_eq!(pkt.len(), 112);
+    assert_eq!(&pkt[..8], &[16, 1, 0, 112, 0, 4, 0, 1]);
+    assert_eq!(&pkt[16..48], &[0x91; 32]);
+    assert_eq!(&pkt[48..80], &leaf);
+    let hlak = hmac::Key::new(hmac::HMAC_SHA256, hlak);
     let cmk = hmac::sign(&hlak, b"SSTP inner method derived CMK\x20\x00\x01");
     let expected = hmac::Key::new(hmac::HMAC_SHA256, cmk.as_ref());
     let received = pkt[80..].to_vec();

@@ -5,7 +5,8 @@
 //! Each connect attempt runs IKE_SA_INIT and IKE_AUTH with the IPsec section's gateway
 //! certificate and EAP credentials, starts the driver on the transport child, and then
 //! the L2TP/PPP session over the driver's packet channel. The PPP layer authenticates
-//! separately, with its own EAP-TLS identities; neither layer stands in for the other.
+//! separately, with its own EAP-TLS identities, or with MS-CHAPv2 when the connection's
+//! policy allows that legacy mechanism; neither layer stands in for the other.
 //! The tunnel is published once IPCP completes.
 //!
 //! Errors of a connect attempt: PPP authentication and other refusals are
@@ -26,10 +27,10 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use vpn_core::{
-    Capabilities, EngineContext, EstablishedTunnel, OperatingMode, ProtocolKind, SessionEvent,
-    VpnEngine, VpnError, packet_channel,
+    Capabilities, EngineContext, EstablishedTunnel, LegacyMechanism, OperatingMode, ProtocolKind,
+    SessionEvent, VpnEngine, VpnError, packet_channel,
 };
-use vpn_l2tp::{EapTls, Gateway, Ids, PeerFactory};
+use vpn_l2tp::{EapTls, Gateway, Ids, PeerFactory, PppAuth};
 
 use crate::config::IpsecConfig;
 use crate::driver::{self, BUF_SIZE, ChildKind, DriverParams, Lifetimes};
@@ -47,11 +48,13 @@ const DRIVER_STOP: Duration = Duration::from_secs(5);
 /// Settings of one L2TP/IPsec connection.
 pub struct L2tpConfig {
     /// The IKEv2 gateway and its EAP-MSCHAPv2 credentials, as for [`crate::IpsecEngine`].
-    /// Its `mtu` is not used: the transport child is sized for the L2TP tunnel.
+    /// Its `mtu` is not used: the transport child is sized for the L2TP tunnel. Its
+    /// `security` policy covers the whole connection, PPP included.
     pub ipsec: IpsecConfig,
-    /// The PPP EAP-TLS identities: the authentication server's name and CA, and our
-    /// certificate chain and key.
-    pub ppp: EapTls,
+    /// The PPP EAP-TLS identities (the authentication server's name and CA, our
+    /// certificate chain and key), or MS-CHAPv2 credentials, which need
+    /// [`LegacyMechanism::PppMschapv2`] in `ipsec.security`.
+    pub ppp: PppAuth,
     /// IPv4 networks routed through the tunnel: 1 to 64 canonical networks, none of them
     /// a default route. IPCP assigns an address and DNS, never routes.
     pub routes: Vec<Ipv4Net>,
@@ -61,10 +64,10 @@ pub struct L2tpConfig {
 
 impl L2tpConfig {
     /// A configuration with the default local port.
-    pub fn new(ipsec: IpsecConfig, ppp: EapTls, routes: Vec<Ipv4Net>) -> Self {
+    pub fn new(ipsec: IpsecConfig, ppp: impl Into<PppAuth>, routes: Vec<Ipv4Net>) -> Self {
         Self {
             ipsec,
-            ppp,
+            ppp: ppp.into(),
             routes,
             local_port: L2TP_PORT,
         }
@@ -72,7 +75,13 @@ impl L2tpConfig {
 
     /// Checks every field; fails on anything unusable.
     pub fn validate(&self) -> Result<(), VpnError> {
-        self.ipsec.validate()?;
+        self.ipsec.validate_for(
+            &[
+                LegacyMechanism::IkeRsaSha1Auth,
+                LegacyMechanism::PppMschapv2,
+            ],
+            "an L2TP/IPsec tunnel",
+        )?;
         if !(1..=64).contains(&self.routes.len())
             || self
                 .routes
@@ -89,21 +98,31 @@ impl L2tpConfig {
         if self.local_port == 0 {
             return Err(VpnError::Config("L2TP local_port must not be 0".into()));
         }
-        PeerFactory::with_policy(copy_auth(&self.ppp), L2TP_EAP_POLICY)
-            .map_err(|_| VpnError::Config("invalid L2TP PPP EAP-TLS configuration".into()))?;
-        Ok(())
+        match copy_auth(&self.ppp) {
+            PppAuth::EapTls(auth) => PeerFactory::with_policy(auth, L2TP_EAP_POLICY)
+                .map(drop)
+                .map_err(|_| VpnError::Config("invalid L2TP PPP EAP-TLS configuration".into())),
+            PppAuth::Mschapv2(_) => self
+                .ipsec
+                .security
+                .require(LegacyMechanism::PppMschapv2, "PPP MS-CHAPv2"),
+        }
     }
 }
 
 impl fmt::Debug for L2tpConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("L2tpConfig")
-            .field("ipsec", &self.ipsec)
-            .field("ppp_identity", &self.ppp.identity)
-            .field("ppp_server_name", &self.ppp.server.name)
-            .field("ppp_certificates", &self.ppp.chain.len())
-            .field("ppp_private_key", &"<redacted>")
-            .field("routes", &self.routes)
+        let mut out = f.debug_struct("L2tpConfig");
+        out.field("ipsec", &self.ipsec);
+        match &self.ppp {
+            PppAuth::EapTls(auth) => out
+                .field("ppp_identity", &auth.identity)
+                .field("ppp_server_name", &auth.server.name)
+                .field("ppp_certificates", &auth.chain.len())
+                .field("ppp_private_key", &"<redacted>"),
+            PppAuth::Mschapv2(credentials) => out.field("ppp_mschapv2", credentials),
+        };
+        out.field("routes", &self.routes)
             .field("local_port", &self.local_port)
             .finish()
     }
@@ -111,8 +130,12 @@ impl fmt::Debug for L2tpConfig {
 
 /// A fresh copy of the PPP identities for one attempt: each attempt starts its own
 /// EAP-TLS peer, and no TLS state is shared between attempts.
-fn copy_auth(auth: &EapTls) -> EapTls {
-    EapTls {
+fn copy_auth(auth: &PppAuth) -> PppAuth {
+    let auth = match auth {
+        PppAuth::EapTls(auth) => auth,
+        PppAuth::Mschapv2(credentials) => return credentials.clone().into(),
+    };
+    PppAuth::EapTls(EapTls {
         identity: auth.identity.clone(),
         server: Gateway {
             name: auth.server.name.clone(),
@@ -120,7 +143,7 @@ fn copy_auth(auth: &EapTls) -> EapTls {
         },
         chain: auth.chain.clone(),
         private_key: auth.private_key.clone_key(),
-    }
+    })
 }
 
 /// Userspace L2TP/IPsec client engine for one gateway (experimental).
@@ -341,6 +364,10 @@ impl VpnEngine for L2tpEngine {
             "ikev2 handshake for the L2TP transport child completed"
         );
 
+        let mut legacy = ike.legacy.clone();
+        if matches!(config.ppp, PppAuth::Mschapv2(_)) {
+            legacy.push(LegacyMechanism::PppMschapv2);
+        }
         let (session_side, driver_side) = packet_channel(ctx.packet_capacity);
         let driver_cancel = CancellationToken::new();
         let driver = tokio::spawn(driver::run_with_kind(
@@ -403,6 +430,9 @@ impl VpnEngine for L2tpEngine {
         };
         abandon.disarm();
         let _ = ctx.events.try_send(SessionEvent::HandshakeCompleted);
+        for mechanism in legacy {
+            ctx.warn_legacy(mechanism);
+        }
         Ok(EstablishedTunnel {
             config: tunnel,
             packets,

@@ -1,7 +1,7 @@
 //! In-memory peer with real ephemeral TLS identities. The opaque transport
 //! is a test double for the ESP boundary, not an ESP implementation.
 use super::*;
-use crate::{Gateway, Ids, Message, wire};
+use crate::{ChapCredentials, EapTls, Gateway, Ids, Message, wire};
 use rustls::ServerConnection;
 use std::{
     cell::RefCell,
@@ -13,6 +13,7 @@ use std::{
 #[path = "../../tests/common/eap_tls.rs"]
 mod peer;
 use peer::identities;
+use vpn_ppp_eap::testing::ChapServer;
 
 #[derive(Default)]
 struct Channel {
@@ -82,11 +83,11 @@ struct Client {
 }
 
 impl Client {
-    fn new(auth: EapTls) -> Self {
+    fn new(auth: impl Into<PppAuth>) -> Self {
         Self::with(auth, PppOptions::default())
     }
 
-    fn with(auth: EapTls, options: PppOptions) -> Self {
+    fn with(auth: impl Into<PppAuth>, options: PppOptions) -> Self {
         let wire = Tokens::default();
         let ids = Ids {
             tunnel: nz(10),
@@ -825,4 +826,110 @@ fn an_echo_during_setup_is_answered_within_the_link_frame() {
     let reply = client.send(&echo).unwrap().unwrap();
     assert_eq!(reply.len(), 4 + LCP_REPLY_LIMIT);
     assert_eq!(&reply[..8], &[255, 3, 0xc0, 0x21, 10, 7, 0x05, 0x78]);
+}
+
+/// MRU 1450, MS-CHAPv2, magic.
+const CHAP_REQUEST: [u8; 21] = [
+    0xc0, 0x21, 1, 8, 0, 19, 1, 4, 5, 0xaa, 3, 5, 0xc2, 0x23, 0x81, 5, 6, 1, 2, 3, 4,
+];
+
+fn chap_client(password: &str) -> Client {
+    let credentials = ChapCredentials::new("user".into(), &password.to_owned().into()).unwrap();
+    Client::new(credentials)
+}
+
+/// Opens LCP with MS-CHAPv2 and returns the response to `server`'s challenge.
+fn chap_response(client: &mut Client, server: &ChapServer) -> Vec<u8> {
+    let challenge = [&CHAP[..], &server.challenge(5)].concat();
+    assert_eq!(client.send(&challenge), Ok(None), "LCP is not open");
+    let mut ack = CHAP_REQUEST;
+    ack[2] = 2;
+    assert_eq!(client.send(&CHAP_REQUEST).unwrap().unwrap()[2..], ack);
+    assert_eq!(client.send(&ACK), Ok(None));
+    let response = client.send(&challenge).unwrap().unwrap();
+    assert_eq!(response[..5], [255, 3, 0xc2, 0x23, 2]);
+    assert_eq!(client.send(&challenge), Ok(Some(response.clone())));
+    // A lost response is ours to repeat: the server may only wait.
+    let retry = client.setup.retransmit().unwrap().unwrap();
+    assert_eq!(client.wire.unwrap_ppp(retry), response);
+    response[4..].to_vec()
+}
+
+#[test]
+fn mschapv2_opens_ipcp_only_after_the_server_proved_the_password() {
+    let mut server = ChapServer::new("user", "secret");
+    let mut client = chap_client("secret");
+    let response = chap_response(&mut client, &server);
+    assert_eq!(client.send(&ADDRESS), Ok(None), "not authenticated");
+    let success = [&CHAP[..], &server.verdict(&response)].concat();
+    let mut request = client.send(&success).unwrap().unwrap();
+    assert_eq!(request, Ipcp::start(1).1);
+    assert_eq!(client.send(&success), Ok(None), "a repeated verdict");
+    request = client
+        .send(&[0x80, 0x21, 3, 1, 0, 10, 3, 6, 192, 0, 2, 2])
+        .unwrap()
+        .unwrap();
+    request[4] = 2;
+    assert_eq!(client.send(&request), Ok(None));
+    assert!(client.send(&ADDRESS).unwrap().is_some());
+    let (_, link, mut control) = client.setup.open(Instant::now()).unwrap();
+    assert_eq!(link.peer_mru, 1450);
+    assert_eq!(control.receive(&success), Ok(PppFrame::Discarded));
+}
+
+#[test]
+fn mschapv2_failures_end_the_setup() {
+    let mut server = ChapServer::new("user", "secret");
+    let mut client = chap_client("guess");
+    let response = chap_response(&mut client, &server);
+    let failure = [&CHAP[..], &server.verdict(&response)].concat();
+    let Err(PppError::Refused(text)) = client.send(&failure) else {
+        panic!("not refused");
+    };
+    assert!(text.starts_with("E=691"), "{text}");
+    assert_eq!(client.setup.phase(), Phase::Closed);
+
+    // A server that accepts anything cannot compute the proof.
+    let mut rogue = ChapServer::new("user", "other");
+    let mut client = chap_client("secret");
+    let response = chap_response(&mut client, &rogue);
+    let mut verdict = rogue.verdict(&response);
+    verdict[0] = 3;
+    assert!(rogue.keys.is_none());
+    let forged = [&CHAP[..], &verdict].concat();
+    assert_eq!(client.send(&forged), Err(PppError::Authentication));
+    assert_eq!(client.setup.phase(), Phase::Closed);
+}
+
+#[test]
+fn an_mschapv2_link_acks_no_other_authentication() {
+    // PAP, MS-CHAPv1, CHAP-MD5 and EAP are answered with MS-CHAPv2, a few times.
+    let others: [&[u8]; 4] = [
+        &[3, 4, 0xc0, 0x23],
+        &[3, 5, 0xc2, 0x23, 0x80],
+        &[3, 5, 0xc2, 0x23, 5],
+        &[3, 4, 0xc2, 0x27],
+    ];
+    let mut client = chap_client("secret");
+    for id in 0..=MAX_AUTH_NAKS {
+        let other = others[usize::from(id) % others.len()];
+        let len = 4 + other.len() as u8;
+        let request = [&[0xc0, 0x21, 1, id, 0, len], other].concat();
+        let answer = client.send(&request);
+        if id < MAX_AUTH_NAKS {
+            let nak = [255, 3, 0xc0, 0x21, 3, id, 0, 9, 3, 5, 0xc2, 0x23, 0x81];
+            assert_eq!(answer, Ok(Some(nak.to_vec())));
+        } else {
+            assert_eq!(answer, Err(PppError::Authentication));
+        }
+    }
+    // No authentication at all is refused at once.
+    let mut client = chap_client("secret");
+    assert_eq!(
+        client.send(&[0xc0, 0x21, 1, 8, 0, 4]),
+        Err(PppError::Authentication)
+    );
+    // An EAP-TLS link still refuses MS-CHAPv2.
+    let mut client = Client::new(identities(true).0);
+    assert!(client.send(&CHAP_REQUEST).is_err());
 }

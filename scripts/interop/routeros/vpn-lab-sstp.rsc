@@ -1,8 +1,8 @@
 # VPN-LAB SSTP server on TCP 4443 (443 belongs to RouterOS's reverse-proxy service),
 # tunnel 10.77.40.0/24, HTTPS certificate vpnrs-server-rsa (RouterOS SSTP has RSA suites only).
 # RouterOS 7.24 authenticates SSTP users only with PAP, CHAP, MS-CHAPv1 or MS-CHAPv2:
-# it has no EAP for PPP, so the EAP-TLS that vpn-client-rs requires is not available.
-# The server allows MS-CHAPv2 only, for the reference client.
+# it has no EAP for PPP, so vpn-client-rs needs its ppp-mschapv2 opt-in here.
+# The server allows MS-CHAPv2 only.
 /ip pool
 :if ([:len [find name=vpnrs-sstp]] = 0) do={ add name=vpnrs-sstp ranges=10.77.40.10-10.77.40.99 comment="vpnrs: sstp" }
 /ppp profile

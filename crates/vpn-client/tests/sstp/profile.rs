@@ -31,11 +31,14 @@ fn files(endpoint: SocketAddr, fixture: &Fixture) -> TempDir {
         endpoint,
         gateway_name: fixture.gateway.name.clone(),
         gateway_ca_file: "https.pem".into(),
-        eap_server_name: fixture.auth.server.name.clone(),
-        eap_ca_file: "eap.pem".into(),
-        eap_identity: fixture.auth.identity.clone(),
-        cert_file: "client.pem".into(),
-        key_file: "client.key".into(),
+        eap_server_name: Some(fixture.auth.server.name.clone()),
+        eap_ca_file: Some("eap.pem".into()),
+        eap_identity: Some(fixture.auth.identity.clone()),
+        cert_file: Some("client.pem".into()),
+        key_file: Some("client.key".into()),
+        username: None,
+        password_file: None,
+        allow_legacy: Vec::new(),
         routes: vec!["10.0.1.0/24".parse().unwrap()],
     });
     let https = pem("CERTIFICATE", &fixture.gateway.ca);
@@ -141,6 +144,35 @@ fn strict_toml_rejects_inline_secrets_host_endpoints_and_default_routes() {
         fs::write(&path, bad).unwrap();
         refusal(&dir);
     }
+}
+
+#[test]
+fn mschapv2_profile_needs_its_opt_in_and_excludes_eap_tls() {
+    let dir = files("127.0.0.1:443".parse().unwrap(), &fixture(true));
+    let path = dir.path().join("test.toml");
+    let eap = fs::read_to_string(&path).unwrap();
+    let secret = dir.path().join("ppp.password");
+    fs::write(&secret, "DO_NOT_PRINT\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let fields = "username = \"user\"\npassword_file = \"ppp.password\"\n";
+    let allow = "allow_legacy = [\"ppp-mschapv2\"]\n";
+    let base = "protocol = \"sstp\"\n[sstp]\nendpoint = \"127.0.0.1:443\"\n\
+                gateway_name = \"sstp.test\"\ngateway_ca_file = \"https.pem\"\n\
+                routes = [\"10.0.1.0/24\"]\n";
+    fs::write(&path, format!("{base}{fields}{allow}")).unwrap();
+    assert!(matches!(convert(&dir), Ok(ConnectConfig::Sstp(_))));
+    fs::write(&path, format!("{base}{fields}")).unwrap();
+    assert!(refusal(&dir).contains("ppp-mschapv2"));
+    fs::write(&path, format!("{base}{allow}")).unwrap();
+    assert!(refusal(&dir).contains("needs either"));
+    fs::write(&path, format!("{eap}{fields}{allow}")).unwrap();
+    assert!(refusal(&dir).contains("needs either"));
+    fs::write(&path, format!("{base}{fields}allow_legacy = [\"ikev1\"]\n")).unwrap();
+    assert!(refusal(&dir).contains("does not apply"));
 }
 
 #[test]

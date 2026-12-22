@@ -138,7 +138,7 @@ pub use vpn_fortissl::{
 #[cfg(feature = "ipsec")]
 pub use vpn_ipsec::{EapPassword, IpsecConfig};
 #[cfg(feature = "l2tp")]
-pub use vpn_ipsec::{L2tpConfig, L2tpEapTls, L2tpGateway};
+pub use vpn_ipsec::{L2tpConfig, L2tpEapTls, L2tpGateway, L2tpPppAuth};
 #[cfg(feature = "l2tp-lab")]
 #[doc(hidden)]
 pub use vpn_ipsec::{L2tpLabAuth, L2tpLabGateway};
@@ -147,6 +147,8 @@ pub use vpn_netstack::{TcpStream, UdpSocket};
 pub use vpn_openvpn::{
     ClientCert, ClientKey, ControlAuthConfig, OpenVpnConfig, StaticKey, TlsAuthDigest, UserAuth,
 };
+#[cfg(any(feature = "sstp", feature = "l2tp"))]
+pub use vpn_ppp_eap::ChapCredentials;
 #[cfg(feature = "sstp")]
 pub use vpn_sstp::{EapTls as SstpEapTls, Gateway as SstpGateway, SstpConfig};
 #[cfg(feature = "wireguard")]

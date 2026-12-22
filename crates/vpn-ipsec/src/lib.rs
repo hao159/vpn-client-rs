@@ -52,7 +52,9 @@ pub use engine::IpsecEngine;
 #[cfg(feature = "l2tp")]
 pub use l2tp_engine::{L2tpConfig, L2tpEngine};
 #[cfg(feature = "l2tp")]
-pub use vpn_l2tp::{EapTls as L2tpEapTls, Gateway as L2tpGateway};
+pub use vpn_l2tp::{
+    ChapCredentials, EapTls as L2tpEapTls, Gateway as L2tpGateway, PppAuth as L2tpPppAuth,
+};
 
 /// Entry points for the ignored live tests against the lab gateway. Not a stable API.
 #[doc(hidden)]

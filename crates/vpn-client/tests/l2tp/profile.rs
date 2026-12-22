@@ -26,11 +26,14 @@ fn section() -> L2tpSection {
         eap_identity: "user@example.test".into(),
         password_file: Some("ike.password".into()),
         dpd_interval_secs: Some(45),
-        ppp_identity: "anonymous".into(),
-        eap_server_name: "auth.test".into(),
-        eap_ca_file: "eap.pem".into(),
-        cert_file: "client.pem".into(),
-        key_file: "client.key".into(),
+        ppp_identity: Some("anonymous".into()),
+        eap_server_name: Some("auth.test".into()),
+        eap_ca_file: Some("eap.pem".into()),
+        cert_file: Some("client.pem".into()),
+        key_file: Some("client.key".into()),
+        ppp_username: None,
+        ppp_password_file: None,
+        allow_legacy: Vec::new(),
         routes: vec!["198.51.100.0/24".parse().unwrap()],
         local_port: Some(1702),
     }
@@ -127,9 +130,12 @@ fn checked_profile_round_trips() {
     assert_eq!(config.ipsec.eap_identity, "user@example.test");
     assert!(config.ipsec.eap_password.is_some());
     assert_eq!(config.ipsec.dpd_interval.as_secs(), 45);
-    assert_eq!(config.ppp.identity, "anonymous");
-    assert_eq!(config.ppp.server.name, "auth.test");
-    assert_eq!(config.ppp.chain.len(), 1);
+    let vpn_client::L2tpPppAuth::EapTls(ppp) = &config.ppp else {
+        panic!("not EAP-TLS");
+    };
+    assert_eq!(ppp.identity, "anonymous");
+    assert_eq!(ppp.server.name, "auth.test");
+    assert_eq!(ppp.chain.len(), 1);
     assert_eq!(config.routes, section().routes);
     assert_eq!(config.local_port, 1702);
     assert!(!format!("{config:?}").contains(PASSWORD));
@@ -151,6 +157,52 @@ fn checked_profile_round_trips() {
         config.ipsec.dpd_interval,
         vpn_client::IpsecConfig::default().dpd_interval
     );
+}
+
+#[test]
+fn ppp_mschapv2_is_chosen_by_the_profile_and_needs_its_opt_in() {
+    let mschapv2 = || L2tpSection {
+        ppp_identity: None,
+        eap_server_name: None,
+        eap_ca_file: None,
+        cert_file: None,
+        key_file: None,
+        ppp_username: Some("ppp-user".into()),
+        ppp_password_file: Some("ike.password".into()),
+        allow_legacy: vec!["ppp-mschapv2".into()],
+        ..section()
+    };
+    let ConnectConfig::L2tp(config) = convert(&files(mschapv2())).unwrap() else {
+        panic!("not an L2TP configuration");
+    };
+    let vpn_client::L2tpPppAuth::Mschapv2(credentials) = &config.ppp else {
+        panic!("not MS-CHAPv2");
+    };
+    assert_eq!(credentials.username(), "ppp-user");
+
+    let without = L2tpSection {
+        allow_legacy: Vec::new(),
+        ..mschapv2()
+    };
+    assert!(refusal(&files(without)).contains("ppp-mschapv2"));
+    // Never both, and never half of one: the gateway does not get to choose.
+    for mixed in [
+        L2tpSection {
+            ppp_username: Some("ppp-user".into()),
+            ppp_password_file: Some("ike.password".into()),
+            ..section()
+        },
+        L2tpSection {
+            ppp_password_file: None,
+            ..mschapv2()
+        },
+        L2tpSection {
+            key_file: None,
+            ..section()
+        },
+    ] {
+        assert!(refusal(&files(mixed)).contains("PPP authentication needs either"));
+    }
 }
 
 #[cfg(unix)]

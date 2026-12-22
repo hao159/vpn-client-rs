@@ -16,8 +16,14 @@ workspace = true
 testing = ["dep:rcgen"]
 
 [dependencies]
+des = { workspace = true, features = ["zeroize"] }
+getrandom.workspace = true
+md4 = { workspace = true, features = ["zeroize"] }
 rcgen = { workspace = true, optional = true }
+ring.workspace = true
 rustls.workspace = true
+secrecy.workspace = true
+thiserror.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]

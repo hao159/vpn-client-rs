@@ -1,6 +1,7 @@
 //! EAP-TLS 1.3 peer, fresh mutually authenticated handshakes only (RFC 9190).
 //! An explicit [`EapTlsPolicy`] may also allow TLS 1.2 (RFC 5216) and one
 //! authenticator quirk; the default policy allows neither.
+//! [`ChapPeer`] is the separate MS-CHAPv2 opt-in for PPP peers without EAP.
 //! Internal to the workspace. The parent link owns timeouts and retransmissions.
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::{
@@ -24,6 +25,10 @@ pub mod testing;
 
 #[cfg(test)]
 mod tests;
+
+mod chap;
+pub mod mschapv2;
+pub use chap::{ChapAction, ChapCredentials, ChapError, ChapPeer, PppAuth};
 
 /// The expected TLS identity and its *only* trust anchor. No DNS lookup is
 /// performed.

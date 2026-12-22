@@ -254,7 +254,7 @@ async fn assert_unrouted(session: &Session, addr: SocketAddr) {
 /// The path from the test host to the lab carries 1420 bytes, less than such a datagram
 /// needs once encapsulated. The gateway and the target each learn that from an ICMP error
 /// that costs them one datagram, and forget it after ten minutes, so the first datagrams
-/// may be lost. Once the path is known, none may be.
+/// may be lost. Once the path is known, a datagram gets a single retry.
 async fn assert_mtu(session: &Session) {
     let mtu = usize::from(session.tunnel_config().mtu);
     let fits = vec![b'm'; mtu - 28];
@@ -619,11 +619,50 @@ mod ipsec {
 mod sstp {
     use super::*;
 
-    /// RouterOS authenticates SSTP users with PAP, CHAP or MS-CHAP only, and this client
-    /// requires EAP-TLS: the attempt must end with a clear refusal, never a session.
+    /// RouterOS authenticates SSTP users with PAP, CHAP or MS-CHAP only: an EAP-TLS
+    /// connection must end with a clear refusal, never fall back to a password.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs the RouterOS lab"]
-    async fn eap_tls_only_client_refuses_an_mschap_only_server() {
-        refused(&["sstp-eap-tls"]).await;
+    async fn eap_tls_connection_refuses_an_mschap_only_server() {
+        let errors = refused(&["sstp-eap-tls"]).await;
+        assert!(errors[0].contains("EAP"), "{errors:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the RouterOS lab"]
+    async fn split_tunnel_traffic_mtu_and_host_untouched() {
+        split_suite("sstp-split").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the RouterOS lab"]
+    async fn mschapv2_needs_its_opt_in_and_is_reported() {
+        let strict = Profile::load(&profiles_dir(), "sstp-strict")
+            .and_then(Profile::into_connect_config)
+            .err()
+            .expect("MS-CHAPv2 without the opt-in is refused");
+        assert!(strict.to_string().contains("ppp-mschapv2"), "{strict}");
+        assert_eq!(
+            legacy_warnings("sstp-split").await,
+            [LegacyMechanism::PppMschapv2]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the RouterOS lab"]
+    async fn wrong_password_and_untrusted_server_are_refused() {
+        refused(&["sstp-wrong-password", "sstp-rogue-ca", "sstp-wrong-name"]).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the RouterOS lab"]
+    async fn idle_session_stays_up() {
+        idle("sstp-split", 75).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the RouterOS lab; disrupts its WAN"]
+    async fn survives_a_pppoe_wan_outage() {
+        wan_outage("sstp-split", Duration::from_secs(180)).await;
     }
 }

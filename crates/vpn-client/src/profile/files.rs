@@ -130,7 +130,7 @@ pub(crate) fn read_named_file(
 /// `max` bytes are refused. Errors name the file and the rule, never the contents. The
 /// returned text is allocated at its exact length, so the caller can move it into a
 /// zeroizing secret without leaving a copy behind.
-#[cfg(any(feature = "openvpn", feature = "ipsec"))]
+#[cfg(any(feature = "openvpn", feature = "ipsec", feature = "sstp"))]
 pub(crate) fn password_text(raw: &[u8], path: &Path, max: usize) -> Result<String, Error> {
     let line = raw.strip_suffix(b"\n").unwrap_or(raw);
     let line = line.strip_suffix(b"\r").unwrap_or(line);

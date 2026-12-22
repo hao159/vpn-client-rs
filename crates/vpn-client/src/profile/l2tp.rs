@@ -1,15 +1,15 @@
 //! The `[l2tp]` profile table: the IKEv2 gateway and its EAP credentials as in `[ipsec]`,
-//! and the PPP EAP-TLS identities as in `[sstp]`. Only paths, never inline key material.
+//! and the PPP authentication as in `[sstp]`. Only paths, never inline key material.
 
 use std::{fmt, path::PathBuf};
 
 use ipnet::Ipv4Net;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde::{Deserialize, Serialize};
-use vpn_ipsec::{IpsecConfig, L2tpConfig, L2tpEapTls, L2tpGateway};
+use vpn_ipsec::{IpsecConfig, L2tpConfig};
 
+use super::NamedFiles;
 use super::ipsec::{dpd_interval, eap_password};
-use super::{FileKind, NamedFiles, one, pem};
+use super::ppp::{PppFields, ppp_auth};
 use crate::{ConnectConfig, Error};
 
 /// `[l2tp]` table.
@@ -32,15 +32,29 @@ pub struct L2tpSection {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dpd_interval_secs: Option<u64>,
     /// PPP EAP-TLS outer identity, e.g. a pseudonym.
-    pub ppp_identity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ppp_identity: Option<String>,
     /// Name on the PPP EAP server certificate.
-    pub eap_server_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eap_server_name: Option<String>,
     /// Exactly one PEM trust anchor for PPP EAP.
-    pub eap_ca_file: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eap_ca_file: Option<PathBuf>,
     /// Client PEM certificate chain, leaf first.
-    pub cert_file: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_file: Option<PathBuf>,
     /// Single PEM client key, read only under the private-file rules.
-    pub key_file: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_file: Option<PathBuf>,
+    /// User name for PPP MS-CHAPv2, instead of the PPP EAP-TLS fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ppp_username: Option<String>,
+    /// File holding the PPP MS-CHAPv2 password.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ppp_password_file: Option<PathBuf>,
+    /// Legacy mechanisms this connection may use, by name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_legacy: Vec<String>,
     /// Explicit IPv4 split routes, including any intended IPCP DNS servers.
     pub routes: Vec<Ipv4Net>,
     /// Our UDP port for L2TP; 1701 when absent.
@@ -67,32 +81,22 @@ pub(super) fn connect_config(
         eap_identity: section.eap_identity,
         eap_password: eap_password(&mut files, section.password_file.as_deref())?,
         dpd_interval: dpd_interval(section.dpd_interval_secs),
+        security: files.security_policy(&section.allow_legacy)?,
         ..IpsecConfig::default()
     };
-    let ppp = L2tpEapTls {
-        identity: section.ppp_identity,
-        server: L2tpGateway {
-            name: section.eap_server_name,
-            ca: one(
-                &mut files,
-                &section.eap_ca_file,
-                "eap_ca_file",
-                FileKind::Certificate,
-            )?,
+    let ppp = ppp_auth(
+        &mut files,
+        PppFields {
+            names: ["ppp_identity", "ppp_username", "ppp_password_file"],
+            identity: section.ppp_identity,
+            server_name: section.eap_server_name,
+            ca_file: section.eap_ca_file,
+            cert_file: section.cert_file,
+            key_file: section.key_file,
+            username: section.ppp_username,
+            password_file: section.ppp_password_file,
         },
-        chain: pem::<CertificateDer<'static>>(
-            &mut files,
-            &section.cert_file,
-            "cert_file",
-            FileKind::Certificate,
-        )?,
-        private_key: one::<PrivateKeyDer<'static>>(
-            &mut files,
-            &section.key_file,
-            "key_file",
-            FileKind::PrivateKey,
-        )?,
-    };
+    )?;
     let mut config = L2tpConfig::new(ipsec, ppp, section.routes);
     if let Some(port) = section.local_port {
         config.local_port = port;

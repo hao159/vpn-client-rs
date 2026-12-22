@@ -67,7 +67,7 @@ fn start(driver: NetstackPackets, auth: EapTls) -> Session {
         engine,
         SessionConfig {
             ids: lns::CLIENT_IDS,
-            auth,
+            auth: auth.into(),
             routes: routes(),
         },
         SessionContext {

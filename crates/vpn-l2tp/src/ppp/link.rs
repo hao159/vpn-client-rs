@@ -3,7 +3,8 @@
 //! Sans-I/O: the caller seals replies and supplies the clock.
 
 use super::{
-    EAP, IPCP, IPV4, LCP, code_reject, known_lcp_code, protocol_reject, reply_limit, terminate_ack,
+    CHAP, EAP, IPCP, IPV4, LCP, code_reject, known_lcp_code, protocol_reject, reply_limit,
+    terminate_ack,
 };
 use crate::Ipcp;
 use std::time::{Duration, Instant};
@@ -53,6 +54,8 @@ pub struct PppLinkControl {
     reject_id: u8,
     /// The peer's Configure-Ack of our last LCP request, unframed.
     acked: Vec<u8>,
+    /// The link authenticated with CHAP, whose verdict may arrive twice.
+    chap: bool,
     echo_id: u8,
     missed: u8,
     due: Instant,
@@ -73,6 +76,7 @@ impl PppLinkControl {
             ipcp,
             reject_id,
             acked: vec![2, 1, 0, 4],
+            chap: false,
             echo_id: 0,
             missed: 0,
             due: now + ECHO_INTERVAL,
@@ -84,6 +88,11 @@ impl PppLinkControl {
     /// request, rather than ending the link.
     pub(super) fn acknowledging(self, acked: Vec<u8>) -> Self {
         Self { acked, ..self }
+    }
+
+    /// Discard late CHAP packets, which would otherwise get a Protocol-Reject.
+    pub(super) fn discarding_chap(self, chap: bool) -> Self {
+        Self { chap, ..self }
     }
 
     /// The latest instant at which [Self::poll] must run next.
@@ -154,6 +163,7 @@ impl PppLinkControl {
             },
             // Reauthentication is unsupported; unframed IPv4 is not accepted.
             EAP | IPV4 => Ok(PppFrame::Discarded),
+            CHAP if self.chap => Ok(PppFrame::Discarded),
             _ => {
                 self.reject_id = self.reject_id.wrapping_add(1);
                 Ok(PppFrame::Reply(protocol_reject(

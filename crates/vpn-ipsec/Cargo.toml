@@ -30,10 +30,8 @@ aes.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
 cbc.workspace = true
-des = { workspace = true, features = ["zeroize"] }
 getrandom.workspace = true
 ipnet.workspace = true
-md4 = { workspace = true, features = ["zeroize"] }
 ring.workspace = true
 rustls-pki-types.workspace = true
 rustls-webpki.workspace = true
@@ -47,6 +45,7 @@ tokio-util.workspace = true
 tracing.workspace = true
 vpn-core.workspace = true
 vpn-l2tp = { path = "../vpn-l2tp", version = "0.1.0", optional = true }
+vpn-ppp-eap = { path = "../vpn-ppp-eap", version = "0.1.0" }
 zeroize.workspace = true
 
 [dev-dependencies]

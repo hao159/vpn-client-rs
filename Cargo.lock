@@ -2315,6 +2315,7 @@ dependencies = [
  "vpn-ipsec",
  "vpn-netstack",
  "vpn-openvpn",
+ "vpn-ppp-eap",
  "vpn-sstp",
  "vpn-wireguard",
  "windows-sys 0.101.0",
@@ -2368,11 +2369,9 @@ dependencies = [
  "bytes",
  "cbc",
  "criterion",
- "des",
  "getrandom 0.4.4",
  "ipnet",
  "libc",
- "md4",
  "rcgen",
  "ring",
  "rustls",
@@ -2391,6 +2390,7 @@ dependencies = [
  "vpn-core",
  "vpn-l2tp",
  "vpn-netstack",
+ "vpn-ppp-eap",
  "zeroize",
 ]
 
@@ -2454,8 +2454,14 @@ dependencies = [
 name = "vpn-ppp-eap"
 version = "0.1.0"
 dependencies = [
+ "des",
+ "getrandom 0.4.4",
+ "md4",
  "rcgen",
+ "ring",
  "rustls",
+ "secrecy",
+ "thiserror",
  "zeroize",
 ]
 

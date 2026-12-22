@@ -1,6 +1,7 @@
 //! Mode A adapter. Each attempt consumes one fresh TLS client state.
 use super::{
-    Channel, EapTls, Gateway, IP, Inbound, check_ip, encapsulate, inbound, negotiate, read_frame,
+    Auth, Channel, ChapCredentials, Gateway, IP, Inbound, PppAuth, check_ip, encapsulate, inbound,
+    negotiate, read_frame,
 };
 use ipnet::Ipv4Net;
 use rustls::{RootCertStore, pki_types::ServerName};
@@ -16,18 +17,35 @@ use tokio::{
     time::{Instant, sleep_until, timeout},
 };
 use vpn_core::{
-    Capabilities, Direction, EngineContext, EnginePackets, EstablishedTunnel, OperatingMode,
-    ProtocolKind, SessionEvent, TunnelConfig, VpnEngine, VpnError, inbound_allowed,
-    outbound_allowed, packet_channel,
+    Capabilities, Direction, EngineContext, EnginePackets, EstablishedTunnel, LegacyMechanism,
+    OperatingMode, ProtocolKind, SecurityPolicy, SessionEvent, TunnelConfig, VpnEngine, VpnError,
+    inbound_allowed, outbound_allowed, packet_channel,
 };
-use vpn_ppp_eap::PeerFactory;
+use vpn_ppp_eap::{ChapPeer, PeerFactory};
 
-/// Certificate credentials for a full handshake, with explicit trust anchors and private routes.
-/// No host resolver, machine trust store, profile or password fallback.
+/// Validated credentials, reusable for any number of links.
+enum Credentials {
+    EapTls(Box<PeerFactory>),
+    Mschapv2(ChapCredentials),
+}
+
+impl Credentials {
+    /// Fresh authentication state for one link.
+    fn start(&self) -> std::io::Result<Auth> {
+        match self {
+            Self::EapTls(factory) => factory.start().map(Auth::Eap),
+            Self::Mschapv2(credentials) => Ok(Auth::Chap(ChapPeer::new(credentials.clone()))),
+        }
+    }
+}
+
+/// Credentials for a full handshake, with explicit trust anchors and private routes.
+/// No host resolver, machine trust store, profile or fallback between authentication
+/// methods.
 pub struct SstpConfig {
     endpoint: SocketAddr,
     gateway: Gateway,
-    peer: Box<PeerFactory>,
+    credentials: Credentials,
     routes: Vec<Ipv4Net>,
 }
 
@@ -38,9 +56,23 @@ impl SstpConfig {
     pub fn new(
         endpoint: SocketAddr,
         gateway: Gateway,
-        auth: EapTls,
+        auth: impl Into<PppAuth>,
         routes: Vec<Ipv4Net>,
     ) -> Result<Self, VpnError> {
+        Self::with_policy(endpoint, gateway, auth, routes, SecurityPolicy::STRICT)
+    }
+
+    /// [`Self::new`] under `policy`. MS-CHAPv2 credentials need
+    /// [`LegacyMechanism::PppMschapv2`]; they are only ever used inside the TLS channel,
+    /// once the gateway certificate has been verified.
+    pub fn with_policy(
+        endpoint: SocketAddr,
+        gateway: Gateway,
+        auth: impl Into<PppAuth>,
+        routes: Vec<Ipv4Net>,
+        policy: SecurityPolicy,
+    ) -> Result<Self, VpnError> {
+        policy.only(&[LegacyMechanism::PppMschapv2], "an SSTP tunnel")?;
         if endpoint.port() == 0 || endpoint.ip().is_unspecified() || endpoint.ip().is_multicast() {
             return Err(VpnError::Config("invalid SSTP TCP endpoint".into()));
         }
@@ -61,14 +93,21 @@ impl SstpConfig {
         RootCertStore::empty()
             .add(gateway.ca.clone())
             .map_err(|_| VpnError::Config("invalid SSTP gateway CA".into()))?;
-        let peer = Box::new(
-            PeerFactory::new(auth)
-                .map_err(|_| VpnError::Config("invalid SSTP EAP-TLS configuration".into()))?,
-        );
+        let credentials = match auth.into() {
+            PppAuth::EapTls(auth) => {
+                Credentials::EapTls(Box::new(PeerFactory::new(auth).map_err(|_| {
+                    VpnError::Config("invalid SSTP EAP-TLS configuration".into())
+                })?))
+            }
+            PppAuth::Mschapv2(credentials) => {
+                policy.require(LegacyMechanism::PppMschapv2, "PPP MS-CHAPv2")?;
+                Credentials::Mschapv2(credentials)
+            }
+        };
         Ok(Self {
             endpoint,
             gateway,
-            peer,
+            credentials,
             routes,
         })
     }
@@ -91,7 +130,7 @@ impl SstpEngine {
         }
     }
 
-    /// Opt into fresh certificate-based authentication for each managed attempt.
+    /// Opt into fresh authentication for each managed attempt.
     /// No PPP state, TLS resumption, crypto binding or host lookup is reused.
     pub fn new_rebinding(config: SstpConfig) -> Self {
         Self {
@@ -100,7 +139,7 @@ impl SstpEngine {
         }
     }
 
-    /// Fixed capabilities of the EAP-TLS 1.3 + IPCP profile.
+    /// Fixed capabilities of the IPCP profile.
     pub fn static_capabilities() -> Capabilities {
         Capabilities {
             protocol: ProtocolKind::Sstp,
@@ -138,10 +177,19 @@ impl VpnEngine for SstpEngine {
             ca: config.gateway.ca.clone(),
         };
         let routes = config.routes.clone();
-        let peer = config
-            .peer
+        let auth = config
+            .credentials
             .start()
             .map_err(|_| VpnError::Rejected("SSTP could not initialize EAP-TLS".into()))?;
+        let unsupported = match auth {
+            Auth::Eap(_) => {
+                "SSTP gateway offers no EAP authentication; this connection requires EAP-TLS"
+            }
+            Auth::Chap(_) => {
+                "SSTP gateway does not offer MS-CHAPv2, the only method of this connection"
+            }
+        };
+        let legacy = matches!(auth, Auth::Chap(_));
         let _ = ctx
             .events
             .try_send(SessionEvent::RemoteSelected { remote: endpoint });
@@ -154,16 +202,15 @@ impl VpnEngine for SstpEngine {
             outcome = async {
                 let stream = TcpStream::connect(endpoint).await
                     .map_err(|_| VpnError::Handshake("SSTP endpoint unavailable".into()))?;
-                negotiate(stream, gateway, endpoint.port(), peer).await
+                negotiate(stream, gateway, endpoint.port(), auth).await
                     .map_err(|err| match err.kind() {
                         std::io::ErrorKind::UnexpectedEof
                         | std::io::ErrorKind::ConnectionReset
                         | std::io::ErrorKind::ConnectionAborted
                         | std::io::ErrorKind::BrokenPipe
                         | std::io::ErrorKind::TimedOut => VpnError::Handshake("SSTP negotiation interrupted".into()),
-                        std::io::ErrorKind::Unsupported => VpnError::Rejected(
-                            "SSTP gateway offers no EAP authentication; this client requires EAP-TLS".into(),
-                        ),
+                        std::io::ErrorKind::Unsupported => VpnError::Rejected(unsupported.into()),
+                        std::io::ErrorKind::PermissionDenied => VpnError::Rejected(format!("SSTP: {err}")),
                         _ => VpnError::Rejected("SSTP TLS, binding or PPP negotiation failed".into()),
                     })
             } => outcome?,
@@ -186,6 +233,9 @@ impl VpnEngine for SstpEngine {
         let channel = session.take().map_err(|_| invalid())?;
         let (packets, engine) = packet_channel(ctx.packet_capacity);
         let _ = ctx.events.try_send(SessionEvent::HandshakeCompleted);
+        if legacy {
+            ctx.warn_legacy(LegacyMechanism::PppMschapv2);
+        }
         let driver = tokio::spawn(run(channel, engine, ctx, config.clone()));
         Ok(EstablishedTunnel {
             config,

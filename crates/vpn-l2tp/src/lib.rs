@@ -327,4 +327,4 @@ pub use ppp::{
     PppSetup, Refused,
 };
 #[cfg(feature = "eap-tls")]
-pub use vpn_ppp_eap::{EapTls, EapTlsPolicy, Gateway, PeerFactory};
+pub use vpn_ppp_eap::{ChapCredentials, EapTls, EapTlsPolicy, Gateway, PeerFactory, PppAuth};

@@ -45,7 +45,7 @@ use vpn_core::{
     outbound_allowed,
 };
 use vpn_l2tp::{
-    EapTls, EapTlsPolicy, EspTransport, Ids, Incoming, Phase, PppError, PppFrame, PppLink,
+    EapTlsPolicy, EspTransport, Ids, Incoming, Phase, PppAuth, PppError, PppFrame, PppLink,
     PppLinkControl, PppLinkError, PppOptions, PppSetup, ProtectedCall, ProtectedError,
 };
 
@@ -97,8 +97,8 @@ pub(crate) const L2TP_EAP_POLICY: EapTlsPolicy = EapTlsPolicy {
 pub(crate) struct SessionConfig {
     /// Our L2TP tunnel and session ids.
     pub(crate) ids: Ids,
-    /// The PPP EAP-TLS identities.
-    pub(crate) auth: EapTls,
+    /// The PPP EAP-TLS identities or MS-CHAPv2 credentials.
+    pub(crate) auth: PppAuth,
     /// Networks routed through the tunnel; inner packets outside them are dropped.
     pub(crate) routes: Vec<IpNet>,
 }
@@ -433,6 +433,9 @@ async fn open_call(
 fn ppp_failure(e: PppError<Infallible>) -> VpnError {
     match e {
         PppError::Authentication => VpnError::Rejected("L2TP PPP authentication failed".into()),
+        PppError::Refused(text) => VpnError::Rejected(format!(
+            "L2TP gateway refused the MS-CHAPv2 credentials: {text}"
+        )),
         PppError::Address(_) => VpnError::Rejected("L2TP IPCP negotiation failed".into()),
         PppError::Limit => VpnError::Handshake("L2TP PPP negotiation did not converge".into()),
         PppError::Protected(ProtectedError::ProtectionLost(never)) => match never {},

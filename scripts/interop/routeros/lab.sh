@@ -236,6 +236,22 @@ ipsec_profile() {
     } | write_file 644 "$PROFILES/$1.toml"
 }
 
+sstp_profile() {
+    # sstp_profile NAME CA_FILE GATEWAY_NAME PASSWORD_FILE [ALLOW_LEGACY]: PPP MS-CHAPv2
+    {
+        echo 'protocol = "sstp"'
+        echo
+        echo '[sstp]'
+        echo "endpoint = \"$ENDPOINT:4443\""
+        echo "gateway_name = \"$3\""
+        echo "gateway_ca_file = \"$2\""
+        echo 'username = "vpnrs-sstp"'
+        echo "password_file = \"$4\""
+        echo "allow_legacy = [${5:-}]"
+        echo 'routes = ["172.30.50.0/24"]'
+    } | write_file 644 "$PROFILES/$1.toml"
+}
+
 cmd_profiles() {
     mkdir -p "$PROFILES" && chmod 700 "$PROFILES"
     local split='"10.77.10.0/24", "172.30.50.0/24"'
@@ -285,6 +301,14 @@ cmd_profiles() {
             echo 'key_file = "alice.key"'
             echo 'routes = ["172.30.50.0/24"]'
         } | write_file 644 "$PROFILES/sstp-eap-tls.toml"
+        cp "$PKI/rogue-ca.pem" "$PROFILES/rogue-ca.pem"; chmod 644 "$PROFILES/rogue-ca.pem"
+        cp "$SECRETS/OVPN_PASSWORD" "$PROFILES/ovpn.pass"; cp "$SECRETS/WRONG_PASSWORD" "$PROFILES/wrong.pass"
+        chmod 600 "$PROFILES/ovpn.pass" "$PROFILES/wrong.pass"
+        sstp_profile sstp-split lab-ca.pem vpn.vpnrs.test ovpn.pass '"ppp-mschapv2"'
+        sstp_profile sstp-strict lab-ca.pem vpn.vpnrs.test ovpn.pass
+        sstp_profile sstp-wrong-password lab-ca.pem vpn.vpnrs.test wrong.pass '"ppp-mschapv2"'
+        sstp_profile sstp-rogue-ca rogue-ca.pem vpn.vpnrs.test ovpn.pass '"ppp-mschapv2"'
+        sstp_profile sstp-wrong-name lab-ca.pem other.vpnrs.test ovpn.pass '"ppp-mschapv2"'
     fi
     echo "profiles in $PROFILES"
 }

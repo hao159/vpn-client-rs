@@ -22,7 +22,10 @@ fn l2tp_config() -> L2tpConfig {
 #[test]
 fn l2tp_config_debug_is_redacted() {
     let config = l2tp_config();
-    let key = config.ppp.private_key.secret_der().to_vec();
+    let PppAuth::EapTls(ppp) = &config.ppp else {
+        panic!("EAP-TLS")
+    };
+    let key = ppp.private_key.secret_der().to_vec();
     let shown = format!("{config:?}");
     assert!(!shown.contains(PASSWORD), "{shown}");
     // No run of the key's bytes, in Debug's decimal list form or as hex.
@@ -65,7 +68,10 @@ fn config_needs_split_routes_a_port_and_usable_ppp_identities() {
     };
     assert!(matches!(config.validate(), Err(VpnError::Config(_))));
     let mut config = l2tp_config();
-    config.ppp.identity.clear();
+    let PppAuth::EapTls(ppp) = &mut config.ppp else {
+        panic!("EAP-TLS")
+    };
+    ppp.identity.clear();
     assert!(matches!(
         L2tpEngine::new_rebinding(config),
         Err(VpnError::Config(_))
@@ -535,4 +541,29 @@ mod scripted_peer {
         assert_eq!(gw.init_count, 9, "three attempts of three tries");
         assert!(!gw.established);
     }
+}
+
+#[test]
+fn ppp_mschapv2_needs_its_opt_in_and_hides_the_credentials() {
+    let secret = "a-ppp-password";
+    let credentials =
+        vpn_l2tp::ChapCredentials::new("ppp-user".into(), &secret.to_owned().into()).unwrap();
+    let mut config = L2tpConfig {
+        ppp: credentials.into(),
+        ..l2tp_config()
+    };
+    let refused = config.validate().unwrap_err().to_string();
+    assert!(refused.contains("ppp-mschapv2"), "{refused}");
+    config.ipsec.security = config
+        .ipsec
+        .security
+        .allow(vpn_core::LegacyMechanism::PppMschapv2);
+    config.validate().unwrap();
+    let shown = format!("{config:?}");
+    assert!(
+        shown.contains("ppp-user") && !shown.contains(secret),
+        "{shown}"
+    );
+    // The policy of an L2TP connection does not leak into a plain IKEv2 one.
+    assert!(config.ipsec.validate().is_err());
 }

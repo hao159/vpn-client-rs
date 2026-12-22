@@ -10,6 +10,12 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{RootCertStore, ServerConfig, ServerConnection, SupportedProtocolVersion};
 
+use zeroize::Zeroizing;
+
+use crate::mschapv2::{
+    CHALLENGE_LEN, NT_RESPONSE_LEN, RESPONSE_VALUE_LEN, challenge_username, mschapv2,
+    nt_password_hash,
+};
 use crate::{EapTls, Gateway};
 
 /// The authentication server name the client credentials expect.
@@ -95,4 +101,63 @@ pub fn server_with(version: &'static SupportedProtocolVersion, mutual: bool) -> 
         .expect("server certificate");
     config.send_tls13_tickets = 0;
     ServerConnection::new(Arc::new(config)).expect("server connection")
+}
+
+/// The MS-CHAPv2 authenticator of a PPP link, for one user.
+pub struct ChapServer {
+    username: String,
+    nt_hash: Zeroizing<[u8; 16]>,
+    challenge: [u8; CHALLENGE_LEN],
+    /// The client's MPPE start keys, once it proved the password.
+    pub keys: Option<Zeroizing<[u8; 32]>>,
+}
+
+impl ChapServer {
+    /// An authenticator that expects `username` with `password`.
+    pub fn new(username: &str, password: &str) -> Self {
+        let mut challenge = [0; CHALLENGE_LEN];
+        getrandom::fill(&mut challenge).expect("system random generator");
+        Self {
+            username: username.into(),
+            nt_hash: nt_password_hash(password),
+            challenge,
+            keys: None,
+        }
+    }
+
+    /// The Challenge `id`, the same on every call.
+    pub fn challenge(&self, id: u8) -> Vec<u8> {
+        let body = [&[CHALLENGE_LEN as u8][..], &self.challenge, b"router"].concat();
+        chap(1, id, &body)
+    }
+
+    /// The Success or Failure that answers `response`.
+    pub fn verdict(&mut self, response: &[u8]) -> Vec<u8> {
+        let id = response[1];
+        assert_eq!(response[0], 2, "a Response");
+        assert_eq!(usize::from(response[4]), RESPONSE_VALUE_LEN);
+        let value = &response[5..];
+        let out = mschapv2(
+            &self.nt_hash,
+            &self.challenge,
+            value.first_chunk().expect("a peer challenge"),
+            challenge_username(&self.username),
+        );
+        let proof = &value[CHALLENGE_LEN + 8..][..NT_RESPONSE_LEN];
+        if proof != out.nt_response || value[RESPONSE_VALUE_LEN..] != *self.username.as_bytes() {
+            return chap(4, id, b"E=691 R=0 C=00 V=3 M=bad username or password");
+        }
+        self.keys = Some(out.keys);
+        let hex: String = out
+            .authenticator
+            .iter()
+            .map(|b| format!("{b:02X}"))
+            .collect();
+        chap(3, id, format!("S={hex} M=welcome").as_bytes())
+    }
+}
+
+fn chap(code: u8, id: u8, body: &[u8]) -> Vec<u8> {
+    let len = (4 + body.len()) as u16;
+    [&[code, id][..], &len.to_be_bytes(), body].concat()
 }

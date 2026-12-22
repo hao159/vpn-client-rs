@@ -40,13 +40,14 @@ async fn authenticated_client_and_server_agree_on_binding_ipcp_echo_and_teardown
         assert_eq!(frame(&mut io).await, [16, 1, 0, 8, 0, 9, 0, 0]);
         // A parallel NCP is rejected without terminating IPCP, even when
         // the peer's MRU requires truncating the original PPP information.
-        for id in [1, 2] {
+        for (id, ncp) in [(1, 0x8057u16), (2, 0x8281)] {
             let mut request = vec![1, id, 0x05, 0xdc];
             request.resize(1500, 0);
-            send(&mut io, 0x8057, &request).await;
+            send(&mut io, ncp, &request).await;
             let reject = read(&mut io, 0xc021).await;
             assert_eq!(reject.len(), 1400);
-            assert_eq!(&reject[..6], &[8, id, 5, 120, 0x80, 0x57]);
+            assert_eq!(reject[..4], [8, id, 5, 120]);
+            assert_eq!(reject[4..6], ncp.to_be_bytes());
             assert_eq!(&reject[6..], &request[..1394]);
         }
         send(&mut io, 0x21, &response).await;

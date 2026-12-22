@@ -37,13 +37,15 @@ mod l2tp;
 mod openvpn;
 #[cfg(feature = "openvpn")]
 pub mod ovpn;
+#[cfg(any(feature = "sstp", feature = "l2tp"))]
+mod ppp;
 #[cfg(feature = "sstp")]
 mod sstp;
 #[cfg(windows)]
 pub(crate) mod windows_acl;
 mod write;
 
-#[cfg(any(feature = "openvpn", feature = "ipsec"))]
+#[cfg(any(feature = "openvpn", feature = "ipsec", feature = "sstp"))]
 pub(crate) use files::password_text;
 #[cfg(any(
     feature = "wireguard",

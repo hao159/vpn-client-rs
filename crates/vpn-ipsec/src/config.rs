@@ -121,9 +121,18 @@ impl Default for IpsecConfig {
 impl IpsecConfig {
     /// Checks every field; fails on anything unusable.
     pub fn validate(&self) -> Result<(), VpnError> {
+        self.validate_for(&[LegacyMechanism::IkeRsaSha1Auth], "an IKEv2 tunnel")
+    }
+
+    /// [`Self::validate`] for a connection of kind `what`, whose policy may allow only
+    /// the `known` legacy mechanisms.
+    pub(crate) fn validate_for(
+        &self,
+        known: &[LegacyMechanism],
+        what: &str,
+    ) -> Result<(), VpnError> {
         validate_gateway(&self.gateway)?;
-        self.security
-            .only(&[LegacyMechanism::IkeRsaSha1Auth], "an IKEv2 tunnel")?;
+        self.security.only(known, what)?;
         GatewayTrust::from_pem(&self.ca_pem).map_err(|e| VpnError::Config(format!("ca: {e}")))?;
         GatewayId::parse(&self.gateway_id)
             .map_err(|e| VpnError::Config(format!("gateway_id: {e}")))?;
