@@ -200,6 +200,16 @@ impl L2tpEngine {
         })
     }
 
+    /// Replaces the SAs after these times instead of the fixed production ones, so a live
+    /// test sees several rekeys. The IKEv1 driver never goes below a minute.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_test_lifetimes(mut self, child: Duration, ike: Duration) -> Self {
+        self.lifetimes = Lifetimes::fixed(child, ike);
+        self
+    }
+
     fn checked(config: &L2tpConfig) -> Result<(), VpnError> {
         // The driver's buffers must hold the largest payload the session sends, sealed.
         const { assert!(DRIVER_MTU + ESP_OVERHEAD < BUF_SIZE) };
@@ -336,8 +346,9 @@ async fn secure_v1(
     ipsec: &IpsecConfig,
     transport: Transport,
     local_port: NonZeroU16,
+    lifetimes: ikev1::Lifetimes,
 ) -> Result<Secured, VpnError> {
-    let established = ikev1::establish(ipsec, &transport.ex, local_port.get()).await?;
+    let established = ikev1::establish(ipsec, &transport.ex, local_port.get(), lifetimes).await?;
     tracing::debug!("ikev1 handshake for the L2TP transport SA completed");
     let driver = tokio::spawn(ikev1::driver::run(
         established,
@@ -455,7 +466,14 @@ impl VpnEngine for L2tpEngine {
                     self.secure_v2(ipsec, transport, gateway, interactive, local_port)
                         .await
                 }
-                IkeVersion::V1 => secure_v1(ipsec, transport, local_port).await,
+                IkeVersion::V1 => {
+                    let longest = ikev1::Lifetimes::default();
+                    let lifetimes = ikev1::Lifetimes {
+                        isakmp: self.lifetimes.ike.min(longest.isakmp),
+                        esp: self.lifetimes.child.min(longest.esp),
+                    };
+                    secure_v1(ipsec, transport, local_port, lifetimes).await
+                }
             }
         };
         let (driver, mut legacy) = tokio::select! {

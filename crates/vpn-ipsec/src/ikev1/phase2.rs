@@ -13,15 +13,13 @@ use zeroize::Zeroizing;
 
 use super::phase1::{self, IsakmpSa, Iv, notify};
 use super::wire::{self, Proposal, Raw, Transform, exchange, payload};
-use super::{PROTO_ESP, notify_name};
+use super::{Lifetimes, PROTO_ESP, notify_name};
 use crate::cbc_hmac::Integ;
 use crate::handshake::{ChildSa, inbound_spi, random};
 use crate::keys::{ChildKeys, Role, Secret};
 use crate::l2tp_policy::Nat;
 use crate::proposal::Cipher;
 
-/// The ESP SA lifetime we propose.
-pub(super) const LIFETIME: Duration = Duration::from_secs(3600);
 const NONCE_LEN: usize = 32;
 /// ESP transform ids: AES-CBC (RFC 3602) and AES-GCM with a 16-byte ICV (RFC 4106).
 const ESP_AES_CBC: u8 = 12;
@@ -135,7 +133,7 @@ fn proposal(number: u8, spi: [u8; 4], transforms: Vec<Transform>) -> Proposal {
 /// The offered suite `t` names, without PFS and in UDP-encapsulated transport mode.
 fn suite(t: &Transform) -> Option<Cipher> {
     let same = |cipher: &Cipher| {
-        let ours = transform(0, *cipher, LIFETIME);
+        let ours = transform(0, *cipher, Duration::ZERO);
         ours.id == t.id
             && [attribute::KEY_LENGTH, attribute::AUTHENTICATION]
                 .iter()
@@ -157,7 +155,7 @@ struct Selected {
 
 /// The first usable transform of the first ESP proposal that has one. An answer (`only`)
 /// must consist of just that.
-fn select(body: &[u8], only: bool) -> Option<Selected> {
+fn select(body: &[u8], only: bool, longest: Duration) -> Option<Selected> {
     let proposals = wire::decode_sa(body).ok()?;
     if only && (proposals.len() != 1 || proposals[0].transforms.len() != 1) {
         return None;
@@ -180,7 +178,7 @@ fn select(body: &[u8], only: bool) -> Option<Selected> {
                 transform: t.number,
                 spi,
                 cipher,
-                lifetime: lifetime.map_or(LIFETIME, |l| l.min(LIFETIME)),
+                lifetime: lifetime.map_or(longest, |l| l.min(longest)),
             })
         })
 }
@@ -258,6 +256,7 @@ pub(super) struct Offer {
     pub(super) message_id: u32,
     pub(super) spi: [u8; 4],
     flow: Flow,
+    lifetime: Duration,
     nonce: [u8; NONCE_LEN],
     iv: Iv,
     request: Vec<u8>,
@@ -265,8 +264,8 @@ pub(super) struct Offer {
 
 /// What a message on our quick mode means.
 pub(super) enum Answer {
-    /// Not authentic; keep waiting.
-    Ignore,
+    /// Not authentic, and why; keep waiting.
+    Ignore(&'static str),
     /// The agreement and the final message, to send once and again for a repeated answer.
     Done(Box<Agreement>, Vec<u8>),
     /// The gateway authentically answered something we cannot use.
@@ -274,13 +273,18 @@ pub(super) enum Answer {
 }
 
 impl Offer {
-    pub(super) fn new(sa: &IsakmpSa, flow: Flow, rng: &dyn SecureRandom) -> Result<Self, VpnError> {
+    pub(super) fn new(
+        sa: &IsakmpSa,
+        flow: Flow,
+        lifetime: Duration,
+        rng: &dyn SecureRandom,
+    ) -> Result<Self, VpnError> {
         let message_id = phase1::message_id(rng)?;
         let spi = inbound_spi(rng)?;
         let nonce = random::<NONCE_LEN>(rng)?;
         let transforms = (1..)
             .zip(SUITES)
-            .map(|(n, cipher)| transform(n, cipher, LIFETIME))
+            .map(|(n, cipher)| transform(n, cipher, lifetime))
             .collect();
         let offered = payloads(
             wire::encode_sa(&proposal(1, spi, transforms)),
@@ -300,6 +304,7 @@ impl Offer {
             message_id,
             spi,
             flow,
+            lifetime,
             nonce,
             iv,
             request,
@@ -320,10 +325,10 @@ impl Offer {
     pub(super) fn on_message(&self, sa: &IsakmpSa, first: u8, body: &[u8]) -> Answer {
         let id = self.message_id.to_be_bytes();
         let Ok(opened) = sa.open(first, body, &self.iv) else {
-            return Answer::Ignore;
+            return Answer::Ignore("gateway's answer cannot be decrypted");
         };
         if !opened.verify(sa, &[&id, &self.nonce]) {
-            return Answer::Ignore;
+            return Answer::Ignore("gateway's answer does not match its authentication hash");
         }
         let p = &opened.payloads;
         let (Some(body), Some(nr)) = (
@@ -332,7 +337,7 @@ impl Offer {
         ) else {
             return Answer::Refused("quick mode answer lacks SA or nonce".into());
         };
-        let Some(selected) = select(body, true) else {
+        let Some(selected) = select(body, true, self.lifetime) else {
             return Answer::Refused("gateway selected no offered ESP proposal".into());
         };
         let ids: Vec<&[u8]> = wire::all(p, payload::ID).collect();
@@ -399,7 +404,7 @@ impl Accepted {
         let nonce = wire::only(p, payload::NONCE).filter(|n| (8..=256).contains(&n.len()));
         let selected = wire::only(p, payload::SA)
             .filter(|_| same_flow && wire::all(p, payload::KE).next().is_none())
-            .and_then(|body| select(body, false));
+            .and_then(|body| select(body, false, Lifetimes::default().esp));
         let (Some(ni), Some(selected)) = (nonce, selected) else {
             tracing::debug!("gateway quick mode offers no SA for our flow; refused");
             let refusal = phase1::encode_notify(PROTO_ESP, &[], notify::NO_PROPOSAL_CHOSEN, &[]);

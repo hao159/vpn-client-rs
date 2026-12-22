@@ -53,6 +53,7 @@ pub(crate) fn message(data: &[u8]) {
             gateway_id: GatewayId::Ip(address(2).ip()),
             local: address(1),
             gateway: address(2),
+            lifetimes: Lifetimes::default(),
         };
         let mut client = MainMode::new(parties, &rng).expect("random generator");
         // The cookie is random; the message gets it, so that it reaches the parsers.
@@ -74,7 +75,8 @@ pub(crate) fn message(data: &[u8]) {
         |exchange, id: u32, iv, prefix: &[&[u8]]| sa.seal(exchange, id, iv, prefix, &payloads).0;
     match mode % 4 {
         1 => {
-            let offer = Offer::new(&sa, flow(), &rng).expect("random generator");
+            let offer =
+                Offer::new(&sa, flow(), Lifetimes::default().esp, &rng).expect("random generator");
             let (iv, ni) = offer.expectation();
             let id = offer.message_id;
             let message = seal(exchange::QUICK, id, iv, &[&id.to_be_bytes(), ni]);
@@ -152,11 +154,12 @@ pub(crate) fn seeds() -> Vec<Vec<u8>> {
         remote: local,
         nat,
     };
-    let theirs = Offer::new(&sa, mirrored, &rng).expect("random generator");
+    let theirs =
+        Offer::new(&sa, mirrored, Lifetimes::default().esp, &rng).expect("random generator");
     let (_, first, body) = wire::decode(theirs.request()).expect("our own");
     let request = sa.open(first, body, &sa.iv(theirs.message_id));
     protected(2, &request.expect("our own").payloads);
-    let ours = Offer::new(&sa, flow(), &rng).expect("random generator");
+    let ours = Offer::new(&sa, flow(), Lifetimes::default().esp, &rng).expect("random generator");
     let (_, first, body) = wire::decode(ours.request()).expect("our own");
     let accepted = Accepted::new(&sa, mirrored, ours.message_id, (first, body), &rng);
     if let Ok(Some(Ok(accepted))) = accepted {

@@ -19,7 +19,7 @@ async fn start(behaviour: Behaviour) -> Running {
     let (log, orders, gateway) = serve(socket, behaviour);
     let deadline = ConnectDeadline::new(Duration::from_secs(20), Duration::ZERO);
     let exchanger = Exchanger::connect(addr, deadline).await.unwrap();
-    let up = establish(&config(addr), &exchanger, LOCAL_PORT)
+    let up = establish(&config(addr), &exchanger, LOCAL_PORT, Lifetimes::default())
         .await
         .unwrap_or_else(|e| panic!("{e}"));
     let (packets, engine) = packet_channel(64);

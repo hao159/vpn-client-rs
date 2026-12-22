@@ -232,7 +232,13 @@ impl Peer {
             }
             Order::Rekey => {
                 let flow = self.flow(Nat::default());
-                let offer = Offer::new(self.sa.as_ref().unwrap(), flow, &self.rng).unwrap();
+                let offer = Offer::new(
+                    self.sa.as_ref().unwrap(),
+                    flow,
+                    Lifetimes::default().esp,
+                    &self.rng,
+                )
+                .unwrap();
                 self.send_ike(offer.request()).await;
                 self.offer = Some(offer);
             }

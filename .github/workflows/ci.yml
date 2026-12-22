@@ -47,6 +47,7 @@ jobs:
       - run: cargo build --locked -p vpn-client-rs --no-default-features --features ipsec
       - run: cargo build --locked -p vpn-client-rs --no-default-features --features fortissl
       - run: cargo build --locked -p vpn-client-rs --no-default-features --features sstp
+      - run: cargo build --locked -p vpn-client-rs --no-default-features --features l2tp
       - run: cargo build --locked -p vpn-client-rs --no-default-features --features anyconnect
       - run: cargo build -p vpn-cli --no-default-features
 

@@ -298,7 +298,7 @@ impl State {
     async fn start_quick_mode(&mut self) -> vpn_core::Result<()> {
         tracing::debug!("rekeying the child SA");
         self.liveness = None;
-        let offer = Offer::new(self.sa(), self.flow, &self.rng)?;
+        let offer = Offer::new(self.sa(), self.flow, self.parties.lifetimes.esp, &self.rng)?;
         let request = offer.request().to_vec();
         self.quick = Some((offer, Retry::new()));
         self.send(&request).await
@@ -440,7 +440,7 @@ impl State {
             && offer.message_id == message_id
         {
             match offer.on_message(sa, first, body) {
-                Answer::Ignore => {}
+                Answer::Ignore(why) => tracing::debug!(why, "quick mode message ignored"),
                 Answer::Refused(why) => self.declined(&why),
                 Answer::Done(agreement, reply) => {
                     self.quick = None;

@@ -102,7 +102,7 @@ pub struct IpsecConfig {
     /// trusted; the system trust store is never used.
     pub ca_pem: String,
     /// The gateway's identity: a DNS name or an IP address. It must match the gateway's
-    /// IDr and a subjectAltName of its certificate.
+    /// IDr and, unless `psk` is set, a subjectAltName of its certificate.
     pub gateway_id: String,
     /// EAP identity, an RFC 822 address; also sent as `ID_RFC822_ADDR` in IDi. With a
     /// pre-shared key: our IKE identity, an RFC 822 address, a DNS name or an IP address,

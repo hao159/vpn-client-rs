@@ -19,7 +19,7 @@ async fn attempt_with(
     let ex = Exchanger::connect(addr, deadline).await.unwrap();
     let mut config = config(addr);
     adjust(&mut config);
-    let result = establish(&config, &ex, LOCAL_PORT).await;
+    let result = establish(&config, &ex, LOCAL_PORT, Lifetimes::default()).await;
     // Lets the gateway read the last message.
     tokio::time::sleep(Duration::from_millis(1)).await;
     task.abort();
@@ -145,6 +145,7 @@ fn the_offer_names_no_weak_algorithm() {
             gateway_id: GatewayId::parse(GATEWAY_NAME).unwrap(),
             local: "192.0.2.1:4500".parse().unwrap(),
             gateway: "192.0.2.2:4500".parse().unwrap(),
+            lifetimes: Lifetimes::default(),
         },
         &SystemRandom::new(),
     )
@@ -202,7 +203,7 @@ async fn a_quick_mode_answer_with_a_wrong_hash_is_ignored() {
     };
     let e = error(attempt(behaviour, 5).await.0);
     assert!(
-        matches!(&e, VpnError::Handshake(m) if m.contains("quick mode")),
+        matches!(&e, VpnError::Handshake(m) if m.contains("authentication hash")),
         "{e:?}"
     );
 }

@@ -14,6 +14,7 @@ use ring::rand::SecureRandom;
 use subtle::ConstantTimeEq;
 use vpn_core::VpnError;
 
+use super::Lifetimes;
 use super::dh::{Group, Share};
 use super::wire::{self, Header, Malformed, Proposal, Raw, Transform, exchange, payload};
 use crate::cbc_hmac::{self, BLOCK_LEN};
@@ -24,9 +25,6 @@ use crate::l2tp_policy::Nat;
 use crate::verifier::GatewayId;
 use crate::wire::Identification;
 
-/// The ISAKMP SA lifetime we propose: short enough that no usual gateway expires the SA
-/// before we replace it.
-pub(super) const LIFETIME: Duration = Duration::from_secs(3600);
 /// MD5("RFC 3947"): NAT traversal with the final payload and port numbers.
 pub(super) const VENDOR_NAT_T: [u8; 16] = [
     0x4a, 0x13, 0x1c, 0x81, 0x07, 0x03, 0x58, 0x45, 0x5c, 0x57, 0x28, 0xf2, 0x0e, 0x95, 0x45, 0x2f,
@@ -392,6 +390,7 @@ pub(super) struct Parties {
     /// Our address and the gateway's, for NAT detection.
     pub(super) local: SocketAddr,
     pub(super) gateway: SocketAddr,
+    pub(super) lifetimes: Lifetimes,
 }
 
 /// One main mode exchange.
@@ -403,7 +402,7 @@ pub(super) struct MainMode {
     state: State,
 }
 
-fn offer() -> Proposal {
+fn offer(lifetime: Duration) -> Proposal {
     let mut transforms = Vec::new();
     for key_bits in [256, 128] {
         for prf in HASHES {
@@ -418,7 +417,7 @@ fn offer() -> Proposal {
                         (attribute::GROUP, u64::from(group.id())),
                         (attribute::AUTHENTICATION, AUTH_PSK),
                         (attribute::LIFE_TYPE, 1),
-                        (attribute::LIFE_DURATION, LIFETIME.as_secs()),
+                        (attribute::LIFE_DURATION, lifetime.as_secs()),
                     ],
                 });
             }
@@ -432,8 +431,8 @@ fn offer() -> Proposal {
     }
 }
 
-/// The one offered suite the gateway's SA payload selects.
-fn select(body: &[u8]) -> Option<Suite> {
+/// The one offered suite the gateway's SA payload selects, for `longest` or less.
+fn select(body: &[u8], longest: Duration) -> Option<Suite> {
     let proposals = wire::decode_sa(body).ok()?;
     let [proposal] = proposals.as_slice() else {
         return None;
@@ -461,7 +460,7 @@ fn select(body: &[u8]) -> Option<Suite> {
         group: Group::ALL
             .into_iter()
             .find(|g| u64::from(g.id()) == group)?,
-        lifetime: lifetime.map_or(LIFETIME, |l| l.min(LIFETIME)),
+        lifetime: lifetime.map_or(longest, |l| l.min(longest)),
     })
 }
 
@@ -491,7 +490,7 @@ impl MainMode {
                 break cookie;
             }
         };
-        let sa_body = wire::encode_sa(&offer());
+        let sa_body = wire::encode_sa(&offer(parties.lifetimes.isakmp));
         let mut mode = Self {
             parties,
             cookie_i,
@@ -596,7 +595,9 @@ impl MainMode {
         let Ok((payloads, _)) = wire::decode_chain(first, body) else {
             return Step::Ignore(None);
         };
-        let Some(suite) = wire::only(&payloads, payload::SA).and_then(select) else {
+        let Some(suite) = wire::only(&payloads, payload::SA)
+            .and_then(|body| select(body, self.parties.lifetimes.isakmp))
+        else {
             return Step::Ignore(Some("gateway selected no offered IKEv1 proposal".into()));
         };
         let announces = |vendor: &[u8]| wire::all(&payloads, payload::VENDOR).any(|v| v == vendor);

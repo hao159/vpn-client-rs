@@ -36,6 +36,23 @@ const PROTO_ESP: u8 = 3;
 /// The L2TP port of the gateway.
 const L2TP_PORT: u16 = 1701;
 
+/// The SA lifetimes we propose. A gateway may shorten them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Lifetimes {
+    pub(crate) isakmp: Duration,
+    pub(crate) esp: Duration,
+}
+
+impl Default for Lifetimes {
+    /// An hour each: short enough that no usual gateway expires an SA before we replace it.
+    fn default() -> Self {
+        Self {
+            isakmp: Duration::from_secs(3600),
+            esp: Duration::from_secs(3600),
+        }
+    }
+}
+
 /// What a gateway's error notify says.
 fn notify_name(kind: u16) -> String {
     match kind {
@@ -94,7 +111,11 @@ fn exchange_error(what: &str, note: Option<String>, e: ExchangeError) -> VpnErro
 }
 
 /// The parties of a main mode for `config`; without an identity we name our own address.
-fn parties(config: &IpsecConfig, ex: &Exchanger) -> Result<Parties, VpnError> {
+fn parties(
+    config: &IpsecConfig,
+    ex: &Exchanger,
+    lifetimes: Lifetimes,
+) -> Result<Parties, VpnError> {
     let psk = config
         .psk
         .clone()
@@ -112,6 +133,7 @@ fn parties(config: &IpsecConfig, ex: &Exchanger) -> Result<Parties, VpnError> {
             .map_err(|e| VpnError::Config(format!("gateway_id: {e}")))?,
         local,
         gateway,
+        lifetimes,
     })
 }
 
@@ -128,9 +150,10 @@ pub(crate) async fn establish(
     config: &IpsecConfig,
     ex: &Exchanger,
     local_port: u16,
+    lifetimes: Lifetimes,
 ) -> Result<Established, VpnError> {
     let rng = SystemRandom::new();
-    let parties = parties(config, ex)?;
+    let parties = parties(config, ex, lifetimes)?;
     let (local, remote) = (
         v4(parties.local, local_port)?,
         v4(parties.gateway, L2TP_PORT)?,
@@ -143,7 +166,7 @@ pub(crate) async fn establish(
         remote,
         nat: sa.nat,
     };
-    match quick_mode(ex, &mut sa, flow, &rng).await {
+    match quick_mode(ex, &mut sa, flow, lifetimes.esp, &rng).await {
         Ok((agreement, last)) => Ok(Established {
             sa,
             since,
@@ -203,10 +226,12 @@ async fn quick_mode(
     ex: &Exchanger,
     sa: &mut IsakmpSa,
     flow: Flow,
+    lifetime: Duration,
     rng: &SystemRandom,
 ) -> Result<(Agreement, Repeatable), VpnError> {
-    let offer = Offer::new(sa, flow, rng)?;
-    let mut lifetime: Option<Duration> = None;
+    let offer = Offer::new(sa, flow, lifetime, rng)?;
+    let mut announced: Option<Duration> = None;
+    let mut note = None;
     let result = ex
         .round_trip(offer.request(), |msg| {
             let Ok((header, first, body)) = wire::decode(msg) else {
@@ -217,7 +242,10 @@ async fn quick_mode(
             }
             if header.exchange == exchange::QUICK && header.message_id == offer.message_id {
                 return match offer.on_message(sa, first, body) {
-                    Answer::Ignore => Verdict::Ignore,
+                    Answer::Ignore(why) => {
+                        note = Some(why.to_owned());
+                        Verdict::Ignore
+                    }
                     Answer::Refused(why) => Verdict::Done(Err(why)),
                     Answer::Done(agreement, reply) => Verdict::Done(Ok((
                         *agreement,
@@ -235,7 +263,7 @@ async fn quick_mode(
             let Some(payloads) = sa.open_informational(&header, first, body) else {
                 return Verdict::Ignore;
             };
-            lifetime = phase1::isakmp_lifetime(&payloads).or(lifetime);
+            announced = phase1::isakmp_lifetime(&payloads).or(announced);
             let gone = wire::all(&payloads, payload::DELETE).any(|d| sa.is_deleted_by(d));
             match phase2::refusal(&payloads) {
                 Some(why) => Verdict::Done(Err(format!("gateway answered {why}"))),
@@ -244,11 +272,11 @@ async fn quick_mode(
             }
         })
         .await
-        .map_err(|e| exchange_error("quick mode", None, e))?;
+        .map_err(|e| exchange_error("quick mode", note, e))?;
     let (agreement, last) =
         result.map_err(|why| VpnError::Rejected(format!("IKEv1 quick mode: {why}")))?;
     ex.send(&last.reply).await?;
-    sa.lifetime = lifetime.map_or(sa.lifetime, |l| l.min(sa.lifetime));
+    sa.lifetime = announced.map_or(sa.lifetime, |l| l.min(sa.lifetime));
     Ok((agreement, last))
 }
 
