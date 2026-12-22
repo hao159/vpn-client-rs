@@ -243,23 +243,31 @@ fn publish_connected(
     let next = SessionState::Connected;
     let mut illegal = false;
     let update = state_update(next, Some(shutdown_intent), &mut illegal);
+    let mut announced = None;
     let changed = state_tx.send_if_modified(|state| {
         let changed = update(state);
         // Both before any watcher of the state can see `Connected`.
         if changed && let Some((slot, previous, current)) = replaced.take() {
             slot.set(Arc::clone(&current));
-            tracing::info!(
-                previous = ?previous.addresses,
-                current = ?current.addresses,
-                "the reconnected tunnel has another configuration"
-            );
-            let event = SessionEvent::TunnelConfigChanged { previous, current };
-            if let Err(e) = events_tx.try_send(event) {
-                tracing::debug!(error = %e, "tunnel configuration event not delivered");
-            }
+            let event = SessionEvent::TunnelConfigChanged {
+                previous: Arc::clone(&previous),
+                current: Arc::clone(&current),
+            };
+            announced = Some((previous, current, events_tx.try_send(event)));
         }
         changed
     });
+    // Outside the closure, which holds the state's lock: a log subscriber may read the state.
+    if let Some((previous, current, sent)) = announced {
+        tracing::info!(
+            previous = ?previous.addresses,
+            current = ?current.addresses,
+            "the reconnected tunnel has another configuration"
+        );
+        if let Err(e) = sent {
+            tracing::debug!(error = %e, "tunnel configuration event not delivered");
+        }
+    }
     report_state(events_tx, next, changed, illegal);
     changed
 }
