@@ -136,7 +136,10 @@ pub use vpn_fortissl::{
     FortiSslCookie, Gateway as FortiSslGateway,
 };
 #[cfg(feature = "ipsec")]
-pub use vpn_ipsec::{EapPassword, IpsecConfig};
+pub use vpn_ipsec::{
+    EapPassword, EapTls as IpsecEapTls, EapTlsServer as IpsecEapTlsServer, IkePresharedKey,
+    IpsecConfig,
+};
 #[cfg(feature = "l2tp")]
 pub use vpn_ipsec::{IkeVersion, L2tpConfig, L2tpEapTls, L2tpGateway, L2tpPppAuth};
 #[cfg(feature = "l2tp-lab")]
