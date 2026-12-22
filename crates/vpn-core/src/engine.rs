@@ -13,6 +13,7 @@ use crate::deadline::ConnectDeadline;
 use crate::error::{Result, VpnError};
 use crate::packet::NetstackPackets;
 use crate::prompt::{PromptAnswer, PromptId, PromptRequest, Prompter};
+use crate::security::{LegacyMechanism, SecurityWarning};
 use crate::state::SessionEvent;
 use crate::tunnel::TunnelConfig;
 
@@ -31,6 +32,13 @@ pub struct EngineContext {
 }
 
 impl EngineContext {
+    /// Reports that this attempt uses `mechanism`, to the application and the log.
+    pub fn warn_legacy(&self, mechanism: LegacyMechanism) {
+        let warning = SecurityWarning::new(mechanism);
+        tracing::warn!(mechanism = mechanism.name(), "{warning}");
+        let _ = self.events.try_send(SessionEvent::SecurityWarning(warning));
+    }
+
     /// Runs `fut`, which waits on the user, with the connect deadline paused. Fails with
     /// [`VpnError::Cancelled`] when the attempt is cancelled and with
     /// [`VpnError::Timeout`] when the attempt's interactive budget runs out.

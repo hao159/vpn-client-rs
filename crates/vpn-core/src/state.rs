@@ -1,5 +1,7 @@
 //! Session state machine and events.
 
+use crate::security::SecurityWarning;
+
 /// Lifecycle state of a tunnel session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionState {
@@ -77,6 +79,10 @@ pub enum SessionEvent {
     },
     /// A non-fatal warning.
     Warning(String),
+    /// The tunnel being set up uses a legacy mechanism that the connection's
+    /// [`SecurityPolicy`](crate::SecurityPolicy) allows. Emitted for each mechanism in
+    /// use on every connect attempt that reaches it; show it to the user.
+    SecurityWarning(SecurityWarning),
     /// The engine needs the user to log in through a browser at `url`. The engine waits
     /// for the result itself, with the connect deadline paused.
     OpenBrowser {

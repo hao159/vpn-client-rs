@@ -873,6 +873,9 @@ async fn follow_events(
                     notes.record(warning);
                 }
             }
+            SessionEvent::SecurityWarning(warning) => {
+                tracing::warn!(%profile, mechanism = %warning.mechanism, %warning, "legacy security");
+            }
             _ => {}
         }
     }
