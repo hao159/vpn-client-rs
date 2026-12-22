@@ -94,8 +94,10 @@ pub enum SessionEvent {
     /// A non-fatal warning.
     Warning(String),
     /// The tunnel being set up uses a legacy mechanism that the connection's
-    /// [`SecurityPolicy`](crate::SecurityPolicy) allows. Emitted for each mechanism in
-    /// use on every connect attempt that reaches it; show it to the user.
+    /// [`SecurityPolicy`](crate::SecurityPolicy) allows. Emitted once per connect attempt
+    /// for each mechanism, when it is used, also when the attempt fails afterwards; show
+    /// it to the user. [`TunnelSession::legacy_mechanisms`](crate::TunnelSession::legacy_mechanisms)
+    /// has them all, whether or not the event was delivered.
     SecurityWarning(SecurityWarning),
     /// The engine needs the user to log in through a browser at `url`. The engine waits
     /// for the result itself, with the connect deadline paused.

@@ -846,7 +846,6 @@ async fn rig_over(nat: Nat, dpd_interval: Duration, lifetimes: Lifetimes) -> Rig
         next_request_id: FIRST_DRIVER_ID,
         next_peer_request_id: 0,
         suite: SUITE,
-        legacy: Vec::new(),
         original_initiator: true,
         sk_d: Zeroizing::new(SK_D.to_vec()),
         child: esp_child(CLIENT_SPI, GATEWAY_SPI, 1, 2),

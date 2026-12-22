@@ -161,6 +161,7 @@ async fn live_ipsec_data() {
     let mut tunnel = engine
         .connect(EngineContext {
             cancel: cancel.clone(),
+            legacy: vpn_core::LegacyReporter::new(events.clone()),
             events,
             packet_capacity: 64,
             deadline: vpn_core::ConnectDeadline::new(Duration::from_secs(15), Duration::ZERO),
@@ -316,6 +317,7 @@ async fn soak(engine: IpsecEngine, length: Duration) -> Soak {
     let mut tunnel = engine
         .connect(EngineContext {
             cancel: cancel.clone(),
+            legacy: vpn_core::LegacyReporter::new(events.clone()),
             events,
             packet_capacity: 64,
             deadline: vpn_core::ConnectDeadline::new(Duration::from_secs(15), Duration::ZERO),

@@ -73,6 +73,7 @@ fn start(driver: NetstackPackets, auth: EapTls) -> Session {
         SessionContext {
             cancel: cancel.clone(),
             established: tx,
+            legacy: LegacyReporter::new(tokio::sync::mpsc::channel(8).0),
         },
     ));
     Session {
@@ -945,4 +946,22 @@ async fn teardown_is_bounded_when_the_driver_channel_is_full() {
     let start = Instant::now();
     assert!(s.finished().await.is_ok());
     assert_eq!(start.elapsed(), TEARDOWN, "the CDN never fit");
+}
+
+#[test]
+fn only_our_own_chap_response_is_reported() {
+    let used = |head: [u8; 6], ppp: &[u8]| {
+        let legacy = LegacyReporter::new(tokio::sync::mpsc::channel(1).0);
+        report_chap(&[&head[..], ppp].concat(), &legacy);
+        legacy.used()
+    };
+    let data = [0x00, 0x02, 0, 1, 0, 2];
+    let response = [255, 3, 0xc2, 0x23, 2, 7, 0, 4];
+    assert_eq!(used(data, &response), [LegacyMechanism::PppMschapv2]);
+    // A control message; EAP; IPCP; a frame cut short.
+    let control = [0xc8, 0x02, 0, 1, 0, 2];
+    assert_eq!(used(control, &response), []);
+    assert_eq!(used(data, &[255, 3, 0xc2, 0x27, 2, 7, 0, 4]), []);
+    assert_eq!(used(data, &[255, 3, 0x80, 0x21, 2, 7, 0, 4]), []);
+    assert_eq!(used(data, &response[..4]), []);
 }

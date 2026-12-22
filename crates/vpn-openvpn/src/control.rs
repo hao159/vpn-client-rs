@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection};
-use vpn_core::{LegacyMechanism, SecurityPolicy, VpnError};
+use vpn_core::{LegacyMechanism, LegacyReporter, SecurityPolicy, VpnError};
 use zeroize::Zeroizing;
 
 use crate::control_auth::{ControlAuth, UnwrapError};
@@ -82,8 +82,6 @@ pub(crate) struct Established {
     pub(crate) push: PushOptions,
     /// TLS-EKM output for the data channel.
     pub(crate) keys: KeyMaterial,
-    /// The legacy mechanisms in use, for the engine to report.
-    pub(crate) legacy: Vec<LegacyMechanism>,
     /// Negotiated TLS version, for diagnostics.
     pub(crate) tls_version: Option<rustls::ProtocolVersion>,
 }
@@ -249,7 +247,11 @@ fn key_method_2(
     credentials: Option<&Credentials>,
     randoms: &[u8; CLIENT_RANDOM_LEN],
 ) -> (Zeroizing<Vec<u8>>, bool) {
-    let mut m = Zeroizing::new(Vec::with_capacity(512));
+    let peer_info = peer_info();
+    // Exact, so that no reallocation leaves a copy of the secrets behind.
+    let len = 4 + 1 + CLIENT_RANDOM_LEN + 4 * 3 + OCC_OPTIONS.len() + peer_info.len();
+    let len = len + credentials.map_or(0, Credentials::text_len);
+    let mut m = Zeroizing::new(Vec::with_capacity(len));
     m.extend_from_slice(&0u32.to_be_bytes());
     m.push(2);
     m.extend_from_slice(randoms);
@@ -262,7 +264,8 @@ fn key_method_2(
             false
         }
     };
-    write_string(&mut m, &peer_info());
+    write_string(&mut m, &peer_info);
+    debug_assert!(m.len() <= len);
     (m, sent_token)
 }
 
@@ -297,7 +300,7 @@ pub(crate) fn server_key_method_2_len(buf: &[u8]) -> Result<Option<usize>, VpnEr
 /// Whether the options string of the complete server key method 2 message `m` names the
 /// one cipher this client uses. Servers without cipher negotiation push no cipher and
 /// say only here which one they use (openvpn's options consistency check).
-fn options_name_our_cipher(m: &[u8]) -> bool {
+pub(crate) fn options_name_our_cipher(m: &[u8]) -> bool {
     let mut r = Reader(m.get(KM2_SERVER_HEADER..).unwrap_or_default());
     let Ok(options) = r.u16().and_then(|len| r.take(usize::from(len))) else {
         return false;
@@ -521,18 +524,18 @@ impl KeySlot {
     }
 
     /// The legacy mechanisms this key's TLS session and key derivation use.
-    fn legacy(&self) -> Vec<LegacyMechanism> {
-        // Without the opt-in rustls already refused such a server.
-        let without_ems = self.policy.allows(LegacyMechanism::OpenVpnTls12WithoutEms)
+    fn legacy(&self) -> impl Iterator<Item = LegacyMechanism> + use<> {
+        // Without the opt-in rustls already refused such a server. Before the handshake
+        // ends the ServerHello may be anyone's.
+        let without_ems = !self.tls.is_handshaking()
+            && self.policy.allows(LegacyMechanism::OpenVpnTls12WithoutEms)
             && self.tls.protocol_version() == Some(rustls::ProtocolVersion::TLSv1_2)
             && self.ems.acknowledged() != Some(true);
-        let mut used = Vec::new();
-        used.extend(without_ems.then_some(LegacyMechanism::OpenVpnTls12WithoutEms));
-        used.extend(
-            (self.derivation == KeyDerivation::Tls1Prf)
-                .then_some(LegacyMechanism::OpenVpnTls1PrfDataKeys),
-        );
-        used
+        let prf = self.derivation == KeyDerivation::Tls1Prf;
+        without_ems
+            .then_some(LegacyMechanism::OpenVpnTls12WithoutEms)
+            .into_iter()
+            .chain(prf.then_some(LegacyMechanism::OpenVpnTls1PrfDataKeys))
     }
 
     fn export_keys(&self) -> Result<KeyMaterial, VpnError> {
@@ -570,7 +573,6 @@ impl KeySlot {
                 self.established = Some(Established {
                     push,
                     keys,
-                    legacy: self.legacy(),
                     tls_version: self.tls.protocol_version(),
                 });
                 self.phase = Phase::Established;
@@ -726,6 +728,8 @@ pub(crate) struct ControlChannel {
     credentials: Option<Credentials>,
     /// The legacy mechanisms every key of this session may use.
     policy: SecurityPolicy,
+    /// Told about each one a key uses, before anything is sent under that key.
+    legacy: Option<LegacyReporter>,
 }
 
 impl ControlChannel {
@@ -802,6 +806,7 @@ impl ControlChannel {
             drops: ControlDrops::default(),
             credentials: None,
             policy: SecurityPolicy::STRICT,
+            legacy: None,
         })
     }
 
@@ -810,10 +815,12 @@ impl ControlChannel {
         self.credentials = Some(credentials);
     }
 
-    /// Allows the legacy mechanisms of `policy`; call before the handshake.
-    pub(crate) fn set_security_policy(&mut self, policy: SecurityPolicy) {
+    /// Allows the legacy mechanisms of `policy` and reports those used to `legacy`; call
+    /// before the handshake.
+    pub(crate) fn set_security_policy(&mut self, policy: SecurityPolicy, legacy: LegacyReporter) {
         self.policy = policy;
         self.current.policy = policy;
+        self.legacy = Some(legacy);
     }
 
     /// The session's credentials, for tests.
@@ -942,18 +949,22 @@ impl ControlChannel {
             self.drops.unknown_key += 1;
             return Ok(false);
         };
-        // Only message 0 of a key is the server's reset; a retransmitted one is
-        // re-acknowledged by the reliability layer, any other is dropped.
         let reset = slot.server_reset();
-        if p.opcode == reset && p.message_id != Some(0) {
-            self.drops.foreign_session += 1;
-            return Ok(false);
-        }
         if p.message_id.is_some() && p.opcode != CONTROL_V1 && p.opcode != reset {
             self.drops.malformed += 1;
             return Ok(false);
         }
-        match slot.receive(p, now, &mut self.drops, self.credentials.as_ref()) {
+        // Message 0 of a key is the server's reset, and nothing else is; a retransmitted
+        // one is re-acknowledged by the reliability layer.
+        if (p.opcode == reset) != (p.message_id == Some(0)) {
+            self.drops.foreign_session += 1;
+            return Ok(false);
+        }
+        let received = slot.receive(p, now, &mut self.drops, self.credentials.as_ref());
+        if let Some(legacy) = &self.legacy {
+            slot.legacy().for_each(|m| legacy.report(m));
+        }
+        match received {
             Ok(authenticated) => {
                 self.take_auth_tokens();
                 if !was_established && self.is_established() {

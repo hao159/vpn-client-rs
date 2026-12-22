@@ -10,6 +10,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::time::timeout;
 use tokio_rustls::client::TlsStream;
+use vpn_core::{LegacyMechanism, LegacyReporter};
 use vpn_ppp_eap::{Action, ChapAction, ChapError, ChapPeer, Peer};
 pub use vpn_ppp_eap::{ChapCredentials, EapTls, Gateway, PppAuth};
 use zeroize::Zeroizing;
@@ -31,14 +32,15 @@ pub(crate) const LIMIT: usize = 1500;
 /// The authentication of one link. The link accepts its LCP option and no other.
 enum Auth {
     Eap(Box<Peer>),
-    Chap(ChapPeer),
+    /// Also tells the application once the response is about to be sent.
+    Chap(ChapPeer, LegacyReporter),
 }
 
 impl Auth {
     fn option(&self) -> &'static [u8] {
         match self {
             Self::Eap(_) => AUTH_EAP,
-            Self::Chap(_) => AUTH_MSCHAPV2,
+            Self::Chap(..) => AUTH_MSCHAPV2,
         }
     }
 }
@@ -210,7 +212,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
     async fn authenticate(&mut self, auth: Auth) -> Result<()> {
         let key = match auth {
             Auth::Eap(peer) => self.eap(peer).await?,
-            Auth::Chap(peer) => self.chap(peer).await?,
+            Auth::Chap(peer, legacy) => self.chap(peer, &legacy).await?,
         };
         let binding = self.call.bind(&key).map_err(|_| Error::from(BAD))?;
         self.write(&binding).await
@@ -218,7 +220,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
 
     /// MS-CHAPv2. Returns the higher-layer authentication key of MS-SSTP §3.2.5.2.4:
     /// the client's MPPE send key, then its receive key.
-    async fn chap(&mut self, mut peer: ChapPeer) -> Result<Zeroizing<[u8; 32]>> {
+    async fn chap(
+        &mut self,
+        mut peer: ChapPeer,
+        legacy: &LegacyReporter,
+    ) -> Result<Zeroizing<[u8; 32]>> {
         // TLS delivers every packet once: one challenge, repeated at most, and a verdict.
         for _ in 0..8 {
             let (proto, packet) = self.next().await?;
@@ -226,7 +232,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
                 return Err(Error::from(BAD));
             }
             match peer.step(&packet).map_err(refused)? {
-                ChapAction::Reply(response) => self.send(CHAP, &response).await?,
+                ChapAction::Reply(response) => {
+                    legacy.report(LegacyMechanism::PppMschapv2);
+                    self.send(CHAP, &response).await?;
+                }
                 ChapAction::Authenticated(key) => return Ok(key),
             }
         }

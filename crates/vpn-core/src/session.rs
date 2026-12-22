@@ -15,6 +15,7 @@ use crate::engine::{EngineContext, EstablishedTunnel, VpnEngine};
 use crate::error::{Result, VpnError};
 use crate::packet::{DEFAULT_PACKET_CAPACITY, NetstackPackets};
 use crate::prompt::Prompter;
+use crate::security::{LegacyMechanism, LegacyReporter};
 use crate::state::{SessionEvent, SessionState};
 use crate::tunnel::TunnelConfig;
 
@@ -161,6 +162,7 @@ pub struct TunnelSession {
     id: SessionId,
     config: TunnelConfig,
     current_config: CurrentConfig,
+    legacy: LegacyReporter,
     capabilities: Capabilities,
     state_tx: watch::Sender<SessionState>,
     events_tx: mpsc::Sender<SessionEvent>,
@@ -349,6 +351,7 @@ async fn run_one_attempt(
     engine: &Arc<dyn VpnEngine>,
     opts: &SessionOptions,
     events_tx: &mpsc::Sender<SessionEvent>,
+    legacy: &LegacyReporter,
     shutdown_intent: &CancellationToken,
     rebind: Option<&Rebind<'_>>,
 ) -> OneAttemptOutcome {
@@ -360,6 +363,7 @@ async fn run_one_attempt(
     let ctx = EngineContext {
         cancel: attempt_cancel.clone(),
         events: events_tx.clone(),
+        legacy: legacy.next_attempt(),
         packet_capacity: opts.packet_capacity,
         deadline: deadline.clone(),
         prompter: opts.prompter.clone(),
@@ -415,13 +419,14 @@ async fn connect_attempts_raw(
     opts: &SessionOptions,
     state_tx: &watch::Sender<SessionState>,
     events_tx: &mpsc::Sender<SessionEvent>,
+    legacy: &LegacyReporter,
     session_cancel: &CancellationToken,
 ) -> Result<(EstablishedTunnel, CancellationToken)> {
     let max_attempts = opts.reconnect.max_attempts.max(1);
     let mut last_err = VpnError::Engine("no connect attempt made".into());
 
     for attempt in 1..=max_attempts {
-        match run_one_attempt(engine, opts, events_tx, session_cancel, None).await {
+        match run_one_attempt(engine, opts, events_tx, legacy, session_cancel, None).await {
             OneAttemptOutcome::Established(tunnel, attempt_cancel) => {
                 return Ok((tunnel, attempt_cancel));
             }
@@ -449,11 +454,13 @@ async fn connect_attempts_raw(
 ///
 /// Installs and publishes each generation before returning its driver and cancel token.
 /// Any rejected candidate driver is cancelled and joined (or aborted on timeout).
+#[allow(clippy::too_many_arguments)]
 async fn connect_attempts_managed(
     engine: &Arc<dyn VpnEngine>,
     opts: &SessionOptions,
     state_tx: &watch::Sender<SessionState>,
     events_tx: &mpsc::Sender<SessionEvent>,
+    legacy: &LegacyReporter,
     shutdown_intent: &CancellationToken,
     rebind: Option<&Rebind<'_>>,
     handler: &Arc<dyn GenerationHandler>,
@@ -462,7 +469,7 @@ async fn connect_attempts_managed(
     let mut last_err = VpnError::Engine("no connect attempt made".into());
 
     for attempt in 1..=max_attempts {
-        match run_one_attempt(engine, opts, events_tx, shutdown_intent, rebind).await {
+        match run_one_attempt(engine, opts, events_tx, legacy, shutdown_intent, rebind).await {
             OneAttemptOutcome::Established(tunnel, gen_cancel) => {
                 let EstablishedTunnel {
                     config,
@@ -542,8 +549,18 @@ impl TunnelSession {
             }
         };
         let session_cancel = opts.cancel.child_token();
+        let legacy = LegacyReporter::new(events_tx.clone());
 
-        match connect_attempts_raw(&engine, &opts, &state_tx, &events_tx, &session_cancel).await {
+        match connect_attempts_raw(
+            &engine,
+            &opts,
+            &state_tx,
+            &events_tx,
+            &legacy,
+            &session_cancel,
+        )
+        .await
+        {
             Ok((tunnel, gen_cancel)) => {
                 set_state(&state_tx, &events_tx, SessionState::Connected);
                 let driver_abort = tunnel.driver.abort_handle();
@@ -558,6 +575,7 @@ impl TunnelSession {
                     id: SessionId::next(),
                     current_config: CurrentConfig::new(&tunnel.config),
                     config: tunnel.config,
+                    legacy,
                     capabilities: engine.capabilities(),
                     state_tx,
                     events_tx,
@@ -597,12 +615,14 @@ impl TunnelSession {
         let (state_tx, _) = watch::channel(SessionState::Connecting);
         let (events_tx, events_rx) = mpsc::channel(opts.event_capacity);
         let shutdown_intent = opts.cancel.child_token();
+        let legacy = LegacyReporter::new(events_tx.clone());
 
         match connect_attempts_managed(
             &engine,
             &opts,
             &state_tx,
             &events_tx,
+            &legacy,
             &shutdown_intent,
             None,
             &handler,
@@ -616,6 +636,7 @@ impl TunnelSession {
                     Arc::clone(&engine),
                     opts,
                     current_config.clone(),
+                    legacy.clone(),
                     handler,
                     shutdown_intent.clone(),
                     state_tx.clone(),
@@ -627,6 +648,7 @@ impl TunnelSession {
                     id: SessionId::next(),
                     config,
                     current_config,
+                    legacy,
                     capabilities: engine.capabilities(),
                     state_tx,
                     events_tx,
@@ -678,6 +700,13 @@ impl TunnelSession {
     /// reconnect gets the configuration of that tunnel.
     pub fn current_tunnel_config(&self) -> Arc<TunnelConfig> {
         self.current_config.get()
+    }
+
+    /// The legacy mechanisms the session has used since it started, in declaration order:
+    /// those of the tunnel in use, of earlier ones, and of attempts that failed. Complete
+    /// even when [`SessionEvent::SecurityWarning`] events were dropped.
+    pub fn legacy_mechanisms(&self) -> Vec<LegacyMechanism> {
+        self.legacy.used()
     }
 
     /// Capabilities of the engine that created the session.
@@ -784,6 +813,7 @@ async fn supervise_managed(
     engine: Arc<dyn VpnEngine>,
     opts: SessionOptions,
     current_config: CurrentConfig,
+    legacy: LegacyReporter,
     handler: Arc<dyn GenerationHandler>,
     shutdown_intent: CancellationToken,
     state_tx: watch::Sender<SessionState>,
@@ -884,6 +914,7 @@ async fn supervise_managed(
             &opts,
             &state_tx,
             &events_tx,
+            &legacy,
             &shutdown_intent,
             Some(&Rebind {
                 current: &current_config,

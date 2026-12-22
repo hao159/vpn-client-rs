@@ -118,6 +118,7 @@ async fn try_connect(config: OpenVpnConfig, timeout: Duration) -> Result<Connect
     let tunnel = engine
         .connect(EngineContext {
             cancel: cancel.clone(),
+            legacy: vpn_core::LegacyReporter::new(events.clone()),
             events,
             packet_capacity: 64,
             deadline: vpn_core::ConnectDeadline::new(timeout, Duration::ZERO),

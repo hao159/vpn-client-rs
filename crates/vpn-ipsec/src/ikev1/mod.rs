@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use ring::rand::SystemRandom;
 use tokio::time::Instant;
-use vpn_core::VpnError;
+use vpn_core::{LegacyMechanism, LegacyReporter, VpnError};
 
 use self::phase1::{IsakmpSa, MainMode, Parties, Step};
 use self::phase2::{Agreement, Answer, Flow, Offer};
@@ -151,6 +151,7 @@ pub(crate) async fn establish(
     ex: &Exchanger,
     local_port: u16,
     lifetimes: Lifetimes,
+    legacy: &LegacyReporter,
 ) -> Result<Established, VpnError> {
     let rng = SystemRandom::new();
     let parties = parties(config, ex, lifetimes)?;
@@ -158,7 +159,7 @@ pub(crate) async fn establish(
         v4(parties.local, local_port)?,
         v4(parties.gateway, L2TP_PORT)?,
     );
-    let mut sa = main_mode(ex, parties.clone(), &rng).await?;
+    let mut sa = main_mode(ex, parties.clone(), &rng, legacy).await?;
     tracing::debug!(sa = ?sa, "ikev1 main mode completed");
     let since = Instant::now();
     let flow = Flow {
@@ -189,11 +190,17 @@ async fn main_mode(
     ex: &Exchanger,
     parties: Parties,
     rng: &SystemRandom,
+    legacy: &LegacyReporter,
 ) -> Result<IsakmpSa, VpnError> {
+    legacy.report(LegacyMechanism::IkeV1);
     let mut mode = MainMode::new(parties, rng)?;
     let mut note = None;
     loop {
         let request = mode.request().to_vec();
+        if mode.awaiting_proof() {
+            // Whoever answered can test guesses of the key against this message.
+            legacy.report(LegacyMechanism::IkePresharedKey);
+        }
         let answer = ex
             .round_trip(&request, |msg| match mode.on_message(msg, rng) {
                 Step::Ignore(why) => {

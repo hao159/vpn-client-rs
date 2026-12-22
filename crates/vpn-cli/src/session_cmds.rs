@@ -13,6 +13,7 @@ use vpn_cli::daemon::protocol::{
     ErrorClass, ProfileRef, PromptKind, Request, Response, SessionInfo, VERSION_1,
 };
 use vpn_cli::daemon::transport;
+use vpn_client::{LegacyMechanism, SecurityWarning};
 use zeroize::Zeroizing;
 
 use crate::{EXIT_RUNTIME, EXIT_USAGE, profiles_dir};
@@ -250,11 +251,23 @@ pub(crate) async fn connect(dir: Option<PathBuf>, verbose: u8, args: ConnectArgs
     match exchange_prompting(&mut stream, &Request::Connect { target }, &profile).await {
         Ok(Response::Connected { session, .. }) => {
             println!("connected {} {}", session.profile, session.session_id);
+            for line in legacy_warnings(&session.legacy_mechanisms) {
+                eprintln!("{line}");
+            }
             ExitCode::SUCCESS
         }
         Ok(other) => unexpected(&other),
         Err(code) => code,
     }
+}
+
+/// One line per legacy mechanism, with what it costs when this build knows it.
+fn legacy_warnings(names: &[String]) -> Vec<String> {
+    let line = |name: &String| match LegacyMechanism::from_name(name) {
+        Some(mechanism) => format!("warning: {}", SecurityWarning::new(mechanism)),
+        None => format!("warning: legacy mechanism {name} in use."),
+    };
+    names.iter().map(line).collect()
 }
 
 /// The `status --json` document.
@@ -304,6 +317,9 @@ pub(crate) async fn status(args: StatusArgs) -> ExitCode {
                 s.netstack_drops.outbound,
                 s.protocol
             )?;
+            if !s.legacy_mechanisms.is_empty() {
+                write!(out, "\tlegacy: {}", s.legacy_mechanisms.join(","))?;
+            }
             match &s.last_error {
                 Some(error) => writeln!(out, "\terror: {error}"),
                 None => writeln!(out),

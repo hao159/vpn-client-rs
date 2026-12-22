@@ -32,7 +32,9 @@ use rustls_pki_types::UnixTime;
 use secrecy::{ExposeSecret, SecretString};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
-use vpn_core::{LegacyMechanism, SecurityPolicy, SessionEvent, VpnError, sanitize_text};
+use vpn_core::{
+    LegacyMechanism, LegacyReporter, SecurityPolicy, SessionEvent, VpnError, sanitize_text,
+};
 use vpn_ppp_eap::{Action, Peer, PeerFactory};
 
 use crate::auth::{self, METHOD_SHARED_KEY};
@@ -96,8 +98,6 @@ pub(crate) struct IkeSa {
     pub(crate) next_peer_request_id: u32,
     /// The negotiated algorithms: SK payload protection, PRF and KE group.
     pub(crate) suite: IkeSuite,
-    /// The legacy mechanisms this handshake used, for the engine to report.
-    pub(crate) legacy: Vec<LegacyMechanism>,
     /// We are the original initiator of this IKE SA (RFC 7296 §2.2) and set the I flag.
     /// True after the handshake; a rekey the gateway starts makes it the original
     /// initiator of the new IKE SA.
@@ -237,7 +237,6 @@ fn nat_hash(spi_i: &[u8; 8], spi_r: &[u8; 8], addr: SocketAddr) -> Vec<u8> {
 /// One `IKE_SA_INIT` exchange: our request (rebuilt after COOKIE or INVALID_KE) and the
 /// judgement of each reply.
 pub(crate) struct InitExchange {
-    /// Offer, and accept, the AES-CBC/HMAC proposal too.
     spi_i: [u8; 8],
     ni: [u8; NONCE_LEN],
     share: KeyShare,
@@ -671,8 +670,8 @@ pub(crate) struct AuthSession {
     now: UnixTime,
     client: ClientAuth,
     policy: SecurityPolicy,
-    /// The legacy mechanisms used so far.
-    legacy: Vec<LegacyMechanism>,
+    /// Told about each legacy mechanism when it is used.
+    legacy: Option<LegacyReporter>,
     inbound_spi: [u8; 4],
     phase: Phase,
     idr: Option<Identification>,
@@ -724,7 +723,7 @@ impl AuthSession {
             now,
             client,
             policy: config.policy(),
-            legacy: Vec::new(),
+            legacy: None,
             inbound_spi: inbound_spi(rng)?,
             phase: Phase::GatewayAuth,
             idr: None,
@@ -757,6 +756,17 @@ impl AuthSession {
         Ok(())
     }
 
+    /// Reports legacy mechanisms to `legacy` from now on.
+    pub(crate) fn set_legacy_reporter(&mut self, legacy: Option<LegacyReporter>) {
+        self.legacy = legacy;
+    }
+
+    fn report(&self, mechanism: LegacyMechanism) {
+        if let Some(legacy) = &self.legacy {
+            legacy.report(mechanism);
+        }
+    }
+
     fn seal(&mut self, payloads: &[Payload]) -> Result<Vec<u8>, Failure> {
         let header = Header {
             spi_i: self.init.spi_i,
@@ -781,12 +791,21 @@ impl AuthSession {
         let mut payloads = vec![
             Payload::IdI(self.idi.clone()),
             Payload::IdR(self.gateway_id.idr()),
-            Payload::Notify(Notify::new(notify::INITIAL_CONTACT, Vec::new())),
         ];
         if let ClientAuth::Psk(psk, _) = &self.client {
+            // Whoever answered can test guesses of the key against this AUTH, whether or
+            // not the connection ever comes up.
+            self.report(LegacyMechanism::IkePresharedKey);
             payloads.push(self.shared_key_auth(psk.as_bytes()));
             return payloads;
         }
+        // Not with a pre-shared key: its holders may share one identity, the default one
+        // is a private address, and RFC 7296 §2.4 forbids the claim then. The gateway
+        // would end another client's tunnel.
+        payloads.push(Payload::Notify(Notify::new(
+            notify::INITIAL_CONTACT,
+            Vec::new(),
+        )));
         if let Some(hashes) = self.trust.certreq_hashes() {
             payloads.push(Payload::CertReq {
                 encoding: CERT_X509_SIGNATURE,
@@ -932,7 +951,7 @@ impl AuthSession {
     }
 
     /// Both responder AUTH checks bind to the same IKE_SA_INIT transcript and IDr.
-    fn responder_octets(&self, idr: &Identification) -> Vec<u8> {
+    pub(crate) fn responder_octets(&self, idr: &Identification) -> Vec<u8> {
         auth::signed_octets(
             self.init.suite.prf,
             &self.init.response,
@@ -993,7 +1012,7 @@ impl AuthSession {
             )
             .map_err(|e| pre(rejected(format!("gateway AUTH: {e}"))))?;
         if method == AUTH_RSA_SHA1 {
-            self.legacy.push(LegacyMechanism::IkeRsaSha1Auth);
+            self.report(LegacyMechanism::IkeRsaSha1Auth);
         }
         // The gateway is authenticated from here on.
         self.idr = Some(idr);
@@ -1085,7 +1104,6 @@ impl AuthSession {
         }
         // The gateway is authenticated from here on.
         self.idr = Some(idr);
-        self.legacy.push(LegacyMechanism::IkePresharedKey);
         self.accept_child(payloads)
     }
 
@@ -1196,7 +1214,6 @@ impl AuthSession {
             next_request_id: self.next_id,
             next_peer_request_id: 0,
             suite: self.init.suite,
-            legacy: std::mem::take(&mut self.legacy),
             original_initiator: true,
             sk_d: std::mem::take(&mut self.init.keys.sk_d),
             child: ChildSa {
@@ -1310,6 +1327,8 @@ pub(crate) struct Interactive {
     pub(crate) otp: Option<SecretString>,
     /// Where the pending-push notice goes.
     pub(crate) events: Option<mpsc::Sender<SessionEvent>>,
+    /// Told about each legacy mechanism the handshake uses.
+    pub(crate) legacy: Option<LegacyReporter>,
 }
 
 /// Runs the handshake with `gateway` (the address `ex` is connected to) until it
@@ -1439,6 +1458,7 @@ pub(crate) async fn establish_child(
             &rng,
             ClientAuth::new(config, &interactive, ex.local_addr()?.ip())?,
         )?;
+        session.set_legacy_reporter(interactive.legacy.clone());
         #[cfg(feature = "l2tp")]
         if let ChildRequest::Transport { local_port } = child {
             let (SocketAddr::V4(local), SocketAddr::V4(gw)) = (ex.local_addr()?, gateway) else {

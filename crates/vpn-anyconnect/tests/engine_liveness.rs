@@ -68,6 +68,7 @@ async fn connect(
     let (events, rx) = mpsc::channel(16);
     let ctx = EngineContext {
         cancel: Default::default(),
+        legacy: vpn_core::LegacyReporter::new(events.clone()),
         events,
         packet_capacity: 16,
         deadline: ConnectDeadline::new(LIMIT, Duration::ZERO),

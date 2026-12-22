@@ -155,7 +155,8 @@ impl ChapPeer {
         self.step_with(packet, &peer_challenge)
     }
 
-    fn step_with(
+    /// [`Self::step`] with a chosen peer challenge, for known answers.
+    pub(crate) fn step_with(
         &mut self,
         packet: &[u8],
         peer_challenge: &[u8; CHALLENGE_LEN],

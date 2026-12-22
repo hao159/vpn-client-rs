@@ -249,6 +249,7 @@ pub(crate) async fn interactive(
         password,
         otp,
         events: Some(ctx.events.clone()),
+        legacy: Some(ctx.legacy.clone()),
     })
 }
 
@@ -328,9 +329,6 @@ impl VpnEngine for IpsecEngine {
             "ikev2 handshake completed"
         );
         let _ = ctx.events.try_send(SessionEvent::HandshakeCompleted);
-        for mechanism in ike.legacy.drain(..) {
-            ctx.warn_legacy(mechanism);
-        }
         for warning in warnings {
             let _ = ctx.events.try_send(SessionEvent::Warning(warning));
         }

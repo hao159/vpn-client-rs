@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use rustls::ProtocolVersion;
 use rustls::version::{TLS12, TLS13};
-use vpn_core::VpnError;
+use vpn_core::{LegacyReporter, VpnError};
 
 use super::rekey::{HAND_WINDOW, TRAN_WINDOW};
 use super::*;
@@ -812,7 +812,7 @@ fn a_server_without_tls_ekm_is_refused_unless_its_own_opt_in_is_set() {
         SecurityPolicy::STRICT.allow(LegacyMechanism::OpenVpnTls12WithoutEms),
     ] {
         let mut c = client(&pki);
-        c.set_security_policy(policy);
+        c.set_security_policy(policy, reporter());
         let err = run_handshake(&mut c, &mut old_server(&pki), 0, 100)
             .err()
             .unwrap();
@@ -820,16 +820,24 @@ fn a_server_without_tls_ekm_is_refused_unless_its_own_opt_in_is_set() {
     }
 }
 
+fn reporter() -> LegacyReporter {
+    LegacyReporter::new(tokio::sync::mpsc::channel(8).0)
+}
+
 #[test]
 fn allowed_prf_keys_match_the_server_through_renegotiations_and_are_reported() {
     let pki = Pki::new();
     let mut c = client(&pki);
     c.set_rekey_timers(no_client_timer());
-    c.set_security_policy(SecurityPolicy::STRICT.allow(LegacyMechanism::OpenVpnTls1PrfDataKeys));
+    let legacy = reporter();
+    c.set_security_policy(
+        SecurityPolicy::STRICT.allow(LegacyMechanism::OpenVpnTls1PrfDataKeys),
+        legacy.clone(),
+    );
     let mut s = old_server(&pki);
     let mut now = run_handshake(&mut c, &mut s, 5, 200).unwrap();
     let est = c.take_established().unwrap();
-    assert_eq!(est.legacy, [LegacyMechanism::OpenVpnTls1PrfDataKeys]);
+    assert_eq!(legacy.used(), [LegacyMechanism::OpenVpnTls1PrfDataKeys]);
     assert_eq!(Some(&est.keys), s.keys.as_ref());
     let mut previous = est.keys;
     for _ in 0..3 {
@@ -860,7 +868,7 @@ fn a_cipher_named_only_in_the_options_needs_the_prf_opt_in_and_our_cipher() {
     let prf = SecurityPolicy::STRICT.allow(LegacyMechanism::OpenVpnTls1PrfDataKeys);
     let connect = |policy, options, ekm: bool| {
         let mut c = client(&pki);
-        c.set_security_policy(policy);
+        c.set_security_policy(policy, reporter());
         let mut s = old_server(&pki);
         s.options = options;
         s.short_key_method = true;
@@ -899,15 +907,17 @@ fn a_modern_server_keeps_tls_ekm_when_legacy_mechanisms_are_allowed() {
     let pki = Pki::new();
     for version in [&TLS12, &TLS13] {
         let mut c = client(&pki);
+        let legacy = reporter();
         c.set_security_policy(
             SecurityPolicy::STRICT
                 .allow(LegacyMechanism::OpenVpnTls1PrfDataKeys)
                 .allow(LegacyMechanism::OpenVpnTls12WithoutEms),
+            legacy.clone(),
         );
         let mut s = TestServer::new(pki.server_config(&[version], None));
         run_handshake(&mut c, &mut s, 0, 100).unwrap();
         let est = c.take_established().unwrap();
-        assert_eq!(est.legacy, [], "nothing legacy was used");
+        assert_eq!(legacy.used(), [], "nothing legacy was used");
         assert_eq!(Some(&est.keys), s.keys.as_ref());
     }
 }
@@ -1150,6 +1160,10 @@ fn reset_acknowledged_by_a_separate_ack_pins_the_session() {
     c.handle_datagram(&raw(ACK_V1, sid, &[0], Some(local), None), now)
         .unwrap();
     assert_eq!(c.remote_sid, Some(sid));
+    // Only a reset is message 0: a control message in its place does not start TLS.
+    let not_a_reset = raw(CONTROL_V1, sid, &[], None, Some(0));
+    assert!(!c.handle_datagram(&not_a_reset, now).unwrap());
+    assert!(c.poll_transmit(now).unwrap().is_none());
     c.handle_datagram(&bare_reset, now).unwrap();
     // We acknowledge the reset and start TLS on the pinned session.
     let mut acked = false;
@@ -1166,8 +1180,8 @@ fn reset_acknowledged_by_a_separate_ack_pins_the_session() {
     );
     assert_eq!(
         c.drops().foreign_session,
-        1,
-        "only the first, unacknowledged reset"
+        2,
+        "the first, unacknowledged reset and the control message"
     );
 }
 

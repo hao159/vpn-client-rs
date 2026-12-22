@@ -249,6 +249,12 @@ impl IpsecConfig {
             if psk.as_bytes().is_empty() {
                 return refuse("psk is empty");
             }
+            if self.policy().allows(LegacyMechanism::IkeRsaSha1Auth) {
+                return refuse(
+                    "ike-rsa-sha1-auth and fortigate_compat are about the gateway \
+                     certificate, which a psk connection does not use",
+                );
+            }
             if !self.eap_identity.is_empty() {
                 client_id(&self.eap_identity)?;
             }

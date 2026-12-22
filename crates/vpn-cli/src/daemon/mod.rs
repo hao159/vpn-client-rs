@@ -1033,6 +1033,12 @@ fn info(key: &Key, entry: &Entry) -> SessionInfo {
         netstack_drops: Drops { inbound, outbound },
         protocol: entry.protocol.clone(),
         last_error: entry.notes.last_error(),
+        legacy_mechanisms: entry
+            .session
+            .legacy_mechanisms()
+            .iter()
+            .map(|m| m.name().to_owned())
+            .collect(),
     }
 }
 

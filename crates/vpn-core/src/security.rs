@@ -4,15 +4,20 @@
 //! [`SecurityPolicy`] names them. The policy belongs to one connection's configuration:
 //! there is no global switch, no vendor preset, and no fallback. An engine never tries a
 //! weaker mechanism because a stronger one failed; it only stops refusing what the
-//! policy allows, and reports each allowed mechanism the peer made it use as a
-//! [`SessionEvent::SecurityWarning`](crate::SessionEvent::SecurityWarning).
+//! policy allows, and reports each allowed mechanism when it uses it, through the
+//! attempt's [`LegacyReporter`].
 //!
 //! No policy turns off certificate or identity checks, or admits DES, 3DES, RC4, MD5
 //! integrity, MS-CHAPv1 or PPTP: those have no [`LegacyMechanism`].
 
 use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use tokio::sync::mpsc;
 
 use crate::error::VpnError;
+use crate::state::SessionEvent;
 
 /// A mechanism with a known weakness that a connection may allow for an old peer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -191,6 +196,59 @@ impl fmt::Display for SecurityWarning {
     }
 }
 
+/// Where an engine reports the legacy mechanisms of one connect attempt and its tunnel.
+///
+/// Engines report a mechanism when they use it, not when the connect succeeds: a peer that
+/// makes the attempt fail afterwards has already seen what the mechanism exposes. Each
+/// mechanism is announced once per attempt, as [`SessionEvent::SecurityWarning`] and in the
+/// log. The session keeps the set as well, because events are dropped when nobody reads
+/// them: see [`TunnelSession::legacy_mechanisms`](crate::TunnelSession::legacy_mechanisms).
+#[derive(Debug, Clone)]
+pub struct LegacyReporter {
+    events: mpsc::Sender<SessionEvent>,
+    attempt: Arc<AtomicU32>,
+    session: Arc<AtomicU32>,
+}
+
+impl LegacyReporter {
+    /// A reporter for the first attempt of a session that sends its events to `events`.
+    pub fn new(events: mpsc::Sender<SessionEvent>) -> Self {
+        Self {
+            events,
+            attempt: Arc::default(),
+            session: Arc::default(),
+        }
+    }
+
+    /// A reporter for another attempt of the same session.
+    pub(crate) fn next_attempt(&self) -> Self {
+        Self {
+            events: self.events.clone(),
+            attempt: Arc::default(),
+            session: Arc::clone(&self.session),
+        }
+    }
+
+    /// Reports that `mechanism` is in use. Only the first call per attempt announces it.
+    pub fn report(&self, mechanism: LegacyMechanism) {
+        let bit = mechanism.bit();
+        self.session.fetch_or(bit, Ordering::Relaxed);
+        if self.attempt.fetch_or(bit, Ordering::Relaxed) & bit != 0 {
+            return;
+        }
+        let warning = SecurityWarning::new(mechanism);
+        tracing::warn!(mechanism = mechanism.name(), "{warning}");
+        let _ = self.events.try_send(SessionEvent::SecurityWarning(warning));
+    }
+
+    /// The mechanisms reported so far by every attempt of the session, in declaration
+    /// order.
+    pub fn used(&self) -> Vec<LegacyMechanism> {
+        let allowed = self.session.load(Ordering::Relaxed);
+        SecurityPolicy { allowed }.allowed().collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,5 +285,26 @@ mod tests {
         for bad in ["", "all", "*", "ppp-mschapv1", "PPP-MSCHAPV2"] {
             assert_eq!(LegacyMechanism::from_name(bad), None);
         }
+    }
+
+    #[test]
+    fn each_attempt_announces_a_mechanism_once_and_the_session_remembers_it() {
+        // Room for one event: the second attempt's is lost, the set is not.
+        let (tx, mut rx) = mpsc::channel(1);
+        let first = LegacyReporter::new(tx);
+        first.report(LegacyMechanism::IkeV1);
+        first.clone().report(LegacyMechanism::IkeV1);
+        let expected = SessionEvent::SecurityWarning(SecurityWarning::new(LegacyMechanism::IkeV1));
+        assert_eq!(rx.try_recv(), Ok(expected.clone()));
+        assert!(rx.try_recv().is_err(), "announced once");
+
+        let second = first.next_attempt();
+        second.report(LegacyMechanism::IkeV1);
+        second.report(LegacyMechanism::PppMschapv2);
+        assert_eq!(rx.try_recv(), Ok(expected));
+        assert!(rx.try_recv().is_err(), "the queue was full");
+        let used = [LegacyMechanism::IkeV1, LegacyMechanism::PppMschapv2];
+        assert_eq!(first.used(), used);
+        assert_eq!(second.used(), used);
     }
 }

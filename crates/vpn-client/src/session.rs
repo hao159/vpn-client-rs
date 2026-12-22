@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use vpn_core::{
-    Capabilities, GenerationHandler, NetstackPackets, SessionEvent, SessionId, SessionState,
-    TunnelConfig, TunnelSession, VpnError,
+    Capabilities, GenerationHandler, LegacyMechanism, NetstackPackets, SessionEvent, SessionId,
+    SessionState, TunnelConfig, TunnelSession, VpnError,
 };
 use vpn_netstack::{NetStack, NetStackConfig, NetStackError, TcpStream, UdpSocket};
 
@@ -252,6 +252,13 @@ impl Session {
     /// and after the session ended, of the last one.
     pub fn current_tunnel_config(&self) -> Arc<TunnelConfig> {
         self.tunnel().current_tunnel_config()
+    }
+
+    /// The legacy mechanisms this session has used since it started, also in attempts that
+    /// failed: what the [`SessionEvent::SecurityWarning`] events announced, whether or not
+    /// they were read. Empty unless the connection's security policy allows some.
+    pub fn legacy_mechanisms(&self) -> Vec<LegacyMechanism> {
+        self.tunnel().legacy_mechanisms()
     }
 
     /// Protocol and features of the engine behind this session.

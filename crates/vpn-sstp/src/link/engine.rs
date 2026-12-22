@@ -18,8 +18,8 @@ use tokio::{
 };
 use vpn_core::{
     Capabilities, Direction, EngineContext, EnginePackets, EstablishedTunnel, LegacyMechanism,
-    OperatingMode, ProtocolKind, SecurityPolicy, SessionEvent, TunnelConfig, VpnEngine, VpnError,
-    inbound_allowed, outbound_allowed, packet_channel,
+    LegacyReporter, OperatingMode, ProtocolKind, SecurityPolicy, SessionEvent, TunnelConfig,
+    VpnEngine, VpnError, inbound_allowed, outbound_allowed, packet_channel,
 };
 use vpn_ppp_eap::{ChapPeer, PeerFactory};
 
@@ -31,10 +31,13 @@ enum Credentials {
 
 impl Credentials {
     /// Fresh authentication state for one link.
-    fn start(&self) -> std::io::Result<Auth> {
+    fn start(&self, legacy: &LegacyReporter) -> std::io::Result<Auth> {
         match self {
             Self::EapTls(factory) => Ok(Auth::Eap(Box::new(factory.start()?))),
-            Self::Mschapv2(credentials) => Ok(Auth::Chap(ChapPeer::new(credentials.clone()))),
+            Self::Mschapv2(credentials) => Ok(Auth::Chap(
+                ChapPeer::new(credentials.clone()),
+                legacy.clone(),
+            )),
         }
     }
 }
@@ -179,17 +182,16 @@ impl VpnEngine for SstpEngine {
         let routes = config.routes.clone();
         let auth = config
             .credentials
-            .start()
+            .start(&ctx.legacy)
             .map_err(|_| VpnError::Rejected("SSTP could not initialize EAP-TLS".into()))?;
         let unsupported = match auth {
             Auth::Eap(_) => {
                 "SSTP gateway offers no EAP authentication; this connection requires EAP-TLS"
             }
-            Auth::Chap(_) => {
+            Auth::Chap(..) => {
                 "SSTP gateway does not offer MS-CHAPv2, the only method of this connection"
             }
         };
-        let legacy = matches!(auth, Auth::Chap(_));
         let _ = ctx
             .events
             .try_send(SessionEvent::RemoteSelected { remote: endpoint });
@@ -233,9 +235,6 @@ impl VpnEngine for SstpEngine {
         let channel = session.take().map_err(|_| invalid())?;
         let (packets, engine) = packet_channel(ctx.packet_capacity);
         let _ = ctx.events.try_send(SessionEvent::HandshakeCompleted);
-        if legacy {
-            ctx.warn_legacy(LegacyMechanism::PppMschapv2);
-        }
         let driver = tokio::spawn(run(channel, engine, ctx, config.clone()));
         Ok(EstablishedTunnel {
             config,

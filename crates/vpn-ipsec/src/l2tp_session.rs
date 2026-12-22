@@ -41,8 +41,8 @@ use tokio::sync::oneshot;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use vpn_core::{
-    EnginePackets, NetstackPackets, TunnelConfig, VpnError, inbound_allowed, ipv4_source,
-    outbound_allowed,
+    EnginePackets, LegacyMechanism, LegacyReporter, NetstackPackets, TunnelConfig, VpnError,
+    inbound_allowed, ipv4_source, outbound_allowed,
 };
 use vpn_l2tp::{
     EapTlsPolicy, EspTransport, Ids, Incoming, Phase, PppAuth, PppError, PppFrame, PppLink,
@@ -109,6 +109,8 @@ pub(crate) struct SessionContext {
     pub(crate) cancel: CancellationToken,
     /// Receives the tunnel configuration once IPCP completes.
     pub(crate) established: oneshot::Sender<TunnelConfig>,
+    /// Told when the session answers an MS-CHAPv2 challenge.
+    pub(crate) legacy: LegacyReporter,
 }
 
 /// The driver's side of the transport child. The driver opens and authenticates every
@@ -150,6 +152,7 @@ pub(crate) async fn run(
     let SessionContext {
         cancel,
         established,
+        legacy,
     } = ctx;
     let mut wire = Wire {
         tx: driver.tx,
@@ -186,7 +189,7 @@ pub(crate) async fn run(
     let negotiated = tokio::select! {
         biased;
         _ = cancel.cancelled() => Err(VpnError::Cancelled),
-        r = negotiate(&mut wire, &mut setup, first, early) => r,
+        r = negotiate(&mut wire, &mut setup, first, early, &legacy) => r,
     };
     if let Err(e) = negotiated {
         let mut call = setup.into_call();
@@ -281,6 +284,14 @@ fn is_configure_request(l2tp: &[u8]) -> bool {
         l2tp.get(6..11),
         Some([255, 3, 0xc0, 0x21, 1] | [255, 3, 0x80, 0x21, 1])
     ) && l2tp[0] & 0x80 == 0
+}
+
+/// Reports MS-CHAPv2 when the L2TP data message of ours carries its Response: from then on
+/// the gateway can work on the password, whether or not the link comes up.
+fn report_chap(l2tp: &[u8], legacy: &LegacyReporter) {
+    if l2tp[0] & 0x80 == 0 && matches!(l2tp.get(6..11), Some([255, 3, 0xc2, 0x23, 2])) {
+        legacy.report(LegacyMechanism::PppMschapv2);
+    }
 }
 
 /// The retransmission schedule of our one outstanding control message.
@@ -455,6 +466,7 @@ async fn negotiate(
     setup: &mut PppSetup<DriverTransport>,
     first: Vec<u8>,
     early: Vec<Bytes>,
+    legacy: &LegacyReporter,
 ) -> Result<(), VpnError> {
     wire.send(first).await?;
     let mut restart = Instant::now() + PPP_RESTART;
@@ -465,6 +477,7 @@ async fn negotiate(
                 restart = Instant::now() + PPP_RESTART;
                 restarts = 0;
             }
+            report_chap(&reply, legacy);
             wire.send(reply).await?;
         }
     }
@@ -505,6 +518,7 @@ async fn negotiate(
                         restart = Instant::now() + PPP_RESTART;
                         restarts = 0;
                     }
+                    report_chap(&reply, legacy);
                     wire.send(reply).await?;
                 }
             }

@@ -27,8 +27,8 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use vpn_core::{
-    Capabilities, EngineContext, EnginePackets, EstablishedTunnel, LegacyMechanism, OperatingMode,
-    ProtocolKind, SessionEvent, VpnEngine, VpnError, packet_channel,
+    Capabilities, EngineContext, EnginePackets, EstablishedTunnel, LegacyMechanism, LegacyReporter,
+    OperatingMode, ProtocolKind, SessionEvent, VpnEngine, VpnError, packet_channel,
 };
 use vpn_l2tp::{Ids, PeerFactory, PppAuth};
 
@@ -338,8 +338,8 @@ struct Transport {
     cancel: CancellationToken,
 }
 
-/// The running IPsec driver and the legacy mechanisms the gateway made it use.
-type Secured = (JoinHandle<vpn_core::Result<()>>, Vec<LegacyMechanism>);
+/// The running IPsec driver.
+type Secured = JoinHandle<vpn_core::Result<()>>;
 
 /// IKEv1 main mode and quick mode, then their driver.
 async fn secure_v1(
@@ -347,8 +347,10 @@ async fn secure_v1(
     transport: Transport,
     local_port: NonZeroU16,
     lifetimes: ikev1::Lifetimes,
+    legacy: &LegacyReporter,
 ) -> Result<Secured, VpnError> {
-    let established = ikev1::establish(ipsec, &transport.ex, local_port.get(), lifetimes).await?;
+    let established =
+        ikev1::establish(ipsec, &transport.ex, local_port.get(), lifetimes, legacy).await?;
     tracing::debug!("ikev1 handshake for the L2TP transport SA completed");
     let driver = tokio::spawn(ikev1::driver::run(
         established,
@@ -361,8 +363,7 @@ async fn secure_v1(
             cancel: transport.cancel,
         },
     ));
-    let legacy = vec![LegacyMechanism::IkeV1, LegacyMechanism::IkePresharedKey];
-    Ok((driver, legacy))
+    Ok(driver)
 }
 
 impl L2tpEngine {
@@ -407,7 +408,6 @@ impl L2tpEngine {
             attempts = ike.stats.attempts,
             "ikev2 handshake for the L2TP transport child completed"
         );
-        let legacy = ike.legacy.clone();
         let nat = ike.nat;
         let driver = tokio::spawn(driver::run_with_kind(
             DriverParams {
@@ -425,7 +425,7 @@ impl L2tpEngine {
             },
             ChildKind::Transport { local, remote, nat },
         ));
-        Ok((driver, legacy))
+        Ok(driver)
     }
 }
 
@@ -472,18 +472,15 @@ impl VpnEngine for L2tpEngine {
                         isakmp: self.lifetimes.ike.min(longest.isakmp),
                         esp: self.lifetimes.child.min(longest.esp),
                     };
-                    secure_v1(ipsec, transport, local_port, lifetimes).await
+                    secure_v1(ipsec, transport, local_port, lifetimes, &ctx.legacy).await
                 }
             }
         };
-        let (driver, mut legacy) = tokio::select! {
+        let driver = tokio::select! {
             biased;
             _ = ctx.cancel.cancelled() => return Err(VpnError::Cancelled),
             r = secured => r?,
         };
-        if matches!(config.ppp, PppAuth::Mschapv2(_)) {
-            legacy.push(LegacyMechanism::PppMschapv2);
-        }
         let (packets, netstack) = packet_channel(ctx.packet_capacity);
         let session_cancel = ctx.cancel.child_token();
         let (established, published) = oneshot::channel();
@@ -499,6 +496,7 @@ impl VpnEngine for L2tpEngine {
             SessionContext {
                 cancel: session_cancel.clone(),
                 established,
+                legacy: ctx.legacy.clone(),
             },
         );
         let mut task = tokio::spawn(supervise(session, driver, driver_cancel));
@@ -527,9 +525,6 @@ impl VpnEngine for L2tpEngine {
         };
         abandon.disarm();
         let _ = ctx.events.try_send(SessionEvent::HandshakeCompleted);
-        for mechanism in legacy {
-            ctx.warn_legacy(mechanism);
-        }
         Ok(EstablishedTunnel {
             config: tunnel,
             packets,

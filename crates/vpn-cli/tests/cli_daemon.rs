@@ -130,6 +130,7 @@ async fn connect_twice_then_status_json_reports_one_session_in_the_schema() {
         keys,
         [
             "last_error",
+            "legacy_mechanisms",
             "netstack_drops",
             "profile",
             "profiles_dir",
@@ -143,6 +144,7 @@ async fn connect_twice_then_status_json_reports_one_session_in_the_schema() {
     assert_eq!(session["state"], "connected");
     assert_eq!(session["protocol"], "wireguard");
     assert!(session["last_error"].is_null());
+    assert_eq!(session["legacy_mechanisms"], serde_json::json!([]));
     assert!(session["uptime_s"].is_u64());
     let drops = session["netstack_drops"].as_object().expect("drops");
     assert!(

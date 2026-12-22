@@ -10,6 +10,7 @@ use crate::engine::{EngineContext, EstablishedTunnel, VpnEngine};
 use crate::error::{Result, VpnError};
 use crate::packet::{EnginePackets, packet_channel};
 use crate::prompt::PromptRequest;
+use crate::security::LegacyMechanism;
 use crate::tunnel::TunnelConfig;
 
 /// Behaviour of a [`MockEngine`].
@@ -32,6 +33,8 @@ pub struct MockEngine {
     peers: mpsc::Sender<EnginePackets>,
     /// Set by [`MockEngine::rebinding`].
     rebinding: Option<Rebinding>,
+    /// Set by [`MockEngine::using_legacy`].
+    legacy: Vec<LegacyMechanism>,
 }
 
 /// Tunnels a rebinding [`MockEngine`] loses.
@@ -58,6 +61,7 @@ impl MockEngine {
                 attempts: AtomicU32::new(0),
                 peers,
                 rebinding: None,
+                legacy: Vec::new(),
             },
             MockPeers { rx },
         )
@@ -71,6 +75,12 @@ impl MockEngine {
             lost: std::sync::Mutex::new(lost),
             after,
         });
+        self
+    }
+
+    /// Reports `mechanisms` on every attempt, before it succeeds or fails.
+    pub fn using_legacy(mut self, mechanisms: &[LegacyMechanism]) -> Self {
+        self.legacy = mechanisms.to_vec();
         self
     }
 
@@ -115,6 +125,9 @@ impl VpnEngine for MockEngine {
         tokio::select! {
             _ = ctx.cancel.cancelled() => return Err(VpnError::Cancelled),
             _ = tokio::time::sleep(self.behavior.connect_delay) => {}
+        }
+        for mechanism in &self.legacy {
+            ctx.warn_legacy(*mechanism);
         }
         if attempts <= self.behavior.fail_first {
             return Err(VpnError::Handshake("mock failure".into()));

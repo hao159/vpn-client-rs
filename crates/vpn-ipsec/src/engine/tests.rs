@@ -24,6 +24,7 @@ fn context(
     let (events, events_rx) = tokio::sync::mpsc::channel(64);
     let ctx = EngineContext {
         cancel: cancel.clone(),
+        legacy: vpn_core::LegacyReporter::new(events.clone()),
         events,
         packet_capacity: 64,
         deadline: vpn_core::ConnectDeadline::new(Duration::from_secs(15), Duration::ZERO),

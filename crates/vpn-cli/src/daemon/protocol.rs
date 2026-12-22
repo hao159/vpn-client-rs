@@ -95,6 +95,10 @@ pub struct SessionInfo {
     pub protocol: String,
     /// Why the session failed, once it has; `None` while it is up.
     pub last_error: Option<String>,
+    /// Names of the legacy mechanisms the session has used since it started, as in a
+    /// profile's `allow_legacy`; empty without that opt-in.
+    #[serde(default)]
+    pub legacy_mechanisms: Vec<String>,
 }
 
 /// Which exit code class a daemon error maps to in the CLI.

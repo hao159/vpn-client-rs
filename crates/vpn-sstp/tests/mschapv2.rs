@@ -45,6 +45,7 @@ where
     let (events, mut seen) = tokio::sync::mpsc::channel(16);
     let ctx = EngineContext {
         cancel: Default::default(),
+        legacy: vpn_core::LegacyReporter::new(events.clone()),
         events,
         deadline: ConnectDeadline::new(Duration::from_secs(8), Duration::ZERO),
         packet_capacity: 8,
@@ -131,7 +132,19 @@ async fn a_gateway_that_does_not_know_the_password_gets_no_binding() {
         panic!("not rejected")
     };
     assert!(why.contains("did not prove"), "{why}");
-    assert!(!warned(&events));
+    // It has our response, and with it something to work on the password with.
+    assert!(warned(&events));
+}
+
+#[tokio::test]
+async fn nothing_is_reported_before_a_challenge_is_answered() {
+    let (result, events) = attempt(|mut io, _| async move {
+        negotiate(&mut io).await;
+        io.shutdown().await.unwrap();
+    })
+    .await;
+    assert!(result.is_err());
+    assert!(!warned(&events), "{events:?}");
 }
 
 #[tokio::test]

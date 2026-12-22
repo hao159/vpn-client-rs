@@ -10,10 +10,10 @@ use tokio::task::AbortHandle;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use vpn_core::{
-    Capabilities, EngineContext, EstablishedTunnel, GenerationHandler, MockBehavior, MockEngine,
-    NetstackPackets, PromptAnswer, PromptId, PromptRequest, Prompter, ReconnectPolicy, Result,
-    SessionEvent, SessionOptions, SessionState, TunnelConfig, TunnelSession, VpnEngine, VpnError,
-    packet_channel,
+    Capabilities, EngineContext, EstablishedTunnel, GenerationHandler, LegacyMechanism,
+    MockBehavior, MockEngine, NetstackPackets, PromptAnswer, PromptId, PromptRequest, Prompter,
+    ReconnectPolicy, Result, SessionEvent, SessionOptions, SessionState, TunnelConfig,
+    TunnelSession, VpnEngine, VpnError, packet_channel,
 };
 
 const LIMIT: Duration = Duration::from_secs(5);
@@ -911,4 +911,47 @@ async fn a_shutdown_during_the_install_does_not_publish_the_new_address() {
             .any(|e| matches!(e, SessionEvent::TunnelConfigChanged { .. })),
         "{seen:?}"
     );
+}
+
+/// Every attempt announces what it used, also one that fails, and the session keeps the
+/// set for an application that read no event.
+#[tokio::test(start_paused = true)]
+async fn legacy_mechanisms_are_announced_per_attempt_and_kept_by_the_session() {
+    let used = [LegacyMechanism::IkeV1, LegacyMechanism::PppMschapv2];
+    let engine = |fail_first| {
+        let (engine, peers) = MockEngine::new(MockBehavior {
+            fail_first,
+            connect_delay: Duration::ZERO,
+            tunnel: tunnel(),
+            prompts: vec![],
+        });
+        (Arc::new(engine.using_legacy(&used)), peers)
+    };
+    let (failing_once, _peers) = engine(1);
+    let mut session = TunnelSession::connect(failing_once, SessionOptions::default())
+        .await
+        .unwrap();
+    let announced: Vec<_> = drain(&mut session.take_events().unwrap())
+        .into_iter()
+        .filter_map(|e| match e {
+            SessionEvent::SecurityWarning(w) => Some(w.mechanism),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(announced, [used, used].concat(), "two attempts");
+    assert_eq!(session.legacy_mechanisms(), used);
+
+    let (engine, _peers) = engine(0);
+    let options = SessionOptions {
+        event_capacity: 1,
+        ..Default::default()
+    };
+    let session = TunnelSession::connect(engine, options).await.unwrap();
+    assert_eq!(session.legacy_mechanisms(), used, "the queue had no room");
+
+    let (engine, _peers) = mock(0, Duration::ZERO);
+    let session = TunnelSession::connect(engine, SessionOptions::default())
+        .await
+        .unwrap();
+    assert!(session.legacy_mechanisms().is_empty());
 }

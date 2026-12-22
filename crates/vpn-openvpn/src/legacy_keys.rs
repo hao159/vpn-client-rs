@@ -175,6 +175,29 @@ mod tests {
         );
     }
 
+    /// Every input byte differs, so a swapped pair of random values shows. Reference
+    /// value from two `openssl kdf ... TLS1-PRF` runs with `digest:MD5-SHA1`.
+    #[test]
+    fn the_key_block_follows_openvpn_for_distinct_inputs() {
+        let client = std::array::from_fn(|i| i as u8);
+        let server = std::array::from_fn(|i| 128 + i as u8);
+        let client_sid = std::array::from_fn(|i| 200 + i as u8);
+        let server_sid = std::array::from_fn(|i| 210 + i as u8);
+        assert_eq!(
+            derive(&client, &server, client_sid, server_sid).to_vec(),
+            hex(concat!(
+                "732a7b64083e665b492f2c1b22830a6d6ef7d1d1995f04d9d0b7629f2a8ac089",
+                "312b8eff43a5c665f2d5262e6e3cf2685f376c6ae7d123fb0fc1ebf74b5c1a28",
+                "86c8e3bf5d59f9dda6db10b0c79a2f259fa56dfefd99283a5e660263228051b8",
+                "f6b75858eb440157570e6e8131ef10e9837adc4f99466a8f75f08718163b0af3",
+                "636d1611ad3066766e171ceabeb8eb1da040240895739af1b7fabdd5d017e855",
+                "dbd9c5cc30d508e91c36fbb8a305b66768acabe5f3dccc7acc665569416c7585",
+                "cdd608061d599ff3a6523dedf8937333408e1183b1a0db5572e0d54148961c22",
+                "72c58502949933007f8426c9202c174da6dd9e56f8d9bbec2fdd95d0cc86261c",
+            ))
+        );
+    }
+
     #[test]
     fn every_input_changes_the_keys() {
         let (c, s) = ([1; CLIENT_RANDOM_LEN], [2; SERVER_RANDOM_LEN]);

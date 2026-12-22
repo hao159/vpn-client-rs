@@ -233,6 +233,7 @@ fn ctx(
     (
         EngineContext {
             cancel: cancel.clone(),
+            legacy: vpn_core::LegacyReporter::new(events.clone()),
             events,
             packet_capacity: 8,
             deadline: vpn_core::ConnectDeadline::new(timeout, Duration::ZERO),

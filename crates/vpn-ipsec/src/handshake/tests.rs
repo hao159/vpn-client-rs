@@ -188,6 +188,7 @@ struct Sa {
     crypto: IkeSaCrypto,
     eap: EapSide,
     idi: Option<Identification>,
+    initial_contact: bool,
     child_spi_i: Option<Vec<u8>>,
     leaf_forged: bool,
     eap_requests: usize,
@@ -543,6 +544,7 @@ impl Gateway {
             crypto,
             eap,
             idi: None,
+            initial_contact: false,
             child_spi_i: None,
             leaf_forged: (self.b.forge_first_auth || self.b.misname_first_auth)
                 && self.init_count == 1,
@@ -632,6 +634,9 @@ impl Gateway {
                     .unwrap(),
             );
         }
+        sa.initial_contact |= payloads
+            .iter()
+            .any(|p| matches!(p, Payload::Notify(n) if n.kind == notify::INITIAL_CONTACT));
         if self.b.psk.is_some() {
             sa.idi = payloads.iter().find_map(|p| match p {
                 Payload::IdI(id) => Some(id.clone()),
@@ -1124,7 +1129,6 @@ async fn connects_and_hands_over_the_sa() {
         // Our narrowed selectors, which a CHILD SA rekey we start proposes again.
         assert_eq!(sa.tunnel.local_selectors.len(), 1);
         assert_eq!(sa.tunnel.local_selectors[0].start, IpAddr::V4(ASSIGNED));
-        assert!(sa.legacy.is_empty());
         // IKE_AUTH requests: identities, [EAP Identity], MSCHAPv2 response, Success
         // acknowledgement, AUTH. The IV counter moved with the SA.
         assert_eq!(sa.next_request_id, if identity_round { 6 } else { 5 });

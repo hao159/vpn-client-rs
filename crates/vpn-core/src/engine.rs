@@ -13,7 +13,7 @@ use crate::deadline::ConnectDeadline;
 use crate::error::{Result, VpnError};
 use crate::packet::NetstackPackets;
 use crate::prompt::{PromptAnswer, PromptId, PromptRequest, Prompter};
-use crate::security::{LegacyMechanism, SecurityWarning};
+use crate::security::{LegacyMechanism, LegacyReporter};
 use crate::state::SessionEvent;
 use crate::tunnel::TunnelConfig;
 
@@ -23,6 +23,8 @@ pub struct EngineContext {
     pub cancel: CancellationToken,
     /// Channel for engine events.
     pub events: mpsc::Sender<SessionEvent>,
+    /// Where the engine reports each legacy mechanism, at the moment it uses it.
+    pub legacy: LegacyReporter,
     /// Capacity for each direction of the packet channel.
     pub packet_capacity: usize,
     /// Deadline of the connect attempt. Read it on every wait: interactive waits move it.
@@ -32,11 +34,9 @@ pub struct EngineContext {
 }
 
 impl EngineContext {
-    /// Reports that this attempt uses `mechanism`, to the application and the log.
+    /// Reports that this attempt uses `mechanism`: see [`LegacyReporter::report`].
     pub fn warn_legacy(&self, mechanism: LegacyMechanism) {
-        let warning = SecurityWarning::new(mechanism);
-        tracing::warn!(mechanism = mechanism.name(), "{warning}");
-        let _ = self.events.try_send(SessionEvent::SecurityWarning(warning));
+        self.legacy.report(mechanism);
     }
 
     /// Runs `fut`, which waits on the user, with the connect deadline paused. Fails with

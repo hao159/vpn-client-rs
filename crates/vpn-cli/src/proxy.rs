@@ -16,9 +16,7 @@ use tokio::task::JoinHandle;
 use vpn_cli::control::{self, Answerer, ControlError, PromptOutcome, PromptQuestion};
 use vpn_cli::daemon::protocol::{PromptKind, Request, Response, SecretText};
 use vpn_cli::daemon::{connect_session, remote_label, transport};
-use vpn_client::{
-    ConnectOptions, PromptAnswer, PromptId, PromptRequest, Prompter, Session, VpnClient,
-};
+use vpn_client::{PromptAnswer, PromptId, PromptRequest, Prompter, Session, VpnClient};
 
 use crate::session_cmds::{
     TerminalAnswerer, control_failure, exchange_prompting, profile_ref, runtime_dir, spawn,
@@ -425,7 +423,7 @@ mod tests {
                 label: "Password".into(),
             }],
         });
-        let mut options = ConnectOptions::default();
+        let mut options = vpn_client::ConnectOptions::default();
         options.session.prompter = Some(Arc::clone(&prompter) as Arc<dyn Prompter>);
         options.session.interactive_timeout = Duration::from_millis(200);
         let Ok(session) = VpnClient::new()
