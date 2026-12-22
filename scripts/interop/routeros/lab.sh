@@ -108,9 +108,9 @@ render() {
     cp "$src" "$out"
     for name in $(grep -o '@[A-Z0-9_]*@' "$src" | tr -d @ | sort -u); do
         [ -s "$SECRETS/$name" ] || { echo "missing secret $name; run lab.sh keys" >&2; exit 1; }
-        local value; value="$(secret "$name")"
-        python3 -I -c 'import sys; p=sys.argv[1]; t=open(p).read().replace("@"+sys.argv[2]+"@", sys.argv[3]); open(p,"w").write(t)' \
-            "$out" "$name" "$value"
+        # The value goes through stdin: the process list shows arguments to every user.
+        secret "$name" | python3 -I -c 'import sys; p=sys.argv[1]; v=sys.stdin.read().rstrip("\n"); t=open(p).read().replace("@"+sys.argv[2]+"@", v); open(p,"w").write(t)' \
+            "$out" "$name"
     done
 }
 
