@@ -94,6 +94,15 @@ pub struct Profile {
         allow(dead_code)
     )]
     dir: PathBuf,
+    #[cfg_attr(
+        not(any(
+            feature = "wireguard",
+            feature = "openvpn",
+            feature = "ipsec",
+            feature = "sstp"
+        )),
+        allow(dead_code)
+    )]
     accept_new_address: bool,
     section: ProfileSection,
 }
