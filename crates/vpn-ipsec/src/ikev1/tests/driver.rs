@@ -321,6 +321,21 @@ async fn deleting_the_isakmp_sa_starts_a_new_main_mode_and_keeps_the_traffic() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn deleting_a_replaced_isakmp_sa_changes_nothing() {
+    let mut t = start(Behaviour {
+        phase1_lifetime: Some(300),
+        ..Behaviour::default()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(280)).await;
+    assert_eq!(t.log().main_modes, 2);
+    t.order(Order::DeletePrevious);
+    t.settle().await;
+    t.echo(b"the new one stays").await;
+    assert_eq!(t.stop().await.main_modes, 2);
+}
+
+#[tokio::test(start_paused = true)]
 async fn forged_messages_change_nothing() {
     let mut t = start(Behaviour::default()).await;
     // Deletes of both SAs, encrypted but without a hash that covers them.

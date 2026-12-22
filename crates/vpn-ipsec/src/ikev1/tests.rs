@@ -131,6 +131,8 @@ enum Order {
     Rekey,
     /// Send an INFORMATIONAL payload built from the ISAKMP SA and the newest child's SPI.
     Inform(fn(&IsakmpSa, [u8; 4]) -> Raw),
+    /// Delete the ISAKMP SA that was replaced.
+    DeletePrevious,
     /// Send deletes of both SAs whose hash does not verify.
     Forge,
     /// Send again, unchanged, the n-th message the gateway started an exchange with.
@@ -173,6 +175,8 @@ struct Peer {
     rng: SystemRandom,
     pending: Option<Pending>,
     sa: Option<IsakmpSa>,
+    /// The one `sa` replaced.
+    previous: Option<IsakmpSa>,
     accepted: Option<Accepted>,
     offer: Option<Offer>,
     children: Vec<EspSa>,
@@ -211,6 +215,7 @@ fn serve(
         rng: SystemRandom::new(),
         pending: None,
         sa: None,
+        previous: None,
         accepted: None,
         offer: None,
         children: Vec::new(),
@@ -302,6 +307,11 @@ impl Peer {
                 let spi = self.children.last().unwrap().inbound_spi();
                 let (_, message) = sa.informational(build(sa, spi), &self.rng).unwrap();
                 self.started.push(message.clone());
+                self.send_ike(&message).await;
+            }
+            Order::DeletePrevious => {
+                let sa = self.previous.take().expect("a replaced ISAKMP SA");
+                let (_, message) = sa.informational(sa.delete(None), &self.rng).unwrap();
                 self.send_ike(&message).await;
             }
             Order::Forge => {
@@ -587,7 +597,7 @@ impl Peer {
         }
         let (message, iv) = phase1::encrypt(&sa.encryption_key, &sa.phase1_iv, header, &answer);
         sa.phase1_iv = iv;
-        self.sa = Some(sa);
+        self.previous = self.sa.replace(sa);
         Some(message)
     }
 
