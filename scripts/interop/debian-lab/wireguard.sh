@@ -12,18 +12,18 @@ mkdir -p /etc/wireguard
 cat > /etc/wireguard/wg-vpnrs.conf <<CONF
 [Interface]
 PrivateKey = $(cat /etc/wireguard/vpnrs.key)
-Address = 10.240.12.1/24
+Address = 10.240.12.1/24, fd54:240:12::1/64
 ListenPort = 51820
 MTU = 1420
 
 [Peer]
 PublicKey = $(cat secrets/WG_A_PUB)
-AllowedIPs = 10.240.12.2/32
+AllowedIPs = 10.240.12.2/32, fd54:240:12::2/128
 
 [Peer]
 PublicKey = $(cat secrets/WG_B_PUB)
 PresharedKey = $(cat secrets/WG_B_PSK)
-AllowedIPs = 10.240.12.3/32
+AllowedIPs = 10.240.12.3/32, fd54:240:12::3/128
 CONF
 systemctl enable -q wg-quick@wg-vpnrs
 systemctl restart wg-quick@wg-vpnrs

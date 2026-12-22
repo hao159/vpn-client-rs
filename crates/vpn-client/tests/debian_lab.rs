@@ -456,6 +456,250 @@ mod softether {
     }
 }
 
+/// IPv6 inside the tunnel, for the two engines that carry it.
+mod ipv6 {
+    use super::*;
+    use std::net::Ipv6Addr;
+
+    pub const TARGET6: Ipv6Addr = Ipv6Addr::new(0xfd54, 0x240, 0x54, 0, 0, 0, 0, 0x10);
+
+    /// HTTP over TCP, a UDP echo at the tunnel MTU, and IPv4 beside them.
+    pub async fn assert_dual_stack(session: &Session, label: &str) {
+        assert_lan_traffic(session, label).await;
+        let web = SocketAddr::new(TARGET6.into(), 80);
+        let page = http_get(session, web, "[fd54:240:54::10]", "/").await;
+        assert!(
+            page.as_ref().is_ok_and(|p| p.contains(TARGET_BODY)),
+            "{page:?}"
+        );
+        let echo = SocketAddr::new(TARGET6.into(), 7);
+        let fits = vec![b'6'; usize::from(session.current_tunnel_config().mtu) - 48];
+        for payload in [b"small".as_slice(), &fits] {
+            let mut tries = 0;
+            while !udp_echo_once(session, echo, payload, Duration::from_secs(2)).await {
+                tries += 1;
+                assert!(
+                    tries < 6,
+                    "{label}: no IPv6 echo of {} bytes",
+                    payload.len()
+                );
+            }
+        }
+        assert_unrouted(session, "[2606:4700:4700::1111]:80".parse().unwrap()).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the Debian lab"]
+    async fn wireguard_carries_both_families() {
+        let session = connect("wg6").await;
+        assert_dual_stack(&session, "wg6").await;
+        session.disconnect().await.expect("disconnect");
+    }
+}
+
+/// Every server at once, and what is left when they are gone.
+#[cfg(all(
+    feature = "openvpn",
+    feature = "ipsec",
+    feature = "l2tp",
+    feature = "sstp"
+))]
+mod together {
+    use super::*;
+
+    const PROFILES: [&str; 11] = [
+        "wg",
+        "wg-psk",
+        "ovpn-cert",
+        "ovpn-password",
+        "ovpn-tls12",
+        "ike-mschapv2",
+        "ike-tls-alice",
+        "libreswan-psk",
+        "l2tp-ike2",
+        "softether-sstp",
+        "softether-ovpn",
+    ];
+
+    fn seconds(name: &str, default: u64) -> u64 {
+        std::env::var(name).map_or(default, |v| v.parse().expect(name))
+    }
+
+    /// Open files, threads and resident memory in KiB of this process.
+    fn resources() -> (usize, usize, usize) {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let field = |name: &str| {
+            let line = status.lines().find_map(|l| l.strip_prefix(name)).unwrap();
+            line.split_whitespace().next().unwrap().parse().unwrap()
+        };
+        let files = std::fs::read_dir("/proc/self/fd").unwrap().count();
+        (files, field("Threads:"), field("VmRSS:"))
+    }
+
+    /// Eleven sessions carry traffic side by side for `VPNRS_SOAK_SECS` (default 40)
+    /// without one reconnecting or mixing up its data.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the Debian lab"]
+    async fn sessions_to_every_server_stay_independent() {
+        let limit = Duration::from_secs(seconds("VPNRS_SOAK_SECS", 40));
+        let mut tasks = tokio::task::JoinSet::new();
+        let ready = std::sync::Arc::new(tokio::sync::Barrier::new(PROFILES.len()));
+        for name in PROFILES {
+            let ready = ready.clone();
+            tasks.spawn(async move {
+                let mut session = connect(name).await;
+                let mut events = session.take_events().expect("events");
+                assert_lan_traffic(&session, name).await;
+                timeout(Duration::from_secs(60), ready.wait())
+                    .await
+                    .expect("another session did not connect");
+                let started = Instant::now();
+                let (mut tcp, mut udp, mut lost) = (0u32, 0u32, 0u32);
+                while started.elapsed() < limit {
+                    let mark = format!("{name}-{}\n", nonce());
+                    let echo = tcp_echo(&session, mark.as_bytes()).await;
+                    echo.unwrap_or_else(|e| panic!("{name} after {:?}: {e}", started.elapsed()));
+                    tcp += 1;
+                    let target = SocketAddr::new(TARGET.into(), 7);
+                    udp += 1;
+                    let wait = Duration::from_secs(2);
+                    if !udp_echo_once(&session, target, mark.as_bytes(), wait).await {
+                        lost += 1;
+                    }
+                    sleep(Duration::from_millis(200)).await;
+                }
+                assert_eq!(session.state(), SessionState::Connected, "{name}");
+                while let Ok(event) = events.try_recv() {
+                    assert!(
+                        !matches!(
+                            event,
+                            SessionEvent::StateChanged(
+                                SessionState::Reconnecting { .. } | SessionState::Failed
+                            ) | SessionEvent::ConnectionExpired
+                        ),
+                        "{name}: {event:?}"
+                    );
+                }
+                println!("{name}: {tcp} tcp, {udp} udp, {lost} lost");
+                assert!(lost * 50 <= udp, "{name} lost {lost} of {udp} datagrams");
+                session.disconnect().await.expect("disconnect");
+            });
+        }
+        while let Some(done) = tasks.join_next().await {
+            done.expect("session");
+        }
+    }
+
+    /// Repeated connects leave no socket, thread or growing memory behind.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the Debian lab"]
+    async fn repeated_sessions_release_what_they_used() {
+        let rounds = seconds("VPNRS_CYCLES", 12);
+        let round = || async {
+            let mut tasks = tokio::task::JoinSet::new();
+            for name in PROFILES {
+                tasks.spawn(async move {
+                    let session = connect(name).await;
+                    tcp_echo(&session, b"cycle\n").await.expect(name);
+                    session.disconnect().await.expect("disconnect");
+                });
+            }
+            while let Some(done) = tasks.join_next().await {
+                done.expect("session");
+            }
+        };
+        // The first rounds fill caches and start the runtime's threads.
+        for _ in 0..3 {
+            round().await;
+        }
+        sleep(Duration::from_secs(1)).await;
+        let before = resources();
+        for _ in 0..rounds {
+            round().await;
+        }
+        sleep(Duration::from_secs(1)).await;
+        let after = resources();
+        println!(
+            "files, threads, KiB: {before:?} -> {after:?} after {} sessions",
+            rounds * PROFILES.len() as u64
+        );
+        assert!(
+            after.0 <= before.0,
+            "open files grew: {before:?} -> {after:?}"
+        );
+        assert!(
+            after.1 <= before.1 + 2,
+            "threads grew: {before:?} -> {after:?}"
+        );
+        assert!(
+            after.2 < before.2 + 8 * 1024,
+            "memory grew: {before:?} -> {after:?}"
+        );
+    }
+
+    /// How one session copes with the path it is given; `path.sh` runs this behind
+    /// `netem`. It must connect, keep the session and deliver every TCP byte.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the Debian lab; path.sh sets the profile and the path"]
+    async fn one_session_over_the_given_path() {
+        let name = std::env::var("VPNRS_PATH_PROFILE").expect("VPNRS_PATH_PROFILE");
+        let started = Instant::now();
+        let mut session = connect(&name).await;
+        let connected = started.elapsed();
+        let mut events = session.take_events().expect("events");
+        let (target, mut lost) = (SocketAddr::new(TARGET.into(), 7), 0);
+        for i in 0..100u32 {
+            let payload = [i.to_be_bytes().as_slice(), &[b'u'; 400]].concat();
+            if !udp_echo_once(&session, target, &payload, Duration::from_secs(1)).await {
+                lost += 1;
+            }
+        }
+        let bulk: Vec<u8> = (0..256 * 1024).map(|i| (i % 251) as u8).collect();
+        let started = Instant::now();
+        tcp_echo(&session, &bulk).await.expect("bulk tcp");
+        let bulk_time = started.elapsed();
+        let mut reconnects = 0;
+        while let Ok(event) = events.try_recv() {
+            if let SessionEvent::StateChanged(SessionState::Reconnecting { .. }) = event {
+                reconnects += 1;
+            }
+        }
+        println!(
+            "RESULT {name}: connect {connected:.2?}, udp lost {lost}/100, 256 KiB echo {bulk_time:.2?}, reconnects {reconnects}"
+        );
+        assert_eq!(session.state(), SessionState::Connected);
+        session.disconnect().await.expect("disconnect");
+    }
+
+    /// Download rate of `VPNRS_PATH_PROFILE` in a release build.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the Debian lab; a measurement"]
+    async fn download_rate() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let name = std::env::var("VPNRS_PATH_PROFILE").expect("VPNRS_PATH_PROFILE");
+        let session = connect(&name).await;
+        let web = SocketAddr::new(TARGET.into(), 80);
+        let mut stream = session.tcp_connect(web).await.expect("connect");
+        let request = b"GET /vpnrs-64m HTTP/1.0\r\nHost: target\r\n\r\n";
+        stream.write_all(request).await.expect("request");
+        let (mut total, mut buf) = (0usize, vec![0u8; 64 * 1024]);
+        let started = Instant::now();
+        loop {
+            match stream.read(&mut buf).await.expect("read") {
+                0 => break,
+                n => total += n,
+            }
+        }
+        let secs = started.elapsed().as_secs_f64();
+        println!(
+            "RESULT {name}: {:.0} Mbit/s",
+            total as f64 * 8.0 / secs / 1e6
+        );
+        assert!(total > 64 * 1024 * 1024);
+        session.disconnect().await.expect("disconnect");
+    }
+}
+
 /// The stock openconnect client logs in on the server's host; the library gets the cookie.
 #[cfg(feature = "anyconnect")]
 mod ocserv {
@@ -511,6 +755,17 @@ mod ocserv {
         assert_dns_through_tunnel(&session).await;
         session.disconnect().await.expect("disconnect");
         assert_eq!(before, host_snapshot(), "the host changed");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the Debian lab"]
+    async fn carries_both_families() {
+        let config = anyconnect("ca.pem", "vpn.vpnrs.test", cookie())
+            .with_ipv6_routes(vec!["fd54:240:54::/64".parse().unwrap()])
+            .expect("IPv6 routes");
+        let session = attempt(config).await.expect("connect");
+        ipv6::assert_dual_stack(&session, "ocserv").await;
+        session.disconnect().await.expect("disconnect");
     }
 
     #[tokio::test(flavor = "multi_thread")]

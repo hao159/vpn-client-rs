@@ -4,6 +4,7 @@
 # PRIVATE_ADDR  address/prefix of the private NIC (from lab.sh)
 # TUNNELS       nft interface patterns of the tunnels, set by the caller; empty for IPsec
 # POOL          client pool of this server (from lab.sh)
+# PRIVATE_ADDR6, POOL6  the same for IPv6, on a server whose tunnel carries it
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 
@@ -43,7 +44,7 @@ network:
   ethernets:
     vpnrs-private:
       match: { macaddress: "$mac" }
-      addresses: ["$PRIVATE_ADDR"]
+      addresses: ["$PRIVATE_ADDR"${PRIVATE_ADDR6:+, "$PRIVATE_ADDR6"}]
       dhcp4: false
       dhcp6: false
       accept-ra: false
@@ -69,11 +70,18 @@ YAML
 }
 
 configure_forwarding() {
-    local from="ip saddr $POOL" to="ip daddr $POOL"
+    local from="ip saddr $POOL" to="ip daddr $POOL" from6="ip6 saddr ${POOL6:-}" to6="ip6 daddr ${POOL6:-}" mgmt
     if [ -n "${TUNNELS:-}" ]; then
         from="iifname { $TUNNELS } $from"; to="oifname { $TUNNELS } $to"
+        from6="iifname { $TUNNELS } $from6"; to6="oifname { $TUNNELS } $to6"
     fi
     echo 'net.ipv4.ip_forward = 1' > /etc/sysctl.d/90-vpnrs.conf
+    if [ -n "${POOL6:-}" ]; then
+        # The management NIC stays a host, which learns its address from its router.
+        mgmt="$(ip -4 route show default | awk '{print $5; exit}')"
+        printf 'net.ipv6.conf.all.forwarding = 1\nnet.ipv6.conf.%s.forwarding = 0\n' "$mgmt" \
+            >> /etc/sysctl.d/90-vpnrs.conf
+    fi
     sysctl -q -p /etc/sysctl.d/90-vpnrs.conf
     mkdir -p /etc/vpnrs
     # No path from a tunnel to the management network, and no translation: the target
@@ -86,6 +94,8 @@ table inet vpnrs_forward {
         type filter hook forward priority 0; policy drop;
         oifname "$PRIVATE_NIC" $from counter accept
         iifname "$PRIVATE_NIC" $to counter accept
+        ${POOL6:+oifname "$PRIVATE_NIC" $from6 counter accept}
+        ${POOL6:+iifname "$PRIVATE_NIC" $to6 counter accept}
         counter
     }
 }

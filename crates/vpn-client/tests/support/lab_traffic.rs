@@ -167,6 +167,29 @@ pub async fn udp_echo(session: &Session, payload: &[u8]) -> Result<(), String> {
     udp_echo_within(session, payload, 3).await.map(|_| ())
 }
 
+/// One UDP echo through `addr`; false when no reply came within `limit`.
+pub async fn udp_echo_once(
+    session: &Session,
+    addr: SocketAddr,
+    payload: &[u8],
+    limit: Duration,
+) -> bool {
+    let any = if addr.is_ipv6() {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    };
+    let Ok(socket) = session.udp_bind(any.parse().unwrap()) else {
+        return false;
+    };
+    if socket.send_to(payload, addr).await.is_err() {
+        return false;
+    }
+    let mut buf = vec![0u8; 2048];
+    matches!(timeout(limit, socket.recv_from(&mut buf)).await,
+        Ok(Ok((n, from))) if from == addr && &buf[..n] == payload)
+}
+
 /// Sends `payload` to the UDP echo service until it comes back intact, at most `tries`
 /// times; the number of datagrams lost before that.
 pub async fn udp_echo_within(session: &Session, payload: &[u8], tries: u32) -> Result<u32, String> {

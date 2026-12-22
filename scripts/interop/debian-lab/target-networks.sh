@@ -9,6 +9,8 @@
 #
 # VPNRS_TARGET_ROUTES   "POOL>GATEWAY ..."      routes back to the VPN servers
 # VPNRS_TARGET_DNS_IFS  "INTERFACE ..."         extra interfaces that answer DNS
+# VPNRS_TARGET_ADDR6    ADDRESS/PREFIX          IPv6 address on the Debian servers' LAN
+# VPNRS_TARGET_ROUTES6  "POOL>GATEWAY ..."      IPv6 return routes
 # VPNRS_TARGET_LAB_IF   INTERFACE               the only interface VPNRS_TARGET_POOLS may arrive on
 # VPNRS_TARGET_POOLS    PREFIX                  the client pools of the Debian servers
 #
@@ -17,6 +19,8 @@
 set -eu
 
 routes="${VPNRS_TARGET_ROUTES:-10.240.10.0/24>172.30.54.110 10.240.11.0/24>172.30.54.111 10.240.12.0/24>172.30.54.112 10.240.13.0/24>172.30.54.113 10.240.14.0/24>172.30.54.114 10.240.15.0/24>172.30.54.115 10.240.16.0/24>172.30.54.116 10.78.0.0/16>172.30.53.1}"
+addr6="${VPNRS_TARGET_ADDR6:-fd54:240:54::10/64}"
+routes6="${VPNRS_TARGET_ROUTES6:-fd54:240:12::/64>fd54:240:54::112 fd54:240:14::/64>fd54:240:54::114}"
 dns_ifs="${VPNRS_TARGET_DNS_IFS:-eth1 eth2}"
 lab_if="${VPNRS_TARGET_LAB_IF:-eth2}"
 pools="${VPNRS_TARGET_POOLS:-10.240.0.0/16}"
@@ -26,8 +30,8 @@ dns=/etc/dnsmasq.d/vpnrs-lab-networks.conf
 dir=/etc/vpnrs-target
 
 if [ "${1:-}" = cleanup ]; then
-    systemctl disable --now vpnrs-target-networks iperf3 2>/dev/null || true
-    rm -rf "$unit" "$dns" "$dir"
+    systemctl disable --now vpnrs-target-networks iperf3 vpnrs-echo6-tcp vpnrs-echo6-udp 2>/dev/null || true
+    rm -rf "$unit" "$dns" "$dir" /etc/systemd/system/vpnrs-echo6-*.service /var/www/html/vpnrs-64m
     systemctl daemon-reload
     systemctl restart dnsmasq
     echo "target networks removed"
@@ -57,6 +61,10 @@ mkdir -p "$dir"
     for route in $routes; do
         echo "ip route replace ${route%%>*} via ${route##*>}"
     done
+    echo "ip -6 addr replace $addr6 dev $lab_if nodad"
+    for route in $routes6; do
+        echo "ip -6 route replace ${route%%>*} via ${route##*>}"
+    done
     echo "nft -f $dir/filter.nft"
 } > "$dir/up"
 {
@@ -64,6 +72,7 @@ mkdir -p "$dir"
     for route in $routes; do
         echo "ip route del ${route%%>*} via ${route##*>} 2>/dev/null"
     done
+    echo "ip -6 addr del $addr6 dev $lab_if 2>/dev/null"
     echo 'nft delete table inet vpnrs_target 2>/dev/null'
     echo 'exit 0'
 } > "$dir/down"
@@ -99,6 +108,27 @@ ExecStop=$dir/down
 WantedBy=multi-user.target
 UNIT
 
+# The echo services of target-setup.sh listen on IPv4.
+for proto in tcp udp; do
+    case "$proto" in
+        tcp) listen="TCP6-LISTEN:7,bind=[${addr6%/*}],reuseaddr,fork" ;;
+        udp) listen="UDP6-RECVFROM:7,bind=[${addr6%/*}],fork" ;;
+    esac
+    cat > "/etc/systemd/system/vpnrs-echo6-$proto.service" <<UNIT
+[Unit]
+Description=IPv6 $proto echo of the test target
+After=vpnrs-target-networks.service
+Requires=vpnrs-target-networks.service
+[Service]
+ExecStart=/usr/bin/socat $listen EXEC:/bin/cat
+Restart=on-failure
+[Install]
+WantedBy=multi-user.target
+UNIT
+done
+# Something large to download, for throughput.
+[ -s /var/www/html/vpnrs-64m ] || head -c 67108864 /dev/urandom > /var/www/html/vpnrs-64m
+
 {
     for dev in $dns_ifs; do echo "interface=$dev"; done
     # Each LAN gets the target's own address on that LAN for its name.
@@ -110,10 +140,10 @@ UNIT
 dnsmasq --test 2>/dev/null
 
 systemctl daemon-reload
-systemctl enable vpnrs-target-networks iperf3 >/dev/null 2>&1
-systemctl restart vpnrs-target-networks dnsmasq iperf3
+systemctl enable vpnrs-target-networks iperf3 vpnrs-echo6-tcp vpnrs-echo6-udp >/dev/null 2>&1
+systemctl restart vpnrs-target-networks dnsmasq iperf3 vpnrs-echo6-tcp vpnrs-echo6-udp
 
-for service in vpnrs-target-networks dnsmasq iperf3 echo-tcp echo-udp nginx; do
+for service in vpnrs-target-networks dnsmasq iperf3 vpnrs-echo6-tcp vpnrs-echo6-udp echo-tcp echo-udp nginx; do
     systemctl is-active --quiet "$service" || { echo "$service is not running" >&2; exit 1; }
 done
 echo "target networks ready"

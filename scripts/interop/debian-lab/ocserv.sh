@@ -41,6 +41,9 @@ ping-leases = false
 mtu = 1360
 dns = 172.30.54.10
 route = 172.30.54.0/255.255.255.0
+ipv6-network = fd54:240:14::/64
+ipv6-subnet-prefix = 128
+route = fd54:240:54::/64
 cisco-client-compat = false
 CONF
 # Prints one session cookie for USER, from a fresh login with the stock client.

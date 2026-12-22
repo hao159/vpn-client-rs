@@ -17,6 +17,7 @@ here="$(cd "$(dirname "$0")" && pwd)"
 LAB_DIR="${VPNRS_LAB_DIR:-$HOME/vpnrs-lab}"
 SSH_CONFIG="${VPNRS_DEBIAN_SSH_CONFIG:-$HOME/.ssh/config.vpnrs-debian}"
 PRIVATE_NET="${VPNRS_DEBIAN_PRIVATE_NET:-172.30.54}"
+PRIVATE_NET6="${VPNRS_DEBIAN_PRIVATE_NET6:-fd54:240:54:}"
 SECRETS="$LAB_DIR/secrets"
 PROFILES="${VPNRS_DEBIAN_PROFILES:-$LAB_DIR/profiles-debian}"
 ALL=(strongswan openvpn wireguard softether ocserv libreswan l2tp)
@@ -29,12 +30,12 @@ describe() {
         openvpn) octet=111 pool=10.240.11.0/24
             files=(pki/ca.pem pki/server.pem pki/server.key secrets/OVPN_PASSWORD
                 secrets/OVPN_TLS_CRYPT secrets/OVPN_TLS_AUTH) ;;
-        wireguard) octet=112 pool=10.240.12.0/24
+        wireguard) octet=112 pool=10.240.12.0/24 pool6=fd54:240:12::/64
             files=(secrets/WG_A_PUB secrets/WG_B_PUB secrets/WG_B_PSK) ;;
         softether) octet=113 pool=10.240.13.0/24
             files=(pki/server-rsa.pem pki/server-rsa.key pki/alice-rsa.pem secrets/OVPN_PASSWORD
                 secrets/IKE_PSK softether) ;;
-        ocserv) octet=114 pool=10.240.14.0/24
+        ocserv) octet=114 pool=10.240.14.0/24 pool6=fd54:240:14::/64
             files=(pki/ca.pem pki/server.pem pki/server.key secrets/OVPN_PASSWORD) ;;
         libreswan) octet=115 pool=10.240.15.0/24 files=(secrets/IKE_PSK) ;;
         l2tp) octet=116 pool=10.240.16.0/24 files=(secrets/IKE_PSK secrets/OVPN_PASSWORD) ;;
@@ -59,12 +60,12 @@ compile_softether() {
 }
 
 provision() {
-    local name="$1" octet pool files dir=/run/vpnrs-provision rc=0
+    local name="$1" octet pool pool6= files dir=/run/vpnrs-provision rc=0
     [ "$name" != softether ] || compile_softether
     describe "$name"
     tar -cf - -C "$LAB_DIR" "${files[@]}" -C "$here" base.sh "$name.sh" \
         | on "$name" "sudo sh -c 'rm -rf $dir && install -d -m 700 $dir && tar -xf - --no-same-owner -C $dir'"
-    on "$name" "cd / && sudo env PRIVATE_ADDR=$PRIVATE_NET.$octet/24 POOL=$pool sh -c 'cd $dir && bash $dir/$name.sh'" || rc=$?
+    on "$name" "cd / && sudo env PRIVATE_ADDR=$PRIVATE_NET.$octet/24 POOL=$pool ${pool6:+PRIVATE_ADDR6=$PRIVATE_NET6:$octet/64 POOL6=$pool6} sh -c 'cd $dir && bash $dir/$name.sh'" || rc=$?
     on "$name" "sudo rm -rf $dir"
     [ "$rc" = 0 ] || { echo "$name: provisioning failed" >&2; return "$rc"; }
     echo "$name: ready"
@@ -89,10 +90,10 @@ profile() { # profile NAME < TOML
     (umask 077; cat > "$PROFILES/$1.toml")
 }
 
-wireguard_profile() { # wireguard_profile NAME KEY ADDRESS [PSK]
+wireguard_profile() { # wireguard_profile NAME KEY ADDRESS PSK|- [ADDRESS6]
     local psk_line=
     cp "$SECRETS/$2" "$PROFILES/$1.key"
-    if [ -n "${4:-}" ]; then
+    if [ "$4" != - ]; then
         cp "$SECRETS/$4" "$PROFILES/$1.psk"
         psk_line="preshared_key_file = \"$1.psk\""
     fi
@@ -101,14 +102,14 @@ protocol = "wireguard"
 
 [wireguard]
 private_key_file = "$1.key"
-addresses = ["$3/32"]
+addresses = ["$3/32"${5:+, "$5/128"}]
 dns = ["$PRIVATE_NET.10"]
 
 [wireguard.peer]
 public_key = "$wg_pub"
 $psk_line
 endpoint = "$(endpoint wireguard):51820"
-allowed_ips = ["10.240.12.0/24", "$PRIVATE_NET.0/24"]
+allowed_ips = ["10.240.12.0/24", "$PRIVATE_NET.0/24"${5:+, "$PRIVATE_NET6:/64"}]
 persistent_keepalive = 15
 TOML
 }
@@ -164,10 +165,11 @@ profiles() {
     done
 
     wg_pub="$(on wireguard cat /etc/vpnrs/wireguard.pub)"
-    wireguard_profile wg WG_A_KEY 10.240.12.2
+    wireguard_profile wg WG_A_KEY 10.240.12.2 -
+    wireguard_profile wg6 WG_A_KEY 10.240.12.2 - fd54:240:12::2
     wireguard_profile wg-psk WG_B_KEY 10.240.12.3 WG_B_PSK
     wireguard_profile wg-wrong-psk WG_B_KEY 10.240.12.3 WG_WRONG_PSK
-    wireguard_profile wg-unknown-key WG_ROGUE_KEY 10.240.12.4
+    wireguard_profile wg-unknown-key WG_ROGUE_KEY 10.240.12.4 -
 
     local gateway=openvpn
     local crypt='tls_crypt_key_file = "OVPN_TLS_CRYPT"'

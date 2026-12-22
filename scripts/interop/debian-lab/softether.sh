@@ -26,6 +26,8 @@ dhcp-range=10.240.13.10,10.240.13.100,255.255.255.0,1h
 dhcp-option=3
 dhcp-option=6,172.30.54.10
 dhcp-option=121,172.30.54.0/24,10.240.13.1
+# SoftEther gives up on a lease after five seconds; probing the address takes three.
+no-ping
 dhcp-leasefile=/run/vpnrs-softether-leases
 CONF
 cat > /etc/systemd/system/vpnrs-softether.service <<UNIT
