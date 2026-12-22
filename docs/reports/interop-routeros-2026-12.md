@@ -178,6 +178,14 @@ connect, from another port, was answered at once. Whether the router or the lab'
 network dropped the messages is not known. `connect` makes a single attempt for
 L2TP, so an application should use `connect_rebinding`, which retries, or try again.
 
+## A login refused after a crash
+
+The lab's L2TP profile has `only-one=yes`. A client that is killed cannot log out, so
+RouterOS refuses the same user as `bad username or password` (E=691) until it drops
+the old session, which took about 70 s. Its log says `user is already active`. This
+is the router's policy and not a wrong password. A session that ends normally, or that
+reconnects after the router dropped it, is not affected.
+
 ## Library defects found and fixed
 
 1. **OpenVPN: a reset acknowledged by a separate ACK never pinned the session.**
@@ -210,7 +218,18 @@ L2TP, so an application should use `connect_rebinding`, which retries, or try ag
    error, on every attempt. It now drops messages for other tunnels. Test:
    `messages_for_an_earlier_tunnel_do_not_disturb_the_setup` in
    `crates/vpn-ipsec/src/l2tp_session/tests.rs`.
-5. **The IPsec pre-shared key and EAP-TLS types were not exported** by
+5. **L2TP: one lost packet could end a connect.** Two causes. The client sent the last
+   message of an IKEv1 quick mode once, and the gateway cannot use the SA pair without
+   it; the client now repeats it until ESP arrives on that pair, for at most 31 s. And
+   when the client's PPP acknowledgement was lost, the gateway's repeated request, which
+   may carry a new identifier (RFC 1661 §5.1), was refused as a renegotiation. The same
+   request is now acknowledged again; one with other options is still refused. With 5 %
+   loss each way, 7 of 60 IKEv1 connects failed before. After both fixes none of 60 over
+   IKEv2 failed, and of 60 over IKEv1 only the first six, for the reason
+   [below](#a-login-refused-after-a-crash). Tests:
+   `a_lost_confirmation_of_our_quick_mode_is_repeated`,
+   `a_repeated_lcp_request_with_a_new_identifier_is_acknowledged_again`.
+6. **The IPsec pre-shared key and EAP-TLS types were not exported** by
    `vpn_client`, so only a profile could use them. They are now.
 
 ## Router configuration changes

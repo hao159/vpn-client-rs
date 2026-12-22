@@ -36,6 +36,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 
 - L2TP: a message for an earlier tunnel from the same address, which RouterOS sends after its IPsec SAs are gone, no longer ends every reconnect attempt.
+- L2TP: one lost packet no longer ends a connect. The last message of an IKEv1 quick mode is repeated until the gateway uses the new SAs, and a PPP request the gateway repeats under a new identifier is acknowledged again.
 - OpenVPN: a server that acknowledges the client's reset in a separate packet no longer hangs the connect.
 - SSTP: a server without EAP is refused with that reason. A Terminate-Request is acknowledged.
 - EAP-TLS: the TLS message length may be repeated in every fragment, as FreeRADIUS sends it.

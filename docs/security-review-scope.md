@@ -106,7 +106,7 @@ This is the starting packet for a human security reviewer of version 0.1.0. Each
 | H | A failed connect after an MS-CHAPv2 response or a pre-shared key proof gave no warning | Reported at the point of use; tests `a_pre_shared_key_is_reported_even_when_the_connect_then_fails`, `only_our_own_chap_response_is_reported` |
 | H | The client's own IKEv1 messages, sent back to it, kept a dead gateway alive and blocked rekeys; replayed messages of the gateway were accepted | Message ids of both sides count once; tests `a_dead_gateway_ends_the_tunnel_though_our_messages_come_back`, `our_messages_sent_back_do_not_stop_the_rekeys`, `replayed_gateway_messages_change_nothing` |
 | H | One lost datagram in an IKEv1 rekey started by the gateway stopped inbound traffic | The answer is repeated until confirmed; test `a_lost_confirmation_of_the_gateways_rekey_is_asked_for_again` |
-| H | One forged message ended a running IKEv1 tunnel during the replacement of its ISAKMP SA | The current SAs stay in use; tests `a_failed_isakmp_sa_replacement_keeps_the_tunnel_and_is_retried`, `forged_address_detection_in_a_replacement_keeps_the_tunnel` |
+| H | One forged message ended a running IKEv1 tunnel during the replacement of its ISAKMP SA | The current SAs stay in use; tests `a_failed_isakmp_sa_replacement_keeps_the_tunnel_and_is_retried`, `forged_address_detection_in_a_replacement_changes_nothing` |
 | H | `INITIAL_CONTACT` was sent with a pre-shared key that several clients may share | Not sent with a pre-shared key |
 | G | The `l2tp-lab` re-exports had no API classification | PR #64: `#[doc(hidden)]`, ADR 0009 lab row without promise |
 
