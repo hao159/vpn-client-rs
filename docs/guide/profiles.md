@@ -89,6 +89,7 @@ Field rules come from [`profile/openvpn.rs`](../../crates/vpn-client/src/profile
 | `tls_auth_digest` | no | The server's `auth` digest for tls-auth: `SHA1` (default), `SHA256` or `SHA512`. Only with `tls_auth_key_file`. |
 | `reneg_sec` | no | Seconds between client-started renegotiations; default 3600, `0` leaves them to the server. |
 | `mtu` | no | Tunnel MTU when the server pushes none, 576 to 9000; default 1400. |
+| `allow_legacy` | no | Legacy mechanisms this profile may use: `openvpn-tls12-without-ems`, `openvpn-tls1-prf-data-keys`. See [Legacy compatibility](#legacy-compatibility). |
 | `[openvpn.user_auth]` | no | `username` (1 to 127 bytes, no control characters) and `password_file` (secret). Without `password_file`, the password is asked through the prompter on each connect attempt. |
 
 ### Importing an `.ovpn` file
@@ -140,14 +141,17 @@ Field rules come from [`profile/ipsec.rs`](../../crates/vpn-client/src/profile/i
 | Field | Required | Meaning |
 | --- | --- | --- |
 | `gateway` | yes | The gateway's UDP endpoint as `host:port`, normally port 4500. A host name is resolved on each connect attempt; its first IPv4 address is used, or its first address when it has none. |
-| `gateway_id` | yes | The gateway's identity, a DNS name or IP address; it must match the gateway's IDr and a subjectAltName of its certificate. |
-| `ca_file` | yes | PEM certificate(s) of the CA that signed the gateway certificate. |
-| `eap_identity` | yes | The EAP-MSCHAPv2 identity, `user@domain`. |
+| `gateway_id` | yes | The gateway's identity, a DNS name or IP address; it must match the gateway's IDr and, except with `psk_file`, a subjectAltName of its certificate. |
+| `ca_file` | without `psk_file` | PEM certificate(s) of the CA that signed the gateway certificate. |
+| `eap_identity` | without `psk_file` | The EAP identity, `user@domain`. With `psk_file`: our IKE identity, or absent for our own address. |
 | `password_file` | no | The EAP password (secret). Without it, the password is asked through the prompter on each connect attempt, before any one-time code. |
 | `otp` | no | `"append"` asks for a one-time code on each attempt and appends it to the password; default `"none"`. |
 | `dpd_interval_secs` | no | Seconds without traffic from the gateway before the client checks it is alive, 10 to 3600; default 30. |
 | `mtu` | no | Tunnel MTU, 576 to 9000; default 1400. |
-| `fortigate_compat` | no | `true` also offers AES-CBC and accepts the legacy RSA AUTH of FortiGate gateways ([ADR 0008](../adr/0008-fortinet.md)); default `false`. |
+| `eap_server_name`, `eap_ca_file`, `cert_file`, `key_file` | together | EAP-TLS instead of a password: the name and single CA certificate of the authentication (RADIUS) server, and the client certificate chain and key (secret). |
+| `psk_file` | no | A pre-shared key (secret, one line) that authenticates both sides, instead of `ca_file` and EAP. Needs `ike-preshared-key` in `allow_legacy`. |
+| `allow_legacy` | no | `ike-rsa-sha1-auth`, `ike-preshared-key`. See [Legacy compatibility](#legacy-compatibility). |
+| `fortigate_compat` | no | `true` is shorthand for `ike-rsa-sha1-auth`, which FortiGate gateways with an RSA certificate need ([ADR 0008](../adr/0008-fortinet.md)); default `false`. AES-CBC with HMAC-SHA2 is always offered after AES-GCM. |
 | `push_wait_secs` | no | Seconds, 5 to 120, to wait for an out-of-band push approval after the password. |
 
 ## SSTP
@@ -157,7 +161,7 @@ called `office.toml`, load
 `Profile::load(dir, "office")?.into_connect_config()?` and pass that
 configuration to `VpnClient::connect` for one attempt or `connect_rebinding`
 for [managed certificate-based recovery](library.md#events-state-and-rebinding).
-No password fallback. Reload explicitly after changing key files.
+There is no fallback to a password. Reload explicitly after changing key files.
 
 ```toml
 protocol = "sstp"
@@ -174,7 +178,7 @@ key_file = "client.key"
 routes = ["10.0.1.0/24"]
 ```
 
-Every field is required. Supply a numeric TCP endpoint (no host DNS lookup),
+Every field is required for EAP-TLS. Supply a numeric TCP endpoint (no host DNS lookup),
 the HTTPS and EAP certificate names, and exactly one PEM CA certificate for
 each trust decision. The anchors may be the same if explicitly configured.
 `cert_file` holds the PEM client chain, leaf first. `key_file` holds one
@@ -186,6 +190,91 @@ network of any intended IPCP DNS server. The authenticated [loopback
 test](../../crates/vpn-client/tests/sstp/profile.rs) checks this profile
 path with distinct temporary CAs. It does not establish [RRAS
 interoperability](../research/sstp-transport.md).
+
+For a server that offers only MS-CHAPv2, such as RouterOS, replace the five
+EAP fields with a user name and password and allow the mechanism:
+
+```toml
+username = "alice"
+password_file = "alice.pass"           # secret
+allow_legacy = ["ppp-mschapv2"]
+```
+
+The HTTPS certificate is verified as before, and SSTP crypto binding ties the
+login to that TLS connection.
+
+## L2TP
+
+Experimental library feature `l2tp`, **not a CLI profile**; load it like an
+SSTP profile. IPsec protects L2TP in transport mode, also through address
+translation, and PPP authenticates separately inside it.
+
+```toml
+protocol = "l2tp"
+
+[l2tp]
+gateway = "vpn.example.com:4500"
+gateway_id = "vpn.example.com"
+ca_file = "gw-ca.pem"
+eap_identity = "alice@example.com"
+password_file = "alice.pass"           # secret; the IKE password
+ppp_identity = "anonymous"
+eap_server_name = "auth.example.com"
+eap_ca_file = "eap-ca.pem"
+cert_file = "client.pem"
+key_file = "client.key"                # secret
+routes = ["10.0.1.0/24"]
+```
+
+A gateway of the kind most routers call "L2TP/IPsec with a pre-shared key"
+needs three legacy mechanisms:
+
+```toml
+[l2tp]
+gateway = "203.0.113.7:4500"
+gateway_id = "203.0.113.7"             # what the gateway calls itself
+ike_version = 1
+psk_file = "ike.psk"                   # secret
+ppp_username = "alice"
+ppp_password_file = "alice.pass"       # secret
+allow_legacy = ["ikev1", "ike-preshared-key", "ppp-mschapv2"]
+routes = ["10.0.1.0/24"]
+```
+
+| Field | Meaning |
+| --- | --- |
+| `gateway`, `gateway_id`, `ca_file`, `eap_identity`, `password_file`, `psk_file`, `dpd_interval_secs` | As in `[ipsec]`. A gateway behind a translator may identify itself by its private address; the error names the identity it sent. |
+| `ike_version` | `2` (default) or `1`. IKEv1 is main mode with `psk_file`, and the gateway must accept it on UDP port 4500 from the first message. |
+| `ppp_identity`, `eap_server_name`, `eap_ca_file`, `cert_file`, `key_file` | PPP EAP-TLS, as in `[sstp]`. |
+| `ppp_username`, `ppp_password_file` | PPP MS-CHAPv2 instead. |
+| `routes` | 1 to 64 IPv4 split networks, as in `[sstp]`. |
+| `local_port` | Our L2TP port, default 1701. |
+| `allow_legacy` | `ike-rsa-sha1-auth`, `ike-preshared-key`, `ikev1`, `ppp-mschapv2`. |
+
+## Legacy compatibility
+
+Every profile is strict by default. `allow_legacy` names the mechanisms with a
+known weakness that this one connection may use; it changes no other
+connection. The client never falls back to a mechanism on its own: without the
+name, a server that needs it is refused, and the error names the setting. When
+a mechanism is used, the session reports a
+[`SecurityWarning`](library.md#legacy-mechanisms).
+
+| Name | Allow it when | What you give up |
+| --- | --- | --- |
+| `openvpn-tls12-without-ems` | The server speaks TLS 1.2 without the Extended Master Secret | Protection against a malicious server that relays the session |
+| `openvpn-tls1-prf-data-keys` | The server does not support TLS-EKM data keys | Data keys then come from an old MD5 and SHA-1 construction |
+| `ike-rsa-sha1-auth` | The gateway signs with RSA and SHA-1 | A signature an attacker with large resources may forge |
+| `ike-preshared-key` | The gateway has no certificate | Anyone who knows the key can pose as the gateway; a weak key can be guessed offline |
+| `ikev1` | The gateway's L2TP server has no IKEv2 | A maintained protocol |
+| `ppp-mschapv2` | The server has no EAP | Only the tunnel around it protects the password |
+
+RouterOS 7 needs both OpenVPN names, `ppp-mschapv2` for SSTP and L2TP, and
+`ikev1` with `ike-preshared-key` for its automatic L2TP/IPsec setup. Its IKEv2
+server needs none with EAP. An IKE pre-shared key should be long and random.
+
+Nothing turns off certificate or identity checks. MS-CHAPv1, PPTP, DES, 3DES
+and RC4 are not implemented ([ADR 0013](../adr/0013-secure-by-default-compatibility-by-opt-in.md)).
 
 ## Paths and password files
 

@@ -23,7 +23,7 @@ client host ── 10.222.1.240 IPS-LAB ── PPPoE 100.64.50.0/24 ── VPN-L
   ([ips-lab.rsc](ips-lab.rsc)).
 - **VPN-LAB** terminates the tunnels ([vpn-lab-base.rsc](vpn-lab-base.rsc) and one
   file per protocol). Tunnel pools: WireGuard 10.77.10.0/24, OpenVPN
-  10.77.20.0/24, IKEv2 10.77.30.0/24, SSTP 10.77.40.0/24.
+  10.77.20.0/24, IKEv2 10.77.30.0/24, SSTP 10.77.40.0/24, L2TP 10.77.50.0/24.
 - **Target** runs TCP/UDP echo on 7, HTTP on 80 and dnsmasq on 53 with
   `target.vpnrs.test` and query logging ([target-setup.sh](target-setup.sh)).
 - **RADIUS** authenticates IKEv2 EAP-MSCHAPv2 and EAP-TLS for VPN-LAB
@@ -33,8 +33,9 @@ client host ── 10.222.1.240 IPS-LAB ── PPPoE 100.64.50.0/24 ── VPN-L
 | --- | --- | --- |
 | WireGuard | UDP 51820 | peer keys, optional PSK |
 | OpenVPN | UDP 1194 (split), UDP 1195 (redirect-gateway), TCP 1194 | ECDSA server certificate + user/password |
-| IKEv2 | UDP 500/4500 | ECDSA gateway certificate + EAP via RADIUS (MSCHAPv2 or TLS) |
+| IKEv2 | UDP 500/4500 | ECDSA gateway certificate + EAP via RADIUS (MSCHAPv2 or TLS), or a pre-shared key |
 | SSTP | TCP 4443 | RSA server certificate + MS-CHAPv2 (443 belongs to RouterOS's reverse-proxy service) |
+| L2TP/IPsec | UDP 4500 | IKEv2 as above or IKEv1 with a pre-shared key, both in transport mode; PPP MS-CHAPv2 |
 
 ## SSH access
 
@@ -51,7 +52,7 @@ From the repository root:
 scripts/interop/routeros/lab.sh backup                 # export both routers first
 scripts/interop/routeros/lab.sh keys                   # keys, passwords, lab PKI
 ssh -F ~/.ssh/config.vpnrs-lab lab-target sh -s < scripts/interop/routeros/target-setup.sh
-scripts/interop/routeros/lab.sh provision base certs wireguard openvpn radius ipsec sstp
+scripts/interop/routeros/lab.sh provision base certs wireguard openvpn radius ipsec sstp l2tp
 scripts/interop/routeros/lab.sh profiles               # client profiles for the tests
 ```
 
@@ -73,7 +74,13 @@ cargo test -p vpn-client-rs --features wireguard --test routeros_lab -- --ignore
 cargo test -p vpn-client-rs --features openvpn   --test routeros_lab -- --ignored --test-threads=1 openvpn::
 cargo test -p vpn-client-rs --features ipsec     --test routeros_lab -- --ignored --test-threads=1 ipsec::
 cargo test -p vpn-client-rs --features sstp      --test routeros_lab -- --ignored --test-threads=1 sstp::
+cargo test -p vpn-client-rs --features l2tp      --test routeros_lab -- --ignored --test-threads=1 l2tp::
+cargo test -p vpn-client-rs --features testing,openvpn,ipsec,sstp,l2tp --test routeros_lab -- --ignored --test-threads=1 together::
 ```
+
+The `together::` tests hold all protocols open at once, for rekeys under traffic and
+for one shared WAN outage. The rekey test shortens the lab's IPsec lifetimes and
+puts them back, even when it fails.
 
 The outage tests disable VPN-LAB's `pppoe-wan` for `VPNRS_ROUTEROS_CUT_SECS`
 (default 20) and enable it again, even when the test fails.

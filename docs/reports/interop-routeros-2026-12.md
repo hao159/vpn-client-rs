@@ -1,116 +1,128 @@
 # Interop: MikroTik RouterOS 7.24.8 (2026-12-22)
 
-Live runs of the library and of reference clients against two RouterOS 7.24.8
-CHR routers, with FreeRADIUS 3.2 for IKEv2 EAP. Setup, provisioning and
-reproduction: [RouterOS lab README](../../scripts/interop/routeros/README.md).
+All five protocols carry traffic between the library and RouterOS 7.24.8.
+WireGuard and IKEv2 with EAP do so with the default policy. OpenVPN, SSTP and
+L2TP need [legacy opt-ins](../guide/profiles.md#legacy-compatibility), because
+RouterOS has nothing stronger there.
+
+Setup, provisioning and reproduction: [RouterOS lab README](../../scripts/interop/routeros/README.md).
 Tests: [`crates/vpn-client/tests/routeros_lab.rs`](../../crates/vpn-client/tests/routeros_lab.rs).
 
-The client host reaches VPN-LAB through IPS-LAB, which masquerades it, so every
-run crosses one NAT. A row passes only when data crossed the tunnel. A handshake
-alone does not count.
+The client reaches VPN-LAB through IPS-LAB, which masquerades it and forwards the
+ports, so every run crosses address translation on both sides. A row passes only
+when data crossed the tunnel. A handshake alone does not count. No certificate or
+identity check was turned off in any run.
 
 ## Summary
 
-| Protocol | Library vs RouterOS | Reference client vs RouterOS | Blocker class |
+| Protocol | Library vs RouterOS | Opt-ins needed | Reference client vs RouterOS |
 | --- | --- | --- | --- |
-| WireGuard | **pass**, 7 of 7 tests | wireguard-go: pass, with and without PSK | none |
-| OpenVPN | **fail**: TLS 1.2 without EMS refused | OpenVPN 2.6.14: pass on UDP and TCP | library policy ([ADR 0006](../adr/0006-openvpn-rust-native.md)), RouterOS limitation |
-| IKEv2 + EAP-MSCHAPv2 (RADIUS) | **fail** with the default offer; diagnostic pass with `fortigate_compat` | strongSwan 6: pass | RouterOS limitation, library offer policy |
-| IKEv2 + EAP-TLS (RADIUS) | not supported by the library (EAP-MSCHAPv2 only) | strongSwan 6: pass; rogue and expired client certificates refused | library scope |
-| SSTP | **refused clearly**: RouterOS has no PPP EAP | sstpc + pppd MS-CHAPv2: pass | RouterOS limitation, library scope |
-| L2TP/IPsec | not run, see [L2TP analysis](#l2tp-analysis) | not run | RouterOS limitation, library scope |
+| WireGuard | **pass** | none | wireguard-go: pass, with and without PSK |
+| OpenVPN (UDP) | **pass** | `openvpn-tls12-without-ems`, `openvpn-tls1-prf-data-keys` | OpenVPN 2.6.14: pass on UDP and TCP |
+| IKEv2, EAP-MSCHAPv2 (RADIUS) | **pass** | none | strongSwan 6: pass |
+| IKEv2, EAP-TLS (RADIUS) | **pass** | none | strongSwan 6: pass |
+| IKEv2, pre-shared key | **pass** | `ike-preshared-key` | not run |
+| SSTP | **pass** | `ppp-mschapv2` | sstpc + pppd MS-CHAPv2: pass |
+| L2TP over IKEv2 transport mode | **pass** | `ike-preshared-key`, `ppp-mschapv2` | not run |
+| L2TP over IKEv1 transport mode | **pass** | `ikev1`, `ike-preshared-key`, `ppp-mschapv2` | not run |
+
+An earlier run on the same day, before the maintainer's decisions, passed only
+WireGuard. The decisions are in [ADR 0013](../adr/0013-secure-by-default-compatibility-by-opt-in.md).
 
 ## Test matrix
 
 TCP, UDP and HTTP go to the LAN target 172.30.50.10. DNS resolves
-`target.vpnrs.test` through the tunnel. The DNS check also reads the target's
-dnsmasq log to confirm the query arrived from the tunnel address.
+`target.vpnrs.test` through the tunnel, and the test reads the target's dnsmasq
+log to confirm that the query arrived from the tunnel address.
 
-### WireGuard: library
+| Test | WireGuard | OpenVPN | IKEv2 | SSTP | L2TP |
+| --- | --- | --- | --- | --- | --- |
+| TCP, UDP, HTTP and DNS through the tunnel | pass | pass | pass | pass | pass, both IKE versions |
+| UDP at the tunnel MTU passes, one byte more is refused; 96 KiB TCP | pass | pass | pass | pass | pass |
+| Host routes, addresses and DNS unchanged | pass | pass | pass | pass | pass |
+| Wrong credentials refused | pass | pass | pass | pass | pass |
+| Server with an untrusted certificate or another identity refused | keys | pass | pass | pass | not run |
+| Refused without the opt-in, reported with it | none needed | pass | pass (PSK) | pass | offline test |
+| Idle session, then traffic | pass | pass | pass | pass | pass, both IKE versions |
+| WAN down for 20 s | pass | pass | pass | pass | pass |
+
+Also: WireGuard full tunnel to the Internet, and two concurrent sessions for
+WireGuard and for OpenVPN. RouterOS's pushed `redirect-gateway` is refused by
+design ([ADR 0006](../adr/0006-openvpn-rust-native.md)).
+
+### All protocols at once
+
+Six sessions at once: WireGuard, OpenVPN, IKEv2, SSTP, L2TP over IKEv2 and L2TP
+over IKEv1.
 
 | Test | Result |
 | --- | --- |
-| Split tunnel: TCP, UDP, HTTP, DNS through the tunnel; 1.1.1.1 and an IPv6 address not routed; UDP at MTU−28 passes and MTU−27 is refused; 96 KiB TCP bulk; host routes, DNS and interfaces unchanged before, during and after | pass |
-| Full tunnel (`0.0.0.0/0`): HTTP to 1.1.1.1 and DNS for a public name, with a conntrack entry from the tunnel address on VPN-LAB | pass |
-| Preshared key, DNS through the tunnel | pass |
-| Wrong PSK, unknown client key: refused within 25 s | pass |
-| Two concurrent sessions | pass |
-| Keepalive: the router counts ≥ 64 bytes from an idle peer in 40 s | pass |
-| PPPoE WAN down for 20 s: traffic fails during the outage and recovers afterwards | pass |
+| Rekey under traffic, 150 s: WireGuard after two minutes, OpenVPN every 40 s, ESP every minute | pass: about 140 TCP echoes per session without a failure, at most 1 datagram lost, no reconnect, every ESP SA replaced |
+| Client-started IKEv2 rekey, 65 s: ESP every 20 s, IKE SA after 45 s | pass: every ESP and IKE SA replaced, no failed echo |
+| 5 % packet loss each way, while connecting and during 10 rounds of 32 KiB per session | pass: 288 packets dropped, no failed transfer, no reconnect |
+| WAN down for 20 s | pass: traffic returns within about 4 s of the link |
+| WAN down for 55 s with 10 s dead peer detection, IPsec sessions only | pass: each gives the gateway up, reconnects, and carries traffic within about 6 s of the link |
+| RouterOS drops all IPsec SAs and PPP sessions | pass: every session except WireGuard, which has none to drop, reconnects within about a second |
 
-### OpenVPN: library
+## What RouterOS supports
 
-Every test fails at the TLS handshake:
+- **OpenVPN.** TLS 1.2 without the Extended Master Secret, whatever `tls-version`
+  says. Its push reply names no cipher and no key derivation, so the data keys
+  come from the TLS 1.0 PRF. It reads the old OCC `cipher` option and does not
+  negotiate data ciphers.
+- **IKEv2.** No AES-GCM for the IKE SA, though it has it for ESP. It answered an
+  offer of AES-GCM alone with `INVALID_SYNTAX` (its log: `mandatory transform missing`)
+  instead of `NO_PROPOSAL_CHOSEN`. With the default offer it now selects
+  AES-CBC-256, HMAC-SHA2-256 and ECP-256 for IKE, and AES-GCM-256 for ESP. As a
+  responder it authenticates EAP only through RADIUS. It keeps an IKE SA past its
+  lifetime, so only the client replaces it.
+- **PPP.** PAP, CHAP, MS-CHAPv1 and MS-CHAPv2. `authentication=eap` is a syntax
+  error for SSTP and L2TP. The library speaks only MS-CHAPv2 of these.
+- **SSTP.** RSA cipher suites only, so the lab gives it an RSA-3072 certificate.
+  Port 443 on VPN-LAB belongs to RouterOS's reverse proxy, so SSTP uses 4443.
+- **L2TP.** `use-ipsec` builds an IKEv1 peer with a pre-shared key. An IKEv2 peer
+  with a transport-mode policy template for UDP works too, set up by hand.
+- **IKEv1.** It takes main mode on UDP port 4500 from the first message. It stays
+  silent when the pre-shared key is wrong.
 
-```text
-handshake failed: tls: peer is incompatible: ExtendedMasterSecretExtensionRequired (before the server was authenticated)
-```
+### IKEv1 limitation: `proposal-check=claim`
 
-RouterOS negotiates TLS 1.2 (ECDHE-ECDSA-AES256-GCM-SHA384) without the
-Extended Master Secret extension, whatever `tls-version` is set to. Its push
-reply has no `key-derivation tls-ekm`, so it derives data keys with the TLS 1.0
-PRF. ADR 0006 refuses both, so the refusal is the intended behavior. The tests
-stay in the suite: they describe the interop the library would need. The
-refusal comes before the client sends a password.
+With `proposal-check=claim` on the RouterOS IPsec profile, and a lifetime there
+shorter than the client's, no IKEv1 session comes up. RouterOS then adds an empty
+`RESPONDER-LIFETIME` notification to its quick mode answer, and the answer's
+authentication hash does not match its content. None of the variants tried
+explains the hash, so this looks like a RouterOS defect. The client ignores the
+answer and the connection fails with `gateway's answer does not match its
+authentication hash`. Accepting it would mean accepting unauthenticated keys.
+Keep the default, `proposal-check=obey`, which works.
 
-The lab found one library defect on the way (fixed, see [Library defects](#library-defects-found-and-fixed)).
+### Two L2TP clients behind one address
 
-The reference OpenVPN 2.6.14 client passes TCP, UDP, HTTP and DNS over UDP and
-over TCP. It needs `cipher AES-256-GCM`, because RouterOS reads the legacy OCC
-`cipher` option and does not negotiate data ciphers.
+RouterOS sees every client behind one translator at one address. When two of them
+protect the same L2TP port, 1701, the newer session connects and the older one
+goes silent. This was reproduced here. Give each client its own `local_port`.
 
-### IKEv2: library
+### Reconnecting to an address pool
 
-With the default offer, IKE_SA_INIT fails with `INVALID_SYNTAX`. The RouterOS
-log says `mandatory transform missing`. Two RouterOS properties combine here:
+A reconnect that negotiates another address ends the session as `Failed`
+([library guide](../guide/library.md#events-state-and-rebinding)). RouterOS keeps an
+L2TP session, and its pool address, for a while after the IPsec SAs under it are
+gone, so a client that reconnects at once gets another address. Give each user a
+fixed `remote-address` in `/ppp secret` and set `only-one=yes` on the PPP profile,
+as the lab does.
 
-- RouterOS offers no AES-GCM for the IKE SA. It does for ESP.
-- It rejects a proposal that carries only an AEAD cipher and no integrity
-  transform as malformed, instead of answering `NO_PROPOSAL_CHOSEN`. RFC 7296
-  §3.3.3 makes the integrity transform optional with an AEAD cipher.
+## UDP at the tunnel MTU
 
-The library's default IKE offer is AES-GCM only ([ADR 0007](../adr/0007-ipsec-rust-native.md)).
-`fortigate_compat` ([ADR 0008](../adr/0008-fortinet.md)) adds AES-CBC with
-HMAC-SHA2 as a second proposal, and RouterOS then selects
-AES-CBC-256/HMAC-SHA2-256/PRF-SHA256/ECP-256 for IKE and AES-GCM-256 for ESP.
-`fortigate_compat` also accepts RSA-SHA1 AUTH, which this ECDSA gateway does not
-use. These runs are a **diagnostic only, not a pass**:
+An earlier run lost a datagram at this step once, and later runs did not. The
+cause is the path, not the library. The way from the client host to IPS-LAB
+carries only 1420 bytes. The host learns that from an ICMP message when the first
+large packet is lost, and forgets it after ten minutes. A run that started with an
+empty cache lost datagrams, and a run soon after another did not.
 
-| Test (diagnostic profiles) | Result |
-| --- | --- |
-| Split tunnel: same checks as WireGuard | pass in 4 of 5 runs; the first run failed once at the UDP-at-MTU step, not reproduced since |
-| Wrong EAP password, gateway certificate from another CA, wrong gateway identity: refused with `EAP-Failure`, `gateway certificate is not issued by the profile CA`, `gateway IDr does not match` | pass |
-| Idle 45 s, then traffic | pass |
-| PPPoE WAN down for 20 s | pass: the session survived without a reconnect |
-
-The strongSwan reference client passes TCP, UDP, HTTP and DNS with
-EAP-MSCHAPv2 and with EAP-TLS, both through RouterOS `eap-radius`. A client
-certificate from a rogue CA and an expired one are refused: FreeRADIUS logs
-`unknown CA` and `certificate has expired`. The RADIUS server alone, checked
-with `eapol_test`, passes all five cases: MSCHAPv2 good and wrong password,
-EAP-TLS good, rogue and expired.
-
-RouterOS identities with `auth-method=eap` fail with `only EAP client supported`:
-as a responder, RouterOS authenticates EAP only through RADIUS.
-
-### SSTP: library
-
-The library requires mutual EAP-TLS inside PPP. RouterOS's SSTP server offers
-PAP, CHAP, MS-CHAPv1 and MS-CHAPv2 only; `authentication=eap` is a syntax error.
-The client now Naks the MS-CHAPv2 Authentication-Protocol option with EAP and
-ends with a clear refusal:
-
-```text
-connection rejected: SSTP gateway offers no EAP authentication; this client requires EAP-TLS
-```
-
-The test `sstp::eap_tls_only_client_refuses_an_mschap_only_server` checks that
-the attempt fails within 25 s without a session. The reference sstpc client
-with MS-CHAPv2 passes TCP, UDP, HTTP and DNS.
-
-RouterOS's SSTP server offers RSA cipher suites only (`aes256-sha`,
-`aes256-gcm-sha384`), so the lab gives it an RSA-3072 certificate. Port 443 on
-VPN-LAB belongs to the RouterOS reverse-proxy service, so SSTP listens on 4443.
+The tests now allow losses while the path MTU is learned, print how many, and
+allow one retry afterwards. `a_tunnel_mtu_that_fits_the_path_loses_nothing` shows
+the other half: with `mtu = 1350` nothing is lost, even on a path not yet learned.
+A UDP application that cannot lose a datagram needs a tunnel MTU that fits the path.
 
 ## Library defects found and fixed
 
@@ -135,46 +147,17 @@ VPN-LAB belongs to the RouterOS reverse-proxy service, so SSTP listens on 4443.
    has no reason phrase; a regression test
    (`routeros_status_line_without_a_reason_opens_the_call`) confirms the client
    already accepts it.
-
-## L2TP analysis
-
-The library's L2TP path ([ADR 0012](../adr/0012-l2tp-ipsec-production.md)) is
-IKEv2 transport mode with a certificate, then PPP with mutual EAP-TLS, with no
-NAT between client and gateway. Checked against VPN-LAB:
-
-| Layer | Library | RouterOS 7.24.8 | Can it meet? |
-| --- | --- | --- | --- |
-| IPsec | IKEv2, transport mode, certificate | `use-ipsec` builds an IKEv1 main-mode PSK peer. A manual IKEv2 peer with a transport-mode policy for UDP/1701 is possible. | Only with a manual IKEv2 policy, and then the same IKE cipher blocker as IKEv2 above. |
-| PPP authentication | EAP-TLS only | PAP, CHAP, MS-CHAPv1, MS-CHAPv2 (`authentication=eap` is a syntax error) | **No.** Same blocker as SSTP. |
-| NAT | refused by design (NAT detection must match) | the lab path crosses IPS-LAB's masquerade | Only on a path without NAT. |
-
-The PPP authentication mismatch is the hard limit. It is a RouterOS limitation,
-not a defect in either side. L2TP against RouterOS needs, in this order:
-
-1. PPP MS-CHAPv2 in the client: the same decision as SSTP MS-CHAPv2.
-2. The IKEv2 IKE-SA cipher decision below, if a manual IKEv2 transport policy is used.
-3. Or IKEv1 with PSK, the RouterOS default for L2TP/IPsec, which is a legacy
-   roadmap item.
-4. NAT traversal for the transport-mode child, which ADR 0012 rules out.
-
-## Open decisions
-
-These would change accepted ADRs, so they wait for the maintainer.
-
-1. **IKEv2 IKE-SA ciphers.** RFC 8247 lists AES-CBC with HMAC-SHA2-256 as MUST
-   for IKEv2, and RouterOS has nothing else for the IKE SA. Options: keep the
-   AES-GCM-only default (RouterOS stays unsupported); add AES-CBC/HMAC-SHA2 as a
-   separate opt-in that does not also accept RSA-SHA1 AUTH; or add it to the
-   default offer after AES-GCM.
-2. **OpenVPN TLS 1.2 without EMS and the TLS 1.0 PRF.** RouterOS needs both.
-   ADR 0006 refused them because, without EMS, the TLS 1.2 exporter is not
-   bound to the full handshake (RFC 7627). Options: keep the refusal (RouterOS
-   stays unsupported), or add an explicit per-profile legacy opt-in.
-3. **PPP MS-CHAPv2 for SSTP (and later L2TP).** RouterOS offers nothing
-   stronger. MS-CHAPv2 inside the server-authenticated TLS tunnel is how
-   Windows clients use SSTP, but the library deliberately uses mutual EAP-TLS
-   with SSTP crypto binding. Options: keep EAP-TLS only, or add MS-CHAPv2 as an
-   opt-in.
+3. **EAP-TLS: FreeRADIUS repeats the TLS message length in every fragment.** The
+   peer refused the second fragment. RFC 5216 does not forbid that; the peer now
+   accepts it when the length is the same.
+4. **L2TP: a message for an earlier tunnel ended the new connection.** After
+   RouterOS lost the IPsec SAs, it still sent messages for the old L2TP tunnel to
+   the same address and port. The reconnecting client took the first one as a fatal
+   error, on every attempt. It now drops messages for other tunnels. Test:
+   `messages_for_an_earlier_tunnel_do_not_disturb_the_setup` in
+   `crates/vpn-ipsec/src/l2tp_session/tests.rs`.
+5. **The IPsec pre-shared key and EAP-TLS types were not exported** by
+   `vpn_client`, so only a profile could use them. They are now.
 
 ## Router configuration changes
 
@@ -186,7 +169,19 @@ routers were exported before the first change. Changes outside that tag:
   because the user's equivalent rule was missing.
 - VPN-LAB: a LAN masquerade rule and `/ip ssh forwarding-enabled=local`, so the
   target could install packages and be reached by SSH jump.
+- VPN-LAB: the L2TP server is enabled with `use-ipsec=no`. Cleanup disables it.
 - VPN-LAB: the lab RADIUS entry is placed ahead of a pre-existing entry for
   service `ipsec`. The pre-existing entry is unchanged.
 - RADIUS server: EAP module replaced, marked blocks in `clients.conf` and
   `authorize`, backup archive kept on the server.
+
+The tests change three things for their own duration and put them back even when
+they fail: `pppoe-wan` is disabled, the lab's IPsec lifetimes are shortened, and
+IPS-LAB drops a share of the VPN packets.
+
+## Not covered
+
+- Any RouterOS version other than 7.24.8, and RouterOS on real hardware.
+- IPv6, inside or outside the tunnels.
+- IKEv1 gateways that refuse a first message on port 4500.
+- OpenVPN over TCP: the library supports UDP only.

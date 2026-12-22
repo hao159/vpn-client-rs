@@ -1,7 +1,7 @@
 ---
 title: "Secure by default, compatibility by opt-in"
 description: "A shared per-connection security policy, the legacy mechanisms RouterOS needs behind it, IKEv2 EAP-TLS, and an interop matrix rerun."
-status: in-progress
+status: completed
 priority: P1
 branch: test/routeros-interop-lab
 tags: [feature, security, interop, routeros]
@@ -29,15 +29,15 @@ No secrets in Git; no change outside the VPN lab; no certificate check disabled;
 
 | # | Item | Status |
 |---|------|--------|
-| 1 | `vpn-core` security policy and structured warning event | Pending |
-| 2 | IKEv2 default AES-CBC/HMAC-SHA2, vendor flag reduced to RSA-SHA1 | Pending |
-| 3 | OpenVPN EMS and PRF opt-ins | Pending |
-| 4 | Shared MS-CHAPv2, PPP CHAP peer, SSTP and L2TP | Pending |
-| 5 | IKEv2 EAP-TLS and PSK | Pending |
-| 6 | Transport mode through NAT | Pending |
-| 7 | IKEv1 PSK for L2TP/IPsec | Pending |
-| 8 | UDP-at-MTU failure: cause and fix | Pending |
-| 9 | Fragmentation, PMTU, loss, rekey, DPD, NAT-T and reconnect runs | Pending |
-| 10 | Full matrix rerun, docs, ADRs, checks | Pending |
+| 1 | `vpn-core` security policy and structured warning event | Done |
+| 2 | IKEv2 default AES-CBC/HMAC-SHA2, vendor flag reduced to RSA-SHA1 | Done |
+| 3 | OpenVPN EMS and PRF opt-ins | Done |
+| 4 | Shared MS-CHAPv2, PPP CHAP peer, SSTP and L2TP | Done |
+| 5 | IKEv2 EAP-TLS and PSK | Done |
+| 6 | Transport mode through NAT | Done |
+| 7 | IKEv1 PSK for L2TP/IPsec | Done |
+| 8 | UDP-at-MTU failure: cause and fix | Done |
+| 9 | Fragmentation, PMTU, loss, rekey, DPD, NAT-T and reconnect runs | Done |
+| 10 | Full matrix rerun, docs, ADRs, checks | Done |
 
 Each item carries unit, integration and negative tests: the mechanism works with its opt-in, is refused without it, and warns when used.

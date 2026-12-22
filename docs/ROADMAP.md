@@ -22,7 +22,7 @@ Milestones are ordered; each starts only after the previous one meets its exit c
    [stock OpenVPN and strongSwan](reports/ci-matrix-2026-12.md#desktop-stock-peers) in an emulated Debian
    guest on the runner. Every item this gate listed now has a run.
 2. **Finish the application paths.** Follow the [expansion gates](PROTOCOL_EXPANSION.md)
-   for L2TP/IPsec production I/O, stock PPP, lifecycle and rekey. CSTP managed
+   for L2TP/IPsec against RRAS and stock xl2tpd with pppd. CSTP managed
    recovery passed against [stock ocserv](../scripts/interop/ocserv/README.md#managed-recovery-checkpoint)
    after a reset connection and after a
    [black-holed path](../scripts/interop/ocserv/README.md#black-holed-path-checkpoint)
@@ -39,24 +39,26 @@ Milestones are ordered; each starts only after the previous one meets its exit c
    [`v0.1.0`](../plans/261209-0421-m5-hardening-and-release/phase-07-release-0-1-0.md).
    Independent human review ([scope](security-review-scope.md)) remains open and
    does not replace those checks.
-4. **MikroTik RouterOS interop.** WireGuard passes against RouterOS 7.24.8; OpenVPN,
-   IKEv2, SSTP and L2TP do not, for reasons classified in the
-   [RouterOS interop report](reports/interop-routeros-2026-12.md#open-decisions).
-   Three maintainer decisions are open: AES-CBC/HMAC-SHA2 for the IKE SA, OpenVPN
-   TLS 1.2 without EMS with the TLS 1.0 PRF, and PPP MS-CHAPv2 for SSTP and L2TP.
-   L2TP against RouterOS also needs PPP MS-CHAPv2, and either a manual IKEv2
-   transport policy or IKEv1, plus NAT traversal for the transport child.
+4. **MikroTik RouterOS interop.** All five protocols carry traffic against RouterOS
+   7.24.8 ([report](reports/interop-routeros-2026-12.md)). The maintainer's decisions
+   on legacy mechanisms are in [ADR 0013](adr/0013-secure-by-default-compatibility-by-opt-in.md).
+   Open: a merge to `main`, and an independent review of the new cryptographic code
+   ([scope](security-review-scope.md)).
 
 ## Legacy protocols
 
-Not scheduled. Each needs its own ADR, opt-in and off by default, before work starts:
+Done, each off by default and allowed per connection
+([ADR 0013](adr/0013-secure-by-default-compatibility-by-opt-in.md)): IKEv2 with a
+pre-shared key, IKEv1 main mode with a pre-shared key for L2TP/IPsec, and PPP
+MS-CHAPv2 for SSTP and L2TP.
 
-- IKEv1 (main mode), with PSK and with certificates;
+Not scheduled. Each needs its own ADR before work starts:
+
+- IKEv1 with certificates;
 - XAuth on IKEv1;
-- IKEv2 with PSK authentication;
-- L2TP/IPsec on IKEv1 with PSK, the RouterOS and Windows default.
+- IKEv1 that starts on UDP port 500, for gateways that refuse a first message on port 4500.
 
-PPTP is out of scope.
+MS-CHAPv1 and PPTP are out of scope.
 
 ## M1 — Multi-session hardening (master prompt Phase 3)
 

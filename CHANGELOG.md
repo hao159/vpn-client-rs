@@ -8,6 +8,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- `vpn-core`: `SecurityPolicy`, `LegacyMechanism` and `SessionEvent::SecurityWarning`. A connection refuses mechanisms with a known weakness unless its own policy (`allow_legacy` in a profile) names them; nothing falls back, and the session reports each one it uses ([ADR 0013](docs/adr/0013-secure-by-default-compatibility-by-opt-in.md)).
+- OpenVPN opt-ins `openvpn-tls12-without-ems` and `openvpn-tls1-prf-data-keys`, separately, for servers such as RouterOS.
+- IKEv2: EAP-TLS, and mutual pre-shared keys as the opt-in `ike-preshared-key`.
+- SSTP and L2TP: PPP MS-CHAPv2 as the opt-in `ppp-mschapv2`. SSTP crypto binding stays required.
+- L2TP/IPsec works through address translation, has TOML profiles, and can use IKEv1 main mode with a pre-shared key as the opt-in `ikev1`.
+- MikroTik RouterOS 7.24.8 lab: WireGuard, OpenVPN, IKEv2, SSTP and L2TP/IPsec carry traffic ([report](docs/reports/interop-routeros-2026-12.md)).
+
+### Changed
+
+- IKEv2 offers AES-CBC with HMAC-SHA2 after AES-GCM by default. `fortigate_compat` now only allows an RSA-SHA1 gateway signature.
+
+### Added (interop labs)
+
 - Desktop stock peers: the macOS and Windows clients against stock OpenVPN 2.6.14 and strongSwan 6.0.1 in a Debian guest under QEMU's emulator on the same runner (`scripts/interop/desktop-guest/run.py`, workflow `desktop-stock-peer.yml`). Echo, tunnel DNS and a rebind pass for each protocol, each confirmed against the peer's logs, SA list or DNS counters ([report](docs/reports/interop-desktop-stock-peer.md)).
 - NAT lab: IKEv2 (`run-m3.sh nat`) and WireGuard (`run-nat-wireguard.sh`) through a masquerading Linux router in Docker. strongSwan sees the stock control and the Rust client only at the router's translated tuple, matched against the router's `conntrack` table. WireGuard keeps its session and its original TCP stream when the router changes the client's outside address and port ([report](docs/reports/interop-nat-lab.md)). `netstack-peer` gains `-listen`.
 - WireGuard loopback: a peer process restart case (`run-loopback.sh restart|daemon-restart`, also in the daemon workflow). The CLI session re-handshakes with the restarted peer within the failed-rekey window, stays connected with the same session ID, and a new echo passes through the original listener ([CI](docs/reports/ci-matrix-2026-12.md#linux-peer-process-restart)). `netstack-peer` gains `-state-file` and `-resume`.
@@ -18,6 +31,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- L2TP: a message for an earlier tunnel from the same address, which RouterOS sends after its IPsec SAs are gone, no longer ends every reconnect attempt.
+- OpenVPN: a server that acknowledges the client's reset in a separate packet no longer hangs the connect.
+- SSTP: a server without EAP is refused with that reason. A Terminate-Request is acknowledged.
+- EAP-TLS: the TLS message length may be repeated in every fragment, as FreeRADIUS sends it.
 - `desktop-stock-peer.py` builds each test suite with its protocol feature; before, cargo refused to build it. On failure it now shows the panic message and both sides of an assertion.
 - `vpn-sstp`: a TLS record injected on-path after the TLS handshake but before the tunnel was up (during the HTTP exchange or PPP negotiation) ended a managed SSTP attempt as `Rejected`, so the session failed instead of retrying. That attempt now fails as an interruption and is retried, as on an established tunnel. A TLS alert, a certificate failure and failures during the TLS handshake itself still end the session. FortiSSL already retried in this window; a test now covers its tunnel upgrade and PPP negotiation.
 

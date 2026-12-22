@@ -126,3 +126,7 @@ Decided by the user on 2026-12-16: M4 closes with its live steps recorded as blo
 - **What stays unproven.** A live IPsec session through `VpnClient` with one verified TCP echo; the `INTERNAL_IP4_SUBNET` reply from a real gateway; any SSL VPN tunnel on a real gateway; token, push and SAML policies on real firmware. A strongSwan result cannot close any of these rows.
 - **Release status.** `fortissl` and the Fortinet IPsec options stay experimental and off by default in `0.1.0`. The [protocol matrix](../PROTOCOL_MATRIX.md) keeps both rows at "no live FortiGate session".
 - **Reopening.** A licensed, isolated FortiGate reopens the live track as new work: run phase 8 of the [M4 plan](../../plans/261208-1742-m4-fortinet/plan.md) and add a Result amendment here. This decision is not rewritten.
+
+## Amendment, 2026-12-21: `fortigate_compat` covers RSA-SHA1 only
+
+AES-CBC with HMAC-SHA2 is now in the default IKEv2 offer, so `fortigate_compat` no longer changes the offer. It is shorthand for allowing `ike-rsa-sha1-auth` ([ADR 0013](0013-secure-by-default-compatibility-by-opt-in.md)). Pre-shared keys, out of scope above, exist as a separate opt-in; MODP groups remain unsupported in IKEv2.

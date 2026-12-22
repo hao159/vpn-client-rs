@@ -138,8 +138,8 @@ Run it: `cargo run -p vpn-client-rs --example session_events -- <profiles-dir> <
 - `watch_state` follows `SessionState`: `Connecting`, `Reconnecting { attempt }`, `Connected`, `Disconnecting`, `Disconnected` (ended cleanly) and `Failed`. The allowed transitions are drawn in [ARCHITECTURE](../ARCHITECTURE.md#control-path).
 - On `connect` and `connect_rebinding`, `take_events` hands out the event receiver once. `SessionEvent` reports state changes, `HandshakeCompleted`, `ConnectionExpired`, `PacketsDropped`, warnings, and, for engines that need them, `OpenBrowser { url }` and `PushPending`. The channel is bounded; events are dropped when you do not read them.
 - With plain `connect`, WireGuard handles idle expiry and re-handshakes inside the same tunnel; a tunnel that fails after `Connected` ends the session as `Failed`.
-- `connect_rebinding` (WireGuard, OpenVPN, IPsec, SSTP and CSTP with a fresh-cookie provider; Fortinet SSL VPN, one-shot CSTP and ordinary mock engines return `Unsupported`; check `ConnectConfig::supports_rebinding()`) replaces a lost tunnel with a freshly authenticated one on the same `Session`. A tunnel is lost on WireGuard connection expiry, on OpenVPN `ping-restart` or a server exit notification, and on an IPsec liveness failure, a gateway DELETE of the IKE or child SA, an SA that expires without a successful rekey, or 90 % of a gateway `AUTH_LIFETIME`, which needs a fresh authentication (rekeys in either direction keep the tunnel). For SSTP and CSTP a lost transport or unanswered liveness probe can trigger recovery; an explicit gateway disconnect or failed trust check cannot. The session goes `Reconnecting`, then `Connecting`, and retries under `ReconnectPolicy`. A tunnel lost less than `max_backoff` after it came up counts as a failed attempt: the reconnect first waits the backoff for the number of such tunnels in a row (0.5 s, 1 s, 2 s, ... up to 8 s by default), so a server that ends every tunnel at once cannot make the session reconnect in a tight loop. A tunnel that stayed up longer reconnects at once and resets the count. Sockets and lookups from before the replacement fail closed; open new ones.
-  - A reconnect that negotiates a different address, routes, DNS servers or MTU ends the session as `Failed`, with a warning that the negotiated configuration changed.
+- `connect_rebinding` (WireGuard, OpenVPN, IPsec, L2TP, SSTP and CSTP with a fresh-cookie provider; Fortinet SSL VPN, one-shot CSTP and ordinary mock engines return `Unsupported`; check `ConnectConfig::supports_rebinding()`) replaces a lost tunnel with a freshly authenticated one on the same `Session`. A tunnel is lost on WireGuard connection expiry, on OpenVPN `ping-restart` or a server exit notification, and on an IPsec liveness failure, a gateway DELETE of the IKE or child SA, an SA that expires without a successful rekey, or 90 % of a gateway `AUTH_LIFETIME`, which needs a fresh authentication (rekeys in either direction keep the tunnel). For SSTP and CSTP a lost transport or unanswered liveness probe can trigger recovery; an explicit gateway disconnect or failed trust check cannot. The session goes `Reconnecting`, then `Connecting`, and retries under `ReconnectPolicy`. A tunnel lost less than `max_backoff` after it came up counts as a failed attempt: the reconnect first waits the backoff for the number of such tunnels in a row (0.5 s, 1 s, 2 s, ... up to 8 s by default), so a server that ends every tunnel at once cannot make the session reconnect in a tight loop. A tunnel that stayed up longer reconnects at once and resets the count. Sockets and lookups from before the replacement fail closed; open new ones.
+  - A reconnect that negotiates a different address, routes, DNS servers or MTU ends the session as `Failed`, with a warning that the negotiated configuration changed. Against a server with an address pool, give each user a fixed address there.
   - A reconnect that needs a prompt the user dismisses ends as `Failed` with a warning naming the dismissed prompt; disconnecting during the reconnect still ends as `Disconnected`.
   - WireGuard rebinding is verified live on Linux (`live_session_rebind`, [M1 interop](../reports/interop-wireguard-m1-2026-12.md)); OpenVPN and IPsec have [Linux rebind results](../reports/interop-openvpn-ipsec-m7-2026-12.md) for ping restart and authentication lifetime, respectively.
 - The CLI daemon and `vpn-client proxy --foreground` use `connect_rebinding` for the three CLI protocols: WireGuard, OpenVPN and IPsec.
@@ -203,9 +203,60 @@ for session in sessions {
 
 Run it: `cargo run -p vpn-client-rs --features mock --example multi_session`. Overlapping WireGuard sessions are verified live on Linux (`live_overlapping_cidrs`, [M1 interop](../reports/interop-wireguard-m1-2026-12.md)). `Session` is `Send + Sync`: share it across tasks with an `Arc`, as `tcp_proxy.rs` does.
 
+## Legacy mechanisms
+
+Every connection is strict by default. A server that needs an old mechanism is
+refused until that connection's `SecurityPolicy` allows the mechanism by name.
+In a [profile](profiles.md#legacy-compatibility) this is `allow_legacy`; in code:
+
+```rust
+use vpn_client::{LegacyMechanism, SecurityPolicy, SessionEvent};
+
+config.security = SecurityPolicy::STRICT
+    .allow(LegacyMechanism::OpenVpnTls12WithoutEms)
+    .allow(LegacyMechanism::OpenVpnTls1PrfDataKeys);
+```
+
+`OpenVpnConfig` and `IpsecConfig` have the field; for `L2tpConfig` it is
+`ipsec.security` and covers PPP too, and `SstpConfig::with_policy` takes it as an
+argument. The policy belongs to one connection and
+changes no other. Nothing falls back: allowing a mechanism only stops the
+refusal. The session then reports each mechanism the server made it use, on the
+first connect and on every reconnect:
+
+```rust
+if let SessionEvent::SecurityWarning(warning) = event {
+    // `warning.mechanism` is an enum to match on or to remember a choice by;
+    // the Display text is a sentence for the user.
+    show_banner(warning.mechanism.name(), &warning.to_string());
+}
+```
+
+An error about a refused mechanism names the profile setting, so an
+application can offer the choice to its user. Do not allow mechanisms in
+advance "to be safe": a hostile server could then choose them.
+
+### L2TP/IPsec
+
+`ConnectConfig::L2tp` (feature `l2tp`) takes an `L2tpConfig`:
+
+```rust
+let mut ipsec = IpsecConfig { gateway, gateway_id, psk: Some(IkePresharedKey::new(key)), ..Default::default() };
+ipsec.security = SecurityPolicy::STRICT
+    .allow(LegacyMechanism::IkeV1)
+    .allow(LegacyMechanism::IkePresharedKey)
+    .allow(LegacyMechanism::PppMschapv2);
+let login = ChapCredentials::new("alice".into(), &password)?;
+let mut l2tp = L2tpConfig::new(ipsec, login, vec!["10.0.1.0/24".parse()?]);
+l2tp.ike_version = IkeVersion::V1;
+let session = VpnClient::new().connect_rebinding(ConnectConfig::L2tp(l2tp), options).await?;
+```
+
+With IKEv2 and EAP-TLS, the default, no opt-in is needed.
+
 ## Other protocols
 
-`ConnectConfig` also has `OpenVpn`, `Ipsec` and `FortiSsl` variants behind the non-default features of the same names. They are experimental and may change in any release. OpenVPN (UDP) and IKEv2/IPsec (EAP-MSCHAPv2, UDP-encapsulated ESP) have [profile](profiles.md) and [CLI](cli.md) support and [Linux evidence](../reports/interop-openvpn-ipsec-m7-2026-12.md) against one server each. The Fortinet SSL engine is library-only and has not been verified against a FortiGate. OpenVPN accepts a username and password (`UserAuth`, with or without a `ClientCert`) and tries up to eight remotes in turn. Password-only login, echo and token renewal without a client certificate passed against [stock OpenVPN 2.6.14 on Linux](../PROTOCOL_MATRIX.md#feature-matrix-openvpn). An OpenVPN configuration whose `UserAuth` has no password asks for it through `SessionOptions::prompter` on each connect attempt (`ConnectConfig::needs_prompter` says so). Read [PROTOCOL_MATRIX](../PROTOCOL_MATRIX.md) before you use them, and the rustdoc of `OpenVpnConfig`, `IpsecConfig` and `FortiSslConfig` for their fields. `vpn_client::protocols()` lists the capabilities of the compiled-in engines.
+`ConnectConfig` also has `OpenVpn`, `Ipsec` and `FortiSsl` variants behind the non-default features of the same names. They are experimental and may change in any release. OpenVPN (UDP) and IKEv2/IPsec (EAP-MSCHAPv2 or EAP-TLS, UDP-encapsulated ESP) have [profile](profiles.md) and [CLI](cli.md) support and evidence against [stock Linux servers](../reports/interop-openvpn-ipsec-m7-2026-12.md) and [MikroTik RouterOS](../reports/interop-routeros-2026-12.md). The Fortinet SSL engine is library-only and has not been verified against a FortiGate. OpenVPN accepts a username and password (`UserAuth`, with or without a `ClientCert`) and tries up to eight remotes in turn. Password-only login, echo and token renewal without a client certificate passed against [stock OpenVPN 2.6.14 on Linux](../PROTOCOL_MATRIX.md#feature-matrix-openvpn). An OpenVPN configuration whose `UserAuth` has no password asks for it through `SessionOptions::prompter` on each connect attempt (`ConnectConfig::needs_prompter` says so). Read [PROTOCOL_MATRIX](../PROTOCOL_MATRIX.md) before you use them, and the rustdoc of `OpenVpnConfig`, `IpsecConfig` and `FortiSslConfig` for their fields. `vpn_client::protocols()` lists the capabilities of the compiled-in engines.
 
 ### Experimental library adapters
 
@@ -231,7 +282,8 @@ explicit trust anchors and an IPv4 route allowlist.
 - `ConnectConfig::Sstp` (feature `sstp`): build `SstpConfig` with `SstpGateway`
   and `SstpEapTls`, or use a [checked TOML profile](profiles.md#sstp).
   Validate the HTTPS server and inner EAP server separately;
-  the latter requires a client certificate. IPCP does not supply routes.
+  the latter requires a client certificate. MS-CHAPv2 is a
+  [legacy opt-in](#legacy-mechanisms) for servers without EAP. IPCP does not supply routes.
   Managed recovery retains the validated signing configuration, not a TLS
   connection. Every attempt creates new HTTPS, EAP-TLS, binding and IPCP state.
   To rotate the key or trust anchors, disconnect and load a new configuration.

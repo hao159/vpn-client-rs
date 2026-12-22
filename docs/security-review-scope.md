@@ -29,7 +29,7 @@ This is the starting packet for a human security reviewer of version 0.1.0. Each
 
 - OpenVPN server verifier: `crates/vpn-openvpn/src/tls.rs`.
 - IKEv2 gateway verifier and the credential firewall: `crates/vpn-ipsec/src/verifier.rs`, `crates/vpn-ipsec/src/handshake.rs`.
-- FortiGate compatibility: `crates/vpn-ipsec/src/legacy_sig.rs`, `cbc_hmac.rs`, `sk.rs`, `esp.rs`, `proposal.rs` (`fortigate_compat`).
+- FortiGate compatibility: `crates/vpn-ipsec/src/legacy_sig.rs`, `cbc_hmac.rs`, `sk.rs`, `esp.rs`, `proposal.rs`.
 
 ### D. Parsers and session state
 
@@ -62,9 +62,18 @@ This is the starting packet for a human security reviewer of version 0.1.0. Each
 - L2TP/IPsec lab path: `crates/vpn-l2tp`, ESP transport mode `crates/vpn-ipsec/src/esp/transport.rs`, the child policy `l2tp_policy.rs` and the protected handshake under `crates/vpn-ipsec/src/handshake/transport/`. Lab only, `#[doc(hidden)]`.
 - The agent reviews: [TLS and PPP engines](../plans/reports/261216-2055-security-review-delta-tls-ppp-engines.md), [IPsec, L2TP and core](../plans/reports/261216-2055-security-review-delta-ipsec-l2tp-core.md); fixes in [the TLS record recovery report](../plans/reports/261216-2244-fix-tls-record-recovery.md).
 
+### H. Legacy opt-ins and L2TP/IPsec (added 2026-12-21, no separate review yet)
+
+- The policy and its warnings: `crates/vpn-core/src/security.rs`, `crates/vpn-client/src/profile/`.
+- OpenVPN: TLS 1.2 without EMS (`crates/vpn-openvpn/src/tls.rs`) and the TLS 1.0 PRF (`legacy_keys.rs`).
+- MS-CHAPv2 in PPP and the keys it gives SSTP: `crates/vpn-ppp-eap/src/chap.rs`, `crates/vpn-sstp/src/link.rs`.
+- IKEv2 EAP-TLS and pre-shared keys: `crates/vpn-ipsec/src/handshake.rs`, `config.rs`.
+- L2TP through a translator: `crates/vpn-ipsec/src/l2tp_policy.rs`, `handshake/transport/`, `l2tp_engine.rs`.
+- IKEv1 main and quick mode: `crates/vpn-ipsec/src/ikev1/`. MODP-2048 uses `crypto-bigint`; the CBC chaining of IVs across messages and the acceptance rules in `phase1.rs` and `phase2.rs` deserve the closest look.
+
 ## Testing behind this review
 
-- **Fuzzing:** 35 cargo-fuzz targets, one per parser plus the netstack ingress path. The first 22 each ran for 30 minutes on 2026-12-09 with no crash, timeout or out-of-memory input. Results per target are in `plans/reports/261209-fuzz-campaign.md`. The five targets added or extended for production OpenVPN and IPsec (`openvpn_control_auth`, `openvpn_static_key`, `ike_create_child_sa`, `ovpn_import`, `profile_toml`) ran 30 minutes each on 2026-12-11, also with no finding; see `plans/reports/security-review-261211-m7.md`. Before 0.1.0, the nine targets added for SSTP, CSTP, L2TP, PPP EAP-TLS and transport-mode ESP, plus `esp_open`, `ike_auth_reply` and `profile_toml`, ran 30 minutes each on 2026-12-16/17 with no finding; see `plans/reports/261217-0116-fuzz-campaign-0-1-0.md`. CI replays the committed corpora on every pull request and fuzzes each target for 10 minutes weekly (`.github/workflows/fuzz.yml`).
+- **Fuzzing:** 36 cargo-fuzz targets, one per parser plus the netstack ingress path. The first 22 each ran for 30 minutes on 2026-12-09 with no crash, timeout or out-of-memory input. Results per target are in `plans/reports/261209-fuzz-campaign.md`. The five targets added or extended for production OpenVPN and IPsec (`openvpn_control_auth`, `openvpn_static_key`, `ike_create_child_sa`, `ovpn_import`, `profile_toml`) ran 30 minutes each on 2026-12-11, also with no finding; see `plans/reports/security-review-261211-m7.md`. Before 0.1.0, the nine targets added for SSTP, CSTP, L2TP, PPP EAP-TLS and transport-mode ESP, plus `esp_open`, `ike_auth_reply` and `profile_toml`, ran 30 minutes each on 2026-12-16/17 with no finding; see `plans/reports/261217-0116-fuzz-campaign-0-1-0.md`. CI replays the committed corpora on every pull request and fuzzes each target for 10 minutes weekly (`.github/workflows/fuzz.yml`). `ikev1_message`, added on 2026-12-21, has had no 30-minute run.
 - **Traffic leaks:** a syscall-level audit checks that tunnel traffic never reaches the host network directly. The offline results and the remaining live runs are in [reports/leak-audit-0.1.0.md](reports/leak-audit-0.1.0.md).
 - **Interop:** live runs against WireGuard, OpenVPN 2.6 and strongSwan are linked from the [README](../README.md).
 
@@ -101,7 +110,7 @@ Lower-severity findings that were not fixed are recorded as known limits in SECU
 1. Is a smoltcp panic reachable from peer input at the pinned revision? The netstack fuzz target found none in 30 minutes; the client now contains one, but a reviewer should judge the smoltcp ingress code itself.
 2. Which errors does Windows report on a connected UDP socket after ICMP errors (for example `WSAENETRESET`), and are they all classified as transient? No Windows host was available to the agents.
 3. Is accepting wildcard DNS names on IKEv2 gateway certificates, and not checking revocation in either verifier, acceptable for the intended deployments?
-4. With `fortigate_compat`, an on-path attacker can strip the first proposal so the client runs EAP under AES-CBC/HMAC-SHA2; the gateway catches the tampering only when it checks the client's AUTH. Is that acceptable for compat profiles?
+4. An on-path attacker can strip the AES-GCM proposal so the client runs EAP under AES-CBC/HMAC-SHA2; the gateway catches the tampering only when it checks the client's AUTH. AES-CBC/HMAC-SHA2 is in the default offer since [ADR 0013](adr/0013-secure-by-default-compatibility-by-opt-in.md). Is that acceptable?
 5. Does FortiGate's SAML `auth_id` endpoint answer with a cookie-setting redirect or a direct response? This decides how often a cancelled SAML attempt leaves a gateway session open.
 6. The Windows ACL module is the only `unsafe` code. It was reviewed by reading against the Win32 contracts and is exercised on the Windows CI runner; a reviewer with Windows security experience should confirm the handle, buffer and descriptor handling.
 7. The CLI daemon's Windows checks (pipe DACL, squatting, impersonation level) were reviewed by reading the code and the tokio and interprocess sources, and run only on the Windows CI runner. Is a same-user, any-elevation boundary right for the deployments in mind, and is denial of service by another user squatting the predictable pipe or `/tmp` name acceptable?

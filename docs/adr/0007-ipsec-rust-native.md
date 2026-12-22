@@ -131,3 +131,11 @@ License statements below are a reading of license text, not legal advice. The de
 ## Amendment, 2026-12-11: rekeying and profiles
 
 [ADR 0011](0011-production-openvpn-and-ipsec.md) takes up CHILD SA and IKE SA rekeying (as responder and initiator), the `AUTH_LIFETIME` reconnect, a prompted EAP password, a gateway given by host name, TOML profiles, CLI support and session rebinding in M7. A gateway `CREATE_CHILD_SA` is no longer answered with `NO_ADDITIONAL_SAS`. The decisions above stay as the record of the prototype.
+
+## Amendment, 2026-12-21: default offer, EAP-TLS and pre-shared keys
+
+Decided in [ADR 0013](0013-secure-by-default-compatibility-by-opt-in.md):
+
+- AES-CBC with HMAC-SHA2 joins the default IKE and ESP offers after AES-GCM.
+- The client may authenticate with EAP-TLS (TLS 1.2 or 1.3) instead of EAP-MSCHAPv2. The authentication server has its own name and CA, separate from the gateway's.
+- Pre-shared keys are available as the opt-in `ike-preshared-key`.

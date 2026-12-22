@@ -78,3 +78,12 @@ Amendment recorded after the prototype ran; the sections above are unchanged.
 ## Amendment, 2026-12-11: production follow-ups
 
 [ADR 0011](0011-production-openvpn-and-ipsec.md) takes up these follow-ups in M7: renegotiation, tls-crypt and tls-auth, `auth-user-pass` with `auth-token`, an optional client certificate, several remotes, TOML profiles with an `.ovpn` importer, CLI support and session rebinding. The decisions above stay as the record of the prototype.
+
+## Amendment, 2026-12-21: two legacy opt-ins
+
+The defaults above are unchanged: TLS 1.2 only with the Extended Master Secret, and data keys only from TLS-EKM. [ADR 0013](0013-secure-by-default-compatibility-by-opt-in.md) adds two exceptions, each allowed per connection and separately, because they are different weaknesses:
+
+- `openvpn-tls12-without-ems` accepts a TLS 1.2 handshake without the Extended Master Secret (RFC 7627). Certificate verification, the ECDHE requirement and the cipher suites do not change.
+- `openvpn-tls1-prf-data-keys` accepts data keys from the TLS 1.0 PRF over the key method 2 random values when the server does not offer TLS-EKM. With a server that offers TLS-EKM, the client still uses it.
+
+RouterOS 7.24.8 needs both. Allowing one does not allow the other, neither is tried as a fallback, and the session reports each one it used as a `SecurityWarning`.
