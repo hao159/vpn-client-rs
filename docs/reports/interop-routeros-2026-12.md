@@ -223,9 +223,8 @@ reconnects after the router dropped it, is not affected.
    it; the client now repeats it until ESP arrives on that pair, for at most 31 s. And
    when the client's PPP acknowledgement was lost, the gateway's repeated request, which
    may carry a new identifier (RFC 1661 §5.1), was refused as a renegotiation. The same
-   request is now acknowledged again. A changed one is accepted only until the gateway
-   has acknowledged ours, which is before authentication, and has to name the same
-   authentication method: pppd starts over like that when its own acknowledgement was
+   request is now acknowledged again. A changed one is accepted only until
+   authentication begins, and has to name the same authentication method: pppd starts over like that when its own acknowledgement was
    lost. That last case was found by reading pppd's source, not in the lab. With 5 %
    loss each way, 7 of 60 IKEv1 connects failed before. After both fixes none of 60 over
    IKEv2 failed, and of 60 over IKEv1 only the first six, for the reason

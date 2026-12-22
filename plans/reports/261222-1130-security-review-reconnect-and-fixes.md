@@ -414,3 +414,50 @@ Does RouterOS change its LCP options when it starts over? Dropping only its firs
 Status: DONE_WITH_CONCERNS
 Summary: Both fixes are correct and open no security hole. A lost LCP Ack from a pppd peer still ends the connect, and as a terminal error.
 Concerns/Blockers: The High finding above, proved by reading only. It is not a regression.
+
+## Confirmation of the loss-recovery fixes
+
+Commits `20464fb`, `a8c4ad5` and `4968cb4`. By reading only, with pppd's `fsm.c`, `lcp.c`, `auth.c` and `chap.c`; no test was run.
+
+**High finding: closed for the reported case, a lost LCP Ack.** The sequence now completes:
+1. pppd's changed request replaces the accepted one. If it asks again for options we do not take, it gets a Reject, and
+   authentication stays blocked because `peer_request` is empty.
+2. pppd's Ack to ours sets `local_acked`. Its reduced request is then acknowledged, and pppd opens again.
+3. A Challenge or EAP request sent before it started over arrives while `local_acked` is false and is discarded without
+   touching the CHAP or EAP state. pppd's `lcp_down` resets its authenticators, and it starts a new exchange after reopening.
+
+**Low, open: two losses in the same exchange are still terminal** (`ppp.rs:526-541`). pppd sends its changed request and then
+its Ack to ours. If the first Ack **and** the changed request are lost, the second Ack sets `local_acked` while `peer_request`
+still holds the old request. pppd repeats the changed request 3 s later, and it ends in `PppError::Link`. At 5 % loss that is roughly
+1 connect in 400, against 1 in 20 before.
+
+Suggested fix: use "authentication has not begun" as the limit instead of `!self.local_acked`, that is
+`self.last.is_none() && self.pending.is_none() && self.ipcp.is_none()`. No existing `ppp/tests.rs` test
+conflicts: they send the refused request after `IDENTITY` was answered, or name another method.
+
+**Stale `peer_magic` or `peer_mru`: no path to an open link with pppd.**
+- Both are written together with `peer_request`. While that is empty, authentication and Echo-Replies are blocked.
+- In the double loss above the old values do stay in force with `local_acked` set. pppd is not open then and
+  does not authenticate, and its next request ends the attempt.
+- With `peer_request` empty, an old MRU can still bound a Code-Reject. That is harmless.
+
+**Downgrade: none.** Every replacement request goes through the full option parsing and needs the exact `auth_option`. Another
+method gets a Nak (MS-CHAPv2) or an error (EAP), never an Ack. The Nak limit of 5 is not reset when the peer starts over, so it cannot loop.
+
+**Tests.**
+- **Repeats stop, and giving up keeps the tunnel:** proved by `our_confirmation_is_repeated_only_until_the_pair_is_used`.
+- **Codes 9 to 11 before opening:** proved.
+- **Changed request before our Ack:** proved for a new magic number, including the stored value and the refusal of another method.
+- **Not covered:** a changed request that first draws a Reject, which is what pppd sends by default, and a Challenge or EAP
+  request between the two requests. Both work by reading. Worth adding, because the Reject path is the one that needs
+  `peer_request` cleared.
+
+**`PppError::Link` stays terminal: I agree.** The input is authenticated by ESP, so only the gateway itself can cause it, and a gateway that sends
+malformed LCP will do so again. The condition is that ordinary packet loss does not produce it, which is why I would close
+the double loss too.
+
+**Citation.** The code comment is right: the state table is RFC 1661 §4.1. My earlier §4.3 was wrong.
+
+Status: DONE_WITH_CONCERNS
+Summary: The High finding is closed for a single lost Ack, with no downgrade and no open link on stale values. Losing the Ack and the changed request together is still terminal.
+Concerns/Blockers: One Low finding (the double loss) and one optional test (the Reject path).
