@@ -518,11 +518,18 @@ impl Setup {
             echo.extend_from_slice(data);
             return Ok(Some(echo));
         }
+        if (9..=11).contains(&code) {
+            // RFC 1661 §§5.8, 5.9: discarded unless the link is open. The peer opens it
+            // first when its Ack to us is lost.
+            return Ok(None);
+        }
+        // A request repeated because our Ack was lost may have a new identifier (RFC 1661
+        // §5.1). Other options than the accepted ones are a renegotiation.
         if code != 1
             || self
                 .peer_request
                 .as_deref()
-                .is_some_and(|old| old != packet)
+                .is_some_and(|old| old[4..] != *options)
         {
             return Err(PppError::Link);
         }

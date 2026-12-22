@@ -244,6 +244,34 @@ fn eap_policy_option_admits_the_incremented_success_id() {
     assert_eq!(first, Ipcp::start(1).1);
 }
 
+/// The peer repeats its request when our Ack was lost, and may number it anew.
+#[test]
+fn a_repeated_lcp_request_with_a_new_identifier_is_acknowledged_again() {
+    let mut client = Client::new(identities(true).0);
+    client.lcp();
+    let mut again = REQUEST;
+    again[3] = again[3].wrapping_add(1);
+    let mut ack = again;
+    ack[2] = 2;
+    assert_eq!(client.send(&again).unwrap().unwrap()[2..], ack);
+    assert!(client.send(&IDENTITY).unwrap().is_some(), "EAP goes on");
+
+    // Other options are a renegotiation, whatever the identifier.
+    let mut other = again;
+    *other.last_mut().unwrap() ^= 1;
+    assert!(client.send(&other).is_err());
+    assert_eq!(client.setup.phase(), Phase::Closed);
+}
+
+/// The peer opens the link before us when its Ack to us was lost.
+#[test]
+fn an_echo_before_the_link_is_open_is_discarded() {
+    let mut client = Client::new(identities(true).0);
+    let echo = [0xc0, 0x21, 9, 1, 0, 8, 1, 2, 3, 4];
+    assert_eq!(client.send(&echo), Ok(None));
+    client.lcp();
+}
+
 #[test]
 fn missing_or_incompatible_auth_and_malformed_lcp_retire_call() {
     for request in [
@@ -627,7 +655,11 @@ fn dns_option_reaches_the_link_and_a_lost_ipcp_ack_is_repeated() {
     );
     // Our Ack was lost: the repeated request gets the same Ack; a repeated
     // Ack of ours is ignored; any other IPCP is a renegotiation.
-    assert_eq!(control.receive(&address), Ok(PppFrame::Reply(ack)));
+    assert_eq!(control.receive(&address), Ok(PppFrame::Reply(ack.clone())));
+    let (mut renumbered, mut its_ack) = (address, ack);
+    renumbered[3] ^= 0x40;
+    its_ack[5] ^= 0x40;
+    assert_eq!(control.receive(&renumbered), Ok(PppFrame::Reply(its_ack)));
     assert_eq!(control.receive(&request[2..]), Ok(PppFrame::Discarded));
     let other = [0x80, 0x21, 1, 3, 0, 10, 3, 6, 192, 0, 2, 9];
     assert_eq!(control.receive(&other), Err(PppLinkError::Closed));
