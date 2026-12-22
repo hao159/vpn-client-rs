@@ -899,14 +899,24 @@ mod together {
         let _restore = ShortLifetimes::set();
         let mut sessions = Vec::new();
         for name in PROFILES.into_iter().filter(|name| *name != "l2tp-ike1") {
-            let mut config = config(name);
-            if let ConnectConfig::OpenVpn(config) = &mut config {
-                config.reneg_sec = Duration::from_secs(40);
-            }
-            let mut session = VpnClient::new()
-                .connect(config, ConnectOptions::default())
-                .await
-                .unwrap_or_else(|e| panic!("connect {name}: {e}"));
+            let connect = async || {
+                let mut config = config(name);
+                if let ConnectConfig::OpenVpn(config) = &mut config {
+                    config.reneg_sec = Duration::from_secs(40);
+                }
+                let client = VpnClient::new();
+                client.connect(config, ConnectOptions::default()).await
+            };
+            // RouterOS sometimes ignores one new IKEv2 flow for a while right after its
+            // IPsec profile has changed; the next flow is answered.
+            let connected = match connect().await {
+                Err(e) if e.to_string().contains("handshake timed out") => {
+                    println!("connect {name}: {e}; once more");
+                    connect().await
+                }
+                other => other,
+            };
+            let mut session = connected.unwrap_or_else(|e| panic!("connect {name}: {e}"));
             let events = session.take_events().expect("events");
             sessions.push((name, session, events));
         }

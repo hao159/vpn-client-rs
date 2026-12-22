@@ -215,6 +215,9 @@ ovpn_profile() {
         echo "ca_file = \"$3\""
         echo "verify_x509_name = \"$4\""
         echo "allow_legacy = [$legacy]"
+        # Fits the lab's 1420-byte path with the 52 bytes OpenVPN adds. RouterOS ends an
+        # OpenVPN session when a packet of its own meets a smaller path MTU.
+        echo 'mtu = 1360'
         echo
         echo '[openvpn.user_auth]'
         echo 'username = "vpnrs-ovpn"'

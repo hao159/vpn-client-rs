@@ -38,7 +38,7 @@ log to confirm that the query arrived from the tunnel address.
 | Test | WireGuard | OpenVPN | IKEv2 | SSTP | L2TP |
 | --- | --- | --- | --- | --- | --- |
 | TCP, UDP, HTTP and DNS through the tunnel | pass | pass | pass | pass | pass, both IKE versions |
-| UDP at the tunnel MTU passes, one byte more is refused; 96 KiB TCP | pass | pass | pass | pass | pass |
+| UDP at the tunnel MTU passes, one byte more is refused; 96 KiB TCP | pass | pass, [with a fitting MTU](#udp-at-the-tunnel-mtu) | pass | pass | pass |
 | Host routes, addresses and DNS unchanged | pass | pass | pass | pass | pass |
 | Wrong credentials refused | pass | pass | pass | pass | pass |
 | Server with an untrusted certificate or another identity refused | keys | pass | pass | pass | not run |
@@ -152,16 +152,31 @@ The host's addresses, routes and DNS were the same before and after.
 
 ## UDP at the tunnel MTU
 
-An earlier run lost a datagram at this step once, and later runs did not. The
-cause is the path, not the library. The way from the client host to IPS-LAB
-carries only 1420 bytes. The host learns that from an ICMP message when the first
-large packet is lost, and forgets it after ten minutes. A run that started with an
-empty cache lost datagrams, and a run soon after another did not.
+The way from the client host to IPS-LAB carries only 1420 bytes, less than a full
+1400-byte tunnel packet needs once it is encapsulated. Each end learns that from an
+ICMP message that costs it one packet, and forgets it after ten minutes. The tests
+allow for the lost datagrams, print how many, and then allow one retry.
+`a_tunnel_mtu_that_fits_the_path_loses_nothing` shows that with `mtu = 1350` nothing
+is lost, even on a path not yet learned.
 
-The tests now allow losses while the path MTU is learned, print how many, and
-allow one retry afterwards. `a_tunnel_mtu_that_fits_the_path_loses_nothing` shows
-the other half: with `mtu = 1350` nothing is lost, even on a path not yet learned.
-A UDP application that cannot lose a datagram needs a tunnel MTU that fits the path.
+**A RouterOS defect with OpenVPN over UDP.** When RouterOS itself receives that ICMP
+message, its OpenVPN server ends the session (`disconnected <poll error>` in its log)
+and does not tell the client. It then drops the client's data packets (`recvd P_DATA
+packet, dropping`). The client notices when `ping-restart` runs out, and a rebinding
+session then reconnects. This failed the MTU test whenever the router's ten minutes
+had just run out, once in 24 runs over 11 minutes, and packet captures on both ends
+show it. No data leaves the tunnel. Set `mtu` in the profile so that the packet and
+OpenVPN's 52 bytes fit the path; the lab profiles use 1360. A UDP application that
+cannot lose a datagram needs such an MTU with every protocol.
+
+## An ignored IKEv2 connect
+
+Twice in about 35 connects made within two seconds of a change to `/ip ipsec
+profile`, RouterOS did not answer a new IKEv2 flow at all. The client sent its first
+message four times in 14 s, a capture shows, and the router logged nothing. The next
+connect, from another port, was answered at once. Whether the router or the lab's
+network dropped the messages is not known. `connect` makes a single attempt for
+L2TP, so an application should use `connect_rebinding`, which retries, or try again.
 
 ## Library defects found and fixed
 

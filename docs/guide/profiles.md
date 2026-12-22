@@ -269,6 +269,10 @@ a mechanism is used, the session reports a
 | `ikev1` | The gateway's L2TP server has no IKEv2 | A maintained protocol |
 | `ppp-mschapv2` | The server has no EAP | Only the tunnel around it protects the password |
 
+For OpenVPN on RouterOS, also set `mtu` at least 52 bytes below the smallest MTU on the
+path: RouterOS drops the session without a word when one of its own packets is too
+large ([report](../reports/interop-routeros-2026-12.md#udp-at-the-tunnel-mtu)).
+
 RouterOS 7 needs both OpenVPN names, `ppp-mschapv2` for SSTP and L2TP, and
 `ikev1` with `ike-preshared-key` for its automatic L2TP/IPsec setup. Its IKEv2
 server needs none with EAP. An IKE pre-shared key should be long and random, and
