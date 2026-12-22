@@ -1,0 +1,199 @@
+#!/usr/bin/env bash
+# Drives the Debian VPN servers of the interop lab.
+#
+#   lab.sh check [SERVER...]        login, sudo, NICs, kernel, disk and clock; changes nothing
+#   lab.sh keys                     create missing keys and passwords; run it first
+#   lab.sh provision SERVER...      install and configure; safe to run again
+#   lab.sh profiles                 write the client profiles the live tests load
+#
+# SERVER is strongswan, openvpn, wireguard, libreswan or l2tp; the OpenSSH config names its host
+# vpn-SERVER. Keys, passwords and the lab CA come from ../routeros/lab.sh keys and stay
+# in $VPNRS_LAB_DIR. They reach a server over SSH into a root-only directory in memory,
+# which is removed afterwards.
+set -euo pipefail
+
+here="$(cd "$(dirname "$0")" && pwd)"
+LAB_DIR="${VPNRS_LAB_DIR:-$HOME/vpnrs-lab}"
+SSH_CONFIG="${VPNRS_DEBIAN_SSH_CONFIG:-$HOME/.ssh/config.vpnrs-debian}"
+PRIVATE_NET="${VPNRS_DEBIAN_PRIVATE_NET:-172.30.54}"
+SECRETS="$LAB_DIR/secrets"
+PROFILES="${VPNRS_DEBIAN_PROFILES:-$LAB_DIR/profiles-debian}"
+ALL=(strongswan openvpn wireguard libreswan l2tp)
+
+# server: last octet of its private address, client pool, and the files it needs.
+describe() {
+    case "$1" in
+        strongswan) octet=110 pool=10.240.10.0/24
+            files=(pki/ca.pem pki/server.pem pki/server.key secrets/EAP_PASSWORD secrets/IKE_PSK) ;;
+        openvpn) octet=111 pool=10.240.11.0/24
+            files=(pki/ca.pem pki/server.pem pki/server.key secrets/OVPN_PASSWORD
+                secrets/OVPN_TLS_CRYPT secrets/OVPN_TLS_AUTH) ;;
+        wireguard) octet=112 pool=10.240.12.0/24
+            files=(secrets/WG_A_PUB secrets/WG_B_PUB secrets/WG_B_PSK) ;;
+        libreswan) octet=115 pool=10.240.15.0/24 files=(secrets/IKE_PSK) ;;
+        l2tp) octet=116 pool=10.240.16.0/24 files=(secrets/IKE_PSK secrets/OVPN_PASSWORD) ;;
+        *) echo "unknown server $1" >&2; exit 2 ;;
+    esac
+}
+
+on() { local host="vpn-$1"; shift; ssh -F "$SSH_CONFIG" -o BatchMode=yes -o ConnectTimeout=8 "$host" "$@"; }
+
+static_key() {
+    echo '-----BEGIN OpenVPN Static key V1-----'
+    openssl rand -hex 256 | fold -w 32
+    echo '-----END OpenVPN Static key V1-----'
+}
+
+provision() {
+    local name="$1" octet pool files dir=/run/vpnrs-provision rc=0
+    describe "$name"
+    tar -cf - -C "$LAB_DIR" "${files[@]}" -C "$here" base.sh "$name.sh" \
+        | on "$name" "sudo sh -c 'rm -rf $dir && install -d -m 700 $dir && tar -xf - --no-same-owner -C $dir'"
+    on "$name" "cd / && sudo env PRIVATE_ADDR=$PRIVATE_NET.$octet/24 POOL=$pool sh -c 'cd $dir && bash $dir/$name.sh'" || rc=$?
+    on "$name" "sudo rm -rf $dir"
+    [ "$rc" = 0 ] || { echo "$name: provisioning failed" >&2; return "$rc"; }
+    echo "$name: ready"
+}
+
+check() {
+    echo "== $1"
+    on "$1" 'hostname; echo "sudo: $(sudo -n whoami 2>&1)"; cloud-init status; uname -r
+        echo "machine-id: $(cat /etc/machine-id)"; ip -br addr; ip route; free -m | sed -n 2p
+        df -h / | tail -1; timedatectl show -p NTPSynchronized'
+}
+
+keys() {
+    "$here/../routeros/lab.sh" keys
+    local key
+    for key in OVPN_TLS_CRYPT OVPN_TLS_AUTH; do
+        [ -s "$SECRETS/$key" ] || (umask 077; static_key > "$SECRETS/$key")
+    done
+}
+
+profile() { # profile NAME < TOML
+    (umask 077; cat > "$PROFILES/$1.toml")
+}
+
+wireguard_profile() { # wireguard_profile NAME KEY ADDRESS [PSK]
+    local psk_line=
+    cp "$SECRETS/$2" "$PROFILES/$1.key"
+    if [ -n "${4:-}" ]; then
+        cp "$SECRETS/$4" "$PROFILES/$1.psk"
+        psk_line="preshared_key_file = \"$1.psk\""
+    fi
+    profile "$1" <<TOML
+protocol = "wireguard"
+
+[wireguard]
+private_key_file = "$1.key"
+addresses = ["$3/32"]
+dns = ["$PRIVATE_NET.10"]
+
+[wireguard.peer]
+public_key = "$wg_pub"
+$psk_line
+endpoint = "$(endpoint wireguard):51820"
+allowed_ips = ["10.240.12.0/24", "$PRIVATE_NET.0/24"]
+persistent_keepalive = 15
+TOML
+}
+
+openvpn_profile() { # openvpn_profile NAME PORT CA SERVER_NAME CERT|- PASSWORD|- [EXTRA LINE...]
+    local name="$1" port="$2" ca="$3" server="$4" cert="$5" password="$6"; shift 6
+    {
+        printf 'protocol = "openvpn"\n\n[openvpn]\nremotes = ["%s:%s"]\n' "$(endpoint openvpn)" "$port"
+        printf 'ca_file = "%s.pem"\nverify_x509_name = "%s"\n' "$ca" "$server"
+        [ "$cert" = - ] || printf 'cert_file = "%s.pem"\nkey_file = "%s.key"\n' "$cert" "$cert"
+        [ $# = 0 ] || printf '%s\n' "$@"
+        [ "$password" = - ] || printf '\n[openvpn.user_auth]\nusername = "vpnrs-ovpn"\npassword_file = "%s"\n' "$password"
+    } | profile "$name"
+}
+
+ipsec_profile() { # ipsec_profile NAME GATEWAY_ID LINE...; the gateway is $gateway
+    local name="$1" id="$2"; shift 2
+    {
+        printf 'protocol = "ipsec"\n\n[ipsec]\ngateway = "%s:4500"\ngateway_id = "%s"\n' \
+            "$(endpoint "$gateway")" "$id"
+        printf '%s\n' "$@"
+    } | profile "$name"
+}
+
+l2tp_profile() { # l2tp_profile NAME PSK PASSWORD OPT_INS LINE...
+    local name="$1" psk="$2" password="$3" opt_ins="$4"; shift 4
+    {
+        printf 'protocol = "l2tp"\n\n[l2tp]\ngateway = "%s:4500"\ngateway_id = "vpn.vpnrs.test"\n' "$(endpoint l2tp)"
+        printf 'psk_file = "%s"\nppp_username = "vpnrs-l2tp"\nppp_password_file = "%s"\n' "$psk" "$password"
+        printf 'allow_legacy = [%s]\nroutes = ["%s.0/24"]\n' "$opt_ins" "$PRIVATE_NET"
+        printf '%s\n' "$@"
+    } | profile "$name"
+}
+
+endpoint() { ssh -T -G -F "$SSH_CONFIG" "vpn-$1" | awk '$1 == "hostname" { print $2 }'; }
+
+profiles() {
+    local name wg_pub id=vpn.vpnrs.test ca='ca_file = "ca.pem"'
+    mkdir -p "$PROFILES" && chmod 700 "$PROFILES"
+    cp "$LAB_DIR"/pki/{ca,rogue-ca,alice,mallory,expired}.pem \
+        "$LAB_DIR"/pki/{alice,mallory,expired}.key "$PROFILES/"
+    for name in EAP_PASSWORD IKE_PSK OVPN_PASSWORD WRONG_PASSWORD OVPN_TLS_CRYPT OVPN_TLS_AUTH; do
+        cp "$SECRETS/$name" "$PROFILES/$name"
+    done
+
+    wg_pub="$(on wireguard cat /etc/vpnrs/wireguard.pub)"
+    wireguard_profile wg WG_A_KEY 10.240.12.2
+    wireguard_profile wg-psk WG_B_KEY 10.240.12.3 WG_B_PSK
+    wireguard_profile wg-wrong-psk WG_B_KEY 10.240.12.3 WG_WRONG_PSK
+    wireguard_profile wg-unknown-key WG_ROGUE_KEY 10.240.12.4
+
+    local crypt='tls_crypt_key_file = "OVPN_TLS_CRYPT"'
+    local auth='tls_auth_key_file = "OVPN_TLS_AUTH"' digest='tls_auth_digest = "SHA256"'
+    openvpn_profile ovpn-cert 1194 ca $id alice -
+    openvpn_profile ovpn-password 1195 ca $id - OVPN_PASSWORD "$crypt"
+    openvpn_profile ovpn-tls12 1196 ca $id alice OVPN_PASSWORD "$auth" "$digest"
+    openvpn_profile ovpn-rogue-client 1194 ca $id mallory -
+    openvpn_profile ovpn-expired-client 1194 ca $id expired -
+    openvpn_profile ovpn-rogue-ca 1194 rogue-ca $id alice -
+    openvpn_profile ovpn-wrong-name 1194 ca other.vpnrs.test alice -
+    openvpn_profile ovpn-wrong-password 1195 ca $id - WRONG_PASSWORD "$crypt"
+    openvpn_profile ovpn-no-tls-crypt 1195 ca $id - OVPN_PASSWORD
+
+    local gateway=strongswan
+    local bob='eap_identity = "bob@vpnrs.test"' psk='eap_identity = "psk@vpnrs.test"'
+    local eap_ca='eap_ca_file = "ca.pem"' opt_in='allow_legacy = ["ike-preshared-key"]'
+    ipsec_profile ike-mschapv2 $id "$ca" "$bob" 'password_file = "EAP_PASSWORD"'
+    ipsec_profile ike-wrong-password $id "$ca" "$bob" 'password_file = "WRONG_PASSWORD"'
+    ipsec_profile ike-rogue-ca $id 'ca_file = "rogue-ca.pem"' "$bob" 'password_file = "EAP_PASSWORD"'
+    ipsec_profile ike-wrong-id other.vpnrs.test "$ca" "$bob" 'password_file = "EAP_PASSWORD"'
+    local who
+    for who in alice mallory expired; do
+        ipsec_profile "ike-tls-$who" $id "$ca" "$eap_ca" 'eap_identity = "alice@vpnrs.test"' \
+            "eap_server_name = \"$id\"" "cert_file = \"$who.pem\"" "key_file = \"$who.key\""
+    done
+    ipsec_profile ike-psk $id "$psk" 'psk_file = "IKE_PSK"' "$opt_in"
+    ipsec_profile ike-psk-wrong $id "$psk" 'psk_file = "WRONG_PASSWORD"' "$opt_in"
+
+    gateway=libreswan
+    ipsec_profile libreswan-psk $id "$psk" 'psk_file = "IKE_PSK"' "$opt_in"
+    ipsec_profile libreswan-psk-wrong $id "$psk" 'psk_file = "WRONG_PASSWORD"' "$opt_in"
+
+    local v2='"ike-preshared-key", "ppp-mschapv2"' who2='eap_identity = "l2tp@vpnrs.test"'
+    l2tp_profile l2tp-ike2 IKE_PSK OVPN_PASSWORD "$v2" "$who2"
+    l2tp_profile l2tp-ike2-wrong-password IKE_PSK WRONG_PASSWORD "$v2" "$who2"
+    l2tp_profile l2tp-ike1 IKE_PSK OVPN_PASSWORD "\"ikev1\", $v2" 'ike_version = 1'
+    l2tp_profile l2tp-ike1-wrong-psk WRONG_PASSWORD OVPN_PASSWORD "\"ikev1\", $v2" 'ike_version = 1'
+    chmod 600 "$PROFILES"/*
+    echo "profiles in $PROFILES"
+}
+
+cmd="${1:-}"; [ $# -gt 0 ] && shift
+case "$cmd" in
+    check)
+        [ $# -gt 0 ] || set -- "${ALL[@]}"
+        for server in "$@"; do check "$server"; done ;;
+    keys) keys ;;
+    profiles) profiles ;;
+    provision)
+        [ $# -gt 0 ] || { echo "name at least one server" >&2; exit 2; }
+        for server in "$@"; do provision "$server"; done ;;
+    *) sed -n '2,14p' "$0" >&2; exit 2 ;;
+esac

@@ -5,6 +5,8 @@
 #   lab.sh provision <part>...   base, certs, wireguard, openvpn, radius, ipsec, sstp, l2tp, in that order
 #   lab.sh profiles              write the client profiles the live tests load
 #   lab.sh backup                export both routers into $LAB_DIR/backups
+#   lab.sh provision v6; lab.sh profiles-v6; lab.sh cleanup-v6
+#                                the same for the RouterOS 6 server
 #   lab.sh cleanup               remove every "vpnrs:" object from both routers
 #
 # Secrets, rendered scripts and profiles live in $VPNRS_LAB_DIR (default ~/vpnrs-lab),
@@ -17,6 +19,7 @@ SSH_CONFIG="${VPNRS_LAB_SSH_CONFIG:-$HOME/.ssh/config.vpnrs-lab}"
 ENDPOINT="${VPNRS_LAB_ENDPOINT:-10.222.1.240}"
 SECRETS="$LAB_DIR/secrets"
 PROFILES="${VPNRS_LAB_PROFILES:-$LAB_DIR/profiles}"
+PROFILES_V6="${VPNRS_LAB_PROFILES_V6:-$LAB_DIR/profiles-v6}"
 
 ros() { ssh -F "$SSH_CONFIG" -o BatchMode=yes "$@"; }
 
@@ -130,22 +133,24 @@ push() {
 }
 
 upload_certs() {
-    # The lab CA, and the ECDSA and RSA server certificates with their keys, as
-    # vpnrs-ca, vpnrs-server and vpnrs-server-rsa.
-    local cert
-    [ "$(ros vpn-lab ':put [:len [/certificate find name~"^vpnrs-"]]' | tr -d '\r')" = 3 ] && return 0
-    scp -q -F "$SSH_CONFIG" "$PKI/ca.pem" "vpn-lab:vpnrs-ca.pem"
-    ros vpn-lab ':if ([:len [/certificate find name=vpnrs-ca]] = 0) do={
-        /certificate import file-name=vpnrs-ca.pem name=vpnrs-ca passphrase="" trusted=yes }' >/dev/null
-    for cert in server server-rsa; do
-        scp -q -F "$SSH_CONFIG" "$PKI/$cert.pem" "vpn-lab:vpnrs-$cert.pem"
-        scp -q -F "$SSH_CONFIG" "$PKI/$cert.key" "vpn-lab:vpnrs-$cert.key"
-        ros vpn-lab ":if ([:len [/certificate find name=vpnrs-$cert]] = 0) do={
+    # upload_certs HOST CERT...: the lab CA, and each server certificate with its key, as
+    # vpnrs-ca and vpnrs-CERT.
+    local host="$1" cert key_name; shift
+    [ "$(ros "$host" ':put [:len [/certificate find name~"^vpnrs-"]]' | tr -d '\r')" = $(($# + 1)) ] && return 0
+    scp -q -F "$SSH_CONFIG" "$PKI/ca.pem" "$host:vpnrs-ca.pem"
+    ros "$host" ':if ([:len [/certificate find name=vpnrs-ca]] = 0) do={
+        /certificate import file-name=vpnrs-ca.pem name=vpnrs-ca passphrase="" }' >/dev/null
+    for cert in "$@"; do
+        scp -q -F "$SSH_CONFIG" "$PKI/$cert.pem" "$host:vpnrs-$cert.pem"
+        scp -q -F "$SSH_CONFIG" "$PKI/$cert.key" "$host:vpnrs-$cert.key"
+        # RouterOS 6 refuses a name for the key of a certificate that already has one.
+        key_name="name=vpnrs-$cert"; [ "$host" = v6-lab ] && key_name=
+        ros "$host" ":if ([:len [/certificate find name=vpnrs-$cert]] = 0) do={
             /certificate import file-name=vpnrs-$cert.pem name=vpnrs-$cert passphrase=\"\";
-            /certificate import file-name=vpnrs-$cert.key name=vpnrs-$cert passphrase=\"\" }" >/dev/null
+            /certificate import file-name=vpnrs-$cert.key $key_name passphrase=\"\" }" >/dev/null
     done
-    ros vpn-lab '/file remove [find name~"^vpnrs-"]' >/dev/null
-    ros vpn-lab '/certificate print terse where name~"^vpnrs-"'
+    ros "$host" '/file remove [find name~"^vpnrs-.*(pem|key)"]' >/dev/null
+    ros "$host" '/certificate print terse where name~"^vpnrs-"' | cut -c1-90
 }
 
 provision_radius() {
@@ -165,12 +170,40 @@ cmd_provision() {
     for part in "$@"; do
         case "$part" in
             base) push ips-lab "$here/ips-lab.rsc"; push vpn-lab "$here/vpn-lab-base.rsc" ;;
-            certs) upload_certs ;;
+            certs) upload_certs vpn-lab server server-rsa ;;
+            v6) push ips-lab "$here/ips-lab-v6.rsc"; upload_certs v6-lab server-rsa
+                push v6-lab "$here/v6-lab.rsc" ;;
             wireguard|openvpn|ipsec|sstp|l2tp) push vpn-lab "$here/vpn-lab-$part.rsc" ;;
             radius) provision_radius ;;
             *) echo "unknown part $part" >&2; exit 2 ;;
         esac
     done
+}
+
+cmd_profiles_v6() {
+    # Same formats as cmd_profiles, for the RouterOS 6 server behind its own ports.
+    local file
+    mkdir -p "$PROFILES_V6" && chmod 700 "$PROFILES_V6"
+    cp "$PKI/ca.pem" "$PROFILES_V6/lab-ca.pem"; cp "$PKI/rogue-ca.pem" "$PROFILES_V6/rogue-ca.pem"
+    cp "$SECRETS/IKE_PSK" "$PROFILES_V6/ike.psk"
+    cp "$SECRETS/OVPN_PASSWORD" "$PROFILES_V6/ovpn.pass"
+    cp "$SECRETS/WRONG_PASSWORD" "$PROFILES_V6/wrong.pass"
+    PROFILES="$PROFILES_V6"
+    ipsec_psk_profile ipsec-psk ike.psk
+    ipsec_psk_profile ipsec-psk-wrong wrong.pass
+    sstp_profile sstp lab-ca.pem vpn.vpnrs.test ovpn.pass '"ppp-mschapv2"'
+    sstp_profile sstp-wrong-password lab-ca.pem vpn.vpnrs.test wrong.pass '"ppp-mschapv2"'
+    sstp_profile sstp-rogue-ca rogue-ca.pem vpn.vpnrs.test ovpn.pass '"ppp-mschapv2"'
+    l2tp_profile l2tp-ike2 ike.psk ovpn.pass
+    l2tp_profile l2tp-ike2-wrong-password ike.psk wrong.pass
+    l2tp_profile l2tp-ike1 ike.psk ovpn.pass ike1
+    l2tp_profile l2tp-ike1-wrong-psk wrong.pass ovpn.pass ike1
+    for file in "$PROFILES_V6"/*.toml; do
+        sed -i -e 's/:4500"/:4501"/; s/:4443"/:4444"/; s/100\.64\.50\.10/100.64.50.12/' \
+            -e 's/172\.30\.50\./172.30.53./; s/vpnrs-l2tp-ike1/vpnrs-l2tp/' "$file"
+    done
+    chmod 600 "$PROFILES_V6"/*
+    echo "profiles in $PROFILES_V6"
 }
 
 write_file() { # write_file MODE PATH < content
@@ -414,7 +447,9 @@ case "${1:-}" in
     keys) cmd_keys ;;
     provision) shift; cmd_provision "$@" ;;
     profiles) cmd_profiles ;;
+    profiles-v6) cmd_profiles_v6 ;;
+    cleanup-v6) push v6-lab "$here/cleanup-v6.rsc" ;;
     backup) cmd_backup ;;
     cleanup) cmd_cleanup ;;
-    *) sed -n '2,10p' "$0" >&2; exit 2 ;;
+    *) sed -n '2,12p' "$0" >&2; exit 2 ;;
 esac

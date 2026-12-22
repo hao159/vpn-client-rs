@@ -145,6 +145,14 @@ name = "routeros_lab"
 required-features = ["wireguard"]
 
 [[test]]
+name = "routeros6_lab"
+required-features = ["ipsec", "sstp", "l2tp"]
+
+[[test]]
+name = "debian_lab"
+required-features = ["wireguard"]
+
+[[test]]
 name = "fortissl_offline"
 required-features = ["fortissl"]
 
