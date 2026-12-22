@@ -5,9 +5,9 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use vpn_core::OtpMode;
-use vpn_ipsec::{DEFAULT_DPD_INTERVAL, DEFAULT_MTU, EapPassword, IpsecConfig};
+use vpn_ipsec::{DEFAULT_DPD_INTERVAL, DEFAULT_MTU, EapPassword, IkePresharedKey, IpsecConfig};
 
-use super::{FileKind, NamedFiles, password_text};
+use super::{EapTlsFields, FileKind, NamedFiles, eap_tls, password_text};
 use crate::Error;
 use crate::client::ConnectConfig;
 
@@ -23,13 +23,31 @@ pub struct IpsecSection {
     pub gateway: String,
     /// The gateway's identity: a DNS name or an IP address.
     pub gateway_id: String,
-    /// File holding the PEM CA certificate(s) of the gateway.
-    pub ca_file: PathBuf,
-    /// EAP identity, `user@domain`.
+    /// File holding the PEM CA certificate(s) of the gateway; required without `psk_file`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_file: Option<PathBuf>,
+    /// EAP identity, `user@domain`; with `psk_file`, our IKE identity, or absent for our
+    /// address.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub eap_identity: String,
     /// File holding the EAP password; without one, the password is prompted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password_file: Option<PathBuf>,
+    /// EAP-TLS: the name on the authentication server's certificate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eap_server_name: Option<String>,
+    /// EAP-TLS: exactly one PEM trust anchor of the authentication server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eap_ca_file: Option<PathBuf>,
+    /// EAP-TLS: our PEM certificate chain, leaf first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_file: Option<PathBuf>,
+    /// EAP-TLS: our single PEM key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_file: Option<PathBuf>,
+    /// File holding a pre-shared key, instead of EAP and the gateway certificate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub psk_file: Option<PathBuf>,
     /// `"none"` (default) or `"append"`: prompt for a one-time code and append it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub otp: Option<String>,
@@ -73,6 +91,45 @@ pub(super) fn eap_password(
     )?)))
 }
 
+/// The IKE authentication files of `[ipsec]` and `[l2tp]`.
+pub(super) struct IkeAuth {
+    pub(super) ca_pem: String,
+    pub(super) password: Option<EapPassword>,
+    pub(super) psk: Option<IkePresharedKey>,
+}
+
+/// Reads the CA and the password, or the pre-shared key that replaces both.
+pub(super) fn ike_auth(
+    files: &mut NamedFiles<'_, '_>,
+    ca_file: Option<&Path>,
+    password_file: Option<&Path>,
+    psk_file: Option<&Path>,
+) -> Result<IkeAuth, Error> {
+    if let Some(file) = psk_file {
+        if ca_file.is_some() || password_file.is_some() {
+            return Err(files.invalid(
+                "psk_file replaces ca_file and password_file; no certificate is checked with it",
+            ));
+        }
+        let kind = FileKind::Password {
+            max: MAX_PASSWORD_LEN,
+        };
+        let (path, raw) = files.read(file, "psk_file", kind)?;
+        let key = password_text(&raw, &path, MAX_PASSWORD_LEN)?;
+        return Ok(IkeAuth {
+            ca_pem: String::new(),
+            password: None,
+            psk: Some(IkePresharedKey::new(key)),
+        });
+    }
+    let ca_file = ca_file.ok_or_else(|| files.invalid("ca_file is required"))?;
+    Ok(IkeAuth {
+        ca_pem: files.read_text(ca_file, "ca_file")?,
+        password: eap_password(files, password_file)?,
+        psk: None,
+    })
+}
+
 /// The dead-peer-detection interval of `dpd_interval_secs`, or the default.
 pub(super) fn dpd_interval(secs: Option<u64>) -> Duration {
     secs.map_or(DEFAULT_DPD_INTERVAL, Duration::from_secs)
@@ -89,14 +146,43 @@ pub(super) fn connect_config(
         Some("append") => OtpMode::Append,
         Some(_) => return Err(files.invalid("otp must be \"none\" or \"append\"")),
     };
-    let ca_pem = files.read_text(&section.ca_file, "ca_file")?;
-    let eap_password = eap_password(&mut files, section.password_file.as_deref())?;
+    let auth = ike_auth(
+        &mut files,
+        section.ca_file.as_deref(),
+        section.password_file.as_deref(),
+        section.psk_file.as_deref(),
+    )?;
+    let eap_tls = match (
+        section.eap_server_name,
+        section.eap_ca_file,
+        section.cert_file,
+        section.key_file,
+    ) {
+        (None, None, None, None) => None,
+        (Some(server_name), Some(ca), Some(cert), Some(key)) => Some(eap_tls(
+            &mut files,
+            EapTlsFields {
+                identity: section.eap_identity.clone(),
+                server_name,
+                ca,
+                cert,
+                key,
+            },
+        )?),
+        _ => {
+            return Err(files.invalid(
+                "EAP-TLS needs eap_server_name, eap_ca_file, cert_file and key_file together",
+            ));
+        }
+    };
     let config = IpsecConfig {
         gateway: section.gateway,
-        ca_pem,
+        ca_pem: auth.ca_pem,
         gateway_id: section.gateway_id,
         eap_identity: section.eap_identity,
-        eap_password,
+        eap_password: auth.password,
+        eap_tls,
+        psk: auth.psk,
         mtu: section.mtu.unwrap_or(DEFAULT_MTU),
         dpd_interval: dpd_interval(section.dpd_interval_secs),
         security: files.security_policy(&section.allow_legacy)?,

@@ -45,6 +45,8 @@ mod sstp;
 pub(crate) mod windows_acl;
 mod write;
 
+#[cfg(feature = "sstp")]
+use files::one;
 #[cfg(any(feature = "openvpn", feature = "ipsec", feature = "sstp"))]
 pub(crate) use files::password_text;
 #[cfg(any(
@@ -54,9 +56,9 @@ pub(crate) use files::password_text;
     feature = "sstp"
 ))]
 use files::read_named_file;
+#[cfg(any(feature = "sstp", feature = "ipsec"))]
+use files::{EapTlsFields, eap_tls};
 pub(crate) use files::{FileKind, read_private_file};
-#[cfg(any(feature = "sstp", feature = "l2tp"))]
-use files::{one, pem};
 
 #[cfg(feature = "ipsec")]
 pub use ipsec::IpsecSection;

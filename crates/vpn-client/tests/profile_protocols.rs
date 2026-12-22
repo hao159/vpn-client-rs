@@ -134,6 +134,40 @@ password_file = "alice.pass"
     }
 
     #[test]
+    fn legacy_mechanisms_are_allowed_by_name_and_only_where_they_apply() {
+        use vpn_client::LegacyMechanism;
+        let with = |list: &str| {
+            fixture(&PROFILE.replace("mtu = 1380", &format!("allow_legacy = {list}"))).convert()
+        };
+        let strict = openvpn(fixture(PROFILE).convert().expect("convert"));
+        assert_eq!(strict.security, vpn_client::SecurityPolicy::STRICT);
+        // Two mechanisms, each allowed on its own.
+        for (name, mechanism) in [
+            (
+                "openvpn-tls12-without-ems",
+                LegacyMechanism::OpenVpnTls12WithoutEms,
+            ),
+            (
+                "openvpn-tls1-prf-data-keys",
+                LegacyMechanism::OpenVpnTls1PrfDataKeys,
+            ),
+        ] {
+            let config = openvpn(with(&format!("[\"{name}\"]")).expect("convert"));
+            assert_eq!(config.security.allowed().collect::<Vec<_>>(), [mechanism]);
+        }
+        for (list, needle) in [
+            ("[\"all\"]", "unknown mechanism"),
+            ("[\"ppp-mschapv2\"]", "does not apply"),
+        ] {
+            let Err(error) = with(list) else {
+                panic!("{list} accepted")
+            };
+            let error = error.to_string();
+            assert!(error.contains(needle), "{list}: {error}");
+        }
+    }
+
+    #[test]
     fn an_openvpn_profile_loads_every_file() {
         let f = fixture(PROFILE);
         let profile = Profile::load(f.dir.path(), "company").expect("load");
@@ -483,6 +517,53 @@ mtu = 1380
     }
 
     #[test]
+    fn an_eap_tls_profile_loads_a_certificate_instead_of_a_password() {
+        let fields = "eap_server_name = \"radius.example.com\"\neap_ca_file = \"gw-ca.pem\"\n\
+                      cert_file = \"client.pem\"\nkey_file = \"client.key\"";
+        let text = PROFILE
+            .replace("password_file = \"alice.pass\"\n", "")
+            .replace("otp = \"append\"", fields);
+        let load = |text: &str| {
+            let f = fixture(text);
+            f.write("client.pem", client_pem().as_bytes(), 0o644);
+            f.write("client.key", client_key().as_bytes(), 0o600);
+            f
+        };
+        let config = ipsec(load(&text).convert().expect("convert"));
+        let tls = config.eap_tls.as_ref().expect("EAP-TLS");
+        assert_eq!(tls.identity, "alice@example.com");
+        assert_eq!(tls.server.name, "radius.example.com");
+        assert!(config.eap_password.is_none() && !config.needs_prompter());
+        for (from, to, needle) in [
+            ("key_file = \"client.key\"", "", "together"),
+            (
+                "cert_file = ",
+                "password_file = \"alice.pass\"\ncert_file = ",
+                "MSCHAPv2 only",
+            ),
+        ] {
+            let error = load(&text.replace(from, to)).error();
+            assert!(error.contains(needle), "{needle}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_pre_shared_key_profile_needs_its_opt_in_and_no_certificate_fields() {
+        let text = "protocol = \"ipsec\"\n\n[ipsec]\ngateway = \"vpn.example.com:4500\"\n\
+                    gateway_id = \"192.0.2.1\"\npsk_file = \"alice.pass\"\n";
+        let allowed = format!("{text}allow_legacy = [\"ike-preshared-key\"]\n");
+        let config = ipsec(fixture(&allowed).convert().expect("convert"));
+        assert!(config.psk.is_some() && config.ca_pem.is_empty() && !config.needs_prompter());
+        assert!(!format!("{:?}", ConnectConfig::Ipsec(config)).contains("SECRET"));
+        let error = fixture(text).error();
+        assert!(error.contains("ike-preshared-key"), "{error}");
+        let error = fixture(&format!("{allowed}ca_file = \"gw-ca.pem\"\n")).error();
+        assert!(error.contains("psk_file replaces"), "{error}");
+        let error = fixture(&text.replace("psk_file = \"alice.pass\"", "")).error();
+        assert!(error.contains("ca_file is required"), "{error}");
+    }
+
+    #[test]
     fn without_a_password_file_the_password_is_prompted() {
         let text = PROFILE
             .replace("password_file = \"alice.pass\"\n", "")
@@ -695,9 +776,14 @@ mod writer {
         let section = ProfileSection::Ipsec(vpn_client::IpsecSection {
             gateway: "vpn.example.com:4500".into(),
             gateway_id: "vpn.example.com".into(),
-            ca_file: "gw-ca.pem".into(),
+            ca_file: Some("gw-ca.pem".into()),
             eap_identity: "alice@example.com".into(),
             password_file: Some("alice.pass".into()),
+            eap_server_name: None,
+            eap_ca_file: None,
+            cert_file: None,
+            key_file: None,
+            psk_file: None,
             otp: Some("append".into()),
             dpd_interval_secs: Some(30),
             mtu: Some(1400),

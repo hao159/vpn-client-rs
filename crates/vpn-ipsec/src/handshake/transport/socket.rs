@@ -85,8 +85,7 @@ async fn establish_child(
         identity,
         UnixTime::now(),
         &rng,
-        &password,
-        None,
+        ClientAuth::password(&config.eap_identity, &password, None),
     )?;
     let local = SocketAddrV4::new(*local.ip(), port.get());
     let (mut client, first) = ReviewTransport::start(auth, local, gateway).map_err(failed)?;

@@ -33,9 +33,10 @@ use secrecy::{ExposeSecret, SecretString};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 use vpn_core::{LegacyMechanism, SecurityPolicy, SessionEvent, VpnError, sanitize_text};
+use vpn_ppp_eap::{Action, Peer, PeerFactory};
 
 use crate::auth::{self, METHOD_SHARED_KEY};
-use crate::config::IpsecConfig;
+use crate::config::{EAP_TLS_POLICY, IkePresharedKey, IpsecConfig, client_id};
 use crate::eap::{EapError, EapPeer, EapStep, Msk};
 use crate::exchange::{ExchangeError, Exchanger, SaContext, Verdict, informational};
 use crate::keys::{self, ChildKeys, DhGroup, IkeKeys, KeyShare, Role, Secret};
@@ -588,6 +589,66 @@ pub(crate) enum AuthStep {
     Failed(Failure),
 }
 
+/// How the client proves itself in one `IKE_AUTH`. A session has one method and no
+/// fallback.
+pub(crate) enum ClientAuth {
+    /// EAP-MSCHAPv2 inside the exchange the gateway's certificate protects.
+    Mschapv2(EapPeer),
+    /// EAP-TLS inside it.
+    EapTls(Box<Peer>),
+    /// A pre-shared key, for both sides, and the address to identify as when the
+    /// configuration names no identity.
+    Psk(IkePresharedKey, IpAddr),
+}
+
+impl ClientAuth {
+    /// EAP-MSCHAPv2 as `identity` with `password`, followed by `otp` when one was
+    /// prompted.
+    pub(crate) fn password(
+        identity: &str,
+        password: &SecretString,
+        otp: Option<&SecretString>,
+    ) -> Self {
+        let code = otp.map_or("", |code| code.expose_secret());
+        let password = password.expose_secret();
+        // Sized up front, so no reallocation leaves a copy behind.
+        let mut joined = String::with_capacity(password.len() + code.len());
+        joined.push_str(password);
+        joined.push_str(code);
+        Self::Mschapv2(EapPeer::new(
+            identity.to_owned(),
+            SecretString::from(joined),
+        ))
+    }
+
+    /// The method `config` names, with fresh state for one attempt.
+    fn new(
+        config: &IpsecConfig,
+        interactive: &Interactive,
+        local: IpAddr,
+    ) -> Result<Self, VpnError> {
+        if let Some(psk) = &config.psk {
+            return Ok(Self::Psk(psk.clone(), local));
+        }
+        if let Some(auth) = &config.eap_tls {
+            return PeerFactory::with_policy(auth.clone(), EAP_TLS_POLICY)
+                .and_then(|factory| factory.start())
+                .map(|peer| Self::EapTls(Box::new(peer)))
+                .map_err(|_| VpnError::Config("invalid IKEv2 EAP-TLS configuration".into()));
+        }
+        let configured = config.eap_password.as_ref().map(|p| p.secret());
+        let password = interactive.password.as_ref().or(configured.as_ref());
+        let password = password.ok_or_else(|| {
+            VpnError::Config("eap_password: none configured and none prompted".into())
+        })?;
+        Ok(Self::password(
+            &config.eap_identity,
+            password,
+            interactive.otp.as_ref(),
+        ))
+    }
+}
+
 /// The `IKE_AUTH` exchanges.
 pub(crate) struct AuthSession {
     init: InitDone,
@@ -597,7 +658,7 @@ pub(crate) struct AuthSession {
     gateway_id: GatewayId,
     trust: GatewayTrust,
     now: UnixTime,
-    eap: EapPeer,
+    client: ClientAuth,
     policy: SecurityPolicy,
     /// The legacy mechanisms used so far.
     legacy: Vec<LegacyMechanism>,
@@ -614,9 +675,7 @@ pub(crate) struct AuthSession {
 }
 
 impl AuthSession {
-    /// Starts `IKE_AUTH` for a completed `IKE_SA_INIT`, authenticating with `password`,
-    /// followed by `otp` when one was prompted.
-    #[allow(clippy::too_many_arguments)] // Each is a distinct input of the exchange.
+    /// Starts `IKE_AUTH` for a completed `IKE_SA_INIT`, authenticating with `client`.
     pub(crate) fn new(
         init: InitDone,
         config: &IpsecConfig,
@@ -624,19 +683,17 @@ impl AuthSession {
         gateway_id: GatewayId,
         now: UnixTime,
         rng: &dyn SecureRandom,
-        password: &SecretString,
-        otp: Option<&SecretString>,
+        client: ClientAuth,
     ) -> Result<Self, VpnError> {
-        let password = match otp {
-            Some(code) => {
-                let (password, code) = (password.expose_secret(), code.expose_secret());
-                // Sized up front, so no reallocation leaves a copy behind.
-                let mut joined = String::with_capacity(password.len() + code.len());
-                joined.push_str(password);
-                joined.push_str(code);
-                SecretString::from(joined)
+        let idi = match &client {
+            ClientAuth::Psk(_, local) if config.eap_identity.is_empty() => {
+                GatewayId::Ip(*local).idr()
             }
-            None => SecretString::from(password.expose_secret().to_owned()),
+            ClientAuth::Psk(..) => client_id(&config.eap_identity)?,
+            ClientAuth::Mschapv2(_) | ClientAuth::EapTls(_) => Identification::new(
+                id_type::RFC822_ADDR,
+                config.eap_identity.as_bytes().to_vec(),
+            ),
         };
         let crypto = IkeSaCrypto::for_cipher(
             init.suite.cipher,
@@ -650,14 +707,11 @@ impl AuthSession {
             init,
             crypto,
             next_id: 1,
-            idi: Identification::new(
-                id_type::RFC822_ADDR,
-                config.eap_identity.as_bytes().to_vec(),
-            ),
+            idi,
             gateway_id,
             trust,
             now,
-            eap: EapPeer::new(config.eap_identity.clone(), password),
+            client,
             policy: config.policy(),
             legacy: Vec::new(),
             inbound_spi: inbound_spi(rng)?,
@@ -717,6 +771,10 @@ impl AuthSession {
             Payload::IdR(self.gateway_id.idr()),
             Payload::Notify(Notify::new(notify::INITIAL_CONTACT, Vec::new())),
         ];
+        if let ClientAuth::Psk(psk, _) = &self.client {
+            payloads.push(self.shared_key_auth(psk.as_bytes()));
+            return payloads;
+        }
         if let Some(hashes) = self.trust.certreq_hashes() {
             payloads.push(Payload::CertReq {
                 encoding: CERT_X509_SIGNATURE,
@@ -726,8 +784,24 @@ impl AuthSession {
         payloads
     }
 
+    /// Our shared-key AUTH: the key pad over the EAP MSK or the pre-shared key.
+    fn shared_key_auth(&self, secret: &[u8]) -> Payload {
+        let prf = self.init.suite.prf;
+        let octets = auth::signed_octets(
+            prf,
+            &self.init.request,
+            &self.init.nr,
+            &self.init.keys.sk_pi,
+            &self.idi,
+        );
+        Payload::Auth {
+            method: METHOD_SHARED_KEY,
+            data: auth::shared_key_auth(prf, secret, &octets).to_vec(),
+        }
+    }
+
     /// The first `IKE_AUTH` request: identities, configuration request and child SA
-    /// proposal, without AUTH (EAP follows).
+    /// proposal, without AUTH when EAP follows.
     pub(crate) fn first_request(&mut self) -> Result<Vec<u8>, Failure> {
         #[cfg(feature = "l2tp")]
         if let Some(offer) = &self.transport {
@@ -799,6 +873,9 @@ impl AuthSession {
             payloads
         };
         let result = match self.phase {
+            Phase::GatewayAuth if matches!(self.client, ClientAuth::Psk(..)) => {
+                self.on_psk_auth(payloads)
+            }
             Phase::GatewayAuth => self.on_gateway_auth(&payloads),
             Phase::Eap => self.on_eap(&payloads),
             Phase::Final => self.on_final(payloads),
@@ -813,7 +890,8 @@ impl AuthSession {
         }
     }
 
-    /// Whether the gateway's certificate and AUTH signature verified.
+    /// Whether the gateway's certificate and AUTH signature, or its proof of the
+    /// pre-shared key, verified.
     pub(crate) fn gateway_authenticated(&self) -> bool {
         self.idr.is_some()
     }
@@ -821,7 +899,7 @@ impl AuthSession {
     /// True while the next request is the MSCHAPv2 Response, whose answer a RADIUS
     /// backend may hold for a push approval.
     pub(crate) fn awaiting_verdict(&self) -> bool {
-        self.eap.awaiting_verdict()
+        matches!(&self.client, ClientAuth::Mschapv2(eap) if eap.awaiting_verdict())
     }
 
     /// The IKE SA as an INFORMATIONAL exchange needs it.
@@ -915,24 +993,18 @@ impl AuthSession {
     }
 
     fn eap_round(&mut self, eap: &[u8]) -> Result<AuthStep, Failure> {
-        match self.eap.handle(eap) {
+        let step = match &mut self.client {
+            ClientAuth::Mschapv2(peer) => peer.handle(eap),
+            ClientAuth::EapTls(peer) => tls_round(peer, eap),
+            ClientAuth::Psk(..) => Err(EapError::Unexpected("no EAP method is configured")),
+        };
+        match step {
             Ok(EapStep::Respond(reply)) => Ok(AuthStep::Send(self.seal(&[Payload::Eap(reply)])?)),
             Ok(EapStep::Success(msk)) => {
-                let prf = self.init.suite.prf;
-                let octets = auth::signed_octets(
-                    prf,
-                    &self.init.request,
-                    &self.init.nr,
-                    &self.init.keys.sk_pi,
-                    &self.idi,
-                );
-                let ours = auth::msk_auth(prf, msk.as_bytes(), &octets);
+                let ours = self.shared_key_auth(msk.as_bytes());
                 self.msk = Some(msk);
                 self.phase = Phase::Final;
-                Ok(AuthStep::Send(self.seal(&[Payload::Auth {
-                    method: METHOD_SHARED_KEY,
-                    data: ours.to_vec(),
-                }])?))
+                Ok(AuthStep::Send(self.seal(&[ours])?))
             }
             Err(EapError::Rng) => Err(Failure::Final(VpnError::Engine(
                 "EAP: random generator failed".into(),
@@ -962,6 +1034,49 @@ impl AuthSession {
         }
     }
 
+    /// The gateway's proof of the pre-shared key, over an IDr that names the configured
+    /// gateway, then the configuration and child SA. A gateway that answers with a
+    /// certificate instead is refused: the connection has one method.
+    fn on_psk_auth(&mut self, payloads: Vec<Payload>) -> Result<AuthStep, Failure> {
+        let pre = |what: String| Failure::Unauthenticated(rejected(what));
+        let ClientAuth::Psk(psk, _) = &self.client else {
+            return Err(Failure::Final(VpnError::Engine("no pre-shared key".into())));
+        };
+        let (mut idr, mut received) = (None, None);
+        for p in &payloads {
+            match p {
+                Payload::IdR(id) => idr = Some(id.clone()),
+                Payload::Auth {
+                    method: METHOD_SHARED_KEY,
+                    data,
+                } => received = Some(data),
+                _ => {}
+            }
+        }
+        let (Some(idr), Some(received)) = (idr, received) else {
+            return Err(pre(match Self::error_notify(&payloads) {
+                Some(kind) => format!("IKE_AUTH refused: {}", notify_name(kind)),
+                None => "gateway did not authenticate with the pre-shared key".into(),
+            }));
+        };
+        if !self.gateway_id.matches(&idr) {
+            return Err(pre(
+                "gateway IDr does not match the configured gateway".into()
+            ));
+        }
+        let octets = self.responder_octets(&idr);
+        let prf = self.init.suite.prf;
+        if !auth::shared_key_auth_matches(prf, psk.as_bytes(), &octets, received) {
+            return Err(pre(
+                "gateway AUTH with the pre-shared key does not verify".into()
+            ));
+        }
+        // The gateway is authenticated from here on.
+        self.idr = Some(idr);
+        self.legacy.push(LegacyMechanism::IkePresharedKey);
+        self.accept_child(payloads)
+    }
+
     /// The gateway's MSK-based AUTH, then the configuration and child SA. Nothing in the
     /// response is used before that AUTH verifies.
     fn on_final(&mut self, payloads: Vec<Payload>) -> Result<AuthStep, Failure> {
@@ -987,10 +1102,18 @@ impl AuthSession {
             ));
         };
         let octets = self.responder_octets(idr);
-        if !auth::msk_auth_matches(prf, msk.as_bytes(), &octets, received) {
+        if !auth::shared_key_auth_matches(prf, msk.as_bytes(), &octets, received) {
             return Err(fail("gateway AUTH after EAP does not verify".into()));
         }
+        self.accept_child(payloads)
+    }
 
+    /// The configuration and child SA of a response whose gateway AUTH verified.
+    fn accept_child(&mut self, payloads: Vec<Payload>) -> Result<AuthStep, Failure> {
+        let fail = |what: String| Failure::Final(rejected(what));
+        if let Some(kind) = Self::error_notify(&payloads) {
+            return Err(fail(format!("IKE_AUTH refused: {}", notify_name(kind))));
+        }
         #[cfg(feature = "l2tp")]
         if let Some(offer) = &self.transport {
             let agreed = offer
@@ -1075,6 +1198,22 @@ impl AuthSession {
             auth_lifetime,
             stats: HandshakeStats::default(),
         })))
+    }
+}
+
+/// One EAP-TLS packet, in the terms of the EAP-MSCHAPv2 peer.
+fn tls_round(peer: &mut Peer, eap: &[u8]) -> Result<EapStep, EapError> {
+    if eap.first() == Some(&4) {
+        return Err(EapError::Failure("EAP-Failure".into()));
+    }
+    match peer.step(eap) {
+        Ok(Action::Reply(reply)) => Ok(EapStep::Respond(reply)),
+        Ok(Action::Authenticated(msk)) => Ok(EapStep::Success(Msk::new(msk))),
+        // rustls's text can echo certificate contents.
+        Err(e) => Err(EapError::Tls(sanitize_text(
+            e.to_string().as_bytes(),
+            MAX_TEXT,
+        ))),
     }
 }
 
@@ -1203,18 +1342,13 @@ pub(crate) async fn establish_child(
     interactive: Interactive,
     #[cfg_attr(not(feature = "l2tp"), allow(unused_variables))] child: ChildRequest,
 ) -> Result<IkeSa, VpnError> {
-    let password = match (interactive.password, &config.eap_password) {
-        (Some(prompted), _) => prompted,
-        (None, Some(configured)) => configured.secret(),
-        (None, None) => {
-            return Err(VpnError::Config(
-                "eap_password: none configured and none prompted".into(),
-            ));
-        }
-    };
     let rng = SystemRandom::new();
-    let trust =
-        GatewayTrust::from_pem(&config.ca_pem).map_err(|e| VpnError::Config(format!("ca: {e}")))?;
+    let trust = match config.psk {
+        // Nothing is verified against a certificate; see `on_psk_auth`.
+        Some(_) => GatewayTrust::none(),
+        None => GatewayTrust::from_pem(&config.ca_pem)
+            .map_err(|e| VpnError::Config(format!("ca: {e}")))?,
+    };
     let gateway_id = GatewayId::parse(&config.gateway_id)
         .map_err(|e| VpnError::Config(format!("gateway_id: {e}")))?;
     let budget = ex.deadline().saturating_duration_since(Instant::now());
@@ -1281,8 +1415,7 @@ pub(crate) async fn establish_child(
             gateway_id.clone(),
             now(),
             &rng,
-            &password,
-            interactive.otp.as_ref(),
+            ClientAuth::new(config, &interactive, ex.local_addr()?.ip())?,
         )?;
         #[cfg(feature = "l2tp")]
         if let ChildRequest::Transport { local_port } = child {

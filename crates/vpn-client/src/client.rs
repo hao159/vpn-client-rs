@@ -150,10 +150,15 @@ impl fmt::Debug for ConnectConfig {
                     "eap_password",
                     &if c.eap_password.is_some() {
                         "<redacted>"
+                    } else if c.eap_tls.is_some() || c.psk.is_some() {
+                        "<unused>"
                     } else {
                         "<prompt>"
                     },
                 )
+                // Their own Debug redacts the key.
+                .field("eap_tls", &c.eap_tls)
+                .field("psk", &c.psk)
                 .finish(),
             #[cfg(feature = "fortissl")]
             ConnectConfig::FortiSsl(c) => f

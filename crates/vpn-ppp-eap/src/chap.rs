@@ -25,6 +25,7 @@ const MAX_TEXT: usize = 128;
 
 /// How the client authenticates on a PPP link. The caller picks one; a link never falls
 /// back from one to the other.
+#[derive(Clone)]
 pub enum PppAuth {
     /// Mutual EAP-TLS with certificates, the default.
     EapTls(EapTls),

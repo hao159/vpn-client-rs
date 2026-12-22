@@ -144,7 +144,7 @@ struct Exchange {
 
 /// The authentication in progress.
 enum Auth {
-    Eap(Peer),
+    Eap(Box<Peer>),
     Chap(ChapPeer),
 }
 
@@ -235,7 +235,7 @@ impl<T: EspTransport> PppSetup<T> {
         }
         let (peer, auth_option) = match auth.into() {
             PppAuth::EapTls(auth) => match Peer::with_policy(auth, options.eap) {
-                Ok(peer) => (Auth::Eap(peer), AUTH_EAP),
+                Ok(peer) => (Auth::Eap(Box::new(peer)), AUTH_EAP),
                 Err(_) => return Err((call, PppError::Authentication)),
             },
             PppAuth::Mschapv2(credentials) => {

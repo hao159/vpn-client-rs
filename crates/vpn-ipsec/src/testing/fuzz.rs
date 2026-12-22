@@ -27,7 +27,9 @@ use crate::cbc_hmac::Integ;
 use crate::eap::EapStep;
 use crate::eap::test_server::EapServer;
 use crate::esp::{EspSa, push_plaintext, seal_raw};
-use crate::handshake::{AuthSession, AuthStep, InitDone, InitEvent, InitExchange, PINNED_SPIS};
+use crate::handshake::{
+    AuthSession, AuthStep, ClientAuth, InitDone, InitEvent, InitExchange, PINNED_SPIS,
+};
 use crate::keys::{DhGroup, KeyShare, Prf};
 use crate::proposal::{Cipher, IkeSuite};
 use crate::rekey;
@@ -200,12 +202,15 @@ fn auth_session(compat: bool) -> (AuthSession, IkeSaCrypto) {
         GatewayId::parse(CAPTURE_GATEWAY_ID).expect("the capture gateway name parses"),
         UnixTime::since_unix_epoch(Duration::from_secs(CAPTURE_TIME)),
         &SystemRandom::new(),
-        &profile
-            .eap_password
-            .as_ref()
-            .expect("the test configuration has a password")
-            .secret(),
-        None,
+        ClientAuth::password(
+            &profile.eap_identity,
+            &profile
+                .eap_password
+                .as_ref()
+                .expect("the test configuration has a password")
+                .secret(),
+            None,
+        ),
     )
     .expect("a pinned session starts");
     session

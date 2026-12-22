@@ -92,7 +92,7 @@ impl FinalAnswer {
             return Err(Refusal::Authentication);
         };
         if proofs.next().is_some()
-            || !auth::msk_auth_matches(prf, msk.as_bytes(), gateway_octets, received)
+            || !auth::shared_key_auth_matches(prf, msk.as_bytes(), gateway_octets, received)
         {
             return Err(Refusal::Authentication);
         }

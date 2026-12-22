@@ -116,7 +116,7 @@ fn answer(mode: bool, port: u16, include_auth: bool) -> Result<Agreement, Refusa
     if include_auth {
         payloads.push(Payload::Auth {
             method: auth::METHOD_SHARED_KEY,
-            data: auth::msk_auth(PRF, &server.msk().unwrap(), &octets).to_vec(),
+            data: auth::shared_key_auth(PRF, &server.msk().unwrap(), &octets).to_vec(),
         });
     }
     if mode {

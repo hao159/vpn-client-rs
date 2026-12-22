@@ -47,7 +47,7 @@ mod wire;
 #[doc(hidden)]
 pub mod testing;
 
-pub use config::{DEFAULT_DPD_INTERVAL, DEFAULT_MTU, EapPassword, IpsecConfig};
+pub use config::{DEFAULT_DPD_INTERVAL, DEFAULT_MTU, EapPassword, IkePresharedKey, IpsecConfig};
 pub use engine::IpsecEngine;
 #[cfg(feature = "l2tp")]
 pub use l2tp_engine::{L2tpConfig, L2tpEngine};
@@ -55,6 +55,7 @@ pub use l2tp_engine::{L2tpConfig, L2tpEngine};
 pub use vpn_l2tp::{
     ChapCredentials, EapTls as L2tpEapTls, Gateway as L2tpGateway, PppAuth as L2tpPppAuth,
 };
+pub use vpn_ppp_eap::{EapTls, Gateway as EapTlsServer};
 
 /// Entry points for the ignored live tests against the lab gateway. Not a stable API.
 #[doc(hidden)]

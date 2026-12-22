@@ -34,7 +34,11 @@ fn answer(peer: &mut Peer, request: &[u8]) -> Result<Vec<u8>> {
 
 fn success(peer: &mut Peer, id: u8) -> Result<Zeroizing<[u8; 32]>> {
     match peer.step(&[3, id, 0, 4])? {
-        Action::Authenticated(key) => Ok(key),
+        Action::Authenticated(msk) => {
+            let mut key = Zeroizing::new([0; 32]);
+            key.copy_from_slice(&msk[..32]);
+            Ok(key)
+        }
         Action::Reply(_) => Err(Error::other("EAP-Success answered with a reply")),
     }
 }

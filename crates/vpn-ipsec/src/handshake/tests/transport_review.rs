@@ -68,8 +68,7 @@ pub(super) fn pair(b: Behaviour) -> (AuthSession, Gateway) {
         GatewayId::parse(GATEWAY).unwrap(),
         UnixTime::now(),
         &rng,
-        &SecretString::from(PASSWORD),
-        None,
+        ClientAuth::password(IDENTITY, &SecretString::from(PASSWORD), None),
     )
     .unwrap();
     (auth, peer)

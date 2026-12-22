@@ -33,7 +33,7 @@ impl Credentials {
     /// Fresh authentication state for one link.
     fn start(&self) -> std::io::Result<Auth> {
         match self {
-            Self::EapTls(factory) => factory.start().map(Auth::Eap),
+            Self::EapTls(factory) => Ok(Auth::Eap(Box::new(factory.start()?))),
             Self::Mschapv2(credentials) => Ok(Auth::Chap(ChapPeer::new(credentials.clone()))),
         }
     }

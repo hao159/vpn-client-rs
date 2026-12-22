@@ -126,6 +126,13 @@ impl fmt::Debug for GatewayTrust {
 }
 
 impl GatewayTrust {
+    /// No trust anchor, so no certificate ever verifies: for a pre-shared key.
+    pub(crate) fn none() -> Self {
+        Self {
+            anchors: Vec::new(),
+        }
+    }
+
     /// Trust anchors from every certificate in `ca_pem`; at least one is required.
     pub(crate) fn from_pem(ca_pem: &str) -> Result<Self, VerifyError> {
         let certs = CertificateDer::pem_slice_iter(ca_pem.as_bytes())

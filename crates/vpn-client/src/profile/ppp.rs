@@ -3,10 +3,9 @@
 
 use std::path::PathBuf;
 
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use vpn_ppp_eap::{ChapCredentials, EapTls, Gateway, PppAuth};
+use vpn_ppp_eap::{ChapCredentials, PppAuth};
 
-use super::{FileKind, NamedFiles, one, password_text, pem};
+use super::{EapTlsFields, FileKind, NamedFiles, eap_tls, password_text};
 use crate::Error;
 
 /// Longest PPP password, in bytes.
@@ -42,26 +41,17 @@ pub(super) fn ppp_auth(
             username: None,
             password_file: None,
             ..
-        } => Ok(EapTls {
-            identity,
-            server: Gateway {
-                name,
-                ca: one(files, &ca, "eap_ca_file", FileKind::Certificate)?,
+        } => eap_tls(
+            files,
+            EapTlsFields {
+                identity,
+                server_name: name,
+                ca,
+                cert,
+                key,
             },
-            chain: pem::<CertificateDer<'static>>(
-                files,
-                &cert,
-                "cert_file",
-                FileKind::Certificate,
-            )?,
-            private_key: one::<PrivateKeyDer<'static>>(
-                files,
-                &key,
-                "key_file",
-                FileKind::PrivateKey,
-            )?,
-        }
-        .into()),
+        )
+        .map(Into::into),
         PppFields {
             identity: None,
             server_name: None,

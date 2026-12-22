@@ -284,7 +284,7 @@ pub(crate) fn read_private_file(
 // mixed files are not silently accepted. Reject duplicate keys before decoding.
 /// The PEM objects of type `T` in the file `path` (the value of `field`), refusing
 /// a file that holds anything else, and a private key file with more than one key.
-#[cfg(any(feature = "sstp", feature = "l2tp"))]
+#[cfg(any(feature = "sstp", feature = "ipsec"))]
 pub(crate) fn pem<T: rustls::pki_types::pem::PemObject>(
     files: &mut super::NamedFiles<'_, '_>,
     path: &Path,
@@ -310,7 +310,7 @@ pub(crate) fn pem<T: rustls::pki_types::pem::PemObject>(
 }
 
 /// The one PEM object of type `T` in the file `path`, as [`pem`] reads it.
-#[cfg(any(feature = "sstp", feature = "l2tp"))]
+#[cfg(any(feature = "sstp", feature = "ipsec"))]
 pub(crate) fn one<T: rustls::pki_types::pem::PemObject>(
     files: &mut super::NamedFiles<'_, '_>,
     path: &Path,
@@ -321,4 +321,31 @@ pub(crate) fn one<T: rustls::pki_types::pem::PemObject>(
         .try_into()
         .map_err(|_| files.invalid(format_args!("{field}: expected exactly one PEM object")))?;
     Ok(value)
+}
+
+/// The EAP-TLS fields of a table, all present.
+#[cfg(any(feature = "sstp", feature = "ipsec"))]
+pub(crate) struct EapTlsFields {
+    pub(crate) identity: String,
+    pub(crate) server_name: String,
+    pub(crate) ca: std::path::PathBuf,
+    pub(crate) cert: std::path::PathBuf,
+    pub(crate) key: std::path::PathBuf,
+}
+
+/// Reads the files of `fields` into an EAP-TLS identity.
+#[cfg(any(feature = "sstp", feature = "ipsec"))]
+pub(crate) fn eap_tls(
+    files: &mut super::NamedFiles<'_, '_>,
+    fields: EapTlsFields,
+) -> Result<vpn_ppp_eap::EapTls, Error> {
+    Ok(vpn_ppp_eap::EapTls {
+        identity: fields.identity,
+        server: vpn_ppp_eap::Gateway {
+            name: fields.server_name,
+            ca: one(files, &fields.ca, "eap_ca_file", FileKind::Certificate)?,
+        },
+        chain: pem(files, &fields.cert, "cert_file", FileKind::Certificate)?,
+        private_key: one(files, &fields.key, "key_file", FileKind::PrivateKey)?,
+    })
 }

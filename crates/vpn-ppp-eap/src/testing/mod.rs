@@ -25,6 +25,18 @@ struct Pki {
     ca: CertificateDer<'static>,
     client: (CertificateDer<'static>, PrivateKeyDer<'static>),
     server: (CertificateDer<'static>, PrivateKeyDer<'static>),
+    issuer: Issuer<'static, KeyPair>,
+}
+
+/// What is wrong with the certificate of a [`rogue_server`].
+#[derive(Clone, Copy, Debug)]
+pub enum Rogue {
+    /// Issued by a CA the client does not trust.
+    OtherCa,
+    /// Issued by the trusted CA, but past its validity.
+    Expired,
+    /// Issued by the trusted CA for another name.
+    OtherName,
 }
 
 fn leaf(
@@ -32,8 +44,18 @@ fn leaf(
     name: &str,
     usage: ExtendedKeyUsagePurpose,
 ) -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
+    leaf_until(issuer, name, usage, 4096)
+}
+
+fn leaf_until(
+    issuer: &Issuer<'_, KeyPair>,
+    name: &str,
+    usage: ExtendedKeyUsagePurpose,
+    year: i32,
+) -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
     let key = KeyPair::generate().expect("generate a leaf key");
     let mut params = CertificateParams::new(vec![name.into()]).expect("leaf parameters");
+    params.not_after = rcgen::date_time_ymd(year, 1, 1);
     params.extended_key_usages = vec![usage];
     let cert = params.signed_by(&key, issuer).expect("sign a leaf");
     let key = PrivateKeyDer::try_from(key.serialize_der()).expect("a PKCS#8 leaf key");
@@ -56,6 +78,7 @@ fn pki() -> &'static Pki {
             ca,
             client: leaf(&issuer, "client.test", ExtendedKeyUsagePurpose::ClientAuth),
             server: leaf(&issuer, SERVER_NAME, ExtendedKeyUsagePurpose::ServerAuth),
+            issuer,
         }
     })
 }
@@ -84,6 +107,32 @@ pub fn server() -> ServerConnection {
 /// `mutual`, it requires the [`credentials`] client certificate; otherwise it requests
 /// none.
 pub fn server_with(version: &'static SupportedProtocolVersion, mutual: bool) -> ServerConnection {
+    let (chain, key) = &pki().server;
+    connection(version, mutual, chain.clone(), key.clone_key())
+}
+
+/// A TLS 1.3 authentication server with a certificate the client must refuse.
+pub fn rogue_server(rogue: Rogue) -> ServerConnection {
+    let usage = ExtendedKeyUsagePurpose::ServerAuth;
+    let (chain, key) = match rogue {
+        Rogue::OtherCa => {
+            let mut params = CertificateParams::new(Vec::<String>::new()).expect("CA parameters");
+            params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            let ca_key = KeyPair::generate().expect("generate a CA key");
+            leaf(&Issuer::new(params, ca_key), SERVER_NAME, usage)
+        }
+        Rogue::Expired => leaf_until(&pki().issuer, SERVER_NAME, usage, 2020),
+        Rogue::OtherName => leaf(&pki().issuer, "other.test", usage),
+    };
+    connection(&rustls::version::TLS13, true, chain, key)
+}
+
+fn connection(
+    version: &'static SupportedProtocolVersion,
+    mutual: bool,
+    chain: CertificateDer<'static>,
+    key: PrivateKeyDer<'static>,
+) -> ServerConnection {
     let pki = pki();
     let builder = ServerConfig::builder_with_protocol_versions(&[version]);
     let builder = if mutual {
@@ -97,7 +146,7 @@ pub fn server_with(version: &'static SupportedProtocolVersion, mutual: bool) -> 
         builder.with_no_client_auth()
     };
     let mut config = builder
-        .with_single_cert(vec![pki.server.0.clone()], pki.server.1.clone_key())
+        .with_single_cert(vec![chain], key)
         .expect("server certificate");
     config.send_tls13_tickets = 0;
     ServerConnection::new(Arc::new(config)).expect("server connection")
@@ -160,4 +209,148 @@ impl ChapServer {
 fn chap(code: u8, id: u8, body: &[u8]) -> Vec<u8> {
     let len = (4 + body.len()) as u16;
     [&[code, id][..], &len.to_be_bytes(), body].concat()
+}
+
+/// The authenticator of one EAP-TLS conversation, driven one packet at a time.
+pub struct EapTlsServer {
+    tls: ServerConnection,
+    id: u8,
+    /// Offer EAP-MSCHAPv2 first, as a RADIUS server with that default type does.
+    pub other_method_first: bool,
+    incoming: Vec<u8>,
+    outgoing: Vec<Vec<u8>>,
+    stage: Stage,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Stage {
+    Identity,
+    Nak,
+    Tls,
+    Finished,
+    Success,
+}
+
+/// Smaller than any flight, so flights arrive in several fragments.
+const FRAGMENT: usize = 700;
+
+impl EapTlsServer {
+    /// An authenticator over a fresh connection of [`server_with`].
+    pub fn new(tls: ServerConnection) -> Self {
+        Self {
+            tls,
+            id: 1,
+            other_method_first: false,
+            incoming: Vec::new(),
+            outgoing: Vec::new(),
+            stage: Stage::Identity,
+        }
+    }
+
+    fn request(&mut self, kind: u8, data: &[u8]) -> Vec<u8> {
+        self.id = self.id.wrapping_add(1);
+        let len = (5 + data.len()) as u16;
+        [&[1, self.id][..], &len.to_be_bytes(), &[kind], data].concat()
+    }
+
+    /// The Identity request.
+    pub fn start(&mut self) -> Vec<u8> {
+        self.request(1, &[])
+    }
+
+    /// The next packet after `response`: a request, EAP-Success, or EAP-Failure.
+    pub fn handle(&mut self, response: &[u8]) -> Vec<u8> {
+        self.step(response)
+            .unwrap_or_else(|| vec![4, self.id, 0, 4])
+    }
+
+    /// The MSK, once the client proved its certificate.
+    pub fn msk(&self) -> Option<Vec<u8>> {
+        if self.stage != Stage::Success {
+            return None;
+        }
+        let mut material = [0; 128];
+        let (label, context): (&[u8], _) = match self.tls.protocol_version()? {
+            rustls::ProtocolVersion::TLSv1_3 => {
+                (b"EXPORTER_EAP_TLS_Key_Material", Some(&[13u8][..]))
+            }
+            _ => (b"client EAP encryption", None),
+        };
+        self.tls
+            .export_keying_material(&mut material[..], label, context)
+            .ok()?;
+        Some(material[..64].to_vec())
+    }
+
+    fn step(&mut self, response: &[u8]) -> Option<Vec<u8>> {
+        if response.len() < 5 || response[..2] != [2, self.id] {
+            return None;
+        }
+        match (self.stage, response[4]) {
+            (Stage::Identity, 1) if self.other_method_first => {
+                self.stage = Stage::Nak;
+                Some(self.request(26, &[1, 1, 0, 5, 0]))
+            }
+            (Stage::Identity, 1) => {
+                self.stage = Stage::Tls;
+                Some(self.request(13, &[0x20]))
+            }
+            (Stage::Nak, 3) if response[5..] == [13] => {
+                self.stage = Stage::Tls;
+                Some(self.request(13, &[0x20]))
+            }
+            (Stage::Tls | Stage::Finished, 13) => self.tls_packet(&response[5..]),
+            _ => None,
+        }
+    }
+
+    fn tls_packet(&mut self, data: &[u8]) -> Option<Vec<u8>> {
+        let (&flags, mut data) = data.split_first()?;
+        if data.is_empty() {
+            // The acknowledgement of a fragment, or of the last flight.
+            if let Some(next) = (!self.outgoing.is_empty()).then(|| self.outgoing.remove(0)) {
+                return Some(self.request(13, &next));
+            }
+            if self.stage != Stage::Finished {
+                return None;
+            }
+            self.stage = Stage::Success;
+            return Some(vec![3, self.id, 0, 4]);
+        }
+        if flags & 0x80 != 0 {
+            data = data.get(4..)?;
+        }
+        self.incoming.extend_from_slice(data);
+        if flags & 0x40 != 0 {
+            return Some(self.request(13, &[0]));
+        }
+        let flight = std::mem::take(&mut self.incoming);
+        let mut input = flight.as_slice();
+        while !input.is_empty() {
+            self.tls.read_tls(&mut input).ok()?;
+            self.tls.process_new_packets().ok()?;
+        }
+        if !self.tls.is_handshaking() {
+            if self.tls.protocol_version()? == rustls::ProtocolVersion::TLSv1_3 {
+                std::io::Write::write_all(&mut self.tls.writer(), &[0]).ok()?;
+            }
+            self.stage = Stage::Finished;
+        }
+        let mut flight = Vec::new();
+        while self.tls.wants_write() {
+            self.tls.write_tls(&mut flight).ok()?;
+        }
+        let total = (flight.len() as u32).to_be_bytes();
+        let parts = flight.chunks(FRAGMENT).count();
+        self.outgoing = flight
+            .chunks(FRAGMENT)
+            .enumerate()
+            .map(|(n, part)| match (n == 0, n + 1 < parts) {
+                (true, true) => [&[0xc0][..], &total, part].concat(),
+                (_, more) => [&[if more { 0x40 } else { 0 }][..], part].concat(),
+            })
+            .collect();
+        let first = (!self.outgoing.is_empty()).then(|| self.outgoing.remove(0))?;
+        Some(self.request(13, &first))
+    }
 }

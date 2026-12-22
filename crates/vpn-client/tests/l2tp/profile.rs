@@ -22,7 +22,8 @@ fn section() -> L2tpSection {
     L2tpSection {
         gateway: "192.0.2.1:4500".into(),
         gateway_id: "gw.example.test".into(),
-        ca_file: "ike-ca.pem".into(),
+        ca_file: Some("ike-ca.pem".into()),
+        psk_file: None,
         eap_identity: "user@example.test".into(),
         password_file: Some("ike.password".into()),
         dpd_interval_secs: Some(45),

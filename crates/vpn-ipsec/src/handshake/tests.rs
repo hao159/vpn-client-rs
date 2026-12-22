@@ -12,6 +12,8 @@ use tokio::time::Instant;
 
 use super::*;
 use crate::auth::METHOD_DIGITAL_SIGNATURE;
+use vpn_ppp_eap::testing::EapTlsServer;
+
 use crate::cbc_hmac::{ENCR_AES_CBC, Integ};
 use crate::config::tests::config;
 use crate::eap::test_server::EapServer;
@@ -22,6 +24,7 @@ use crate::testing::in_flight::Link;
 use crate::verifier::tests::{GATEWAY, Leaf, TestCa};
 use crate::wire::{Proposal, Transform, payload_type, protocol, transform_type};
 
+mod client_auth;
 #[cfg(feature = "l2tp")]
 pub(crate) mod l2tp_peer;
 #[cfg(feature = "l2tp")]
@@ -34,6 +37,35 @@ pub(crate) const ASSIGNED: Ipv4Addr = Ipv4Addr::new(10, 209, 0, 2);
 
 /// Builds a replacement EAP request from the identifier of the response it answers.
 type MakeEap = fn(u8) -> Vec<u8>;
+
+/// The gateway's side of the client's EAP method.
+enum EapSide {
+    Mschapv2(Box<EapServer>),
+    Tls(Box<EapTlsServer>),
+}
+
+impl EapSide {
+    fn start(&mut self) -> Vec<u8> {
+        match self {
+            Self::Mschapv2(s) => s.start(),
+            Self::Tls(s) => s.start(),
+        }
+    }
+
+    fn handle(&mut self, response: &[u8]) -> Vec<u8> {
+        match self {
+            Self::Mschapv2(s) => s.handle(response),
+            Self::Tls(s) => s.handle(response),
+        }
+    }
+
+    fn msk(&self) -> Option<Vec<u8>> {
+        match self {
+            Self::Mschapv2(s) => s.msk().map(|m| m.to_vec()),
+            Self::Tls(s) => s.msk(),
+        }
+    }
+}
 
 /// The gateway's AUTH in the first IKE_AUTH response.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -69,6 +101,14 @@ struct Fragmenting {
 /// How the in-test gateway behaves.
 #[derive(Clone, Default)]
 pub(crate) struct Behaviour {
+    /// Authenticate clients with EAP-TLS over a connection of this server.
+    eap_tls: Option<fn() -> rustls::ServerConnection>,
+    /// Start with EAP-MSCHAPv2 and switch to EAP-TLS when the client asks for it.
+    other_eap_method_first: bool,
+    /// Authenticate both sides with this pre-shared key.
+    psk: Option<&'static str>,
+    /// Name another gateway in the IDr of a pre-shared key exchange.
+    psk_other_idr: bool,
     /// Explicitly opt the in-memory responder into the review-only L2TP child.
     transport: Option<transport_review::Reply>,
     /// Record IKE_SA_INIT datagrams with the actual UDP endpoints for NAT-D checks.
@@ -146,7 +186,7 @@ struct Sa {
     init_response: Vec<u8>,
     keys: IkeKeys,
     crypto: IkeSaCrypto,
-    eap: EapServer,
+    eap: EapSide,
     idi: Option<Identification>,
     child_spi_i: Option<Vec<u8>>,
     leaf_forged: bool,
@@ -482,6 +522,14 @@ impl Gateway {
         if self.b.corrupt_authenticator {
             eap = eap.corrupt_authenticator();
         }
+        let eap = match self.b.eap_tls {
+            Some(connection) => {
+                let mut server = EapTlsServer::new(connection());
+                server.other_method_first = self.b.other_eap_method_first;
+                EapSide::Tls(Box::new(server))
+            }
+            None => EapSide::Mschapv2(Box::new(eap)),
+        };
         self.sa = Some(Sa {
             cipher,
             spi_i: h.spi_i,
@@ -584,8 +632,19 @@ impl Gateway {
                     .unwrap(),
             );
         }
-        let reply: Vec<Payload> = if let Some(Payload::IdI(idi)) =
-            payloads.iter().find(|p| matches!(p, Payload::IdI(_)))
+        if self.b.psk.is_some() {
+            sa.idi = payloads.iter().find_map(|p| match p {
+                Payload::IdI(id) => Some(id.clone()),
+                _ => None,
+            });
+            sa.child_spi_i = payloads.iter().find_map(|p| match p {
+                Payload::Sa(props) => Some(props[0].spi.clone()),
+                _ => None,
+            });
+        }
+        let reply: Vec<Payload> = if let Some(Payload::IdI(idi)) = payloads
+            .iter()
+            .find(|p| self.b.psk.is_none() && matches!(p, Payload::IdI(_)))
         {
             // First IKE_AUTH: identities, CERT, AUTH and the first EAP request.
             sa.idi = Some(idi.clone());
@@ -641,9 +700,12 @@ impl Gateway {
         } else if let Some(Payload::Auth { data, .. }) =
             payloads.iter().find(|p| matches!(p, Payload::Auth { .. }))
         {
-            let msk = sa.eap.msk().expect("EAP finished before AUTH");
+            let msk = match self.b.psk {
+                Some(psk) => psk.as_bytes().to_vec(),
+                None => sa.eap.msk().expect("EAP finished before AUTH"),
+            };
             let idi = sa.idi.clone().unwrap();
-            let expected = auth::msk_auth(
+            let expected = auth::shared_key_auth(
                 sa.prf,
                 &msk,
                 &auth::signed_octets(sa.prf, &sa.init_request, &sa.nr, &sa.keys.sk_pi, &idi),
@@ -656,8 +718,13 @@ impl Gateway {
             } else if let Some(kind) = self.b.final_notify {
                 vec![Payload::Notify(Notify::new(kind, vec![]))]
             } else {
-                let idr = GatewayId::parse(GATEWAY).unwrap().idr();
-                let mut ours = auth::msk_auth(
+                let name = if self.b.psk_other_idr {
+                    "other.example"
+                } else {
+                    GATEWAY
+                };
+                let idr = GatewayId::parse(name).unwrap().idr();
+                let mut ours = auth::shared_key_auth(
                     sa.prf,
                     &msk,
                     &auth::signed_octets(sa.prf, &sa.init_response, &sa.ni, &sa.keys.sk_pr, &idr),
@@ -678,6 +745,9 @@ impl Gateway {
                     end: IpAddr::V4(a),
                 };
                 let mut reply = Vec::new();
+                if self.b.psk.is_some() {
+                    reply.push(Payload::IdR(idr));
+                }
                 if let Some(secs) = self.b.auth_lifetime_first_sa
                     && self.init_count == 1
                 {
@@ -955,13 +1025,21 @@ struct Outcome {
 }
 
 async fn run_with(b: Behaviour, password: &str) -> Outcome {
+    run_as(b, |cfg| {
+        cfg.eap_password = Some(crate::config::EapPassword::new(password.into()));
+    })
+    .await
+}
+
+/// Runs the handshake as [`IDENTITY`] with the client authentication `client` configures.
+async fn run_as(b: Behaviour, client: impl FnOnce(&mut IpsecConfig)) -> Outcome {
     let ca = TestCa::new("test ca");
     let gw = Gateway::new(b, &ca);
     let (addr, task, stop) = serve(gw).await;
     let mut cfg = config(addr, ca.pem.clone());
     cfg.gateway_id = GATEWAY.into();
     cfg.eap_identity = IDENTITY.into();
-    cfg.eap_password = Some(crate::config::EapPassword::new(password.into()));
+    client(&mut cfg);
     // The default 15 s connect timeout minus the engine's margin.
     let start = Instant::now();
     let ex = Exchanger::connect(

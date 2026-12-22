@@ -80,6 +80,9 @@ pub(crate) enum EapError {
     /// A packet is truncated or a length field is inconsistent.
     #[error("malformed EAP packet: {0}")]
     Malformed(&'static str),
+    /// EAP-TLS failed; holds the TLS reason, printable ASCII only.
+    #[error("EAP-TLS: {0}")]
+    Tls(String),
     /// The system random generator failed.
     #[error("random generator failed")]
     Rng,
@@ -90,6 +93,11 @@ pub(crate) enum EapError {
 pub(crate) struct Msk(Zeroizing<[u8; MSK_LEN]>);
 
 impl Msk {
+    /// The MSK of a finished EAP method.
+    pub(crate) fn new(msk: Zeroizing<[u8; MSK_LEN]>) -> Self {
+        Self(msk)
+    }
+
     /// The MSK as strongSwan's `GenerateMSK` builds it from an MSCHAPv2 exchange.
     fn from_mschapv2(keys: &[u8; 32]) -> Self {
         let mut msk = Zeroizing::new([0u8; MSK_LEN]);

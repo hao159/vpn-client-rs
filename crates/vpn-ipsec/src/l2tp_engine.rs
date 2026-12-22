@@ -30,7 +30,7 @@ use vpn_core::{
     Capabilities, EngineContext, EstablishedTunnel, LegacyMechanism, OperatingMode, ProtocolKind,
     SessionEvent, VpnEngine, VpnError, packet_channel,
 };
-use vpn_l2tp::{EapTls, Gateway, Ids, PeerFactory, PppAuth};
+use vpn_l2tp::{Ids, PeerFactory, PppAuth};
 
 use crate::config::IpsecConfig;
 use crate::driver::{self, BUF_SIZE, ChildKind, DriverParams, Lifetimes};
@@ -78,6 +78,7 @@ impl L2tpConfig {
         self.ipsec.validate_for(
             &[
                 LegacyMechanism::IkeRsaSha1Auth,
+                LegacyMechanism::IkePresharedKey,
                 LegacyMechanism::PppMschapv2,
             ],
             "an L2TP/IPsec tunnel",
@@ -98,7 +99,7 @@ impl L2tpConfig {
         if self.local_port == 0 {
             return Err(VpnError::Config("L2TP local_port must not be 0".into()));
         }
-        match copy_auth(&self.ppp) {
+        match self.ppp.clone() {
             PppAuth::EapTls(auth) => PeerFactory::with_policy(auth, L2TP_EAP_POLICY)
                 .map(drop)
                 .map_err(|_| VpnError::Config("invalid L2TP PPP EAP-TLS configuration".into())),
@@ -126,24 +127,6 @@ impl fmt::Debug for L2tpConfig {
             .field("local_port", &self.local_port)
             .finish()
     }
-}
-
-/// A fresh copy of the PPP identities for one attempt: each attempt starts its own
-/// EAP-TLS peer, and no TLS state is shared between attempts.
-fn copy_auth(auth: &PppAuth) -> PppAuth {
-    let auth = match auth {
-        PppAuth::EapTls(auth) => auth,
-        PppAuth::Mschapv2(credentials) => return credentials.clone().into(),
-    };
-    PppAuth::EapTls(EapTls {
-        identity: auth.identity.clone(),
-        server: Gateway {
-            name: auth.server.name.clone(),
-            ca: auth.server.ca.clone(),
-        },
-        chain: auth.chain.clone(),
-        private_key: auth.private_key.clone_key(),
-    })
 }
 
 /// Userspace L2TP/IPsec client engine for one gateway (experimental).
@@ -396,7 +379,8 @@ impl VpnEngine for L2tpEngine {
             netstack,
             SessionConfig {
                 ids,
-                auth: copy_auth(&config.ppp),
+                // Each attempt starts its own peer; no TLS state is shared between attempts.
+                auth: config.ppp.clone(),
                 routes: config.routes.iter().copied().map(IpNet::V4).collect(),
             },
             SessionContext {

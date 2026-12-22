@@ -32,6 +32,7 @@ pub use chap::{ChapAction, ChapCredentials, ChapError, ChapPeer, PppAuth};
 
 /// The expected TLS identity and its *only* trust anchor. No DNS lookup is
 /// performed.
+#[derive(Clone, Debug)]
 pub struct Gateway {
     /// DNS name or IP used for certificate verification.
     pub name: String,
@@ -84,6 +85,7 @@ const L: u8 = 0x80;
 const M: u8 = 0x40;
 const START: u8 = 0x20;
 const TYPE: u8 = 13;
+const NAK: u8 = 3;
 const MAX_FLIGHT: usize = 65536;
 const CHUNK: usize = 512;
 
@@ -132,8 +134,31 @@ impl ResolvesClientCert for Resolver {
 pub enum Action {
     /// EAP response; return it over the same protected PPP link.
     Reply(Vec<u8>),
-    /// First 32 bytes of the MSK, for links requiring crypto binding (SSTP).
-    Authenticated(Zeroizing<[u8; 32]>),
+    /// The 64-byte MSK. IKEv2 authenticates with all of it; links requiring crypto
+    /// binding (SSTP) use the first 32 bytes.
+    Authenticated(Zeroizing<[u8; 64]>),
+}
+
+impl Clone for EapTls {
+    fn clone(&self) -> Self {
+        Self {
+            identity: self.identity.clone(),
+            server: self.server.clone(),
+            chain: self.chain.clone(),
+            private_key: self.private_key.clone_key(),
+        }
+    }
+}
+
+impl std::fmt::Debug for EapTls {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EapTls")
+            .field("identity", &self.identity)
+            .field("server_name", &self.server.name)
+            .field("certificates", &self.chain.len())
+            .field("private_key", &"<redacted>")
+            .finish()
+    }
 }
 
 /// Single-use EAP state. Discard the peer on any error or after success.
@@ -144,6 +169,8 @@ pub struct Peer {
     policy: EapTlsPolicy,
     started: bool,
     last_id: Option<u8>,
+    // The server offered another method and was asked for EAP-TLS.
+    naked: bool,
     // Mutual TLS has completed and only an EAP-Success may follow.
     success: bool,
     incoming: Vec<u8>,
@@ -197,6 +224,9 @@ impl PeerFactory {
             .with_client_auth_cert(auth.chain, auth.private_key)
             .map_err(|_| Error::from(ErrorKind::InvalidInput))?;
         cfg.resumption = rustls::client::Resumption::disabled();
+        // TLS 1.2 keys that are not bound to the handshake would let a server relay the
+        // session (RFC 7627); the MSK must not rest on them.
+        cfg.require_ems = true;
         Ok(Self {
             identity: auth.identity,
             name,
@@ -222,6 +252,7 @@ impl PeerFactory {
             policy: self.policy,
             started: false,
             last_id: None,
+            naked: false,
             success: false,
             incoming: vec![],
             expected: None,
@@ -251,7 +282,7 @@ impl Peer {
         })
     }
 
-    // Exported keying material, of which links use the first 32 bytes of the MSK.
+    // Exported keying material: the MSK, then the EMSK.
     fn key_material(&self) -> Result<Zeroizing<[u8; 128]>> {
         let mut material = Zeroizing::new([0; 128]);
         let (label, context): (&[u8], Option<&[u8]>) = match self.tls.protocol_version() {
@@ -309,11 +340,11 @@ impl Peer {
             if request != [3, id, 0, 4] || !self.success_id_matches(id) {
                 return Err(Error::from(BAD));
             }
-            // Client-to-authenticator key: the first 32 bytes of the MSK.
+            // RFC 5216 §2.3: the MSK, then the EMSK, which nothing here uses.
             let material = self.key_material()?;
-            let mut hlak = Zeroizing::new([0; 32]);
-            hlak.copy_from_slice(&material[..32]);
-            return Ok(Action::Authenticated(hlak));
+            let mut msk = Zeroizing::new([0; 64]);
+            msk.copy_from_slice(&material[..64]);
+            return Ok(Action::Authenticated(msk));
         }
         if request[0] != 1 || self.last_id == Some(id) {
             return Err(Error::from(BAD));
@@ -322,6 +353,17 @@ impl Peer {
         self.last_id = Some(id);
         if first && request.get(4) == Some(&1) {
             return Ok(reply(id, 1, self.identity.as_bytes()));
+        }
+        // RFC 3748 §5.3.1: a server may lead with another method of its own. Ask once
+        // for the only one this peer has; it never answers the other.
+        if !self.started
+            && !self.naked
+            && request
+                .get(4)
+                .is_some_and(|kind| *kind >= 4 && *kind != TYPE)
+        {
+            self.naked = true;
+            return Ok(reply(id, NAK, &[TYPE]));
         }
         if request.get(4) != Some(&TYPE) || request.len() < 6 {
             return Err(Error::from(BAD));
@@ -383,7 +425,7 @@ impl Peer {
             let state = self
                 .tls
                 .process_new_packets()
-                .map_err(|_| Error::from(BAD))?;
+                .map_err(|e| Error::new(BAD, e))?;
             if state.peer_has_closed() {
                 return Err(Error::from(BAD));
             }

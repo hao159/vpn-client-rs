@@ -29,15 +29,21 @@ pub(crate) fn signed_octets(
     out
 }
 
-/// `AUTH = prf(prf(MSK, "Key Pad for IKEv2"), <signed octets>)` (RFC 7296 §2.16).
-pub(crate) fn msk_auth(prf: Prf, msk: &[u8], octets: &[u8]) -> Secret {
-    let key = prf.prf(msk, KEY_PAD);
+/// `AUTH = prf(prf(secret, "Key Pad for IKEv2"), <signed octets>)`, where the secret is
+/// the EAP MSK (RFC 7296 §2.16) or the pre-shared key (§2.15).
+pub(crate) fn shared_key_auth(prf: Prf, secret: &[u8], octets: &[u8]) -> Secret {
+    let key = prf.prf(secret, KEY_PAD);
     prf.prf(&key, octets)
 }
 
-/// Validate a final EAP-bound AUTH without exposing the expected value.
-pub(crate) fn msk_auth_matches(prf: Prf, msk: &[u8], octets: &[u8], received: &[u8]) -> bool {
-    auth_matches(&msk_auth(prf, msk, octets), received)
+/// Validate a shared-key AUTH without exposing the expected value.
+pub(crate) fn shared_key_auth_matches(
+    prf: Prf,
+    secret: &[u8],
+    octets: &[u8],
+    received: &[u8],
+) -> bool {
+    auth_matches(&shared_key_auth(prf, secret, octets), received)
 }
 
 /// Constant-time comparison of a received shared-key AUTH value with the expected one.
@@ -73,14 +79,17 @@ mod tests {
         let prf = Prf::HmacSha384;
         let msk = [7u8; 64];
         let inner = prf.prf(&msk, b"Key Pad for IKEv2");
-        assert_eq!(*msk_auth(prf, &msk, b"octets"), *prf.prf(&inner, b"octets"));
+        assert_eq!(
+            *shared_key_auth(prf, &msk, b"octets"),
+            *prf.prf(&inner, b"octets")
+        );
         assert!(auth_matches(
-            &msk_auth(prf, &msk, b"x"),
-            &msk_auth(prf, &msk, b"x")
+            &shared_key_auth(prf, &msk, b"x"),
+            &shared_key_auth(prf, &msk, b"x")
         ));
         assert!(!auth_matches(
-            &msk_auth(prf, &msk, b"x"),
-            &msk_auth(prf, &msk, b"y")
+            &shared_key_auth(prf, &msk, b"x"),
+            &shared_key_auth(prf, &msk, b"y")
         ));
         assert!(!auth_matches(&[1, 2], &[1]));
     }

@@ -225,6 +225,7 @@ pub(crate) async fn interactive(
 ) -> Result<Interactive, VpnError> {
     let password = match config.eap_password {
         Some(_) => None,
+        None if !config.uses_password() => None,
         None => {
             let label = format!("IPsec password for {}", config.eap_identity);
             let answer = ctx.prompt(PromptRequest::Secret { label }).await?;

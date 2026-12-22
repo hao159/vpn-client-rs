@@ -1,5 +1,7 @@
 use std::net::Ipv4Addr;
 
+use vpn_l2tp::{EapTls, Gateway};
+
 use super::*;
 use crate::config::tests::config;
 use crate::verifier::tests::{GATEWAY, TestCa};

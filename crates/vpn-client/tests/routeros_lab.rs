@@ -639,8 +639,7 @@ mod sstp {
     async fn mschapv2_needs_its_opt_in_and_is_reported() {
         let strict = Profile::load(&profiles_dir(), "sstp-strict")
             .and_then(Profile::into_connect_config)
-            .err()
-            .expect("MS-CHAPv2 without the opt-in is refused");
+            .expect_err("MS-CHAPv2 without the opt-in is refused");
         assert!(strict.to_string().contains("ppp-mschapv2"), "{strict}");
         assert_eq!(
             legacy_warnings("sstp-split").await,

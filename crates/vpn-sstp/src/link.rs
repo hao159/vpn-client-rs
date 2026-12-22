@@ -30,7 +30,7 @@ pub(crate) const LIMIT: usize = 1500;
 
 /// The authentication of one link. The link accepts its LCP option and no other.
 enum Auth {
-    Eap(Peer),
+    Eap(Box<Peer>),
     Chap(ChapPeer),
 }
 
@@ -233,7 +233,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
         Err(Error::from(BAD))
     }
 
-    async fn eap(&mut self, mut peer: Peer) -> Result<Zeroizing<[u8; 32]>> {
+    async fn eap(&mut self, mut peer: Box<Peer>) -> Result<Zeroizing<[u8; 32]>> {
         // RFC 3748 §4.1: answer a repeated Request with the exact previous
         // Response. Re-entering TLS would advance the fragment/handshake state.
         // Only a byte-identical Request on this link can use the one-entry
@@ -256,7 +256,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
                     self.send(EAP, &response).await?;
                     last = Some((packet, response));
                 }
-                Action::Authenticated(key) => return Ok(key),
+                Action::Authenticated(msk) => {
+                    let mut key = Zeroizing::new([0; 32]);
+                    key.copy_from_slice(&msk[..32]);
+                    return Ok(key);
+                }
             }
         }
         Err(Error::from(BAD))
@@ -422,7 +426,7 @@ pub async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
     gateway: Gateway,
     auth: EapTls,
 ) -> Result<Session<S>> {
-    negotiate(stream, gateway, 443, Auth::Eap(Peer::new(auth)?)).await
+    negotiate(stream, gateway, 443, Auth::Eap(Box::new(Peer::new(auth)?))).await
 }
 
 async fn negotiate<S: AsyncRead + AsyncWrite + Unpin>(

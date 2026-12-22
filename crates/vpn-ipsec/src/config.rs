@@ -6,7 +6,10 @@ use std::time::Duration;
 use secrecy::{ExposeSecret, SecretString};
 use vpn_core::{LegacyMechanism, OtpMode, SecurityPolicy, VpnError};
 
+use vpn_ppp_eap::{EapTls, EapTlsPolicy, PeerFactory};
+
 use crate::verifier::{GatewayId, GatewayTrust};
+use crate::wire::{Identification, id_type};
 
 /// Tunnel MTU used by default.
 pub const DEFAULT_MTU: u16 = 1400;
@@ -51,8 +54,38 @@ impl fmt::Debug for EapPassword {
     }
 }
 
-/// Settings for one IKEv2 gateway reached over UDP port 4500 with EAP-MSCHAPv2 client
-/// authentication and a certificate-authenticated gateway.
+/// The EAP-TLS tolerances of IKEv2: TLS 1.2 beside 1.3, with ECDHE, AEAD ciphers and the
+/// extended master secret only, since many RADIUS servers stop at TLS 1.2.
+pub(crate) const EAP_TLS_POLICY: EapTlsPolicy = EapTlsPolicy {
+    allow_tls12: true,
+    success_id_plus_one: false,
+};
+
+/// An IKE pre-shared key. Zeroized on drop and never printed; load it from a 0600 file.
+#[derive(Clone)]
+pub struct IkePresharedKey(SecretString);
+
+impl IkePresharedKey {
+    /// Wraps the key text, whose bytes are used as they are.
+    pub fn new(key: String) -> Self {
+        Self(SecretString::from(key))
+    }
+
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        self.0.expose_secret().as_bytes()
+    }
+}
+
+impl fmt::Debug for IkePresharedKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("IkePresharedKey(<redacted>)")
+    }
+}
+
+/// Settings for one IKEv2 gateway reached over UDP port 4500. The gateway authenticates
+/// with a certificate and the client with one method: EAP-MSCHAPv2 (a password), EAP-TLS
+/// (a certificate) with [`eap_tls`](Self::eap_tls), or, as a legacy opt-in for both
+/// sides, a pre-shared key with [`psk`](Self::psk). None ever falls back to another.
 ///
 /// Experimental: one child SA, no MOBIKE; see ADR 0007 and, for the FortiGate settings,
 /// ADR 0008. Build it with `..IpsecConfig::default()` so that new fields keep their
@@ -71,19 +104,28 @@ pub struct IpsecConfig {
     /// The gateway's identity: a DNS name or an IP address. It must match the gateway's
     /// IDr and a subjectAltName of its certificate.
     pub gateway_id: String,
-    /// EAP identity, an RFC 822 address; also sent as `ID_RFC822_ADDR` in IDi.
+    /// EAP identity, an RFC 822 address; also sent as `ID_RFC822_ADDR` in IDi. With a
+    /// pre-shared key: our IKE identity, an RFC 822 address, a DNS name or an IP address,
+    /// or empty for the address we connect from.
     pub eap_identity: String,
     /// EAP-MSCHAPv2 password; not empty. `None` asks for it through the session's
     /// prompter (`PromptRequest::Secret`) once per connect attempt, before the one-time
     /// code when [`otp`](Self::otp) is [`OtpMode::Append`].
     pub eap_password: Option<EapPassword>,
+    /// EAP-TLS instead of a password: the authentication server's name and CA, which may
+    /// differ from the gateway's, and our certificate and key.
+    pub eap_tls: Option<EapTls>,
+    /// A pre-shared key instead of EAP and of the gateway certificate; `ca_pem` is then
+    /// unused and may be empty. Needs [`LegacyMechanism::IkePresharedKey`] in
+    /// [`security`](Self::security).
+    pub psk: Option<IkePresharedKey>,
     /// Tunnel MTU; default [`DEFAULT_MTU`].
     pub mtu: u16,
     /// After this long without traffic from the gateway, the client checks that it is
     /// alive; default [`DEFAULT_DPD_INTERVAL`], allowed 10 s to 3600 s.
     pub dpd_interval: Duration,
     /// The legacy mechanisms this connection may use; none by default. An IKEv2 tunnel
-    /// knows [`LegacyMechanism::IkeRsaSha1Auth`].
+    /// knows [`LegacyMechanism::IkeRsaSha1Auth`] and [`LegacyMechanism::IkePresharedKey`].
     pub security: SecurityPolicy,
     /// Shorthand for allowing [`LegacyMechanism::IkeRsaSha1Auth`] in
     /// [`security`](Self::security), which FortiGate gateways with an RSA certificate
@@ -108,6 +150,8 @@ impl Default for IpsecConfig {
             gateway_id: String::new(),
             eap_identity: String::new(),
             eap_password: None,
+            eap_tls: None,
+            psk: None,
             mtu: DEFAULT_MTU,
             dpd_interval: DEFAULT_DPD_INTERVAL,
             security: SecurityPolicy::STRICT,
@@ -121,7 +165,13 @@ impl Default for IpsecConfig {
 impl IpsecConfig {
     /// Checks every field; fails on anything unusable.
     pub fn validate(&self) -> Result<(), VpnError> {
-        self.validate_for(&[LegacyMechanism::IkeRsaSha1Auth], "an IKEv2 tunnel")
+        self.validate_for(
+            &[
+                LegacyMechanism::IkeRsaSha1Auth,
+                LegacyMechanism::IkePresharedKey,
+            ],
+            "an IKEv2 tunnel",
+        )
     }
 
     /// [`Self::validate`] for a connection of kind `what`, whose policy may allow only
@@ -133,10 +183,13 @@ impl IpsecConfig {
     ) -> Result<(), VpnError> {
         validate_gateway(&self.gateway)?;
         self.security.only(known, what)?;
-        GatewayTrust::from_pem(&self.ca_pem).map_err(|e| VpnError::Config(format!("ca: {e}")))?;
+        self.validate_client_auth()?;
+        if self.psk.is_none() {
+            GatewayTrust::from_pem(&self.ca_pem)
+                .map_err(|e| VpnError::Config(format!("ca: {e}")))?;
+        }
         GatewayId::parse(&self.gateway_id)
             .map_err(|e| VpnError::Config(format!("gateway_id: {e}")))?;
-        validate_rfc822(&self.eap_identity)?;
         if self
             .eap_password
             .as_ref()
@@ -178,10 +231,46 @@ impl IpsecConfig {
         }
     }
 
+    /// One method, with what it needs and nothing of another.
+    fn validate_client_auth(&self) -> Result<(), VpnError> {
+        let refuse = |why: &str| Err(VpnError::Config(why.into()));
+        if self.eap_tls.is_some() || self.psk.is_some() {
+            if self.eap_tls.is_some() && self.psk.is_some() {
+                return refuse("eap_tls and psk exclude each other");
+            }
+            if self.eap_password.is_some() || self.otp != OtpMode::None || self.push_wait.is_some()
+            {
+                return refuse("eap_password, otp and push_wait belong to EAP-MSCHAPv2 only");
+            }
+        }
+        if let Some(psk) = &self.psk {
+            self.security
+                .require(LegacyMechanism::IkePresharedKey, "an IKE pre-shared key")?;
+            if psk.as_bytes().is_empty() {
+                return refuse("psk is empty");
+            }
+            if !self.eap_identity.is_empty() {
+                client_id(&self.eap_identity)?;
+            }
+            return Ok(());
+        }
+        validate_rfc822(&self.eap_identity)?;
+        if let Some(auth) = &self.eap_tls {
+            PeerFactory::with_policy(auth.clone(), EAP_TLS_POLICY)
+                .map_err(|_| VpnError::Config("invalid IKEv2 EAP-TLS configuration".into()))?;
+        }
+        Ok(())
+    }
+
+    /// True when the client authenticates with a password over EAP-MSCHAPv2.
+    pub(crate) fn uses_password(&self) -> bool {
+        self.eap_tls.is_none() && self.psk.is_none()
+    }
+
     /// True when connecting prompts the user: for the password when it is not set, or
     /// for a one-time code.
     pub fn needs_prompter(&self) -> bool {
-        self.eap_password.is_none() || self.otp == OtpMode::Append
+        self.uses_password() && (self.eap_password.is_none() || self.otp == OtpMode::Append)
     }
 }
 
@@ -212,6 +301,20 @@ fn validate_gateway(gateway: &str) -> Result<(), VpnError> {
         Ok(p) if p != 0 => Ok(()),
         _ => Err(bad()),
     }
+}
+
+/// The IDi of a pre-shared key connection: an address, an RFC 822 address or a DNS name.
+pub(crate) fn client_id(identity: &str) -> Result<Identification, VpnError> {
+    if identity.contains('@') {
+        validate_rfc822(identity)?;
+        return Ok(Identification::new(
+            id_type::RFC822_ADDR,
+            identity.as_bytes().to_vec(),
+        ));
+    }
+    GatewayId::parse(identity)
+        .map(|id| id.idr())
+        .map_err(|_| VpnError::Config("invalid IKE identity".into()))
 }
 
 /// `local@domain`, printable ASCII without spaces, one `@`, both parts non-empty.

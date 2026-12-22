@@ -1,6 +1,6 @@
 [package]
 name = "vpn-ipsec"
-description = "Experimental IKEv2/IPsec (EAP-MSCHAPv2, UDP-encapsulated ESP) tunnel backend for vpn-client-rs"
+description = "Experimental IKEv2/IPsec (EAP-MSCHAPv2, EAP-TLS, UDP-encapsulated ESP) tunnel backend for vpn-client-rs"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -59,6 +59,7 @@ time.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber.workspace = true
 vpn-netstack.workspace = true
+vpn-ppp-eap = { path = "../vpn-ppp-eap", version = "0.1.0", features = ["testing"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 libc.workspace = true

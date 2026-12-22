@@ -1,6 +1,6 @@
 [package]
 name = "vpn-ppp-eap"
-description = "Internal mutual EAP-TLS 1.3 peer for protected PPP links"
+description = "Internal EAP-TLS and MS-CHAPv2 peers for PPP links and IKEv2"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

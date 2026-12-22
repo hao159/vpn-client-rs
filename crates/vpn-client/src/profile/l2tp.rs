@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use vpn_ipsec::{IpsecConfig, L2tpConfig};
 
 use super::NamedFiles;
-use super::ipsec::{dpd_interval, eap_password};
+use super::ipsec::{dpd_interval, ike_auth};
 use super::ppp::{PppFields, ppp_auth};
 use crate::{ConnectConfig, Error};
 
@@ -21,10 +21,17 @@ pub struct L2tpSection {
     pub gateway: String,
     /// The IKE gateway's identity: a DNS name or an IP address.
     pub gateway_id: String,
-    /// File holding the PEM CA certificate(s) of the IKE gateway.
-    pub ca_file: PathBuf,
-    /// IKE EAP identity, `user@domain`.
+    /// File holding the PEM CA certificate(s) of the IKE gateway; required without
+    /// `psk_file`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_file: Option<PathBuf>,
+    /// IKE EAP identity, `user@domain`; with `psk_file`, our IKE identity, or absent for
+    /// our address.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub eap_identity: String,
+    /// File holding an IKE pre-shared key, instead of EAP and the gateway certificate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub psk_file: Option<PathBuf>,
     /// File holding the IKE EAP password; without one, the password is prompted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password_file: Option<PathBuf>,
@@ -74,12 +81,19 @@ pub(super) fn connect_config(
     mut files: NamedFiles<'_, '_>,
     section: L2tpSection,
 ) -> Result<ConnectConfig, Error> {
+    let auth = ike_auth(
+        &mut files,
+        section.ca_file.as_deref(),
+        section.password_file.as_deref(),
+        section.psk_file.as_deref(),
+    )?;
     let ipsec = IpsecConfig {
         gateway: section.gateway,
-        ca_pem: files.read_text(&section.ca_file, "ca_file")?,
+        ca_pem: auth.ca_pem,
         gateway_id: section.gateway_id,
         eap_identity: section.eap_identity,
-        eap_password: eap_password(&mut files, section.password_file.as_deref())?,
+        eap_password: auth.password,
+        psk: auth.psk,
         dpd_interval: dpd_interval(section.dpd_interval_secs),
         security: files.security_policy(&section.allow_legacy)?,
         ..IpsecConfig::default()
