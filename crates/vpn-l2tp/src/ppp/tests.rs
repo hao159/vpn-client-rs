@@ -298,6 +298,16 @@ fn the_peer_may_start_over_until_authentication_begins() {
     assert!(client.send(&IDENTITY).unwrap().is_some(), "EAP begins");
     assert_eq!(client.send(&request(4, 9, 0x27)), Err(PppError::Link));
 
+    // Its first Ack and its changed request were both lost: the second Ack comes first.
+    let mut client = Client::new(identities(true).0);
+    assert_eq!(client.send(&first), ack(first.clone()));
+    assert_eq!(client.send(&ours), Ok(None));
+    assert_eq!(client.send(&second), ack(second.clone()));
+    assert_eq!(
+        client.setup.setup.as_ref().unwrap().peer_magic,
+        [8, 0, 0, 1]
+    );
+
     // Starting over does not open the way to another authentication method.
     let mut client = Client::new(identities(true).0);
     let first = request(1, 7, 0x27);
