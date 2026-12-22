@@ -245,7 +245,7 @@ pub fn openvpn_data_open(data: &[u8]) {
     let Some((&mode, rest)) = data.split_first() else {
         return;
     };
-    let mut handle = DataChannelHandle::new();
+    let mut handle = DataChannelHandle::with_peer_id((mode & 2 == 0).then_some(PEER_ID));
     if mode % 2 == 0 {
         handle.open(rest);
     } else {
@@ -265,10 +265,14 @@ pub struct DataChannelHandle {
 impl DataChannelHandle {
     /// Derives both directions from the fixed key block; all key setup happens here.
     pub fn new() -> Self {
+        Self::with_peer_id(Some(PEER_ID))
+    }
+
+    fn with_peer_id(peer_id: Option<u32>) -> Self {
         let keys = fixed_key_material();
         Self {
-            server: DataChannel::new(&keys, PEER_ID, false),
-            client: DataChannel::new(&keys, PEER_ID, true),
+            server: DataChannel::new(&keys, peer_id, false),
+            client: DataChannel::new(&keys, peer_id, true),
             now: base_instant(),
         }
     }

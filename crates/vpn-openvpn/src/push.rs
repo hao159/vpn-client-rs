@@ -96,8 +96,8 @@ pub(crate) struct PushOptions {
     pub(crate) route_gateway: Option<Ipv4Addr>,
     /// `dhcp-option DNS` servers.
     pub(crate) dns: Vec<IpAddr>,
-    /// Data-channel peer id.
-    pub(crate) peer_id: u32,
+    /// Data-channel peer id. Without one, the data channel uses `DATA_V1` packets.
+    pub(crate) peer_id: Option<u32>,
     /// `ping` interval in seconds.
     pub(crate) ping: Option<u32>,
     /// `ping-restart` timeout in seconds.
@@ -311,7 +311,6 @@ pub(crate) fn parse(message: &str) -> Result<PushOptions, PushError> {
     let (local, mask) = ifconfig.ok_or_else(|| invalid("missing ifconfig"))?;
     let len = prefix(mask, "ifconfig")?;
     let address = Ipv4Net::new(local, len).map_err(|_| invalid("ifconfig: bad prefix"))?;
-    let peer_id = peer_id.ok_or_else(|| invalid("missing peer-id"))?;
     if let (Some(p), Some(r)) = (ping, ping_restart)
         && r <= p
     {
@@ -397,7 +396,7 @@ mod tests {
     fn base_reply_parses() {
         let p = parse(BASE).unwrap();
         assert_eq!(p.address, "10.208.0.2/24".parse().unwrap());
-        assert_eq!(p.peer_id, 3);
+        assert_eq!(p.peer_id, Some(3));
         assert_eq!(p.dns, vec!["10.208.0.1".parse::<IpAddr>().unwrap()]);
         assert_eq!(p.route_gateway, Some("10.208.0.1".parse().unwrap()));
         assert_eq!(
@@ -470,7 +469,6 @@ mod tests {
             with("ifconfig 10.208.0.3 255.255.255.0"),
             with("peer-id 4"),
             without("ifconfig"),
-            without("peer-id"),
             without("ifconfig") + ",ifconfig 10.208.0.2 255.0.255.0",
             without("peer-id") + ",peer-id 16777216",
             without("ping") + ",ping 0",
@@ -491,6 +489,7 @@ mod tests {
         ));
         assert!(parse(&with("push-continuation 1")).is_ok());
         assert!(parse(&(without("peer-id") + ",peer-id 16777215")).is_ok());
+        assert_eq!(parse(&without("peer-id")).unwrap().peer_id, None);
     }
 
     /// The reply the lab's stock OpenVPN 2.6 server sent to the stock oracle client
@@ -500,7 +499,7 @@ mod tests {
         let reply = include_str!("../tests/fixtures/push-reply-lab.txt").trim_end();
         let p = parse(reply).unwrap();
         assert_eq!(p.address, "10.208.0.3/24".parse().unwrap());
-        assert_eq!(p.peer_id, 0);
+        assert_eq!(p.peer_id, Some(0));
         assert_eq!(p.dns, vec!["10.208.0.1".parse::<IpAddr>().unwrap()]);
     }
 

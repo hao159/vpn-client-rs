@@ -164,7 +164,7 @@ async fn spawn_test_server_at(
                 if data.is_none()
                     && let Some(k) = &server.keys
                 {
-                    data = Some(DataKeys::new(k, 3, false));
+                    data = Some(DataKeys::new(k, Some(3), false));
                 }
                 if let (Some(dc), Some((key_id, keys))) =
                     (data.as_mut(), server.renegotiated.last())
@@ -617,7 +617,7 @@ async fn spawn_logging_reconnecting_server(
                 if conn.data.is_none()
                     && let Some(k) = &conn.server.keys
                 {
-                    conn.data = Some(DataChannel::new(k, 3, false));
+                    conn.data = Some(DataChannel::new(k, Some(3), false));
                 }
             }
             while let Some(d) = conn.server.poll_transmit(std::time::Instant::now()) {

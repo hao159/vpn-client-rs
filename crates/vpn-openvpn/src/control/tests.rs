@@ -26,7 +26,7 @@ fn handshake(versions: &[&'static rustls::SupportedProtocolVersion], drop_every:
     run_handshake(&mut c, &mut s, drop_every, 500).unwrap();
     let est = c.take_established().unwrap();
     assert_eq!(est.push.address, "10.208.0.2/24".parse().unwrap());
-    assert_eq!(est.push.peer_id, 3);
+    assert_eq!(est.push.peer_id, Some(3));
     assert_eq!(
         *est.keys,
         *s.keys.unwrap(),
@@ -588,8 +588,8 @@ fn eight_renegotiations_wrap_the_key_id_from_seven_to_one() {
 fn old_key_packets_open_until_tran_window_ends() {
     let (mut c, mut s, t0) = established_with(no_client_timer());
     let first = s.keys.as_ref().unwrap().clone();
-    let mut data = DataKeys::new(&first, 3, true);
-    let mut server_old = DataChannel::new(&first, 3, false);
+    let mut data = DataKeys::new(&first, Some(3), true);
+    let mut server_old = DataChannel::new(&first, Some(3), false);
     s.start_renegotiation();
     exchange(&mut c, &mut s, t0).unwrap();
     apply(&mut c, &mut data);
@@ -603,7 +603,7 @@ fn old_key_packets_open_until_tran_window_ends() {
         data.open(&out, t0 + TRAN_WINDOW),
         Err(crate::data::DropReason::Header)
     );
-    let mut server_new = DataChannel::for_key(1, s.keys_for(1).unwrap(), 3, false);
+    let mut server_new = DataChannel::for_key(1, s.keys_for(1).unwrap(), Some(3), false);
     server_new.seal(b"new", &mut out).unwrap();
     assert!(data.open(&out, t0 + TRAN_WINDOW).is_ok());
 }
@@ -732,7 +732,7 @@ fn server_started_renegotiation_restarts_the_client_timer() {
 #[test]
 fn packet_id_trigger_starts_one_renegotiation() {
     let (mut c, mut s, t0) = established_with(no_client_timer());
-    let mut data = DataKeys::new(s.keys.as_ref().unwrap(), 3, true);
+    let mut data = DataKeys::new(s.keys.as_ref().unwrap(), Some(3), true);
     data.set_next_packet_id(RENEGOTIATE_AT_PACKET_ID);
     let mut out = Vec::new();
     data.seal(b"x", &mut out).unwrap();

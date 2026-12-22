@@ -1,8 +1,12 @@
-//! AES-256-GCM `DATA_V2` data channel with a replay window.
+//! AES-256-GCM data channel with a replay window.
 //!
 //! Packet layout (openvpn `crypto.c`, `ssl.c`): `[DATA_V2 << 3 | key_id][peer_id:24]
 //! [packet_id:32][tag:16][ciphertext]`. Nonce = `packet_id ‖ implicit_iv(8)`; additional
 //! data = the first four header bytes ‖ `packet_id`. The tag precedes the ciphertext.
+//!
+//! A server that pushes no peer id uses the older `DATA_V1`: `[DATA_V1 << 3 | key_id]
+//! [packet_id:32][tag:16][ciphertext]`, with `packet_id` alone as additional data. A
+//! changed first byte then names no key or another one, and the tag does not verify.
 //!
 //! [`DataChannel`] is one key id. [`DataKeys`] holds the keys of a session across
 //! renegotiations: each with its own replay window, inbound accepted on every installed
@@ -15,7 +19,7 @@ use vpn_core::{ReplayWindow, VpnError};
 use zeroize::Zeroize;
 
 use crate::control::{KEY_MATERIAL_LEN, KeyMaterial};
-use crate::wire::{DATA_V2, split_header};
+use crate::wire::{DATA_V1, DATA_V2, split_header};
 
 /// Plaintext of a keepalive (`ping.c`).
 pub(crate) const PING_MAGIC: [u8; 16] = [
@@ -27,11 +31,13 @@ pub(crate) const OCC_MAGIC: [u8; 16] = [
 ];
 /// OCC opcode announcing that the sender exits (`occ.h`).
 pub(crate) const OCC_EXIT: u8 = 6;
-/// Header length: opcode/peer id (4) + packet id (4).
+/// Longest header: opcode/peer id (4) + packet id (4).
 const HEADER: usize = 8;
+/// Packet id length.
+const PACKET_ID: usize = 4;
 /// AEAD tag length.
 const TAG: usize = 16;
-/// Bytes added to each plaintext.
+/// Most bytes added to each plaintext.
 pub(crate) const OVERHEAD: usize = HEADER + TAG;
 /// Late packets (openvpn default `replay-window 64 15`; the 64-packet window is
 /// [`vpn_core::REPLAY_WINDOW`]) are accepted only this long after a higher packet id arrived.
@@ -101,7 +107,8 @@ pub(crate) struct DataChannel {
     key_id: u8,
     tx: DirectionKey,
     rx: DirectionKey,
-    peer_id: u32,
+    /// `None`: `DATA_V1` packets.
+    peer_id: Option<u32>,
     next_tx_id: u32,
     replay: ReplayWindow,
 }
@@ -109,13 +116,18 @@ pub(crate) struct DataChannel {
 impl DataChannel {
     /// Convenience constructor for fixtures with the initial key.
     #[cfg(any(test, feature = "testing"))]
-    pub(crate) fn new(keys: &KeyMaterial, peer_id: u32, client: bool) -> Self {
+    pub(crate) fn new(keys: &KeyMaterial, peer_id: Option<u32>, client: bool) -> Self {
         Self::for_key(0, keys, peer_id, client)
     }
 
     /// Splits the TLS-EKM block for key id `key_id` (0..=7): client→server
     /// keys first. `client` selects our side.
-    pub(crate) fn for_key(key_id: u8, keys: &KeyMaterial, peer_id: u32, client: bool) -> Self {
+    pub(crate) fn for_key(
+        key_id: u8,
+        keys: &KeyMaterial,
+        peer_id: Option<u32>,
+        client: bool,
+    ) -> Self {
         debug_assert!(key_id < 8, "key ids are three bits");
         let half = KEY_MATERIAL_LEN / 2;
         let (c2s, s2c) = (
@@ -127,16 +139,27 @@ impl DataChannel {
             key_id: key_id & 0x07,
             tx,
             rx,
-            peer_id: peer_id & 0x00ff_ffff,
+            peer_id: peer_id.map(|id| id & 0x00ff_ffff),
             next_tx_id: 1,
             replay: ReplayWindow::new(Some(REPLAY_TIME)),
         }
     }
 
-    fn header(&self) -> [u8; 4] {
-        let mut h = (self.peer_id).to_be_bytes();
-        h[0] = (DATA_V2 << 3) | self.key_id;
-        h
+    /// What precedes the packet id: four bytes with a peer id, one without.
+    fn prefix(&self) -> ([u8; 4], usize) {
+        match self.peer_id {
+            Some(id) => {
+                let mut h = id.to_be_bytes();
+                h[0] = (DATA_V2 << 3) | self.key_id;
+                (h, 4)
+            }
+            None => ([(DATA_V1 << 3) | self.key_id, 0, 0, 0], 1),
+        }
+    }
+
+    /// Where the additional data starts: `DATA_V1` does not authenticate its first byte.
+    fn aad_start(&self, prefix: usize) -> usize {
+        if self.peer_id.is_some() { 0 } else { prefix }
     }
 
     /// True once the next packet id reached [`RENEGOTIATE_AT_PACKET_ID`].
@@ -159,44 +182,46 @@ impl DataChannel {
         }
         let id = self.next_tx_id;
         self.next_tx_id += 1;
-        let head = self.header();
+        let (prefix, len) = self.prefix();
+        let header = len + PACKET_ID;
         out.clear();
-        out.extend_from_slice(&head);
+        out.extend_from_slice(&prefix[..len]);
         out.extend_from_slice(&id.to_be_bytes());
         out.extend_from_slice(&[0u8; TAG]);
         out.extend_from_slice(plaintext);
-        let aad: [u8; HEADER] = out[..HEADER].try_into().expect("header length");
+        let (head, body) = out.split_at_mut(header + TAG);
+        let aad = Aad::from(&head[self.aad_start(len)..header]);
         let tag = self
             .tx
             .key
-            .seal_in_place_separate_tag(self.tx.nonce(id), Aad::from(aad), &mut out[OVERHEAD..])
+            .seal_in_place_separate_tag(self.tx.nonce(id), aad, body)
             .map_err(|_| VpnError::Engine("aead seal failed".into()))?;
-        out[HEADER..OVERHEAD].copy_from_slice(tag.as_ref());
+        head[header..].copy_from_slice(tag.as_ref());
         Ok(())
     }
 
     /// Checks, decrypts and records one data datagram. The replay window advances only
     /// after authentication succeeds.
     pub(crate) fn open(&mut self, datagram: &[u8], now: Instant) -> Result<Inbound, DropReason> {
-        if datagram.len() < OVERHEAD {
+        let (prefix, len) = self.prefix();
+        let header = len + PACKET_ID;
+        if datagram.len() < header + TAG || datagram[..len] != prefix[..len] {
             return Err(DropReason::Header);
         }
-        let (opcode, key_id) = split_header(datagram[0]);
-        let peer = u32::from_be_bytes([0, datagram[1], datagram[2], datagram[3]]);
-        let id = u32::from_be_bytes(datagram[4..8].try_into().expect("4 bytes"));
-        if opcode != DATA_V2 || key_id != self.key_id || peer != self.peer_id || id == 0 {
+        let id = u32::from_be_bytes(datagram[len..header].try_into().expect("4 bytes"));
+        if id == 0 {
             return Err(DropReason::Header);
         }
         if !self.replay.check(id, now) {
             return Err(DropReason::Replay);
         }
-        let aad: [u8; HEADER] = datagram[..HEADER].try_into().expect("header length");
-        let tag = Tag::try_from(&datagram[HEADER..OVERHEAD]).map_err(|_| DropReason::Header)?;
-        let mut buf = datagram[OVERHEAD..].to_vec();
+        let aad = Aad::from(&datagram[self.aad_start(len)..header]);
+        let tag = Tag::try_from(&datagram[header..header + TAG]).map_err(|_| DropReason::Header)?;
+        let mut buf = datagram[header + TAG..].to_vec();
         let plain_len = self
             .rx
             .key
-            .open_in_place_separate_tag(self.rx.nonce(id), Aad::from(aad), tag, &mut buf, 0..)
+            .open_in_place_separate_tag(self.rx.nonce(id), aad, tag, &mut buf, 0..)
             .map_err(|_| DropReason::Auth)?
             .len();
         buf.truncate(plain_len);
@@ -222,7 +247,7 @@ const MAX_KEYS: usize = 3;
 /// [`DataKeys::switch_to`] names it or the first authenticated packet arrives on it, as
 /// openvpn's `tls_select_encryption_key` keeps the older key until then.
 pub(crate) struct DataKeys {
-    peer_id: u32,
+    peer_id: Option<u32>,
     client: bool,
     keys: Vec<DataChannel>,
     /// Key id used for sealing; always one of `keys`.
@@ -231,7 +256,7 @@ pub(crate) struct DataKeys {
 
 impl DataKeys {
     /// Starts with key id 0 from the first handshake's key material.
-    pub(crate) fn new(keys: &KeyMaterial, peer_id: u32, client: bool) -> Self {
+    pub(crate) fn new(keys: &KeyMaterial, peer_id: Option<u32>, client: bool) -> Self {
         Self {
             peer_id,
             client,
@@ -348,8 +373,8 @@ mod tests {
     fn pair() -> (DataChannel, DataChannel) {
         let k = keys();
         (
-            DataChannel::new(&k, 7, true),
-            DataChannel::new(&k, 7, false),
+            DataChannel::new(&k, Some(7), true),
+            DataChannel::new(&k, Some(7), false),
         )
     }
 
@@ -374,7 +399,7 @@ mod tests {
     #[test]
     fn tag_precedes_ciphertext_and_aad_covers_header() {
         let k = keys();
-        let mut c = DataChannel::new(&k, 0x0a0b0c, true);
+        let mut c = DataChannel::new(&k, Some(0x0a0b0c), true);
         let mut out = Vec::new();
         c.seal(b"payload", &mut out).unwrap();
         let direct = DirectionKey::new(&k[..128]);
@@ -389,11 +414,53 @@ mod tests {
         assert_eq!(&out[24..], &buf[..]);
     }
 
+    /// Without a peer id: one header byte, and the packet id alone as additional data.
+    #[test]
+    fn a_server_without_a_peer_id_gets_the_older_packet_format() {
+        let k = keys();
+        let mut c = DataChannel::for_key(2, &k, None, true);
+        let mut s = DataChannel::for_key(2, &k, None, false);
+        let (mut out, now) = (Vec::new(), Instant::now());
+        c.seal(b"payload", &mut out).unwrap();
+        let direct = DirectionKey::new(&k[..128]);
+        let mut buf = b"payload".to_vec();
+        let tag = direct
+            .key
+            .seal_in_place_separate_tag(direct.nonce(1), Aad::from(1u32.to_be_bytes()), &mut buf)
+            .unwrap();
+        let expected = [&[(DATA_V1 << 3) | 2, 0, 0, 0, 1], tag.as_ref(), &buf].concat();
+        assert_eq!(out, expected);
+
+        for (i, reason) in [
+            (0, DropReason::Header),
+            (4, DropReason::Auth),
+            (5, DropReason::Auth),
+            (21, DropReason::Auth),
+        ] {
+            let mut forged = out.clone();
+            forged[i] ^= 0x80;
+            assert_eq!(s.open(&forged, now), Err(reason), "byte {i}");
+        }
+        for len in 0..21 {
+            assert_eq!(s.open(&out[..len], now), Err(DropReason::Header));
+        }
+        let opened = Ok(Inbound::Packet(b"payload".to_vec()));
+        assert_eq!(s.open(&out, now), opened);
+        assert_eq!(s.open(&out, now), Err(DropReason::Replay));
+        // A session has one format: neither end takes the other's packets.
+        let mut with_id = DataChannel::for_key(2, &k, Some(7), false);
+        assert_eq!(with_id.open(&out, now), Err(DropReason::Header));
+        DataChannel::for_key(2, &k, Some(7), true)
+            .seal(b"payload", &mut out)
+            .unwrap();
+        assert_eq!(s.open(&out, now), Err(DropReason::Header));
+    }
+
     #[test]
     fn key_directions_are_split() {
         let k = keys();
-        let mut c = DataChannel::new(&k, 7, true);
-        let mut c2 = DataChannel::new(&k, 7, true);
+        let mut c = DataChannel::new(&k, Some(7), true);
+        let mut c2 = DataChannel::new(&k, Some(7), true);
         let mut out = Vec::new();
         c.seal(b"abc", &mut out).unwrap();
         // Another client cannot open client->server traffic.
@@ -520,24 +587,24 @@ mod tests {
     #[test]
     fn key_id_is_in_the_header_and_checked() {
         let k = keys_for(5);
-        let mut c = DataChannel::for_key(5, &k, 7, true);
-        let mut s = DataChannel::for_key(5, &k, 7, false);
+        let mut c = DataChannel::for_key(5, &k, Some(7), true);
+        let mut s = DataChannel::for_key(5, &k, Some(7), false);
         let out = sealed(&mut c, b"abc");
         assert_eq!(out[0], (DATA_V2 << 3) | 5);
         assert_eq!(
             s.open(&out, Instant::now()),
             Ok(Inbound::Packet(b"abc".to_vec()))
         );
-        let mut other = DataChannel::for_key(4, &k, 7, false);
+        let mut other = DataChannel::for_key(4, &k, Some(7), false);
         assert_eq!(other.open(&out, Instant::now()), Err(DropReason::Header));
     }
 
     #[test]
     fn old_key_opens_until_retired_and_each_key_has_its_own_replay_window() {
         let now = Instant::now();
-        let mut client = DataKeys::new(&keys_for(0), 7, true);
-        let mut server0 = DataChannel::for_key(0, &keys_for(0), 7, false);
-        let mut server1 = DataChannel::for_key(1, &keys_for(1), 7, false);
+        let mut client = DataKeys::new(&keys_for(0), Some(7), true);
+        let mut server0 = DataChannel::for_key(0, &keys_for(0), Some(7), false);
+        let mut server1 = DataChannel::for_key(1, &keys_for(1), Some(7), false);
         let old = sealed(&mut server0, b"old");
         client.install(1, &keys_for(1));
         assert_eq!(client.send_key_id(), 0, "sending stays on the old key");
@@ -557,13 +624,13 @@ mod tests {
     #[test]
     fn sending_moves_on_switch_or_first_packet_on_the_new_key_never_back() {
         let now = Instant::now();
-        let mut client = DataKeys::new(&keys_for(0), 7, true);
+        let mut client = DataKeys::new(&keys_for(0), Some(7), true);
         client.install(1, &keys_for(1));
         let mut out = Vec::new();
         client.seal(b"x", &mut out).unwrap();
         assert_eq!(split_header(out[0]).1, 0);
         // An inbound packet on the new key moves sending to it.
-        let mut server1 = DataChannel::for_key(1, &keys_for(1), 7, false);
+        let mut server1 = DataChannel::for_key(1, &keys_for(1), Some(7), false);
         client.open(&sealed(&mut server1, b"hi"), now).unwrap();
         assert_eq!(client.send_key_id(), 1);
         client.seal(b"x", &mut out).unwrap();
@@ -582,7 +649,7 @@ mod tests {
 
     #[test]
     fn retiring_the_send_key_moves_sending_to_the_oldest_remaining_key() {
-        let mut k = DataKeys::new(&keys_for(0), 7, true);
+        let mut k = DataKeys::new(&keys_for(0), Some(7), true);
         k.install(1, &keys_for(1));
         k.retire(0);
         assert_eq!(k.send_key_id(), 1);
@@ -594,7 +661,7 @@ mod tests {
 
     #[test]
     fn packet_id_trigger_and_handover_on_exhaustion() {
-        let mut k = DataKeys::new(&keys_for(0), 7, true);
+        let mut k = DataKeys::new(&keys_for(0), Some(7), true);
         assert!(!k.wants_renegotiation());
         k.keys[0].next_tx_id = RENEGOTIATE_AT_PACKET_ID - 1;
         let mut out = Vec::new();
