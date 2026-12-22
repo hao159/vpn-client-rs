@@ -60,7 +60,8 @@ fn allow() -> ([Ipv4Net; 2], [Ipv6Net; 2]) {
 /// Oracles: a call that returns no event has consumed its whole input; and every
 /// received data, probe, reply or keepalive record re-encodes through the codec to
 /// exactly the bytes it was read from. The record encoding is canonical: the magic, the
-/// length, the type and a zero byte, then the body.
+/// length, the type and a zero byte, then the body. An IPv4-only codec reports an IPv6
+/// record but never sends one.
 pub fn anyconnect_stream(data: &[u8]) {
     let [mode, read_size, stream @ ..] = data else {
         return;
@@ -84,7 +85,7 @@ pub fn anyconnect_stream(data: &[u8]) {
             record.extend_from_slice(&read[offset..read.len() - rest.len()]);
             match result {
                 Ok(Some(event)) => {
-                    round_trip(&mut cstp, &event, &record);
+                    round_trip(&mut cstp, mode & 1 != 0, &event, &record);
                     record.clear();
                 }
                 Ok(None) => assert!(rest.is_empty(), "no event, yet input left unconsumed"),
@@ -95,7 +96,7 @@ pub fn anyconnect_stream(data: &[u8]) {
     let _ = cstp.finish();
 }
 
-fn round_trip(cstp: &mut Cstp, event: &Event, wire: &[u8]) {
+fn round_trip(cstp: &mut Cstp, dual_stack: bool, event: &Event, wire: &[u8]) {
     let outbound = match event {
         Event::Ipv4(packet) => Outbound::Ipv4(packet),
         Event::Ipv6(packet) => Outbound::Ipv6(packet),
@@ -104,6 +105,10 @@ fn round_trip(cstp: &mut Cstp, event: &Event, wire: &[u8]) {
         Event::Keepalive => Outbound::Keepalive,
         Event::Configured(_) | Event::Disconnect | Event::Terminated => return,
     };
+    if matches!(event, Event::Ipv6(_)) && !dual_stack {
+        assert!(cstp.encode(outbound).is_err());
+        return;
+    }
     let encoded = cstp
         .encode(outbound)
         .expect("a received record re-encodes within the same MTU");

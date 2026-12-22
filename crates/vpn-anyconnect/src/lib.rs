@@ -60,7 +60,8 @@ pub enum Event {
     Configured(Parameters),
     /// One uncompressed IPv4 packet. No checksum or address policy here.
     Ipv4(Vec<u8>),
-    /// One uncompressed IPv6 packet on a dual-stack channel.
+    /// One uncompressed IPv6 packet. A gateway may send one on an IPv4-only channel
+    /// too, where it belongs to nobody and must be dropped.
     Ipv6(Vec<u8>),
     /// Peer detection request. Send a reply with the same payload.
     Probe(Vec<u8>),
@@ -183,7 +184,9 @@ impl Cstp {
         }
         let body = &self.pending[HEADER..];
         let event = match self.pending[6] {
-            0 if self.dual_stack && body.first().is_some_and(|b| b >> 4 == 6) => {
+            // Also without IPv6 in the tunnel: a gateway's kernel announces itself on its
+            // tunnel device over IPv6 link-local addresses. The caller drops it.
+            0 if body.first().is_some_and(|b| b >> 4 == 6) => {
                 check_ipv6(body)?;
                 Event::Ipv6(body.to_vec())
             }
