@@ -12,7 +12,9 @@ use rustls::ClientConfig;
 use zeroize::Zeroizing;
 
 use crate::config::ControlAuthConfig;
-use crate::control::{ControlChannel, RekeyTimers, server_key_method_2_len};
+use crate::control::{
+    ControlChannel, RekeyTimers, options_name_our_cipher, server_key_method_2_len,
+};
 use crate::control_auth::ControlAuth;
 use crate::data::{DataChannel, OCC_EXIT, OCC_MAGIC, PING_MAGIC};
 use crate::push;
@@ -70,10 +72,13 @@ pub fn openvpn_push(data: &[u8]) {
     let _ = push::parse_update(&text);
 }
 
-/// Runs the server key method 2 length parser on `data`; in production it sees TLS
-/// plaintext only after the handshake.
+/// Runs the server key method 2 length parser on `data`, and the search for the cipher in
+/// the options of a complete message; in production they see TLS plaintext only after the
+/// handshake.
 pub fn openvpn_key_method(data: &[u8]) {
-    let _ = server_key_method_2_len(data);
+    if let Ok(Some(len)) = server_key_method_2_len(data) {
+        let _ = options_name_our_cipher(&data[..len]);
+    }
 }
 
 /// The wrappings [`openvpn_control_auth`] tries, all with the key of openvpn's unit

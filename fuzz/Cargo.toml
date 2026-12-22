@@ -280,6 +280,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "ppp_chap"
+path = "fuzz_targets/ppp_chap.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "esp_transport_open"
 path = "fuzz_targets/esp_transport_open.rs"
 test = false

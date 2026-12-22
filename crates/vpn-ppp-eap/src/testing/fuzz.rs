@@ -13,7 +13,7 @@ use std::sync::OnceLock;
 use rustls::ServerConnection;
 
 use super::{credentials, server};
-use crate::{Action, Peer, PeerFactory};
+use crate::{Action, ChapAction, ChapCredentials, ChapPeer, Peer, PeerFactory};
 
 /// The EAP-TLS fragment size the seed authenticator uses, smaller than the peer's own,
 /// so a server flight arrives in several length-flagged fragments.
@@ -48,6 +48,55 @@ pub fn ppp_eap_tls(data: &[u8]) {
             Ok(Action::Authenticated(_)) | Err(_) => return,
         }
     }
+}
+
+/// CHAP packets of the authenticator to an MS-CHAPv2 peer with the RFC 2759 §9.2 user,
+/// password and peer challenge, so the success packet of that example is accepted. The
+/// peer is discarded at its first error, as the links do.
+pub fn ppp_chap(data: &[u8]) {
+    static CREDENTIALS: OnceLock<ChapCredentials> = OnceLock::new();
+    let credentials = CREDENTIALS.get_or_init(|| {
+        ChapCredentials::new("User".into(), &"clientPass".to_owned().into())
+            .expect("the example's credentials")
+    });
+    let mut peer = ChapPeer::new(credentials.clone());
+    for packet in records(data) {
+        match peer.step_with(packet, b"!@#$%^&*()_+:3|~") {
+            Ok(ChapAction::Reply(_)) => {}
+            Ok(ChapAction::Authenticated(_)) | Err(_) => return,
+        }
+    }
+}
+
+/// The RFC 2759 §9.2 exchange with a repeated challenge, a refusal, a wrong authenticator
+/// and a second challenge.
+fn chap_seeds() -> Vec<Vec<u8>> {
+    let packet = |code: u8, id: u8, body: &[u8]| {
+        let len = u16::try_from(4 + body.len()).expect("a short packet");
+        [&[code, id][..], &len.to_be_bytes(), body].concat()
+    };
+    let challenge = |id| {
+        let value = [
+            0x5b, 0x5d, 0x7c, 0x7d, 0x7b, 0x3f, 0x2f, 0x3e, 0x3c, 0x2c, 0x60, 0x21, 0x32, 0x26,
+            0x26, 0x28,
+        ];
+        packet(1, id, &[&[16][..], &value, b"router"].concat())
+    };
+    let success = |id| {
+        packet(
+            3,
+            id,
+            b"S=407A5589115FD0D6209F510FE9C04566932CDA56 M=Welcome",
+        )
+    };
+    vec![
+        framed(&[challenge(7), challenge(7), success(7)]),
+        framed(&[challenge(7), packet(4, 7, b"E=691 R=0 C=0 V=3 M=no")]),
+        framed(&[challenge(7), success(8)]),
+        framed(&[challenge(7), packet(3, 7, &[b'0'; 44])]),
+        framed(&[challenge(7), challenge(8)]),
+        framed(&[success(1)]),
+    ]
 }
 
 fn record(bytes: &[u8]) -> Vec<u8> {
@@ -158,6 +207,7 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
     inputs
         .into_iter()
         .map(|input| ("ppp_eap_tls", input))
+        .chain(chap_seeds().into_iter().map(|input| ("ppp_chap", input)))
         .collect()
 }
 
@@ -179,11 +229,17 @@ mod tests {
     }
 
     #[test]
-    fn eap_tls_entry_survives_seeds_and_junk() {
-        let seeds: Vec<Vec<u8>> = seeds().into_iter().map(|(_, input)| input).collect();
-        assert!(seeds.len() >= 5);
-        for input in seeds.iter().chain(&adversarial()) {
-            ppp_eap_tls(input);
+    fn both_entries_survive_seeds_and_junk() {
+        for (target, entry) in [
+            ("ppp_eap_tls", ppp_eap_tls as fn(&[u8])),
+            ("ppp_chap", ppp_chap),
+        ] {
+            let seeds = seeds().into_iter().filter(|(name, _)| *name == target);
+            let seeds: Vec<Vec<u8>> = seeds.map(|(_, input)| input).collect();
+            assert!(seeds.len() >= 5);
+            for input in seeds.iter().chain(&adversarial()) {
+                entry(input);
+            }
         }
     }
 
