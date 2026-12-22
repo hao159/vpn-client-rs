@@ -2,7 +2,7 @@
 # Drives the MikroTik RouterOS interop lab (README.md beside this file).
 #
 #   lab.sh keys                  create missing client keys and passwords
-#   lab.sh provision <part>...   import base, wireguard, openvpn, ipsec into the routers
+#   lab.sh provision <part>...   base, certs, wireguard, openvpn, radius, ipsec, sstp, in that order
 #   lab.sh profiles              write the client profiles the live tests load
 #   lab.sh backup                export both routers into $LAB_DIR/backups
 #   lab.sh cleanup               remove every "vpnrs:" object from both routers
@@ -16,7 +16,7 @@ LAB_DIR="${VPNRS_LAB_DIR:-$HOME/vpnrs-lab}"
 SSH_CONFIG="${VPNRS_LAB_SSH_CONFIG:-$HOME/.ssh/config.vpnrs-lab}"
 ENDPOINT="${VPNRS_LAB_ENDPOINT:-10.222.1.240}"
 SECRETS="$LAB_DIR/secrets"
-PROFILES="$LAB_DIR/profiles"
+PROFILES="${VPNRS_LAB_PROFILES:-$LAB_DIR/profiles}"
 
 ros() { ssh -F "$SSH_CONFIG" -o BatchMode=yes "$@"; }
 
@@ -51,7 +51,54 @@ cmd_keys() {
     new_secret OVPN_PASSWORD random_word
     new_secret EAP_PASSWORD random_word
     new_secret RADIUS_SECRET random_word
+    new_secret WRONG_PASSWORD random_word
+    cmd_pki
     echo "secrets in $SECRETS"
+}
+
+PKI="$LAB_DIR/pki"
+
+issue() {
+    # issue NAME CA EXT CN [openssl x509 validity options...]: an ECDSA P-256 leaf (RSA
+    # 3072 with KEY_ALG=rsa) signed by CA (a name under $PKI), or self-signed for "self".
+    local name="$1" ca="$2" ext="$3" cn="$4"; shift 4
+    [ -s "$PKI/$name.pem" ] && return 0
+    if [ "${KEY_ALG:-ec}" = rsa ]; then
+        (umask 077; openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$PKI/$name.key")
+    else
+        (umask 077; openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$PKI/$name.key")
+    fi
+    printf '%b\n' "$ext" > "$PKI/$name.ext"
+    if [ "$ca" = self ]; then
+        openssl req -x509 -new -key "$PKI/$name.key" -subj "/CN=$cn" -days 825 \
+            -extensions v3 -config <(printf '[req]\ndistinguished_name=dn\n[dn]\n[v3]\n'; cat "$PKI/$name.ext") \
+            -out "$PKI/$name.pem" 2>/dev/null
+    else
+        [ $# -gt 0 ] || set -- -days 825
+        openssl req -new -key "$PKI/$name.key" -subj "/CN=$cn" -out "$PKI/$name.csr"
+        openssl x509 -req -in "$PKI/$name.csr" -CA "$PKI/$ca.pem" -CAkey "$PKI/$ca.key" \
+            -CAcreateserial -extfile "$PKI/$name.ext" "$@" -out "$PKI/$name.pem"
+        rm -f "$PKI/$name.csr"
+    fi
+    rm -f "$PKI/$name.ext"
+}
+
+cmd_pki() {
+    mkdir -p "$PKI" && chmod 700 "$PKI"
+    local ca='basicConstraints=critical,CA:true\nkeyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash'
+    local server='basicConstraints=CA:false\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName='
+    local client='basicConstraints=CA:false\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=clientAuth\nsubjectAltName='
+    issue ca self "$ca" "vpnrs lab CA"
+    issue rogue-ca self "$ca" "vpnrs rogue CA"
+    issue server ca "${server}DNS:vpn.vpnrs.test" vpn.vpnrs.test
+    # RouterOS SSTP offers only RSA cipher suites, so its HTTPS certificate is RSA.
+    KEY_ALG=rsa issue server-rsa ca \
+        "${server/digitalSignature/digitalSignature,keyEncipherment}DNS:vpn.vpnrs.test" vpn.vpnrs.test
+    issue radius ca "${server}DNS:radius.vpnrs.test" radius.vpnrs.test
+    issue alice ca "${client}email:alice@vpnrs.test" alice@vpnrs.test
+    issue mallory rogue-ca "${client}email:mallory@vpnrs.test" mallory@vpnrs.test
+    issue expired ca "${client}email:expired@vpnrs.test" expired@vpnrs.test \
+        -not_before 20250101000000Z -not_after 20250201000000Z
 }
 
 render() {
@@ -81,12 +128,45 @@ push() {
     ros "$host" "/file remove [find name=$name]"
 }
 
+upload_certs() {
+    # The lab CA, and the ECDSA and RSA server certificates with their keys, as
+    # vpnrs-ca, vpnrs-server and vpnrs-server-rsa.
+    local cert
+    [ "$(ros vpn-lab ':put [:len [/certificate find name~"^vpnrs-"]]' | tr -d '\r')" = 3 ] && return 0
+    scp -q -F "$SSH_CONFIG" "$PKI/ca.pem" "vpn-lab:vpnrs-ca.pem"
+    ros vpn-lab ':if ([:len [/certificate find name=vpnrs-ca]] = 0) do={
+        /certificate import file-name=vpnrs-ca.pem name=vpnrs-ca passphrase="" trusted=yes }' >/dev/null
+    for cert in server server-rsa; do
+        scp -q -F "$SSH_CONFIG" "$PKI/$cert.pem" "vpn-lab:vpnrs-$cert.pem"
+        scp -q -F "$SSH_CONFIG" "$PKI/$cert.key" "vpn-lab:vpnrs-$cert.key"
+        ros vpn-lab ":if ([:len [/certificate find name=vpnrs-$cert]] = 0) do={
+            /certificate import file-name=vpnrs-$cert.pem name=vpnrs-$cert passphrase=\"\";
+            /certificate import file-name=vpnrs-$cert.key name=vpnrs-$cert passphrase=\"\" }" >/dev/null
+    done
+    ros vpn-lab '/file remove [find name~"^vpnrs-"]' >/dev/null
+    ros vpn-lab '/certificate print terse where name~"^vpnrs-"'
+}
+
+provision_radius() {
+    # Certificates by scp, secrets inside the script on stdin: never on a command line.
+    ssh -F "$SSH_CONFIG" -o BatchMode=yes lab-radius 'install -d -m 700 /root/vpnrs-certs'
+    scp -q -F "$SSH_CONFIG" "$PKI/ca.pem" "$PKI/radius.pem" "$PKI/radius.key" lab-radius:/root/vpnrs-certs/
+    {
+        printf "RADIUS_SECRET='%s'\nEAP_PASSWORD='%s'\nNAS_ADDRESS='%s'\nTEST_CLIENT='%s'\n" \
+            "$(secret RADIUS_SECRET)" "$(secret EAP_PASSWORD)" "${VPNRS_LAB_NAS:-10.222.1.241}" \
+            "${VPNRS_LAB_TEST_HOST:-}"
+        cat "$here/radius-setup.sh"
+    } | ssh -F "$SSH_CONFIG" -o BatchMode=yes lab-radius 'sh -s'
+}
+
 cmd_provision() {
     local part
     for part in "$@"; do
         case "$part" in
             base) push ips-lab "$here/ips-lab.rsc"; push vpn-lab "$here/vpn-lab-base.rsc" ;;
-            wireguard|openvpn|ipsec) push vpn-lab "$here/vpn-lab-$part.rsc" ;;
+            certs) upload_certs ;;
+            wireguard|openvpn|ipsec|sstp) push vpn-lab "$here/vpn-lab-$part.rsc" ;;
+            radius) provision_radius ;;
             *) echo "unknown part $part" >&2; exit 2 ;;
         esac
     done
@@ -121,6 +201,41 @@ wg_profile() {
     } | write_file 644 "$PROFILES/$name.toml"
 }
 
+ovpn_profile() {
+    # ovpn_profile NAME PORT CA_FILE SERVER_NAME PASSWORD_FILE
+    {
+        echo 'protocol = "openvpn"'
+        echo
+        echo '[openvpn]'
+        echo "remotes = [\"$ENDPOINT:$2\"]"
+        echo "ca_file = \"$3\""
+        echo "verify_x509_name = \"$4\""
+        echo
+        echo '[openvpn.user_auth]'
+        echo 'username = "vpnrs-ovpn"'
+        echo "password_file = \"$5\""
+    } | write_file 644 "$PROFILES/$1.toml"
+}
+
+ipsec_profile() {
+    # ipsec_profile NAME CA_FILE GATEWAY_ID PASSWORD_FILE [EXTRA_LINE]
+    {
+        echo 'protocol = "ipsec"'
+        echo
+        echo '[ipsec]'
+        echo "gateway = \"$ENDPOINT:4500\""
+        echo "gateway_id = \"$3\""
+        echo "ca_file = \"$2\""
+        echo 'eap_identity = "alice@vpnrs.test"'
+        echo "password_file = \"$4\""
+        echo 'dpd_interval_secs = 15'
+        # Diagnostic only: RouterOS has no AES-GCM IKE SA, and the default offer has
+        # nothing else. This adds AES-CBC/HMAC-SHA2 (and FortiGate's RSA-SHA1 AUTH).
+        [ -z "${VPNRS_LAB_IPSEC_COMPAT:-}" ] || echo 'fortigate_compat = true'
+        [ -z "${5:-}" ] || echo "$5"
+    } | write_file 644 "$PROFILES/$1.toml"
+}
+
 cmd_profiles() {
     mkdir -p "$PROFILES" && chmod 700 "$PROFILES"
     local split='"10.77.10.0/24", "172.30.50.0/24"'
@@ -129,6 +244,46 @@ cmd_profiles() {
     wg_profile wg-psk WG_B_KEY 10.77.10.3 "$split" WG_B_PSK
     wg_profile wg-wrong-psk WG_B_KEY 10.77.10.3 "$split" WG_WRONG_PSK
     wg_profile wg-unknown-key WG_ROGUE_KEY 10.77.10.4 "$split"
+    if ros vpn-lab ':put [:len [/interface ovpn-server server find comment="vpnrs: openvpn"]]' | grep -qv '^0'; then
+        cp "$PKI/ca.pem" "$PROFILES/lab-ca.pem"; cp "$PKI/rogue-ca.pem" "$PROFILES/rogue-ca.pem"
+        chmod 644 "$PROFILES/lab-ca.pem" "$PROFILES/rogue-ca.pem"
+        cp "$SECRETS/OVPN_PASSWORD" "$PROFILES/ovpn.pass"; cp "$SECRETS/WRONG_PASSWORD" "$PROFILES/wrong.pass"
+        chmod 600 "$PROFILES/ovpn.pass" "$PROFILES/wrong.pass"
+        ovpn_profile ovpn-split 1194 lab-ca.pem vpn.vpnrs.test ovpn.pass
+        ovpn_profile ovpn-full 1195 lab-ca.pem vpn.vpnrs.test ovpn.pass
+        ovpn_profile ovpn-wrong-password 1194 lab-ca.pem vpn.vpnrs.test wrong.pass
+        ovpn_profile ovpn-rogue-ca 1194 rogue-ca.pem vpn.vpnrs.test ovpn.pass
+        ovpn_profile ovpn-wrong-name 1194 lab-ca.pem other.vpnrs.test ovpn.pass
+    fi
+    if ros vpn-lab ':put [:len [/ip ipsec identity find comment="vpnrs: ipsec"]]' | grep -qv '^0'; then
+        cp "$PKI/ca.pem" "$PROFILES/lab-ca.pem"; cp "$PKI/rogue-ca.pem" "$PROFILES/rogue-ca.pem"
+        chmod 644 "$PROFILES/lab-ca.pem" "$PROFILES/rogue-ca.pem"
+        cp "$SECRETS/EAP_PASSWORD" "$PROFILES/eap.pass"; cp "$SECRETS/WRONG_PASSWORD" "$PROFILES/wrong.pass"
+        chmod 600 "$PROFILES/eap.pass" "$PROFILES/wrong.pass"
+        ipsec_profile ipsec-split lab-ca.pem vpn.vpnrs.test eap.pass
+        ipsec_profile ipsec-wrong-password lab-ca.pem vpn.vpnrs.test wrong.pass
+        ipsec_profile ipsec-rogue-ca rogue-ca.pem vpn.vpnrs.test eap.pass
+        ipsec_profile ipsec-wrong-id lab-ca.pem other.vpnrs.test eap.pass
+    fi
+    if ros vpn-lab ':put [/interface sstp-server server get enabled]' | grep -q true; then
+        cp "$PKI/ca.pem" "$PROFILES/lab-ca.pem"; chmod 644 "$PROFILES/lab-ca.pem"
+        cp "$PKI/alice.pem" "$PROFILES/alice.pem"; chmod 644 "$PROFILES/alice.pem"
+        cp "$PKI/alice.key" "$PROFILES/alice.key"; chmod 600 "$PROFILES/alice.key"
+        {
+            echo 'protocol = "sstp"'
+            echo
+            echo '[sstp]'
+            echo "endpoint = \"$ENDPOINT:4443\""
+            echo 'gateway_name = "vpn.vpnrs.test"'
+            echo 'gateway_ca_file = "lab-ca.pem"'
+            echo 'eap_identity = "alice@vpnrs.test"'
+            echo 'eap_server_name = "radius.vpnrs.test"'
+            echo 'eap_ca_file = "lab-ca.pem"'
+            echo 'cert_file = "alice.pem"'
+            echo 'key_file = "alice.key"'
+            echo 'routes = ["172.30.50.0/24"]'
+        } | write_file 644 "$PROFILES/sstp-eap-tls.toml"
+    fi
     echo "profiles in $PROFILES"
 }
 

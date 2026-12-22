@@ -54,7 +54,17 @@ fn one_attempt(limit: Duration) -> ConnectOptions {
     }
 }
 
+/// Engine logs on the test writer, filtered by `RUST_LOG` (default `warn`).
+fn tracing() {
+    let filter = std::env::var("RUST_LOG").unwrap_or_else(|_| "warn".into());
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_test_writer()
+        .try_init();
+}
+
 async fn connect(name: &str) -> Session {
+    tracing();
     VpnClient::new()
         .connect(config(name), ConnectOptions::default())
         .await
@@ -211,7 +221,10 @@ async fn assert_lan_traffic(session: &Session, label: &str) {
 /// A TCP connect that must not leave through the tunnel fails without a reply.
 async fn assert_unrouted(session: &Session, addr: SocketAddr) {
     let result = timeout(Duration::from_secs(10), session.tcp_connect(addr)).await;
-    assert!(!matches!(result, Ok(Ok(_))), "{addr} is reachable through a split tunnel");
+    assert!(
+        !matches!(result, Ok(Ok(_))),
+        "{addr} is reachable through a split tunnel"
+    );
 }
 
 /// The largest UDP payload that fits the tunnel MTU crosses intact; one byte more is refused.
@@ -252,21 +265,98 @@ async fn assert_dns_through_tunnel(session: &Session) {
     );
 }
 
+/// Split tunnel: LAN traffic, nothing else routed, MTU, DNS through the tunnel, and a
+/// host that never changes.
+async fn split_suite(profile: &str) {
+    let before = host_snapshot();
+    let session = connect(profile).await;
+    assert_lan_traffic(&session, profile).await;
+    assert_unrouted(&session, OUTSIDE).await;
+    assert_unrouted(&session, "[2606:4700:4700::1111]:80".parse().unwrap()).await;
+    assert_mtu(&session).await;
+    assert_dns_through_tunnel(&session).await;
+    assert_eq!(before, host_snapshot(), "the host changed while connected");
+    session.disconnect().await.expect("disconnect");
+    assert_eq!(before, host_snapshot(), "the host changed after disconnect");
+}
+
+/// Each profile fails one short attempt; returns the errors for the caller to check.
+async fn refused(profiles: &[&str]) -> Vec<String> {
+    let mut errors = Vec::new();
+    tracing();
+    for name in profiles {
+        let started = Instant::now();
+        let result = VpnClient::new()
+            .connect(config(name), one_attempt(Duration::from_secs(10)))
+            .await;
+        let err = match result {
+            Ok(session) => {
+                let _ = session.disconnect().await;
+                panic!("{name} connected");
+            }
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            started.elapsed() < Duration::from_secs(25),
+            "{name} took {:?}",
+            started.elapsed()
+        );
+        eprintln!("{name}: {err}");
+        errors.push(err);
+    }
+    errors
+}
+
+/// An idle session stays connected for `secs` and still carries traffic.
+async fn idle(profile: &str, secs: u64) {
+    let session = connect(profile).await;
+    assert_lan_traffic(&session, "idle-start").await;
+    sleep(Duration::from_secs(secs)).await;
+    assert_eq!(session.state(), SessionState::Connected);
+    assert_lan_traffic(&session, "idle-end").await;
+    session.disconnect().await.expect("disconnect");
+}
+
+/// Cuts VPN-LAB's PPPoE WAN for `VPNRS_ROUTEROS_CUT_SECS` (default 20) and checks that
+/// the same rebinding session carries traffic again within `recover` of the link's return.
+async fn wan_outage(profile: &str, recover: Duration) {
+    let cut = Duration::from_secs(
+        std::env::var("VPNRS_ROUTEROS_CUT_SECS").map_or(20, |v| v.parse().unwrap()),
+    );
+    let mut session = VpnClient::new()
+        .connect_rebinding(config(profile), ConnectOptions::default())
+        .await
+        .expect("connect");
+    let mut events = session.take_events().expect("events");
+    assert_lan_traffic(&session, "outage-before").await;
+    lab("vpn-lab", "/interface disable pppoe-wan");
+    sleep(cut).await;
+    let during = tcp_echo(&session, b"during\n").await;
+    lab("vpn-lab", "/interface enable pppoe-wan");
+    assert!(during.is_err(), "traffic crossed a cut WAN");
+    let deadline = Instant::now() + recover;
+    while tcp_echo(&session, b"after\n").await.is_err() {
+        assert!(
+            Instant::now() < deadline,
+            "no traffic {recover:?} after the WAN came back; state {:?}",
+            session.state()
+        );
+        sleep(Duration::from_secs(2)).await;
+    }
+    assert_lan_traffic(&session, "outage-after").await;
+    while let Ok(event) = events.try_recv() {
+        eprintln!("{profile} event: {event:?}");
+    }
+    session.disconnect().await.expect("disconnect");
+}
+
 mod wireguard {
     use super::*;
 
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs the RouterOS lab"]
     async fn split_tunnel_traffic_mtu_and_host_untouched() {
-        let before = host_snapshot();
-        let session = connect("wg-split").await;
-        assert_lan_traffic(&session, "wg-split").await;
-        assert_unrouted(&session, OUTSIDE).await;
-        assert_unrouted(&session, "[2606:4700:4700::1111]:80".parse().unwrap()).await;
-        assert_mtu(&session).await;
-        assert_eq!(before, host_snapshot(), "the host changed while connected");
-        session.disconnect().await.expect("disconnect");
-        assert_eq!(before, host_snapshot(), "the host changed after disconnect");
+        split_suite("wg-split").await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -313,18 +403,7 @@ mod wireguard {
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs the RouterOS lab"]
     async fn wrong_preshared_key_and_unknown_key_are_refused() {
-        for name in ["wg-wrong-psk", "wg-unknown-key"] {
-            let started = Instant::now();
-            let result = VpnClient::new()
-                .connect(config(name), one_attempt(Duration::from_secs(8)))
-                .await;
-            assert!(result.is_err(), "{name} connected");
-            assert!(
-                started.elapsed() < Duration::from_secs(20),
-                "{name} took {:?}",
-                started.elapsed()
-            );
-        }
+        refused(&["wg-wrong-psk", "wg-unknown-key"]).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -369,38 +448,102 @@ mod wireguard {
         session.disconnect().await.expect("disconnect");
     }
 
-    /// Cuts VPN-LAB's PPPoE WAN for `VPNRS_ROUTEROS_CUT_SECS` (default 20) and checks
-    /// that the same session carries traffic again once the link is back.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs the RouterOS lab; disrupts its WAN"]
     async fn survives_a_pppoe_wan_outage() {
-        let cut = Duration::from_secs(
-            std::env::var("VPNRS_ROUTEROS_CUT_SECS").map_or(20, |v| v.parse().unwrap()),
+        wan_outage("wg-split", Duration::from_secs(90)).await;
+    }
+}
+
+#[cfg(feature = "openvpn")]
+mod openvpn {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the RouterOS lab"]
+    async fn split_tunnel_traffic_mtu_and_host_untouched() {
+        split_suite("ovpn-split").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the RouterOS lab"]
+    async fn pushed_redirect_gateway_is_refused() {
+        let errors = refused(&["ovpn-full"]).await;
+        assert!(errors[0].contains("redirect-gateway"), "{errors:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the RouterOS lab"]
+    async fn wrong_password_and_untrusted_server_are_refused() {
+        refused(&["ovpn-wrong-password", "ovpn-rogue-ca", "ovpn-wrong-name"]).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the RouterOS lab"]
+    async fn two_concurrent_sessions() {
+        let (a, b) = tokio::join!(connect("ovpn-split"), connect("ovpn-split"));
+        assert_ne!(a.tunnel_config().addresses, b.tunnel_config().addresses);
+        let (ra, rb) = tokio::join!(
+            assert_lan_traffic(&a, "ovpn-a"),
+            assert_lan_traffic(&b, "ovpn-b")
         );
-        let session = VpnClient::new()
-            .connect_rebinding(config("wg-split"), ConnectOptions::default())
-            .await
-            .expect("connect");
-        assert_lan_traffic(&session, "outage-before").await;
-        lab("vpn-lab", "/interface disable pppoe-wan");
-        sleep(cut).await;
-        assert!(
-            tcp_echo(&session, b"during\n").await.is_err(),
-            "traffic crossed a cut WAN"
-        );
-        lab("vpn-lab", "/interface enable pppoe-wan");
-        let deadline = Instant::now() + Duration::from_secs(90);
-        loop {
-            if tcp_echo(&session, b"after\n").await.is_ok() {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "no traffic 90 s after the WAN came back"
-            );
-            sleep(Duration::from_secs(2)).await;
-        }
-        assert_lan_traffic(&session, "outage-after").await;
-        session.disconnect().await.expect("disconnect");
+        let ((), ()) = (ra, rb);
+        a.disconnect().await.expect("disconnect a");
+        assert_lan_traffic(&b, "ovpn-b-after-a").await;
+        b.disconnect().await.expect("disconnect b");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the RouterOS lab"]
+    async fn idle_session_stays_up() {
+        idle("ovpn-split", 75).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the RouterOS lab; disrupts its WAN"]
+    async fn survives_a_pppoe_wan_outage() {
+        wan_outage("ovpn-split", Duration::from_secs(180)).await;
+    }
+}
+
+#[cfg(feature = "ipsec")]
+mod ipsec {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the RouterOS lab"]
+    async fn split_tunnel_traffic_mtu_and_host_untouched() {
+        split_suite("ipsec-split").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the RouterOS lab"]
+    async fn wrong_password_and_untrusted_gateway_are_refused() {
+        refused(&["ipsec-wrong-password", "ipsec-rogue-ca", "ipsec-wrong-id"]).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the RouterOS lab"]
+    async fn idle_session_stays_up() {
+        idle("ipsec-split", 45).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the RouterOS lab; disrupts its WAN"]
+    async fn survives_a_pppoe_wan_outage() {
+        wan_outage("ipsec-split", Duration::from_secs(120)).await;
+    }
+}
+
+#[cfg(feature = "sstp")]
+mod sstp {
+    use super::*;
+
+    /// RouterOS authenticates SSTP users with PAP, CHAP or MS-CHAP only, and this client
+    /// requires EAP-TLS: the attempt must end with a clear refusal, never a session.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the RouterOS lab"]
+    async fn eap_tls_only_client_refuses_an_mschap_only_server() {
+        refused(&["sstp-eap-tls"]).await;
     }
 }

@@ -2,8 +2,8 @@
 # VPN-LAB's PPPoE WAN address, and source-NAT them so replies return the same way.
 # Every object carries a "vpnrs:" comment; cleanup.rsc removes them. Re-importing is a no-op.
 :local wan 100.64.50.10
-:local udpPorts "500,1194,4500,51820,51821"
-:local tcpPorts "443,1194"
+:local udpPorts "500,1194,1195,4500,51820,51821"
+:local tcpPorts "443,1194,4443"
 
 /ip firewall nat
 :if ([:len [find comment="vpnrs: vpn udp dstnat"]] = 0) do={

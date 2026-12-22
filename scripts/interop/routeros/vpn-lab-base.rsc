@@ -9,10 +9,10 @@
 /ip firewall filter
 :local drop [find chain=input comment=INPUT-DROP]
 :if ([:len [find comment="vpnrs: vpn udp in"]] = 0) do={
-  add chain=input action=accept in-interface=pppoe-wan protocol=udp dst-port=500,1194,4500,51820,51821 comment="vpnrs: vpn udp in" place-before=$drop
+  add chain=input action=accept in-interface=pppoe-wan protocol=udp dst-port=500,1194,1195,4500,51820,51821 comment="vpnrs: vpn udp in" place-before=$drop
 }
 :if ([:len [find comment="vpnrs: vpn tcp in"]] = 0) do={
-  add chain=input action=accept in-interface=pppoe-wan protocol=tcp dst-port=443,1194 comment="vpnrs: vpn tcp in" place-before=$drop
+  add chain=input action=accept in-interface=pppoe-wan protocol=tcp dst-port=443,1194,4443 comment="vpnrs: vpn tcp in" place-before=$drop
 }
 :local fdrop [find chain=forward comment=FORWARD-DROP]
 :if ([:len [find comment="vpnrs: tunnel forward"]] = 0) do={

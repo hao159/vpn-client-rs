@@ -22,10 +22,13 @@ for net in $(echo "$allowed" | tr , ' '); do
 done
 
 target=172.30.50.10
-ok=0
-echo "tcp: $(echo ref-tcp | timeout 5 socat - TCP:$target:7)" && ok=$((ok+1))
-echo "udp: $(echo ref-udp | timeout 5 socat -T3 - UDP:$target:7)" && ok=$((ok+1))
-echo "http: $(curl -s -m 5 http://$target/)" && ok=$((ok+1))
-echo "dns: $(dig +short +time=2 +tries=2 @$target target.vpnrs.test)" && ok=$((ok+1))
+fail=0
+check() { # check LABEL EXPECTED ACTUAL
+    if [ "$3" = "$2" ]; then echo "$1: ok"; else echo "$1: FAIL got '$3'"; fail=1; fi
+}
+check tcp ref-tcp "$(echo ref-tcp | timeout 5 socat - TCP:$target:7 || true)"
+check udp ref-udp "$(echo ref-udp | timeout 5 socat -T3 - UDP:$target:7 || true)"
+check http "vpnrs-lab-target 172.30.50.10" "$(curl -s -m 5 http://$target/ || true)"
+check dns 172.30.50.10 "$(dig +short +time=2 +tries=2 @$target target.vpnrs.test || true)"
 wg show wg0 | sed -n 's/^ *\(latest handshake\|transfer\):/\1:/p'
-[ $ok -eq 4 ]
+exit $fail
