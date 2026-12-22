@@ -334,3 +334,83 @@ ends the tunnel after 31 s, not "at once" as the sentence can be read.
 Status: DONE
 Summary: N1, N2 and L1 are closed, so every finding of this review is closed. No new defect found.
 Concerns/Blockers: None. Optional: a test for the Delete of an already replaced ISAKMP SA, and the ADR wording above.
+
+## Review of the loss-recovery fixes
+
+Commits `deec1c0` (IKEv1 quick mode) and `8720fdc` (PPP). By reading only; no test was run. Compared with RFC 2409
+§5.5, RFC 1661 §§4.3, 5.1, 5.8 and 5.9, and current sources of strongSwan (`task_manager_v1.c`, `keymat_v1.c`,
+`quick_mode.c`), a maintained racoon fork (`handler.c`, `isakmp.c`, `isakmp_quick.c`) and pppd (`fsm.c`, `lcp.c`).
+
+Both changes are correct for the loss they address, and neither opens a security hole. One related loss case is still
+fatal, and it also stops reconnecting.
+
+### High: with pppd, losing the peer's LCP Ack still ends the connect, for good
+
+`crates/vpn-l2tp/src/ppp.rs:526-535`, `crates/vpn-ipsec/src/l2tp_session.rs:453-455`, `crates/vpn-core/src/session.rs:418`.
+Proved by reading both sides, not by a test. It existed before these commits.
+
+1. Both sides send a Configure-Request. We acknowledge pppd's. pppd acknowledges ours and is Opened.
+2. That Ack to us is lost. After 3 s we repeat our request, as we should.
+3. An Opened peer must start over (RFC 1661 §4.3). pppd's `fsm_rconfreq` calls `fsm_sconfreq` while still Opened, which
+   calls `lcp_resetci`: it picks a **new magic number** and asks for its original options again. It sends this new
+   request before its Ack to ours.
+4. The options differ from the accepted ones, so we return `PppError::Link`. That becomes `VpnError::Rejected`, which the
+   session treats as terminal. With reconnect enabled, one lost packet therefore stops all further attempts.
+
+In our state (Ack-Sent) RFC 1661 §4.3 says to judge the new request normally. Stock pppd is a supported peer (ADR 0012).
+The RouterOS runs do not show the failure. I do not know whether RouterOS keeps its options or that packet was never lost.
+
+Fix: while `!self.local_acked`, when a request with other options arrives, **clear `peer_request` first** and then run
+the normal option parsing. Keep refusing once `local_acked` is set.
+- Clearing matters. pppd may ask again for options we reject, and authentication must not start on the old acceptance.
+- It allows no downgrade: the exact `auth_option` is still required, and EAP and CHAP are not processed before `local_acked`.
+- Separately, consider mapping `PppError::Link` to `Handshake`, so that a link error is retried. `Authentication` and
+  `Refused` should stay `Rejected`.
+
+Test: acknowledge the peer's request, withhold its Ack, send a request with another magic number plus a compression
+option, expect a Reject, then the reduced request and the Ack, and let authentication finish.
+
+### Low: the tests leave three claims unproved
+
+- **Repeats stop.** `a_lost_confirmation_of_our_quick_mode_is_repeated` proves recovery on the first and on a later pair.
+  It would also pass if the repeats never stopped on ESP, or if giving up at 31 s ended the tunnel. Count the
+  confirmations after an echo, and add a quiet tunnel that lasts longer than 31 s.
+- **Changed options before the link is open.** The LCP test sends them only after `client.lcp()`, so it does not cover the
+  case above.
+- **Echoes.** Only code 9 before opening is tested. Codes 10 and 11 are now also discarded after opening. That is right, but
+  the comment mentions only the first case.
+
+### Checked and sound: `unconfirmed`
+
+- **Set, cleared, given up.** It is set only together with `last`, so the repeated bytes always belong to the newest quick
+  mode of ours. Only authenticated, non-replayed ESP on the newest pair clears it. Giving up does not end the tunnel.
+- **Amplification and replay.** The timer sends at most four copies, at 1, 3, 7 and 15 s. No packet from outside triggers one.
+  The bytes are identical, so no IV or key is reused for other data.
+- **strongSwan.** After the third message it clears its stored answer, so an identical repeat is logged and dropped. It does not
+  send its second message again, so no loop with our own repeat logic. If another message came in between, the repeat fails
+  to parse and may draw an error notify. We act on that only while a quick mode of ours is running, and then only postpone it.
+- **racoon.** It finds the phase 2 entry by message id and ignores the message once established. With the commit bit it
+  resends its stored answer.
+- **Gateway-started quick mode.** Its confirmation proves the gateway has the new pair, so clearing is right. Repeats for our
+  older pair are no longer needed.
+- **ISAKMP SA replaced or deleted, or the newest pair deleted.** The old bytes may go out until 31 s or until ESP arrives on the
+  remaining pair. A gateway without that SA cannot use them. Harmless.
+- **ADR 0013.** The new line matches the code.
+
+### Checked and sound: PPP
+
+- **Same options, new identifier.** Parsing the same bytes again gives the same MRU, magic number and authentication. Only the
+  identifier of the Ack changes. It does not touch `local_acked`, EAP, CHAP or IPCP state.
+- **Codes 9 to 11 before opening.** Discarding matches RFC 1661 §§5.8 and 5.9. pppd does the same for Echo-Requests.
+- **IPCP.** Before the link opens, `Ipcp::receive` already takes a new identifier or address, so a lost IPCP Ack recovers in both
+  directions. After opening, only the accepted options are acknowledged again.
+- **LCP request after `PppLinkControl` took over.** Still fatal (`ppp/link.rs:226-227`). A lost Ack of ours cannot lead there,
+  because the peer does not authenticate before it has that Ack. Only a request delayed past the whole setup could. No change needed.
+
+### Unresolved question
+
+Does RouterOS change its LCP options when it starts over? Dropping only its first LCP Ack in the lab would answer it.
+
+Status: DONE_WITH_CONCERNS
+Summary: Both fixes are correct and open no security hole. A lost LCP Ack from a pppd peer still ends the connect, and as a terminal error.
+Concerns/Blockers: The High finding above, proved by reading only. It is not a regression.
