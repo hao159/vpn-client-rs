@@ -58,9 +58,9 @@ impl ChannelDevice {
     pub(crate) fn push_inbound(&mut self, packet: Bytes, now: Instant) {
         let dropped = if vpn_core::is_plausible_ip_packet(&packet, self.mtu) {
             match self.fragments.push(packet, now) {
-                Inbound::Packet(packet) => {
+                Inbound::Packet { packet, discarded } => {
                     self.rx_queue.push_back(packet);
-                    0
+                    discarded
                 }
                 Inbound::Held { discarded } | Inbound::Refused { discarded } => discarded,
             }

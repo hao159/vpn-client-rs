@@ -7,8 +7,10 @@
 //! here, before smoltcp sees them.
 //!
 //! Memory is bounded whatever the peer sends: the oldest incomplete packet makes room for
-//! a new one. Overlapping fragments discard the packet (RFC 5722 for IPv6; for IPv4 no
-//! sender produces them).
+//! a new one. An overlapping fragment discards what was received of its packet, for both
+//! versions, because no sender produces one. Like Linux, and unlike RFC 5722, nothing
+//! remembers the packet after that, so its later fragments begin a new one. Whoever can
+//! forge a fragment could also have sent it first.
 
 use std::collections::VecDeque;
 
@@ -137,8 +139,9 @@ impl Pending {
 
 /// What to do with an inbound packet.
 pub(crate) enum Inbound {
-    /// A whole packet, as received or joined from fragments.
-    Packet(Bytes),
+    /// A whole packet, as received or joined from fragments; `discarded` fragments of
+    /// other packets were given up.
+    Packet { packet: Bytes, discarded: usize },
     /// A fragment was kept; `discarded` earlier ones were given up.
     Held { discarded: usize },
     /// A fragment was refused; `discarded` counts it and the ones given up with it.
@@ -157,7 +160,12 @@ impl Reassembler {
     /// Takes a plausible IP packet (see [`vpn_core::is_plausible_ip_packet`]).
     pub(crate) fn push(&mut self, packet: Bytes, now: Instant) -> Inbound {
         let (key, fragment) = match parse(packet) {
-            Parsed::Whole(packet) => return Inbound::Packet(packet),
+            Parsed::Whole(packet) => {
+                return Inbound::Packet {
+                    packet,
+                    discarded: 0,
+                };
+            }
             Parsed::Malformed => return Inbound::Refused { discarded: 1 },
             Parsed::Fragment(key, fragment) => (key, fragment),
         };
@@ -168,6 +176,21 @@ impl Reassembler {
             .is_some_and(|oldest| oldest.since + TIMEOUT <= now)
         {
             discarded += self.remove(0);
+        }
+        // An IPv6 packet of a single fragment stands alone, even when its identifier is
+        // that of a packet still incomplete (RFC 6946).
+        if fragment.offset == 0 && !fragment.more {
+            let alone = Pending {
+                key,
+                since: now,
+                fragments: vec![fragment],
+            };
+            return match alone.join() {
+                Some(packet) => Inbound::Packet { packet, discarded },
+                None => Inbound::Refused {
+                    discarded: discarded + 1,
+                },
+            };
         }
         let size = fragment.packet.len();
         let index = self.pending.iter().position(|held| held.key == key);
@@ -190,10 +213,12 @@ impl Reassembler {
         }
         if held.is_complete() {
             let joined = held.join();
-            self.remove(index);
+            let fragments = self.remove(index);
             return match joined {
-                Some(packet) => Inbound::Packet(packet),
-                None => Inbound::Refused { discarded: 1 },
+                Some(packet) => Inbound::Packet { packet, discarded },
+                None => Inbound::Refused {
+                    discarded: discarded + fragments,
+                },
             };
         }
         while self.pending.len() > MAX_PACKETS || self.bytes > MAX_BYTES {
@@ -230,7 +255,17 @@ fn parse(packet: Bytes) -> Parsed {
     }
 }
 
-fn parse_v4(mut packet: Bytes) -> Parsed {
+/// The first `len` bytes. Bytes behind the packet are copied away from rather than cut
+/// off, because a cut keeps the whole buffer in memory and [`MAX_BYTES`] would not count it.
+fn trimmed(packet: Bytes, len: usize) -> Bytes {
+    if len < packet.len() {
+        Bytes::copy_from_slice(&packet[..len])
+    } else {
+        packet
+    }
+}
+
+fn parse_v4(packet: Bytes) -> Parsed {
     // smoltcp reports what is wrong with a packet that does not parse.
     let Ok(ip) = Ipv4Packet::new_checked(&packet[..]) else {
         return Parsed::Whole(packet);
@@ -244,11 +279,11 @@ fn parse_v4(mut packet: Bytes) -> Parsed {
     let key = Key::V4(ip.src_addr(), ip.dst_addr(), ip.next_header(), ip.ident());
     let (data, offset) = (usize::from(ip.header_len()), usize::from(ip.frag_offset()));
     let (more, total) = (ip.more_frags(), usize::from(ip.total_len()));
-    packet.truncate(total);
+    let packet = trimmed(packet, total);
     checked(key, data, packet, offset, more, MAX_LEN - data)
 }
 
-fn parse_v6(mut packet: Bytes) -> Parsed {
+fn parse_v6(packet: Bytes) -> Parsed {
     let Ok(ip) = Ipv6Packet::new_checked(&packet[..]) else {
         return Parsed::Whole(packet);
     };
@@ -259,7 +294,7 @@ fn parse_v6(mut packet: Bytes) -> Parsed {
     }
     let (src, dst) = (ip.src_addr(), ip.dst_addr());
     let total = ip.total_len();
-    packet.truncate(total);
+    let packet = trimmed(packet, total);
     let data = IPV6_HEADER + FRAGMENT_HEADER;
     if packet.len() < data {
         return Parsed::Malformed;
@@ -362,7 +397,7 @@ mod tests {
         fragments
             .into_iter()
             .filter_map(|f| match r.push(f, NOW) {
-                Inbound::Packet(p) => Some(p),
+                Inbound::Packet { packet: p, .. } => Some(p),
                 _ => None,
             })
             .collect()
@@ -480,5 +515,49 @@ mod tests {
         }
         r.clear();
         assert!(is_empty(&r));
+    }
+
+    #[test]
+    fn bytes_behind_a_fragment_are_not_kept() {
+        let mut r = Reassembler::default();
+        for fragments in [v4(1, &payload(1600), 800), v6(1, &payload(1600), 800)] {
+            let len = fragments[0].len();
+            let mut padded = fragments[0].to_vec();
+            padded.resize(9000, 0);
+            let padded = Bytes::from(padded);
+            let buffer = padded.as_ptr_range();
+            assert!(matches!(r.push(padded, NOW), Inbound::Held { .. }));
+            let held = &r.pending.back().unwrap().fragments[0].packet;
+            assert_eq!(held.len(), len);
+            assert!(!buffer.contains(&held.as_ptr()), "holds the padded buffer");
+        }
+    }
+
+    #[test]
+    fn a_single_fragment_packet_leaves_an_incomplete_one_alone() {
+        let mut r = Reassembler::default();
+        let (long, short) = (payload(1600), payload(80));
+        let parts = v6(7, &long, 800);
+        let alone = v6(7, &short, 800).remove(0);
+        let out = joined(&mut r, [parts[0].clone(), alone, parts[1].clone()]);
+        assert_eq!(out.len(), 2);
+        assert_eq!((&out[0][40..], &out[1][40..]), (&short[..], &long[..]));
+        assert!(is_empty(&r));
+    }
+
+    #[test]
+    fn fragments_that_expire_while_a_packet_completes_are_counted() {
+        let mut r = Reassembler::default();
+        joined(&mut r, v4(1, &payload(2400), 800).into_iter().take(2));
+        let new = v4(2, &payload(1600), 800);
+        let later = NOW + Duration::from_secs(20);
+        assert!(matches!(
+            r.push(new[0].clone(), later),
+            Inbound::Held { discarded: 0 }
+        ));
+        let Inbound::Packet { discarded, .. } = r.push(new[1].clone(), NOW + TIMEOUT) else {
+            panic!("the second packet is complete")
+        };
+        assert_eq!(discarded, 2);
     }
 }

@@ -43,8 +43,8 @@ fn client_config(roots: RootCertStore) -> Result<ClientConfig> {
 /// or out-of-place record. Records are not authenticated until decrypted, so an
 /// on-path attacker can cause this by injecting one; it is lost transport, not a
 /// gateway decision. An alert the gateway sent is protected after the handshake and
-/// is not included, nor is a certificate failure. The EAP-TLS peer reports its own
-/// TLS errors without a rustls source, so only the outer stream can match.
+/// is not included, nor is a certificate failure. TLS errors of the EAP-TLS peer lose
+/// their rustls source in [`eap_error`], so only the outer stream can match.
 pub(crate) fn is_unauthenticated_record(error: &Error) -> bool {
     error
         .get_ref()
@@ -66,12 +66,47 @@ pub(crate) fn tls_refusal(error: &Error) -> Option<String> {
     let tls = error.get_ref()?.downcast_ref::<rustls::Error>()?;
     Some(match tls {
         rustls::Error::AlertReceived(rustls::AlertDescription::HandshakeFailure) => {
-            "the gateway accepts none of our cipher suites; this client requires TLS 1.2 with \
-             ECDHE and AES-GCM or ChaCha20-Poly1305, or TLS 1.3"
+            "the gateway probably accepts none of our cipher suites; this client requires TLS \
+             1.2 with ECDHE and AES-GCM or ChaCha20-Poly1305, or TLS 1.3"
                 .into()
         }
-        other => other.to_string(),
+        other => printable(other),
     })
+}
+
+/// An error of the EAP-TLS exchange inside the tunnel. The server that sent it is not the
+/// gateway and may be another machine, and it speaks inside the authenticated outer stream:
+/// its TLS errors are refusals, never damaged transport or a fault of the outer connection.
+pub(crate) fn eap_error(error: Error) -> Error {
+    match error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+    {
+        Some(tls) => Error::new(
+            ErrorKind::PermissionDenied,
+            format!("EAP-TLS: {}", printable(tls)),
+        ),
+        None => error,
+    }
+}
+
+/// The text of a TLS error for a log or terminal. It can quote names from the peer's
+/// certificate, which the peer chooses.
+fn printable(tls: &rustls::Error) -> String {
+    const MAX: usize = 200;
+    let text = tls.to_string();
+    let clean = |c: char| {
+        if c == ' ' || c.is_ascii_graphic() {
+            c
+        } else {
+            '?'
+        }
+    };
+    let mut out: String = text.chars().take(MAX).map(clean).collect();
+    if text.chars().nth(MAX).is_some() {
+        out.push_str("...");
+    }
+    out
 }
 
 /// After the TLS handshake, reports a refused record as an interrupted connection,
@@ -235,6 +270,35 @@ mod tests {
         let expired = rustls::Error::InvalidCertificate(rustls::CertificateError::Expired);
         assert!(tls(expired).unwrap().contains("certificate"));
         assert_eq!(tls_refusal(&Error::from(BAD)), None);
+    }
+
+    #[test]
+    fn names_from_a_certificate_cannot_flood_or_control_the_terminal() {
+        let mut presented = vec!["DnsName(\"a\u{1b}[2J\nerror: forged\u{202e}\")".to_string()];
+        presented.extend((0..900).map(|n| format!("DnsName(\"{n}.test\")")));
+        let error =
+            rustls::Error::InvalidCertificate(rustls::CertificateError::NotValidForNameContext {
+                expected: SERVER.try_into().unwrap(),
+                presented,
+            });
+        let text = tls_refusal(&Error::new(BAD, error)).unwrap();
+        assert!(text.contains(SERVER) && text.len() <= 203, "{text}");
+        assert!(text.chars().all(|c| c == ' ' || c.is_ascii_graphic()));
+    }
+
+    #[test]
+    fn tls_errors_inside_eap_are_refusals_that_do_not_name_the_gateway() {
+        for inner in [
+            rustls::Error::AlertReceived(rustls::AlertDescription::HandshakeFailure),
+            rustls::Error::InvalidMessage(rustls::InvalidMessage::InvalidContentType),
+        ] {
+            let error = eap_error(Error::new(BAD, inner));
+            assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+            assert!(error.to_string().starts_with("EAP-TLS: "));
+            assert!(!is_unauthenticated_record(&error));
+            assert_eq!(tls_refusal(&error), None);
+        }
+        assert_eq!(eap_error(Error::from(BAD)).kind(), BAD);
     }
 
     #[test]

@@ -37,6 +37,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 
 - Fragmented packets inside a tunnel now arrive. A sender fragments there once a gateway has told it that the path is narrower than the tunnel MTU, and the userspace stack dropped every such IPv4 and IPv6 fragment without a sign. With IPsec this lost all large UDP datagrams from the network behind the gateway.
+- SSTP: a TLS error of the authentication server inside EAP-TLS is reported as such and is final. It was blamed on the gateway, and a malformed record was retried as if the connection had been damaged. Names from a certificate are shortened and stripped of control characters in errors.
 - AnyConnect: an IPv6 packet in an IPv4-only tunnel is dropped. It ended the session, and a Linux gateway sends one by itself as soon as its tunnel device is up.
 - OpenVPN: a server that pushes no `peer-id`, such as SoftEther, works. Its data channel uses the older `P_DATA_V1` packets, as the stock client does.
 - SSTP: a TLS refusal names its reason, for example a gateway such as RouterOS 6 that has no AES-GCM cipher suite.

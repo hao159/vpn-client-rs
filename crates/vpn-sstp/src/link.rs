@@ -259,7 +259,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
                 self.send(EAP, response).await?;
                 continue;
             }
-            match peer.step(&packet)? {
+            match peer.step(&packet).map_err(crate::https::eap_error)? {
                 Action::Reply(bytes) => {
                     let response = Zeroizing::new(bytes);
                     self.send(EAP, &response).await?;
