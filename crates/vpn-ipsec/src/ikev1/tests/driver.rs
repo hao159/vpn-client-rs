@@ -288,6 +288,21 @@ async fn a_lost_confirmation_of_our_quick_mode_is_repeated() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn our_confirmation_is_repeated_only_until_the_pair_is_used() {
+    let mut t = start(Behaviour::default()).await;
+    t.echo(b"used at once").await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(t.stop().await.repeats, 0);
+
+    // Nothing arrives on the pair: the repeats end, and the tunnel does not.
+    let mut t = start(Behaviour::default()).await;
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    assert_eq!(t.log().repeats, 4);
+    t.echo(b"still up").await;
+    assert_eq!(t.stop().await.repeats, 4);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_repeated_quick_mode_is_refused_again() {
     let mut t = start(Behaviour::default()).await;
     t.order(Order::RekeyOtherFlow);

@@ -111,6 +111,8 @@ fn config(gateway: SocketAddr) -> IpsecConfig {
 #[derive(Default, Clone, Debug)]
 struct Log {
     main_modes: usize,
+    /// Confirmations of a quick mode that arrived again.
+    repeats: usize,
     quick_modes: usize,
     confirmed: usize,
     probes: usize,
@@ -633,6 +635,7 @@ impl Peer {
             return None;
         }
         if repeated {
+            self.log(|l| l.repeats += 1);
             return None;
         }
         if self.behaviour.quick == Quick::Claim && self.log.lock().unwrap().quick_modes > 0 {
