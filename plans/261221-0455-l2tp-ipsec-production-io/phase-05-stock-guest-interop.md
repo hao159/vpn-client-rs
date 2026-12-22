@@ -91,7 +91,10 @@ Run 5.1–5.4 with stock strongSwan, stock xl2tpd control and the scripted PPP p
   - Write the key and password files with private permissions.
   - Include the IPCP DNS server address in `routes`.
   - Match strongSwan's `remote_ts` port to the profile's `local_port`. The lab `swanctl.conf` uses `udp/45020`, so either use 1701 or set `local_port = 45020`.
-- Client-initiated rekey is not reachable through the public API. `L2tpConfig` carries no lifetimes, and M7 drove client rekeys only from `crates/vpn-ipsec/tests/live_ipsec_steps.rs`. How to split `stock_l2tp_survives_gateway_and_client_rekeys` is a decision for the user before Task 5.2. Do not add a lifetime field to `L2tpConfig` or to the profile.
+- Client-initiated rekey is not reachable through the public API. `L2tpConfig` carries no lifetimes, and M7 drove client rekeys only from `crates/vpn-ipsec/tests/live_ipsec_steps.rs`. The user decided on 2026-12-21 to split the test:
+  - `stock_l2tp_survives_gateway_and_client_rekeys` in `l2tp_stock.rs` keeps the gateway CHILD rekey (at least 2) and the IKE rekey (at least 1) through the public API.
+  - The client CHILD rekey against stock strongSwan is proven by a `vpn-ipsec` integration test (features `l2tp,testing`) with short test lifetimes, run as a second guest binary from `run.sh --stock`.
+  - Do not add a lifetime field to `L2tpConfig` or to the profile.
 - MTU and MRU. This is the first run against pppd's default MRU, CCP, VJ and IPV6CP. The spike used `mtu/mru 1024` and disabled them. Expect the first stock failure here; the risk response below applies. Also check that the inbound data parser accepts xl2tpd's length, sequence and offset bits.
 - NAT case (Task 5.3).
   - The client always forges its NAT source hash, so charon logs the client as NATed on every run. Judge the case by the client error, the absence of IKE_AUTH, and the 1701 counter, not by charon's NAT log line.
