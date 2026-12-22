@@ -11,6 +11,7 @@
 //! - Our requests are retransmitted on [`LIVENESS_WAITS`]; an unanswered one ends the
 //!   tunnel. Every exit tells the gateway to delete the SAs, best effort.
 
+use std::collections::VecDeque;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -38,6 +39,9 @@ use crate::handshake::random;
 const MIN_LIFETIME: Duration = Duration::from_secs(60);
 /// SAs kept at most, of each kind; the oldest goes first.
 const MAX_SAS: usize = 4;
+/// Message ids remembered per ISAKMP SA. A gateway that probes every few seconds uses fewer
+/// within the SA's longest lifetime.
+const MAX_SEEN: usize = 4096;
 
 /// Everything [`run`] needs besides the established SAs.
 pub(crate) struct Params {
@@ -78,6 +82,31 @@ impl Schedule {
 struct Phase1 {
     sa: IsakmpSa,
     schedule: Schedule,
+    /// Message ids of the authentic exchanges the gateway started, oldest first. IKEv1 has
+    /// no other replay protection: the hash of an old message stays valid as long as the SA.
+    seen: VecDeque<u32>,
+}
+
+impl Phase1 {
+    fn new(sa: IsakmpSa, schedule: Schedule) -> Self {
+        Self {
+            sa,
+            schedule,
+            seen: VecDeque::new(),
+        }
+    }
+
+    /// Records the message id of an authentic message; false when it was used before.
+    fn is_fresh(&mut self, message_id: u32) -> bool {
+        if self.seen.contains(&message_id) {
+            return false;
+        }
+        if self.seen.len() == MAX_SEEN {
+            self.seen.pop_front();
+        }
+        self.seen.push_back(message_id);
+        true
+    }
 }
 
 struct Child {
@@ -228,9 +257,16 @@ impl State {
         if let Some((mode, retry)) = &mut self.main
             && now >= retry.resend_at
         {
-            retry.next("main mode")?;
-            let request = mode.request().to_vec();
-            self.send(&request).await?;
+            match retry.next("main mode") {
+                Ok(()) => {
+                    let request = mode.request().to_vec();
+                    self.send(&request).await?;
+                }
+                // Anyone on the path can stall main mode with a forged answer. Dead peer
+                // detection, back on now, tells a stalled exchange from a dead gateway.
+                Err(e) if self.sa().dpd => self.main_mode_failed(&e.to_string()),
+                Err(e) => return Err(e),
+            }
         }
         if let Some((offer, retry)) = &mut self.quick
             && now >= retry.resend_at
@@ -293,6 +329,13 @@ impl State {
         let request = mode.request().to_vec();
         self.main = Some((mode, Retry::new()));
         self.send(&request).await
+    }
+
+    /// The current ISAKMP SA stays in use, and another main mode follows while it lasts.
+    fn main_mode_failed(&mut self, why: &str) {
+        tracing::debug!(why, "the ISAKMP SA was not replaced");
+        self.main = None;
+        self.phase1[0].schedule.retry(Instant::now());
     }
 
     async fn start_quick_mode(&mut self) -> vpn_core::Result<()> {
@@ -385,10 +428,12 @@ impl State {
         match header.exchange {
             exchange::QUICK => self.on_quick_mode(at, header.message_id, first, body).await,
             exchange::INFORMATIONAL => {
-                let sa = &self.phase1[at].sa;
-                match sa.open_informational(&header, first, body) {
-                    Some(payloads) => self.on_informational(at, &payloads).await,
-                    None => Ok(()),
+                let phase1 = &mut self.phase1[at];
+                match phase1.sa.open_informational(&header, first, body) {
+                    Some(payloads) if phase1.is_fresh(header.message_id) => {
+                        self.on_informational(at, &payloads).await
+                    }
+                    _ => Ok(()),
                 }
             }
             _ => Ok(()),
@@ -411,7 +456,15 @@ impl State {
                 let request = mode.request().to_vec();
                 self.send(&request).await
             }
-            Step::Failed(e) => Err(lost(format!("replacing the ISAKMP SA: {e}"))),
+            // The gateway proved the key, and is another one than configured.
+            Step::Failed(e @ VpnError::Rejected(_)) => {
+                Err(lost(format!("replacing the ISAKMP SA: {e}")))
+            }
+            // Nothing authentic said so: the current SAs are as good as before.
+            Step::Failed(e) => {
+                self.main_mode_failed(&e.to_string());
+                Ok(())
+            }
             Step::Done(sa) => {
                 self.main = None;
                 if sa.nat != self.flow.nat {
@@ -420,7 +473,7 @@ impl State {
                 let now = Instant::now();
                 self.alive(now);
                 let schedule = Schedule::new(now, sa.lifetime, &self.rng);
-                self.phase1.insert(0, Phase1 { sa: *sa, schedule });
+                self.phase1.insert(0, Phase1::new(*sa, schedule));
                 self.phase1.truncate(MAX_SAS);
                 tracing::debug!("ISAKMP SA replaced");
                 Ok(())
@@ -477,7 +530,12 @@ impl State {
             }
             return Ok(());
         }
-        match Accepted::new(sa, self.flow, message_id, (first, body), &self.rng)? {
+        let answer = Accepted::new(sa, self.flow, message_id, (first, body), &self.rng)?;
+        if answer.is_some() && !self.phase1[at].is_fresh(message_id) {
+            tracing::debug!("a repeated quick mode was ignored");
+            return Ok(());
+        }
+        match answer {
             None => Ok(()),
             Some(Err(refusal)) => self.informational(refusal).await,
             Some(Ok(accepted)) => {
@@ -570,9 +628,12 @@ impl State {
             .is_some_and(|p| p.sa.is_deleted_by(delete))
         {
             if at == 0 {
-                // Its keys stay readable while the replacement is negotiated.
+                // Its keys stay readable while the replacement is negotiated, and no longer:
+                // the gateway does not answer on it any more.
                 self.quick = None;
-                self.phase1[0].schedule.renew_at = now;
+                let schedule = &mut self.phase1[0].schedule;
+                schedule.renew_at = now;
+                schedule.expire_at = schedule.expire_at.min(now + RETIRED_SA_LINGER);
             } else {
                 self.phase1.remove(at);
             }
@@ -642,14 +703,12 @@ pub(crate) async fn run(established: Established, params: Params) -> vpn_core::R
     let rng = SystemRandom::new();
     let esp =
         EspSa::new(&agreement.child).map_err(|e| VpnError::Engine(format!("esp keys: {e}")))?;
+    let schedule = Schedule::new(since, sa.lifetime, &rng);
     let mut st = State {
         ex: exchanger,
         parties,
         flow,
-        phase1: vec![Phase1 {
-            schedule: Schedule::new(since, sa.lifetime, &rng),
-            sa,
-        }],
+        phase1: vec![Phase1::new(sa, schedule)],
         children: vec![Child {
             esp,
             schedule: Schedule::new(now, agreement.lifetime, &rng),

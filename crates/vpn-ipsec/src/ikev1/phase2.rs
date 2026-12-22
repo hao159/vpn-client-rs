@@ -147,7 +147,8 @@ fn suite(t: &Transform) -> Option<Cipher> {
 /// What the peer's SA payload settles: its SPI, the suite and the lifetime.
 struct Selected {
     number: u8,
-    transform: u8,
+    /// As the peer sent it.
+    transform: Transform,
     spi: [u8; 4],
     cipher: Cipher,
     lifetime: Duration,
@@ -175,7 +176,7 @@ fn select(body: &[u8], only: bool, longest: Duration) -> Option<Selected> {
             let lifetime = t.seconds(attribute::LIFE_TYPE).map(Duration::from_secs);
             Some(Selected {
                 number: p.number,
-                transform: t.number,
+                transform: t.clone(),
                 spi,
                 cipher,
                 lifetime: lifetime.map_or(longest, |l| l.min(longest)),
@@ -204,7 +205,8 @@ fn keymat(sa: &IsakmpSa, cipher: Cipher, spi: [u8; 4], nonces: &[u8]) -> (Secret
     let mut out = Zeroizing::new(Vec::with_capacity(len + 64));
     let mut block: Secret = Zeroizing::new(Vec::new());
     while out.len() < len {
-        block = sa.prf.prf(&sa.skeyid_d, &[&block[..], &seed].concat());
+        let input = Zeroizing::new([&block[..], &seed].concat());
+        block = sa.prf.prf(&sa.skeyid_d, &input);
         out.extend_from_slice(&block);
     }
     let (encr, rest) = out.split_at(cipher.encr_len());
@@ -340,6 +342,13 @@ impl Offer {
         let Some(selected) = select(body, true, self.lifetime) else {
             return Answer::Refused("gateway selected no offered ESP proposal".into());
         };
+        if selected.spi == self.spi {
+            // KEYMAT differs between the directions only by the SPI (RFC 2409 §5.5).
+            return Answer::Refused("gateway chose our own SPI for its side".into());
+        }
+        if wire::all(p, payload::KE).next().is_some() {
+            return Answer::Refused("gateway wants a key exchange nobody offered".into());
+        }
         let ids: Vec<&[u8]> = wire::all(p, payload::ID).collect();
         let flow = &self.flow;
         if !matches!(ids[..], [ci, cr]
@@ -410,11 +419,17 @@ impl Accepted {
             let refusal = phase1::encode_notify(PROTO_ESP, &[], notify::NO_PROPOSAL_CHOSEN, &[]);
             return Ok(Some(Err(refusal)));
         };
-        let spi = inbound_spi(rng)?;
+        // KEYMAT differs between the directions only by the SPI (RFC 2409 §5.5).
+        let spi = loop {
+            let spi = inbound_spi(rng)?;
+            if spi != selected.spi {
+                break spi;
+            }
+        };
         let nr = random::<NONCE_LEN>(rng)?;
-        let chosen = transform(selected.transform, selected.cipher, selected.lifetime);
+        // The transform goes back unchanged (RFC 2408 §4.2); we just renew it sooner.
         let answer = payloads(
-            wire::encode_sa(&proposal(selected.number, spi, vec![chosen])),
+            wire::encode_sa(&proposal(selected.number, spi, vec![selected.transform])),
             &nr,
             [ids[0].to_vec(), ids[1].to_vec()],
             [*flow.remote.ip(), *flow.local.ip()],

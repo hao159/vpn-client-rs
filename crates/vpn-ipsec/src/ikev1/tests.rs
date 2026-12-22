@@ -9,13 +9,14 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
-use vpn_core::{ConnectDeadline, LegacyMechanism, NetstackPackets, SecurityPolicy, packet_channel};
+use vpn_core::{ConnectDeadline, NetstackPackets, SecurityPolicy, packet_channel};
 
 use super::dh::{Group, Share};
 use super::phase1::{self, attribute, notify};
 use super::phase2::Accepted;
 use super::wire::{Header, Raw, Transform};
 use super::*;
+use crate::cbc_hmac;
 use crate::config::IkePresharedKey;
 use crate::esp::EspInbound;
 use crate::esp::EspSa;
@@ -46,6 +47,8 @@ struct Behaviour {
     tamper_phase1: fn(&mut Transform),
     /// Replaces the answer to the client's quick mode.
     quick: Quick,
+    /// Sends unusable copies of its key exchange message ahead of the real one.
+    forge_key_exchange: bool,
     /// Drops the first copy of every message.
     lossy: bool,
     /// Lifetime announced for the ISAKMP SA in message 6.
@@ -60,6 +63,14 @@ enum Quick {
     OtherFlow,
     /// Answers with a hash over other data.
     Forge,
+    /// Answers with the client's SPI as its own.
+    OurSpi,
+    /// Adds a key exchange payload.
+    KeyExchange,
+    /// Announces a lifetime of 600 s in a proper notify.
+    Claim,
+    /// The same, with the notify behind the end of the payload chain.
+    Mislinked,
 }
 
 impl Default for Behaviour {
@@ -74,6 +85,7 @@ impl Default for Behaviour {
             translated: false,
             tamper_phase1: |_| {},
             quick: Quick::Answer,
+            forge_key_exchange: false,
             lossy: false,
             phase1_lifetime: None,
         }
@@ -102,6 +114,12 @@ struct Log {
     acks: Vec<u32>,
     deleted: Vec<u8>,
     payloads: Vec<Vec<u8>>,
+    /// What the client reported, in declaration order.
+    reported: Vec<LegacyMechanism>,
+}
+
+fn reporter() -> LegacyReporter {
+    LegacyReporter::new(mpsc::channel(8).0)
 }
 
 /// What a test tells the running gateway to do.
@@ -114,8 +132,19 @@ enum Order {
     Inform(fn(&IsakmpSa, [u8; 4]) -> Raw),
     /// Send deletes of both SAs whose hash does not verify.
     Forge,
+    /// Send again, unchanged, the n-th message the gateway started an exchange with.
+    Replay(usize),
+    /// Answer main mode with a key exchange value outside its group, or not at all, and
+    /// everything else as before.
+    BreakMainMode(BrokenMainMode),
     /// Stop answering anything.
     Silence,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BrokenMainMode {
+    BadShare,
+    Unanswered,
 }
 
 struct Pending {
@@ -142,6 +171,10 @@ struct Peer {
     /// The answer to each handled message, for retransmissions.
     answers: Vec<(Vec<u8>, Vec<u8>)>,
     silent: bool,
+    broken: Option<BrokenMainMode>,
+    client_key_exchange: Option<Vec<Raw>>,
+    /// The messages that started an exchange.
+    started: Vec<Vec<u8>>,
 }
 
 fn serve(
@@ -170,6 +203,9 @@ fn serve(
         seen: Vec::new(),
         answers: Vec::new(),
         silent: false,
+        broken: None,
+        client_key_exchange: None,
+        started: Vec::new(),
     };
     let task = tokio::spawn(async move {
         let mut buf = vec![0; 65_536];
@@ -239,6 +275,7 @@ impl Peer {
                     &self.rng,
                 )
                 .unwrap();
+                self.started.push(offer.request().to_vec());
                 self.send_ike(offer.request()).await;
                 self.offer = Some(offer);
             }
@@ -246,6 +283,7 @@ impl Peer {
                 let sa = self.sa.as_ref().unwrap();
                 let spi = self.children.last().unwrap().inbound_spi();
                 let message = sa.informational(build(sa, spi), &self.rng).unwrap();
+                self.started.push(message.clone());
                 self.send_ike(&message).await;
             }
             Order::Forge => {
@@ -258,6 +296,8 @@ impl Peer {
                     sa.seal(exchange::INFORMATIONAL, id, &sa.iv(id), &covered, &deletes);
                 self.send_ike(&message).await;
             }
+            Order::Replay(n) => self.send_ike(&self.started[n]).await,
+            Order::BreakMainMode(how) => self.broken = Some(how),
             Order::Silence => self.silent = true,
         }
     }
@@ -300,6 +340,11 @@ impl Peer {
             return;
         }
         if let Some(answer) = self.on_isakmp(message) {
+            if self.behaviour.forge_key_exchange && self.pending_key_exchange(&answer) {
+                for forged in self.forged_key_exchanges(&answer) {
+                    self.send_ike(&forged).await;
+                }
+            }
             self.answers.push((message.to_vec(), answer.clone()));
             self.send_ike(&answer).await;
         }
@@ -308,6 +353,10 @@ impl Peer {
     fn on_isakmp(&mut self, message: &[u8]) -> Option<Vec<u8>> {
         let (header, first, body) = wire::decode(message).unwrap();
         match header.exchange {
+            exchange::MAIN if self.broken == Some(BrokenMainMode::Unanswered) => {
+                self.log(|l| l.main_modes += usize::from(header.cookie_r == [0; 8]));
+                None
+            }
             exchange::MAIN if header.cookie_r == [0; 8] => self.on_offer(&header, first, body),
             exchange::MAIN if !header.encrypted => self.on_key_exchange(first, body),
             exchange::MAIN => self.on_identity(&header, first, body),
@@ -315,6 +364,41 @@ impl Peer {
             exchange::INFORMATIONAL => self.on_informational(&header, first, body),
             other => panic!("exchange {other}"),
         }
+    }
+
+    /// Whether `answer` is the gateway's key exchange message.
+    fn pending_key_exchange(&self, answer: &[u8]) -> bool {
+        let (header, first, _) = wire::decode(answer).unwrap();
+        header.exchange == exchange::MAIN && !header.encrypted && first == payload::KE
+    }
+
+    /// What anyone on the path can make of `genuine` without a key: no NAT detection, the
+    /// client's own nonce or share reflected, another responder cookie.
+    fn forged_key_exchanges(&self, genuine: &[u8]) -> Vec<Vec<u8>> {
+        let (header, first, body) = wire::decode(genuine).unwrap();
+        let (payloads, _) = wire::decode_chain(first, body).unwrap();
+        let build = |header: &Header, payloads: &[Raw]| {
+            wire::encode(header, payloads[0].kind, &wire::encode_chain(payloads))
+        };
+        let undetected: Vec<Raw> = payloads
+            .iter()
+            .filter(|p| p.kind != payload::NAT_D)
+            .cloned()
+            .collect();
+        let reflected = self.client_key_exchange.iter().flat_map(|theirs| {
+            [payload::KE, payload::NONCE].map(|kind| {
+                let mut payloads = payloads.clone();
+                let ours = payloads.iter_mut().find(|p| p.kind == kind).unwrap();
+                ours.body = wire::only(theirs, kind).unwrap().to_vec();
+                build(&header, &payloads)
+            })
+        });
+        let mut other = header;
+        other.cookie_r = [0xee; 8];
+        let mut forged = vec![build(&header, &undetected), build(&other, &payloads)];
+        forged.extend(reflected);
+        assert_eq!(forged.len(), 4);
+        forged
     }
 
     fn on_offer(&mut self, header: &Header, first: u8, body: &[u8]) -> Option<Vec<u8>> {
@@ -368,11 +452,15 @@ impl Peer {
 
     fn on_key_exchange(&mut self, first: u8, body: &[u8]) -> Option<Vec<u8>> {
         let (payloads, _) = wire::decode_chain(first, body).unwrap();
+        self.client_key_exchange = Some(payloads.clone());
         let gxi = wire::only(&payloads, payload::KE).unwrap().to_vec();
         let ni = wire::only(&payloads, payload::NONCE).unwrap();
         let prf = self.behaviour.prf;
         let share = Share::generate(self.behaviour.group, &self.rng).unwrap();
-        let gxr = share.public_value().to_vec();
+        let mut gxr = share.public_value().to_vec();
+        if self.broken == Some(BrokenMainMode::BadShare) {
+            gxr.fill(0);
+        }
         let shared = share.agree(&gxi).unwrap();
         let nr = [7; 20];
         let pending = self.pending.as_mut().unwrap();
@@ -477,6 +565,10 @@ impl Peer {
             self.log(|l| l.confirmed += 1);
             return None;
         }
+        if self.behaviour.quick == Quick::Claim && self.log.lock().unwrap().quick_modes > 0 {
+            // The confirmation; its hash covers the answer as it was sent, not `accepted`'s.
+            return None;
+        }
         self.log(|l| l.quick_modes += 1);
         let mut flow = self.flow(Nat {
             local: self.behaviour.translated,
@@ -504,10 +596,33 @@ impl Peer {
         let port = flow.local.port().to_be_bytes();
         let last = answer.iter().rposition(|p| p.kind == payload::ID).unwrap();
         let mut prefix = id.to_be_bytes();
-        if self.behaviour.quick == Quick::Forge {
-            prefix[0] ^= 1;
-        } else {
-            answer[last].body[2..4].copy_from_slice(&port);
+        let life = [0x80, 1, 0, 1, 0, 2, 0, 4, 0, 0, 2, 0x58];
+        let claim = phase1::encode_notify(PROTO_ESP, &[1; 4], notify::RESPONDER_LIFETIME, &life);
+        match self.behaviour.quick {
+            Quick::Forge => prefix[0] ^= 1,
+            Quick::OurSpi => {
+                let theirs = wire::only(&opened.payloads, payload::SA).unwrap();
+                let spi = wire::decode_sa(theirs).unwrap().remove(0).spi;
+                let mut sa = wire::decode_sa(&answer[0].body).unwrap().remove(0);
+                sa.spi = spi;
+                answer[0].body = wire::encode_sa(&sa);
+            }
+            Quick::KeyExchange => answer.push(Raw::new(payload::KE, [1; 64])),
+            Quick::Claim => answer.push(claim),
+            Quick::Mislinked => {
+                // The first NAT-OA is labelled as the notify, which itself follows the end.
+                answer[last + 1].kind = payload::NOTIFY;
+                let trailing = wire::encode_chain(&[claim]);
+                let chain = [wire::encode_chain(&answer), trailing].concat();
+                let hash = sa.hash(&[&prefix, ni], &chain);
+                let head = [&[payload::SA, 0, 0, 4 + hash.len() as u8][..], &hash].concat();
+                let mut body = [head, chain].concat();
+                body.resize(body.len().next_multiple_of(16), 0);
+                cbc_hmac::encrypt(&sa.encryption_key, &opened.next_iv, &mut body).unwrap();
+                let header = wire::decode(&accepted.reply).unwrap().0;
+                return Some(wire::encode(&header, payload::HASH, &body));
+            }
+            _ => answer[last].body[2..4].copy_from_slice(&port),
         }
         let covered: [&[u8]; 2] = [&prefix, ni];
         Some(

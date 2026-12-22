@@ -19,9 +19,15 @@ async fn start(behaviour: Behaviour) -> Running {
     let (log, orders, gateway) = serve(socket, behaviour);
     let deadline = ConnectDeadline::new(Duration::from_secs(20), Duration::ZERO);
     let exchanger = Exchanger::connect(addr, deadline).await.unwrap();
-    let up = establish(&config(addr), &exchanger, LOCAL_PORT, Lifetimes::default())
-        .await
-        .unwrap_or_else(|e| panic!("{e}"));
+    let up = establish(
+        &config(addr),
+        &exchanger,
+        LOCAL_PORT,
+        Lifetimes::default(),
+        &reporter(),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("{e}"));
     let (packets, engine) = packet_channel(64);
     let (events, event_rx) = mpsc::channel(64);
     let cancel = CancellationToken::new();
@@ -186,6 +192,46 @@ async fn a_gateway_that_stops_answering_a_rekey_ends_the_tunnel() {
         matches!(ended.unwrap(), Err(VpnError::TunnelLost(why)) if why.contains("did not answer"))
     );
     t.gateway.abort();
+}
+
+/// Main mode is not authenticated until it ends, so a broken one says nothing about the
+/// SAs in use: they carry on, and the client tries again while they last.
+#[tokio::test(start_paused = true)]
+async fn a_failed_isakmp_sa_replacement_keeps_the_tunnel_and_is_retried() {
+    for how in [BrokenMainMode::BadShare, BrokenMainMode::Unanswered] {
+        let mut t = start(Behaviour::default()).await;
+        t.order(Order::BreakMainMode(how));
+        // Renewal starts at 85 to 90 % of the hour.
+        tokio::time::sleep(Duration::from_secs(3350)).await;
+        assert!(t.log().main_modes >= 2, "a replacement was tried");
+        t.echo(b"the current SAs still work").await;
+        tokio::time::sleep(Duration::from_secs(200)).await;
+        let why = t.lost().await;
+        assert!(why.contains("expired without a successful"), "{why}");
+    }
+}
+
+/// The hash of an old message stays valid as long as the ISAKMP SA, so only its message id
+/// tells a replay from a new exchange.
+#[tokio::test(start_paused = true)]
+async fn replayed_gateway_messages_change_nothing() {
+    let mut t = start(Behaviour::default()).await;
+    t.order(Order::Rekey);
+    t.settle().await;
+    t.order(Order::Inform(|sa, _| {
+        sa.notify(notify::R_U_THERE, &5u32.to_be_bytes())
+    }));
+    t.settle().await;
+    assert_eq!(t.log().acks, [5]);
+    // The probe draws no second answer. The quick mode draws none either: the gateway's
+    // side would fail on an answer to an exchange it has finished.
+    t.order(Order::Replay(1));
+    t.order(Order::Replay(0));
+    t.settle().await;
+    t.echo(b"after the replays").await;
+    let log = t.stop().await;
+    assert_eq!(log.acks, [5]);
+    assert_eq!(log.quick_modes, 1, "only the client's first");
 }
 
 #[tokio::test(start_paused = true)]

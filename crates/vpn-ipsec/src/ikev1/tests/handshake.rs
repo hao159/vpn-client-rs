@@ -19,11 +19,13 @@ async fn attempt_with(
     let ex = Exchanger::connect(addr, deadline).await.unwrap();
     let mut config = config(addr);
     adjust(&mut config);
-    let result = establish(&config, &ex, LOCAL_PORT, Lifetimes::default()).await;
+    let legacy = reporter();
+    let result = establish(&config, &ex, LOCAL_PORT, Lifetimes::default(), &legacy).await;
     // Lets the gateway read the last message.
     tokio::time::sleep(Duration::from_millis(1)).await;
     task.abort();
-    let log = log.lock().unwrap().clone();
+    let mut log = log.lock().unwrap().clone();
+    log.reported = legacy.used();
     (result, log)
 }
 
@@ -89,6 +91,9 @@ async fn a_gateway_with_another_key_is_never_accepted() {
         "{e:?}"
     );
     assert_eq!(log.quick_modes, 0, "nothing follows an unproven gateway");
+    // It has our proof of the key all the same, to test guesses against.
+    let used = [LegacyMechanism::IkePresharedKey, LegacyMechanism::IkeV1];
+    assert_eq!(log.reported, used);
 }
 
 #[tokio::test(start_paused = true)]
@@ -168,7 +173,9 @@ async fn a_gateway_without_nat_traversal_fails_with_the_reason() {
         nat_t: false,
         ..Behaviour::default()
     };
-    let e = error(attempt(behaviour, 5).await.0);
+    let (result, log) = attempt(behaviour, 5).await;
+    let e = error(result);
+    assert_eq!(log.reported, [LegacyMechanism::IkeV1], "no proof was sent");
     assert!(
         matches!(&e, VpnError::Handshake(m) if m.contains("RFC 3947")),
         "{e:?}"
@@ -180,6 +187,8 @@ async fn refused_or_changed_quick_modes_reject_the_connection() {
     for (quick, reason) in [
         (Quick::Refuse, "NO-PROPOSAL-CHOSEN"),
         (Quick::OtherFlow, "protected UDP flow"),
+        (Quick::OurSpi, "our own SPI"),
+        (Quick::KeyExchange, "key exchange nobody offered"),
     ] {
         let behaviour = Behaviour {
             quick,
@@ -206,6 +215,43 @@ async fn a_quick_mode_answer_with_a_wrong_hash_is_ignored() {
         matches!(&e, VpnError::Handshake(m) if m.contains("authentication hash")),
         "{e:?}"
     );
+}
+
+/// racoon, and RouterOS after it, links the lifetime notify of `proposal-check=claim` to the
+/// wrong payload when it also sends NAT-OA: the payload chain ends before the notify, which
+/// the hash covers. The message is malformed, and is refused rather than guessed at.
+#[tokio::test(start_paused = true)]
+async fn a_lifetime_notify_outside_the_payload_chain_is_refused() {
+    let e = error(attempt(quick(Quick::Mislinked), 5).await.0);
+    assert!(
+        matches!(&e, VpnError::Handshake(m) if m.contains("authentication hash")),
+        "{e:?}"
+    );
+    // The same notify, linked properly.
+    let up = attempt(quick(Quick::Claim), 5)
+        .await
+        .0
+        .expect("established");
+    assert_eq!(up.agreement.lifetime, Duration::from_secs(600));
+}
+
+fn quick(quick: Quick) -> Behaviour {
+    Behaviour {
+        quick,
+        ..Behaviour::default()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn forged_key_exchange_messages_are_passed_over() {
+    let behaviour = Behaviour {
+        forge_key_exchange: true,
+        ..Behaviour::default()
+    };
+    attempt(behaviour, 10)
+        .await
+        .0
+        .expect("the genuine answer counts");
 }
 
 #[tokio::test(start_paused = true)]

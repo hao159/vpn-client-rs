@@ -2,7 +2,8 @@
 //! to an ISAKMP SA, with NAT detection (RFC 3947) and dead peer detection (RFC 3706).
 //!
 //! Nothing before the gateway's HASH_R is authenticated, so an unusable message is ignored
-//! and only explains a later timeout. Aggressive mode, which hands a passive listener a
+//! and only explains a later timeout. The one exception is a key exchange value outside its
+//! group: our secret is used up by then, so the attempt ends and another one may follow. Aggressive mode, which hands a passive listener a
 //! hash of the key to guess against, is not implemented.
 
 use std::fmt;
@@ -145,7 +146,7 @@ impl IsakmpSa {
         first_block(&digest(self.prf, &[&self.phase1_iv, &id]))
     }
 
-    fn hash(&self, prefix: &[&[u8]], covered: &[u8]) -> Secret {
+    pub(super) fn hash(&self, prefix: &[&[u8]], covered: &[u8]) -> Secret {
         let input = [&prefix.concat(), covered].concat();
         self.prf.prf(&self.skeyid_a, &input)
     }
@@ -344,7 +345,8 @@ pub(super) enum Step {
     Send,
     /// The gateway proved the key.
     Done(Box<IsakmpSa>),
-    /// The gateway proved the key but is not the configured one, or a local failure.
+    /// The gateway proved the key but is not the configured one ([`VpnError::Rejected`]),
+    /// or the exchange cannot go on.
     Failed(VpnError),
 }
 
@@ -356,16 +358,20 @@ struct Agreed {
     public_r: Vec<u8>,
 }
 
+struct KeyExchange {
+    /// Of the selection; the rest of the exchange must keep it.
+    cookie_r: [u8; 8],
+    suite: Suite,
+    share: Share,
+    nonce: [u8; NONCE_LEN],
+    dpd: bool,
+}
+
 enum State {
     /// Sent the offer.
     Offered,
     /// Sent our public value and nonce in the selected suite.
-    KeyExchange {
-        suite: Suite,
-        share: Share,
-        nonce: [u8; NONCE_LEN],
-        dpd: bool,
-    },
+    KeyExchange(KeyExchange),
     /// Sent our identity and proof.
     Identity(Box<Agreed>),
     Done,
@@ -566,13 +572,8 @@ impl MainMode {
             State::Offered if !header.encrypted => {
                 self.on_selection(header.cookie_r, first, body, rng)
             }
-            State::KeyExchange {
-                suite,
-                share,
-                nonce,
-                dpd,
-            } if !header.encrypted => {
-                self.on_key_exchange(header.cookie_r, first, body, (suite, share, nonce, dpd))
+            State::KeyExchange(ours) if !header.encrypted && ours.cookie_r == header.cookie_r => {
+                self.on_key_exchange(first, body, ours)
             }
             State::Identity(agreed) if header.encrypted && agreed.sa.owns(&header) => {
                 self.on_identity(first, body, agreed)
@@ -630,38 +631,42 @@ impl MainMode {
                 Raw::new(payload::NAT_D, nat_hash(suite.prf, cookies, unspecified)),
             ],
         );
-        self.state = State::KeyExchange {
+        self.state = State::KeyExchange(KeyExchange {
+            cookie_r,
             suite,
             share,
             nonce,
             dpd: announces(&VENDOR_DPD),
-        };
+        });
         Step::Send
     }
 
-    fn on_key_exchange(
-        &mut self,
-        cookie_r: [u8; 8],
-        first: u8,
-        body: &[u8],
-        (suite, share, ni, dpd): (Suite, Share, [u8; NONCE_LEN], bool),
-    ) -> Step {
+    fn on_key_exchange(&mut self, first: u8, body: &[u8], ours: KeyExchange) -> Step {
         let payloads = wire::decode_chain(first, body)
             .map(|(p, _)| p)
             .unwrap_or_default();
+        // Our own values sent back to us are no answer.
         let (Some(public_r), Some(nr)) = (
-            wire::only(&payloads, payload::KE),
-            wire::only(&payloads, payload::NONCE).filter(|n| (8..=256).contains(&n.len())),
+            wire::only(&payloads, payload::KE).filter(|v| *v != ours.share.public_value()),
+            wire::only(&payloads, payload::NONCE)
+                .filter(|n| (8..=256).contains(&n.len()) && *n != ours.nonce),
         ) else {
             // Most likely the gateway repeating its selection; keep waiting.
-            self.state = State::KeyExchange {
-                suite,
-                share,
-                nonce: ni,
-                dpd,
-            };
+            self.state = State::KeyExchange(ours);
             return Step::Ignore(None);
         };
+        let detections: Vec<&[u8]> = wire::all(&payloads, payload::NAT_D).collect();
+        let [seen, own @ ..] = detections.as_slice() else {
+            self.state = State::KeyExchange(ours);
+            return Step::Ignore(Some("gateway sent no NAT detection".into()));
+        };
+        let KeyExchange {
+            cookie_r,
+            suite,
+            share,
+            nonce: ni,
+            dpd,
+        } = ours;
         let public_i = share.public_value().to_vec();
         let shared = match share.agree(public_r) {
             Ok(shared) => shared,
@@ -669,12 +674,6 @@ impl MainMode {
         };
         let prf = suite.prf;
         let cookies = [&self.cookie_i, &cookie_r];
-        let detections: Vec<&[u8]> = wire::all(&payloads, payload::NAT_D).collect();
-        let [seen, own @ ..] = detections.as_slice() else {
-            return Step::Failed(VpnError::Handshake(
-                "IKEv1 main mode: gateway sent no NAT detection".into(),
-            ));
-        };
         let nat = Nat {
             local: *seen != nat_hash(prf, cookies, self.parties.local),
             peer: !own.contains(&nat_hash(prf, cookies, self.parties.gateway).as_slice()),
