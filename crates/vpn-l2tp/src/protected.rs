@@ -35,7 +35,7 @@ pub enum ProtectedError<E> {
 /// Result of processing a packet under the call's protecting association.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Incoming<P> {
-    /// No delivery to this call, e.g. a packet discarded by ESP.
+    /// No delivery to this call, e.g. a packet discarded by ESP, or one for another tunnel.
     Dropped,
     /// The control plane consumed the packet and no response is needed.
     Consumed,
@@ -177,15 +177,18 @@ impl<T: EspTransport> ProtectedCall<T> {
                 // PPP frames still in flight when the call was disconnected.
                 return Ok(Incoming::Dropped);
             }
-            return self
-                .call
-                .decode_ppp(&frame)
-                .map(|ppp| Incoming::Ppp(ppp.to_owned()))
-                .map_err(ProtectedError::Call);
+            return match self.call.decode_ppp(&frame) {
+                Ok(ppp) => Ok(Incoming::Ppp(ppp.to_owned())),
+                Err(Error::WrongRecipient) => Ok(Incoming::Dropped),
+                Err(error) => Err(ProtectedError::Call(error)),
+            };
         }
         let response = match self.call.receive_control(&frame) {
             Ok(Some(reply)) => self.use_sa(|sa| sa.seal(&reply)).map(Incoming::Reply),
             Ok(None) => Ok(Incoming::Consumed),
+            // A peer that lost our last connection's IPsec SAs, but not yet its L2TP tunnel,
+            // still sends to that tunnel from the same address and port.
+            Err(Error::WrongRecipient) => Ok(Incoming::Dropped),
             Err(error) => Err(ProtectedError::Call(error)),
         };
         if self.call.phase() == Phase::Closed {

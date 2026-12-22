@@ -686,6 +686,38 @@ async fn torn_down(s: Session, lns: Lns) -> vpn_core::Result<()> {
     s.finished().await
 }
 
+/// After a reconnect from the same address, the peer may still send to the tunnel of the
+/// connection before. That is no answer to this one and must not end it.
+#[tokio::test(start_paused = true)]
+async fn messages_for_an_earlier_tunnel_do_not_disturb_the_setup() {
+    // For tunnel 0x7777, session 0x0001: a Hello, a StopCCN and an LCP frame.
+    let hello: &[u8] = &[
+        0xc8, 2, 0, 20, 0x77, 0x77, 0, 0, 0, 9, 0, 9, 0x80, 8, 0, 0, 0, 0, 0, 6,
+    ];
+    let stop: &[u8] = &[
+        0xc8, 2, 0, 38, 0x77, 0x77, 0, 0, 0, 9, 0, 9, 0x80, 8, 0, 0, 0, 0, 0, 4, 0x80, 8, 0, 0, 0,
+        9, 0, 5, 0x80, 10, 0, 0, 0, 1, 0, 1, 0, 0,
+    ];
+    let lcp: &[u8] = &[
+        0, 2, 0x77, 0x77, 0, 1, 0xff, 3, 0xc0, 0x21, 9, 1, 0, 8, 0, 0, 0, 0,
+    ];
+    let (driver, mut peer) = packet_channel(16);
+    let _session = start(driver, eap_tls::identities(true).0);
+    // Before the tunnel, with the tunnel and with the call requested.
+    for (request, reply) in [
+        (message::SCCRQ, SCCRP.to_vec()),
+        (3, ack(1, 2).to_vec()),
+        (10, ICRP.to_vec()),
+    ] {
+        expect_control(&mut peer, request).await;
+        for stale in [hello, stop, lcp] {
+            answer(&peer, stale).await;
+        }
+        answer(&peer, &reply).await;
+    }
+    expect_control(&mut peer, 12).await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn setup_waiting_after_a_zlb_sends_hello_and_gives_up() {
     // The LNS acknowledges the ICRQ with a ZLB and never answers it.

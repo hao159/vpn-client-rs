@@ -298,10 +298,11 @@ impl Call {
     /// Borrow the PPP payload only for this local tunnel and session.
     /// Data sequencing/reordering is not implemented in this profile.
     pub fn decode_ppp<'a>(&self, bytes: &'a [u8]) -> Result<&'a [u8], Error> {
+        let ppp = wire::payload(bytes, self.local)?;
         if self.phase != Phase::Ppp {
             return Err(Error::State);
         }
-        wire::payload(bytes, self.local)
+        Ok(ppp)
     }
 }
 
