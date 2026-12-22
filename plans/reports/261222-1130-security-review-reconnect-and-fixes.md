@@ -294,3 +294,43 @@ Written by the implementer, not the reviewer. N1 is fixed as proposed: the new I
 The test gateway now drops its child SAs when the client deletes the ISAKMP SA, as strongSwan does, and the test fails with
 the earlier code. N2 is fixed: logging happens after the state lock is released. The four ADR points are corrected. This was
 not tested against a live strongSwan IKEv1 gateway.
+
+# Confirmation
+
+Date: 2026-12-22. Commits `2bfba6e` (N1) and `3c8335a` (N2), by reading only. **N1, N2 and L1 are closed.** I found no
+new defect.
+
+**strongSwan moves its child SAs and deletes the old ISAKMP SA about 10 s later**
+(`crates/vpn-ipsec/src/ikev1/driver.rs`):
+
+| When the Delete arrives | Result |
+|---|---|
+| Old SA behind the new one | Only the old SA is removed. ESP pairs and the new SA stay |
+| The same, with a quick mode of ours running | Unaffected: ours always runs on the first SA, and no main mode starts meanwhile |
+| The same, with another main mode running | Only the old SA is removed; the exchange goes on |
+| Old SA still first, because message 6 was lost | The 5 s expiry does not apply while main mode runs. Message 5 is repeated, and on success the old SA goes |
+| It names the only SA | A new main mode starts at once; the ESP pairs keep carrying traffic |
+
+One narrow case remains: the gateway starts a quick mode on the old SA, its confirmation is lost, and the old SA
+is deleted before our repeated answer brings it again. The new pair is then not installed, and the L2TP Hello ends
+the session. It needs three coincidences; I would not add code for it.
+
+**Ignoring the new SA's NAT flags.** Checksums, identities and rekeys all read `flow.nat`; nothing after setup reads
+`sa.nat`. NAT-OA always carries the real addresses and never depended on the flags. A forged difference
+therefore has no effect. If translation really appears during a session, the client still requires a valid or
+zero inner checksum and exact identities. That can drop packets or refuse a child rekey, and the tunnel then
+ends through the L2TP Hello or the child's expiry. It fails closed, and a reconnect detects translation afresh.
+
+**Test gateway.** Fair for N1: child SAs outlive a replaced ISAKMP SA and are dropped when the client deletes one,
+so the earlier code would fail the reworked test. The forged value no longer changes the gateway's own view, which is also
+right. It does not send the later Delete for the old SA, so the first row of the table has no test. Optional.
+
+**N2.** The configuration and the event are still set under the lock, before `Connected` is visible. Both log calls
+now run after it is released.
+
+**ADR 0013.** The corrected lines match the code. One wording point: a silent gateway without dead peer detection
+ends the tunnel after 31 s, not "at once" as the sentence can be read.
+
+Status: DONE
+Summary: N1, N2 and L1 are closed, so every finding of this review is closed. No new defect found.
+Concerns/Blockers: None. Optional: a test for the Delete of an already replaced ISAKMP SA, and the ADR wording above.
