@@ -174,6 +174,9 @@ struct State {
     main: Option<(MainMode, Retry)>,
     quick: Option<(Offer, Retry)>,
     last: Repeatable,
+    /// Repeats the reply in `last` until ESP arrives on the newest SA pair. The gateway has
+    /// no use for the pair before that message, and may wait long before it asks again.
+    unconfirmed: Option<Retry>,
     /// The gateway's quick mode and the request it answers. Our answer is repeated until
     /// the confirmation comes: a gateway that sent one already uses the new SA pair, and
     /// sends it again only when asked.
@@ -241,6 +244,9 @@ impl State {
         if let Some((_, _, retry)) = &self.accepted {
             consider(retry.resend_at);
         }
+        if let Some(retry) = &self.unconfirmed {
+            consider(retry.resend_at);
+        }
         if self.main.is_none() && self.quick.is_none() {
             consider(self.phase1[0].schedule.renew_at);
             consider(self.children[0].schedule.renew_at);
@@ -271,6 +277,16 @@ impl State {
         let current = self.phase1.remove(0);
         self.phase1.retain(|p| now < p.schedule.expire_at);
         self.phase1.insert(0, current);
+        if let Some(retry) = &mut self.unconfirmed
+            && now >= retry.resend_at
+        {
+            if retry.next("quick mode").is_ok() {
+                let reply = self.last.reply.clone();
+                self.send(&reply).await?;
+            } else {
+                self.unconfirmed = None;
+            }
+        }
         if let Some((accepted, _, retry)) = &mut self.accepted
             && now >= retry.resend_at
         {
@@ -414,14 +430,18 @@ impl State {
         };
         let now = Instant::now();
         let Flow { local, remote, .. } = self.flow;
-        match open_udp(
+        let opened = open_udp(
             &mut child.esp,
             local,
             remote,
             datagram,
             now.into_std(),
             checksum,
-        ) {
+        );
+        if matches!(opened, Ok(Some(_))) && self.children[0].esp.inbound_spi() == *spi {
+            self.unconfirmed = None;
+        }
+        match opened {
             Ok(Some(EspInbound::Packet(p))) => {
                 self.alive(now);
                 if self.to_netstack.try_send(Bytes::from(p)).is_err() {
@@ -533,6 +553,7 @@ impl State {
                         reply,
                     };
                     self.install(&agreement)?;
+                    self.unconfirmed = Some(Retry::new());
                 }
             }
             return Ok(());
@@ -555,6 +576,7 @@ impl State {
             {
                 self.alive(Instant::now());
                 self.install(&accepted.agreement)?;
+                self.unconfirmed = None;
             }
             return Ok(());
         }
@@ -758,6 +780,7 @@ pub(crate) async fn run(established: Established, params: Params) -> vpn_core::R
         main: None,
         quick: None,
         last,
+        unconfirmed: Some(Retry::new()),
         accepted: None,
         refused: None,
         liveness: None,

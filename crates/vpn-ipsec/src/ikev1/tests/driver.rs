@@ -270,6 +270,23 @@ async fn a_lost_confirmation_of_the_gateways_rekey_is_asked_for_again() {
     t.stop().await;
 }
 
+/// The gateway cannot use a SA pair before our last message, and may wait long before it
+/// repeats its answer.
+#[tokio::test(start_paused = true)]
+async fn a_lost_confirmation_of_our_quick_mode_is_repeated() {
+    let mut t = start(Behaviour {
+        lose_confirmations: true,
+        ..Behaviour::default()
+    })
+    .await;
+    t.echo(b"the first pair").await;
+    tokio::time::sleep(Duration::from_secs(3600)).await;
+    t.echo(b"a later pair").await;
+    let log = t.stop().await;
+    assert!(log.quick_modes >= 2, "{log:?}");
+    assert_eq!(log.confirmed, log.quick_modes);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_repeated_quick_mode_is_refused_again() {
     let mut t = start(Behaviour::default()).await;

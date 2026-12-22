@@ -43,6 +43,8 @@ struct Behaviour {
     dpd: bool,
     /// Claims to see the client and itself at other addresses.
     translated: bool,
+    /// Lose the first copy of each message that confirms a quick mode.
+    lose_confirmations: bool,
     /// Changes the transform the gateway selects in main mode.
     tamper_phase1: fn(&mut Transform),
     /// Replaces the answer to the client's quick mode.
@@ -83,6 +85,7 @@ impl Default for Behaviour {
             nat_t: true,
             dpd: true,
             translated: false,
+            lose_confirmations: false,
             tamper_phase1: |_| {},
             quick: Quick::Answer,
             forge_key_exchange: false,
@@ -178,6 +181,8 @@ struct Peer {
     /// The one `sa` replaced.
     previous: Option<IsakmpSa>,
     accepted: Option<Accepted>,
+    /// The bodies of the confirmations that arrived, lost ones included.
+    confirmations: Vec<Vec<u8>>,
     offer: Option<Offer>,
     children: Vec<EspSa>,
     seen: Vec<Vec<u8>>,
@@ -217,6 +222,7 @@ fn serve(
         sa: None,
         previous: None,
         accepted: None,
+        confirmations: Vec::new(),
         offer: None,
         children: Vec::new(),
         seen: Vec::new(),
@@ -610,11 +616,23 @@ impl Peer {
             self.children.push(EspSa::new(&agreement.child).unwrap());
             return Some(last);
         }
+        let repeated = self.confirmations.iter().any(|c| c == body);
+        if self.behaviour.lose_confirmations
+            && !repeated
+            && self.accepted.as_ref().is_some_and(|a| a.message_id == id)
+        {
+            self.confirmations.push(body.to_vec());
+            return None;
+        }
         if let Some(accepted) = self.accepted.take_if(|a| a.message_id == id) {
+            self.confirmations.push(body.to_vec());
             assert!(accepted.confirmed_by(sa, first, body));
             self.children
                 .push(EspSa::new(&accepted.agreement.child).unwrap());
             self.log(|l| l.confirmed += 1);
+            return None;
+        }
+        if repeated {
             return None;
         }
         if self.behaviour.quick == Quick::Claim && self.log.lock().unwrap().quick_modes > 0 {
