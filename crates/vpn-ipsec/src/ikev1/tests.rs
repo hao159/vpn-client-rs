@@ -173,8 +173,6 @@ struct Peer {
     rng: SystemRandom,
     pending: Option<Pending>,
     sa: Option<IsakmpSa>,
-    /// The one before, in use again when the client deletes its replacement.
-    previous: Option<IsakmpSa>,
     accepted: Option<Accepted>,
     offer: Option<Offer>,
     children: Vec<EspSa>,
@@ -184,6 +182,7 @@ struct Peer {
     silent: bool,
     lose_answer: bool,
     reflect: bool,
+    forge_nat: bool,
     /// What the client has sent, to send back.
     reflected: Vec<Vec<u8>>,
     broken: Option<BrokenMainMode>,
@@ -212,7 +211,6 @@ fn serve(
         rng: SystemRandom::new(),
         pending: None,
         sa: None,
-        previous: None,
         accepted: None,
         offer: None,
         children: Vec::new(),
@@ -221,6 +219,7 @@ fn serve(
         silent: false,
         lose_answer: false,
         reflect: false,
+        forge_nat: false,
         reflected: Vec::new(),
         broken: None,
         client_key_exchange: None,
@@ -328,7 +327,7 @@ impl Peer {
                 }
             }
             Order::Reflect => self.reflect = true,
-            Order::ForgeNat => self.behaviour.translated = true,
+            Order::ForgeNat => self.forge_nat = true,
             Order::Silence => self.silent = true,
         }
     }
@@ -539,7 +538,7 @@ impl Peer {
         };
         pending.sa = Some((sa, skeyid, gxi, gxr.clone()));
         let hash = |addr: SocketAddr| {
-            let addr = if self.behaviour.translated {
+            let addr = if self.behaviour.translated || self.forge_nat {
                 SocketAddr::new([203, 0, 113, 9].into(), addr.port())
             } else {
                 addr
@@ -588,7 +587,7 @@ impl Peer {
         }
         let (message, iv) = phase1::encrypt(&sa.encryption_key, &sa.phase1_iv, header, &answer);
         sa.phase1_iv = iv;
-        self.previous = self.sa.replace(sa);
+        self.sa = Some(sa);
         Some(message)
     }
 
@@ -699,8 +698,9 @@ impl Peer {
         }
         for delete in wire::all(&payloads, payload::DELETE) {
             self.log(|l| l.deleted.push(delete[4]));
-            if delete[4] == 1 && self.previous.is_some() {
-                self.sa = self.previous.take();
+            // The child SAs belong to the newest ISAKMP SA and go with it, as in strongSwan.
+            if delete[4] == 1 {
+                self.children.clear();
             }
         }
         answer

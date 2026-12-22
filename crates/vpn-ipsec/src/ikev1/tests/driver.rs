@@ -281,18 +281,16 @@ async fn a_repeated_quick_mode_is_refused_again() {
 
 /// Address translation detection is not covered by the proofs of main mode.
 #[tokio::test(start_paused = true)]
-async fn forged_address_detection_in_a_replacement_keeps_the_tunnel() {
-    let t = start(Behaviour::default()).await;
+async fn forged_address_detection_in_a_replacement_changes_nothing() {
+    let mut t = start(Behaviour::default()).await;
     t.order(Order::ForgeNat);
-    tokio::time::sleep(Duration::from_secs(3350)).await;
-    let log = t.log();
-    assert!(log.main_modes >= 2, "a replacement was tried");
-    t.packets.tx.send(Bytes::from_static(b"up")).await.unwrap();
-    t.settle().await;
-    assert_eq!(t.log().payloads, [b"up"], "the current SAs still work");
-    tokio::time::sleep(Duration::from_secs(200)).await;
-    let why = t.lost().await;
-    assert!(why.contains("expired without a successful"), "{why}");
+    for _ in 0..3 {
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        t.echo(b"an hour later").await;
+    }
+    let log = t.stop().await;
+    assert!(log.main_modes >= 4, "{log:?}");
+    assert_eq!(log.confirmed, log.quick_modes);
 }
 
 #[tokio::test(start_paused = true)]

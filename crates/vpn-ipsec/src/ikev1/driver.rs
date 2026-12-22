@@ -494,13 +494,9 @@ impl State {
                 Ok(())
             }
             Step::Done(sa) => {
-                // Detection is not authenticated, so a difference may be forged. If it is
-                // real, the current SAs do not outlive their time.
-                if sa.nat != self.flow.nat {
-                    let (_, delete) = sa.informational(sa.delete(None), &self.rng)?;
-                    self.main_mode_failed("address translation on the path changed");
-                    return self.send(&delete).await;
-                }
+                // `sa.nat` is ignored: detection is not authenticated, so a difference may be
+                // forged, and `flow.nat` stays as first negotiated. The SA itself is
+                // authentic, and deleting it could take the gateway's ESP SAs with it.
                 self.main = None;
                 let now = Instant::now();
                 self.alive(now);
