@@ -59,7 +59,7 @@ over IKEv1.
 | --- | --- |
 | Rekey under traffic, 150 s: WireGuard after two minutes, OpenVPN every 40 s, ESP every minute | pass: about 140 TCP echoes per session without a failure, at most 1 datagram lost, no reconnect, every ESP SA replaced |
 | Client-started IKEv2 rekey, 65 s: ESP every 20 s, IKE SA after 45 s | pass: every ESP and IKE SA replaced, no failed echo |
-| 5 % packet loss each way, while connecting and during 10 rounds of 32 KiB per session | pass: 288 packets dropped, no failed transfer, no reconnect |
+| 5 % packet loss each way, while connecting and during 10 rounds of 32 KiB per session | pass: 295 packets dropped, no failed transfer, no reconnect |
 | WAN down for 20 s | pass: traffic returns within about 4 s of the link |
 | WAN down for 55 s with 10 s dead peer detection, IPsec sessions only | pass: each gives the gateway up, reconnects, and carries traffic within about 6 s of the link |
 | RouterOS drops all IPsec SAs and PPP sessions | pass: every session except WireGuard, which has none to drop, reconnects within about a second |
