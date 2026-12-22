@@ -34,5 +34,7 @@ if [ $# -gt 0 ]; then
     tc qdisc add dev up0 root netem limit 10000 "$@"
     ip netns exec client tc qdisc add dev eth0 root netem limit 10000 "$@"
 fi
-exec ip netns exec client env VPNRS_DEBIAN_PROFILES=/p VPNRS_PATH_PROFILE="$profile" \
+# The library reads a profile only from a directory of the user who runs it.
+cp -r /p /profiles && chown -R 0:0 /profiles && chmod 700 /profiles
+exec ip netns exec client env VPNRS_DEBIAN_PROFILES=/profiles VPNRS_PATH_PROFILE="$profile" \
     /debian_lab --ignored --exact --nocapture "$test"

@@ -647,11 +647,11 @@ mod together {
         let mut session = connect(&name).await;
         let connected = started.elapsed();
         let mut events = session.take_events().expect("events");
-        let (target, mut lost) = (SocketAddr::new(TARGET.into(), 7), 0);
+        let (target, mut lost) = (SocketAddr::new(TARGET.into(), 7), Vec::new());
         for i in 0..100u32 {
             let payload = [i.to_be_bytes().as_slice(), &[b'u'; 400]].concat();
             if !udp_echo_once(&session, target, &payload, Duration::from_secs(1)).await {
-                lost += 1;
+                lost.push(i);
             }
         }
         let bulk: Vec<u8> = (0..256 * 1024).map(|i| (i % 251) as u8).collect();
@@ -665,8 +665,10 @@ mod together {
             }
         }
         println!(
-            "RESULT {name}: connect {connected:.2?}, udp lost {lost}/100, 256 KiB echo {bulk_time:.2?}, reconnects {reconnects}"
+            "RESULT {name}: connect {connected:.2?}, udp lost {}/100, 256 KiB echo {bulk_time:.2?}, reconnects {reconnects}",
+            lost.len()
         );
+        println!("lost datagrams: {lost:?}");
         assert_eq!(session.state(), SessionState::Connected);
         session.disconnect().await.expect("disconnect");
     }

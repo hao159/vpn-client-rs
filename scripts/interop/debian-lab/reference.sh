@@ -104,5 +104,10 @@ check() { if [ "$3" = "$2" ]; then echo "$1: ok"; else echo "$1: FAIL got '$3'";
 check tcp ref-tcp "$(echo ref-tcp | timeout 5 socat - "TCP:$target:7" || true)"
 check udp ref-udp "$(echo ref-udp | timeout 5 socat -T3 - "UDP:$target:7" || true)"
 check http "vpnrs-lab-target 172.30.50.10" "$(curl -s -m 5 "http://$target/" || true)"
+# A 64 MiB download, for comparison with the library's download_rate test.
+if [ -n "${VPNRS_RATE:-}" ]; then
+    curl -s -m 60 -o /dev/null -w '%{speed_download}\n' "http://$target/vpnrs-64m" |
+        awk '{printf "rate: %.0f Mbit/s\n", $1 * 8 / 1e6}'
+fi
 check dns "$target" "$(dig +short +time=2 +tries=2 "@$target" target-eth2.vpnrs.test || true)"
 exit $fail

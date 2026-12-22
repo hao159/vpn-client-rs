@@ -5,5 +5,5 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       wireguard-tools wireguard-go openvpn strongswan-swanctl strongswan-charon \
       libstrongswan-extra-plugins libcharon-extra-plugins libcharon-extauth-plugins eapoltest sstp-client \
-      iproute2 iputils-ping socat curl dnsutils tcpdump ca-certificates procps \
+      iproute2 nftables iputils-ping socat curl dnsutils tcpdump ca-certificates procps \
  && rm -rf /var/lib/apt/lists/*

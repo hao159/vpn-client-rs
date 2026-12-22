@@ -2,15 +2,20 @@
 # Drives the Debian VPN servers of the interop lab.
 #
 #   lab.sh check [SERVER...]        login, sudo, NICs, kernel, disk and clock; changes nothing
+#   lab.sh health [SERVER...]       services, forwarding, and the way to the target
 #   lab.sh keys                     create missing keys and passwords; run it first
 #   lab.sh provision SERVER...      install and configure; safe to run again
+#   lab.sh reset SERVER...          drop every client session
+#   lab.sh backup SERVER...         copy the configuration to $VPNRS_LAB_DIR/backups
+#   lab.sh teardown SERVER...       remove what provision created; packages stay
 #   lab.sh profiles                 write the client profiles the live tests load
 #
 # SERVER is strongswan, openvpn, wireguard, softether, ocserv, libreswan or l2tp; the
 # OpenSSH config names its host vpn-SERVER. SoftEther is compiled in a container here and
-# runs on its host without one. Keys, passwords and the lab CA come from ../routeros/lab.sh keys and stay
+# runs on its host without one. Keys, passwords and the lab CA come from
+# ../routeros/lab.sh keys and stay
 # in $VPNRS_LAB_DIR. They reach a server over SSH into a root-only directory in memory,
-# which is removed afterwards.
+# which is removed afterwards. provision makes a backup first.
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -51,6 +56,43 @@ static_key() {
     echo '-----END OpenVPN Static key V1-----'
 }
 
+units() { # the services that make a server work
+    case "$1" in
+        strongswan) echo strongswan ;;
+        openvpn) echo openvpn-server@vpnrs-cert openvpn-server@vpnrs-password openvpn-server@vpnrs-tls12 ;;
+        wireguard) echo wg-quick@wg-vpnrs ;;
+        softether) echo vpnrs-softether vpnrs-softether-dhcp ;;
+        ocserv) echo ocserv ;;
+        libreswan) echo ipsec ;;
+        l2tp) echo strongswan xl2tpd ;;
+    esac
+}
+
+health() {
+    local octet pool pool6="" files; describe "$1"
+    on "$1" "rc=0; fail() { echo \"$1: \$*\"; rc=1; }
+        for unit in $(units "$1") vpnrs-forward; do systemctl is-active -q \$unit || fail \"\$unit is not active\"; done
+        [ \"\$(cat /proc/sys/net/ipv4/ip_forward)\" = 1 ] || fail 'no forwarding'
+        ip -4 -o address | grep -qF ' $PRIVATE_NET.$octet/24 ' || fail 'no private address'
+        curl -s -m 5 -o /dev/null http://$PRIVATE_NET.10/ || fail 'the target does not answer'
+        [ \"\$(df --output=pcent / | tr -dc 0-9)\" -lt 90 ] || fail 'disk nearly full'
+        [ \$rc = 0 ] && echo '$1: healthy'; exit \$rc"
+}
+
+backup() {
+    local file; mkdir -p "$LAB_DIR/backups" && chmod 700 "$LAB_DIR/backups"
+    file="$LAB_DIR/backups/debian-$1-$(date +%y%m%d-%H%M%S).tgz"
+    # tar reports the directories a server does not have; the archive is still complete.
+    (umask 077; on "$1" 'cd / && sudo tar -czf - etc/vpnrs etc/swanctl etc/strongswan.d etc/ipsec.d \
+        etc/ipsec.conf etc/ipsec.secrets etc/openvpn etc/wireguard etc/ocserv etc/xl2tpd etc/ppp \
+        etc/netplan etc/sysctl.d etc/systemd/system 2>/dev/null || true' > "$file")
+    tar -tzf "$file" >/dev/null && echo "$file"
+}
+
+teardown() {
+    on "$1" 'sudo bash -s' < "$here/teardown.sh"
+}
+
 compile_softether() {
     [ -x "$LAB_DIR/softether/vpnserver" ] && return 0
     local image=vpnrs-softether-stock
@@ -60,9 +102,10 @@ compile_softether() {
 }
 
 provision() {
-    local name="$1" octet pool pool6= files dir=/run/vpnrs-provision rc=0
+    local name="$1" octet pool pool6="" files dir=/run/vpnrs-provision rc=0
     [ "$name" != softether ] || compile_softether
     describe "$name"
+    backup "$name" >/dev/null
     tar -cf - -C "$LAB_DIR" "${files[@]}" -C "$here" base.sh "$name.sh" \
         | on "$name" "sudo sh -c 'rm -rf $dir && install -d -m 700 $dir && tar -xf - --no-same-owner -C $dir'"
     on "$name" "cd / && sudo env PRIVATE_ADDR=$PRIVATE_NET.$octet/24 POOL=$pool ${pool6:+PRIVATE_ADDR6=$PRIVATE_NET6:$octet/64 POOL6=$pool6} sh -c 'cd $dir && bash $dir/$name.sh'" || rc=$?
@@ -91,7 +134,9 @@ profile() { # profile NAME < TOML
 }
 
 wireguard_profile() { # wireguard_profile NAME KEY ADDRESS PSK|- [ADDRESS6]
-    local psk_line=
+    # Quotes inside an expansion do not survive a here-document, so they are added here.
+    local psk_line="" address6="" allowed6=""
+    [ -z "${5:-}" ] || { address6=", \"$5/128\""; allowed6=", \"$PRIVATE_NET6:/64\""; }
     cp "$SECRETS/$2" "$PROFILES/$1.key"
     if [ "$4" != - ]; then
         cp "$SECRETS/$4" "$PROFILES/$1.psk"
@@ -102,14 +147,14 @@ protocol = "wireguard"
 
 [wireguard]
 private_key_file = "$1.key"
-addresses = ["$3/32"${5:+, "$5/128"}]
+addresses = ["$3/32"$address6]
 dns = ["$PRIVATE_NET.10"]
 
 [wireguard.peer]
 public_key = "$wg_pub"
 $psk_line
 endpoint = "$(endpoint wireguard):51820"
-allowed_ips = ["10.240.12.0/24", "$PRIVATE_NET.0/24"${5:+, "$PRIVATE_NET6:/64"}]
+allowed_ips = ["10.240.12.0/24", "$PRIVATE_NET.0/24"$allowed6]
 persistent_keepalive = 15
 TOML
 }
@@ -232,10 +277,23 @@ case "$cmd" in
     check)
         [ $# -gt 0 ] || set -- "${ALL[@]}"
         for server in "$@"; do check "$server"; done ;;
+    health)
+        [ $# -gt 0 ] || set -- "${ALL[@]}"
+        failed=0
+        for server in "$@"; do health "$server" || failed=1; done
+        exit "$failed" ;;
     keys) keys ;;
     profiles) profiles ;;
+    reset)
+        [ $# -gt 0 ] || { echo "name at least one server" >&2; exit 2; }
+        for server in "$@"; do
+            on "$server" "sudo systemctl restart $(units "$server")" && health "$server"
+        done ;;
+    backup | teardown)
+        [ $# -gt 0 ] || { echo "name at least one server" >&2; exit 2; }
+        for server in "$@"; do describe "$server"; "$cmd" "$server"; done ;;
     provision)
         [ $# -gt 0 ] || { echo "name at least one server" >&2; exit 2; }
         for server in "$@"; do provision "$server"; done ;;
-    *) sed -n '2,14p' "$0" >&2; exit 2 ;;
+    *) sed -n '2,20p' "$0" >&2; exit 2 ;;
 esac
