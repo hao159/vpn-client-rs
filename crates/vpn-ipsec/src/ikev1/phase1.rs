@@ -183,18 +183,17 @@ impl IsakmpSa {
         &self,
         payload: Raw,
         rng: &dyn SecureRandom,
-    ) -> Result<Vec<u8>, VpnError> {
+    ) -> Result<(u32, Vec<u8>), VpnError> {
         let id = message_id(rng)?;
         let prefix = id.to_be_bytes();
-        Ok(self
-            .seal(
-                exchange::INFORMATIONAL,
-                id,
-                &self.iv(id),
-                &[&prefix],
-                &[payload],
-            )
-            .0)
+        let (message, _) = self.seal(
+            exchange::INFORMATIONAL,
+            id,
+            &self.iv(id),
+            &[&prefix],
+            &[payload],
+        );
+        Ok((id, message))
     }
 
     /// Whether `header` names this SA.

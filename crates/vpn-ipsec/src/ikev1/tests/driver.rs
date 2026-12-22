@@ -234,6 +234,67 @@ async fn replayed_gateway_messages_change_nothing() {
     assert_eq!(log.quick_modes, 1, "only the client's first");
 }
 
+/// IKEv1 protects both directions with the same keys, so the client's own messages verify
+/// when they come back. They are not a sign of life.
+#[tokio::test(start_paused = true)]
+async fn a_dead_gateway_ends_the_tunnel_though_our_messages_come_back() {
+    let t = start(Behaviour::default()).await;
+    t.order(Order::Reflect);
+    t.order(Order::Silence);
+    let why = t.lost().await;
+    assert!(why.contains("liveness check"), "{why}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn our_messages_sent_back_do_not_stop_the_rekeys() {
+    let mut t = start(Behaviour::default()).await;
+    t.order(Order::Reflect);
+    for _ in 0..3 {
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        t.echo(b"an hour later").await;
+    }
+    let log = t.stop().await;
+    assert!(log.quick_modes >= 4, "{log:?}");
+    assert_eq!((log.refusals, log.acks.len()), (0, 0), "{log:?}");
+}
+
+/// A gateway that confirmed uses the new SA pair at once and does not know the
+/// confirmation was lost; our repeated answer tells it.
+#[tokio::test(start_paused = true)]
+async fn a_lost_confirmation_of_the_gateways_rekey_is_asked_for_again() {
+    let mut t = start(Behaviour::default()).await;
+    t.order(Order::LoseAnswer);
+    t.order(Order::Rekey);
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    t.echo(b"on the new pair").await;
+    t.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_repeated_quick_mode_is_refused_again() {
+    let mut t = start(Behaviour::default()).await;
+    t.order(Order::RekeyOtherFlow);
+    t.settle().await;
+    t.echo(b"the current pair stays").await;
+    assert_eq!(t.stop().await.refusals, 2);
+}
+
+/// Address translation detection is not covered by the proofs of main mode.
+#[tokio::test(start_paused = true)]
+async fn forged_address_detection_in_a_replacement_keeps_the_tunnel() {
+    let t = start(Behaviour::default()).await;
+    t.order(Order::ForgeNat);
+    tokio::time::sleep(Duration::from_secs(3350)).await;
+    let log = t.log();
+    assert!(log.main_modes >= 2, "a replacement was tried");
+    t.packets.tx.send(Bytes::from_static(b"up")).await.unwrap();
+    t.settle().await;
+    assert_eq!(t.log().payloads, [b"up"], "the current SAs still work");
+    tokio::time::sleep(Duration::from_secs(200)).await;
+    let why = t.lost().await;
+    assert!(why.contains("expired without a successful"), "{why}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn the_gateways_probe_is_acknowledged_with_its_sequence() {
     let t = start(Behaviour::default()).await;

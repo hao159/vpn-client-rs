@@ -427,7 +427,7 @@ impl Accepted {
             }
         };
         let nr = random::<NONCE_LEN>(rng)?;
-        // The transform goes back unchanged (RFC 2408 §4.2); we just renew it sooner.
+        // The same transform goes back (RFC 2408 §4.2); we just renew it sooner.
         let answer = payloads(
             wire::encode_sa(&proposal(selected.number, spi, vec![selected.transform])),
             &nr,

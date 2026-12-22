@@ -82,8 +82,10 @@ impl Schedule {
 struct Phase1 {
     sa: IsakmpSa,
     schedule: Schedule,
-    /// Message ids of the authentic exchanges the gateway started, oldest first. IKEv1 has
-    /// no other replay protection: the hash of an old message stays valid as long as the SA.
+    /// Message ids of the authentic exchanges either side started, oldest first. IKEv1 has
+    /// no other replay protection: the hash of an old message stays valid as long as the
+    /// SA. Nor does it tell the directions apart, so a message of ours that is sent back to
+    /// us would pass for the gateway's.
     seen: VecDeque<u32>,
 }
 
@@ -106,6 +108,17 @@ impl Phase1 {
         }
         self.seen.push_back(message_id);
         true
+    }
+
+    /// Seals an INFORMATIONAL message of ours.
+    fn informational(
+        &mut self,
+        payload: wire::Raw,
+        rng: &SystemRandom,
+    ) -> vpn_core::Result<Vec<u8>> {
+        let (message_id, message) = self.sa.informational(payload, rng)?;
+        self.is_fresh(message_id);
+        Ok(message)
     }
 }
 
@@ -161,9 +174,12 @@ struct State {
     main: Option<(MainMode, Retry)>,
     quick: Option<(Offer, Retry)>,
     last: Repeatable,
-    /// The gateway's quick mode, the request it answers and when we stop waiting for its
-    /// confirmation.
-    accepted: Option<(Accepted, Vec<u8>, Instant)>,
+    /// The gateway's quick mode and the request it answers. Our answer is repeated until
+    /// the confirmation comes: a gateway that sent one already uses the new SA pair, and
+    /// sends it again only when asked.
+    accepted: Option<(Accepted, Vec<u8>, Retry)>,
+    /// The gateway's last quick mode we refused, and the refusal.
+    refused: Option<Repeatable>,
     liveness: Option<Liveness>,
     next_sequence: u32,
     to_netstack: mpsc::Sender<Bytes>,
@@ -195,7 +211,11 @@ impl State {
     }
 
     async fn informational(&mut self, payload: wire::Raw) -> vpn_core::Result<()> {
-        let message = self.sa().informational(payload, &self.rng)?;
+        self.informational_on(0, payload).await
+    }
+
+    async fn informational_on(&mut self, at: usize, payload: wire::Raw) -> vpn_core::Result<()> {
+        let message = self.phase1[at].informational(payload, &self.rng)?;
         self.send(&message).await
     }
 
@@ -218,8 +238,8 @@ impl State {
         if let Some((_, retry)) = &self.quick {
             consider(retry.resend_at);
         }
-        if let Some((_, _, until)) = &self.accepted {
-            consider(*until);
+        if let Some((_, _, retry)) = &self.accepted {
+            consider(retry.resend_at);
         }
         if self.main.is_none() && self.quick.is_none() {
             consider(self.phase1[0].schedule.renew_at);
@@ -251,8 +271,15 @@ impl State {
         let current = self.phase1.remove(0);
         self.phase1.retain(|p| now < p.schedule.expire_at);
         self.phase1.insert(0, current);
-        if self.accepted.as_ref().is_some_and(|(_, _, t)| now >= *t) {
-            self.accepted = None;
+        if let Some((accepted, _, retry)) = &mut self.accepted
+            && now >= retry.resend_at
+        {
+            if retry.next("quick mode answer").is_ok() {
+                let reply = accepted.reply.clone();
+                self.send(&reply).await?;
+            } else {
+                self.accepted = None;
+            }
         }
         if let Some((mode, retry)) = &mut self.main
             && now >= retry.resend_at
@@ -343,6 +370,7 @@ impl State {
         self.liveness = None;
         let offer = Offer::new(self.sa(), self.flow, self.parties.lifetimes.esp, &self.rng)?;
         let request = offer.request().to_vec();
+        self.phase1[0].is_fresh(offer.message_id);
         self.quick = Some((offer, Retry::new()));
         self.send(&request).await
     }
@@ -466,10 +494,14 @@ impl State {
                 Ok(())
             }
             Step::Done(sa) => {
-                self.main = None;
+                // Detection is not authenticated, so a difference may be forged. If it is
+                // real, the current SAs do not outlive their time.
                 if sa.nat != self.flow.nat {
-                    return Err(lost("address translation on the path changed"));
+                    let (_, delete) = sa.informational(sa.delete(None), &self.rng)?;
+                    self.main_mode_failed("address translation on the path changed");
+                    return self.send(&delete).await;
                 }
+                self.main = None;
                 let now = Instant::now();
                 self.alive(now);
                 let schedule = Schedule::new(now, sa.lifetime, &self.rng);
@@ -530,6 +562,13 @@ impl State {
             }
             return Ok(());
         }
+        if let Some(refused) = &self.refused
+            && refused.message_id == message_id
+            && refused.answer == body
+        {
+            let reply = refused.reply.clone();
+            return self.send(&reply).await;
+        }
         let answer = Accepted::new(sa, self.flow, message_id, (first, body), &self.rng)?;
         if answer.is_some() && !self.phase1[at].is_fresh(message_id) {
             tracing::debug!("a repeated quick mode was ignored");
@@ -537,11 +576,18 @@ impl State {
         }
         match answer {
             None => Ok(()),
-            Some(Err(refusal)) => self.informational(refusal).await,
+            Some(Err(refusal)) => {
+                let reply = self.phase1[at].informational(refusal, &self.rng)?;
+                self.refused = Some(Repeatable {
+                    message_id,
+                    answer: body.to_vec(),
+                    reply: reply.clone(),
+                });
+                self.send(&reply).await
+            }
             Some(Ok(accepted)) => {
                 let reply = accepted.reply.clone();
-                let until = Instant::now() + LIVENESS_WAITS.iter().sum::<Duration>();
-                self.accepted = Some((accepted, body.to_vec(), until));
+                self.accepted = Some((accepted, body.to_vec(), Retry::new()));
                 self.send(&reply).await
             }
         }
@@ -576,10 +622,8 @@ impl State {
         for (_, kind, data) in wire::all(payloads, payload::NOTIFY).filter_map(decode_notify) {
             match (kind, <[u8; 4]>::try_from(data)) {
                 (notify::R_U_THERE, Ok(sequence)) => {
-                    let sa = &self.phase1[at].sa;
-                    let ack = sa.notify(notify::R_U_THERE_ACK, &sequence);
-                    let message = sa.informational(ack, &self.rng)?;
-                    self.send(&message).await?;
+                    let ack = self.phase1[at].sa.notify(notify::R_U_THERE_ACK, &sequence);
+                    self.informational_on(at, ack).await?;
                 }
                 (notify::R_U_THERE_ACK, Ok(sequence)) => {
                     let sequence = u32::from_be_bytes(sequence);
@@ -670,7 +714,7 @@ impl State {
         let sa = self.sa();
         let children = self.children.iter().map(|c| Some(c.esp.inbound_spi()));
         for spi in children.chain([None]) {
-            if let Ok(message) = sa.informational(sa.delete(spi), &self.rng) {
+            if let Ok((_, message)) = sa.informational(sa.delete(spi), &self.rng) {
                 let _ = self.ex.try_send(&message);
             }
         }
@@ -704,11 +748,13 @@ pub(crate) async fn run(established: Established, params: Params) -> vpn_core::R
     let esp =
         EspSa::new(&agreement.child).map_err(|e| VpnError::Engine(format!("esp keys: {e}")))?;
     let schedule = Schedule::new(since, sa.lifetime, &rng);
+    let mut phase1 = Phase1::new(sa, schedule);
+    phase1.is_fresh(last.message_id);
     let mut st = State {
         ex: exchanger,
         parties,
         flow,
-        phase1: vec![Phase1::new(sa, schedule)],
+        phase1: vec![phase1],
         children: vec![Child {
             esp,
             schedule: Schedule::new(now, agreement.lifetime, &rng),
@@ -717,6 +763,7 @@ pub(crate) async fn run(established: Established, params: Params) -> vpn_core::R
         quick: None,
         last,
         accepted: None,
+        refused: None,
         liveness: None,
         // RFC 3706 §7: random, and small enough never to wrap.
         next_sequence: u32::from_be_bytes(random::<4>(&rng)?) >> 1,

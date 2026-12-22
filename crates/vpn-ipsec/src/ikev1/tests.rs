@@ -113,6 +113,7 @@ struct Log {
     probes: usize,
     acks: Vec<u32>,
     deleted: Vec<u8>,
+    refusals: usize,
     payloads: Vec<Vec<u8>>,
     /// What the client reported, in declaration order.
     reported: Vec<LegacyMechanism>,
@@ -137,6 +138,14 @@ enum Order {
     /// Answer main mode with a key exchange value outside its group, or not at all, and
     /// everything else as before.
     BreakMainMode(BrokenMainMode),
+    /// Lose the answer to the next message, once.
+    LoseAnswer,
+    /// Start a quick mode for another flow, and send it twice.
+    RekeyOtherFlow,
+    /// Send every IKE message of the client back to it from now on, before answering it.
+    Reflect,
+    /// Claim another address for the client in main mode, as someone on the path could.
+    ForgeNat,
     /// Stop answering anything.
     Silence,
 }
@@ -164,6 +173,8 @@ struct Peer {
     rng: SystemRandom,
     pending: Option<Pending>,
     sa: Option<IsakmpSa>,
+    /// The one before, in use again when the client deletes its replacement.
+    previous: Option<IsakmpSa>,
     accepted: Option<Accepted>,
     offer: Option<Offer>,
     children: Vec<EspSa>,
@@ -171,6 +182,10 @@ struct Peer {
     /// The answer to each handled message, for retransmissions.
     answers: Vec<(Vec<u8>, Vec<u8>)>,
     silent: bool,
+    lose_answer: bool,
+    reflect: bool,
+    /// What the client has sent, to send back.
+    reflected: Vec<Vec<u8>>,
     broken: Option<BrokenMainMode>,
     client_key_exchange: Option<Vec<Raw>>,
     /// The messages that started an exchange.
@@ -197,12 +212,16 @@ fn serve(
         rng: SystemRandom::new(),
         pending: None,
         sa: None,
+        previous: None,
         accepted: None,
         offer: None,
         children: Vec::new(),
         seen: Vec::new(),
         answers: Vec::new(),
         silent: false,
+        lose_answer: false,
+        reflect: false,
+        reflected: Vec::new(),
         broken: None,
         client_key_exchange: None,
         started: Vec::new(),
@@ -282,7 +301,7 @@ impl Peer {
             Order::Inform(build) => {
                 let sa = self.sa.as_ref().unwrap();
                 let spi = self.children.last().unwrap().inbound_spi();
-                let message = sa.informational(build(sa, spi), &self.rng).unwrap();
+                let (_, message) = sa.informational(build(sa, spi), &self.rng).unwrap();
                 self.started.push(message.clone());
                 self.send_ike(&message).await;
             }
@@ -298,12 +317,34 @@ impl Peer {
             }
             Order::Replay(n) => self.send_ike(&self.started[n]).await,
             Order::BreakMainMode(how) => self.broken = Some(how),
+            Order::LoseAnswer => self.lose_answer = true,
+            Order::RekeyOtherFlow => {
+                let mut flow = self.flow(Nat::default());
+                flow.local.set_port(1702);
+                let sa = self.sa.as_ref().unwrap();
+                let offer = Offer::new(sa, flow, Lifetimes::default().esp, &self.rng).unwrap();
+                for _ in 0..2 {
+                    self.send_ike(offer.request()).await;
+                }
+            }
+            Order::Reflect => self.reflect = true,
+            Order::ForgeNat => self.behaviour.translated = true,
             Order::Silence => self.silent = true,
         }
     }
 
     async fn on_datagram(&mut self, datagram: &[u8]) {
-        if self.silent || datagram == [0xff] {
+        if datagram == [0xff] {
+            return;
+        }
+        if self.reflect && datagram.starts_with(&NON_ESP_MARKER) {
+            // The newest first: a refusal it provokes can meet the exchange it belongs to.
+            self.reflected.push(datagram.to_vec());
+            for message in self.reflected.iter().rev() {
+                self.send(message).await;
+            }
+        }
+        if self.silent {
             return;
         }
         let Some(message) = datagram.strip_prefix(&NON_ESP_MARKER) else {
@@ -346,7 +387,9 @@ impl Peer {
                 }
             }
             self.answers.push((message.to_vec(), answer.clone()));
-            self.send_ike(&answer).await;
+            if !std::mem::take(&mut self.lose_answer) {
+                self.send_ike(&answer).await;
+            }
         }
     }
 
@@ -545,7 +588,7 @@ impl Peer {
         }
         let (message, iv) = phase1::encrypt(&sa.encryption_key, &sa.phase1_iv, header, &answer);
         sa.phase1_iv = iv;
-        self.sa = Some(sa);
+        self.previous = self.sa.replace(sa);
         Some(message)
     }
 
@@ -576,7 +619,7 @@ impl Peer {
         });
         if self.behaviour.quick == Quick::Refuse {
             let refusal = phase1::encode_notify(PROTO_ESP, &[], notify::NO_PROPOSAL_CHOSEN, &[]);
-            return Some(sa.informational(refusal, &self.rng).unwrap());
+            return Some(sa.informational(refusal, &self.rng).unwrap().1);
         }
         let accepted = Accepted::new(sa, flow, id, (first, body), &self.rng)
             .unwrap()
@@ -644,17 +687,21 @@ impl Peer {
                 notify::R_U_THERE => {
                     self.log(|l| l.probes += 1);
                     let ack = sa.notify(notify::R_U_THERE_ACK, data);
-                    answer = Some(sa.informational(ack, &self.rng).unwrap());
+                    answer = Some(sa.informational(ack, &self.rng).unwrap().1);
                 }
                 notify::R_U_THERE_ACK => {
                     let sequence = u32::from_be_bytes(data.try_into().unwrap());
                     self.log(|l| l.acks.push(sequence));
                 }
+                notify::NO_PROPOSAL_CHOSEN => self.log(|l| l.refusals += 1),
                 _ => {}
             }
         }
         for delete in wire::all(&payloads, payload::DELETE) {
             self.log(|l| l.deleted.push(delete[4]));
+            if delete[4] == 1 && self.previous.is_some() {
+                self.sa = self.previous.take();
+            }
         }
         answer
     }

@@ -178,7 +178,7 @@ pub(crate) async fn establish(
         }),
         Err(e) => {
             // The gateway holds an ISAKMP SA for us.
-            if let Ok(message) = sa.informational(sa.delete(None), &rng) {
+            if let Ok((_, message)) = sa.informational(sa.delete(None), &rng) {
                 let _ = ex.try_send(&message);
             }
             Err(e)
