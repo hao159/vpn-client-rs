@@ -1005,3 +1005,62 @@ fn timers_beyond_the_clock_never_fire() {
 
 mod user_auth;
 mod wrap;
+
+/// MikroTik RouterOS answers the client reset with a `HARD_RESET_SERVER_V2` that carries
+/// no acknowledgement and a separate `ACK_V1` for our message 0, then retransmits the
+/// reset. The ACK pins the session; the retransmitted reset then starts TLS.
+#[test]
+fn reset_acknowledged_by_a_separate_ack_pins_the_session() {
+    let pki = Pki::new();
+    let mut c = client(&pki);
+    let now = Instant::now();
+    let hello = c.poll_transmit(now).unwrap().unwrap();
+    let local = ControlPacket::decode(&hello).unwrap().session_id;
+    let sid = [0x42; 8];
+    let bare_reset = raw(HARD_RESET_SERVER_V2, sid, &[], None, Some(0));
+    // The reset alone proves nothing and does not pin.
+    assert!(!c.handle_datagram(&bare_reset, now).unwrap());
+    assert!(c.remote_sid.is_none());
+    c.handle_datagram(&raw(ACK_V1, sid, &[0], Some(local), None), now)
+        .unwrap();
+    assert_eq!(c.remote_sid, Some(sid));
+    c.handle_datagram(&bare_reset, now).unwrap();
+    // We acknowledge the reset and start TLS on the pinned session.
+    let mut acked = false;
+    let mut client_hello = false;
+    while let Some(d) = c.poll_transmit(now).unwrap() {
+        let p = ControlPacket::decode(&d).unwrap();
+        assert_eq!(p.ack_session_id.unwrap_or(sid), sid);
+        acked |= p.acks.contains(&0);
+        client_hello |= p.opcode == CONTROL_V1;
+    }
+    assert!(
+        acked && client_hello,
+        "acked {acked}, client hello {client_hello}"
+    );
+    assert_eq!(
+        c.drops().foreign_session,
+        1,
+        "only the first, unacknowledged reset"
+    );
+}
+
+/// An ACK can pin only when it acknowledges our reset: not another message, not
+/// another session's, and not a packet that also claims a message id.
+#[test]
+fn ack_that_does_not_acknowledge_our_reset_does_not_pin() {
+    let pki = Pki::new();
+    let mut c = client(&pki);
+    let now = Instant::now();
+    let hello = c.poll_transmit(now).unwrap().unwrap();
+    let local = ControlPacket::decode(&hello).unwrap().session_id;
+    for p in [
+        raw(ACK_V1, [3; 8], &[0], Some([9; 8]), None),
+        raw(ACK_V1, [4; 8], &[1], Some(local), None),
+        raw(CONTROL_V1, [5; 8], &[0], Some(local), Some(0)),
+    ] {
+        assert!(!c.handle_datagram(&p, now).unwrap());
+    }
+    assert!(c.remote_sid.is_none());
+    assert_eq!(c.drops().foreign_session, 3);
+}

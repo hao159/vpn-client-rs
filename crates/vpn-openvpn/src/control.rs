@@ -19,9 +19,10 @@
 //! it after encoding, so one packet id sequence and one replay window span all key ids.
 //! A datagram that fails authentication or the replay check is dropped and counted; it
 //! never reaches a reliability layer or TLS. Without a static key, control packets are
-//! not authenticated. Either way, the first valid `HARD_RESET_SERVER_V2` pins the server
-//! session id and every later packet from a different session, or acknowledging a
-//! session other than ours, is dropped and counted.
+//! not authenticated. Either way, the first server packet that acknowledges our reset (a
+//! `HARD_RESET_SERVER_V2` carrying the acknowledgement, or a separate `ACK_V1`) pins the
+//! server session id, and every later packet from a different session, or acknowledging
+//! a session other than ours, is dropped and counted.
 
 use std::io::{Read, Write};
 use std::net::IpAddr;
@@ -37,8 +38,8 @@ use crate::control_auth::{ControlAuth, UnwrapError};
 use crate::push::{self, AuthTokenPush, CIPHER, PushOptions};
 use crate::reliable::{Received, Reliable};
 use crate::wire::{
-    CONTROL_V1, ControlPacket, HARD_RESET_CLIENT_V2, HARD_RESET_SERVER_V2, Reader, SOFT_RESET_V1,
-    SessionId,
+    ACK_V1, CONTROL_V1, ControlPacket, HARD_RESET_CLIENT_V2, HARD_RESET_SERVER_V2, Reader,
+    SOFT_RESET_V1, SessionId,
 };
 
 mod rekey;
@@ -761,15 +762,20 @@ impl ControlChannel {
         }
         match self.remote_sid {
             None => {
-                // Pin only a reset that is message 0 and acknowledges our own reset
-                // (also checked above: the acknowledged session must be ours). A blind
-                // spoofer cannot know our random session id.
-                if p.opcode != HARD_RESET_SERVER_V2
-                    || p.key_id != 0
-                    || p.message_id != Some(0)
-                    || p.ack_session_id.is_none()
-                    || !p.acks.contains(&0)
-                {
+                // Pin only a packet that acknowledges our own reset (also checked above:
+                // the acknowledged session must be ours); a blind spoofer cannot know our
+                // random session id. Most servers put that acknowledgement on their reset,
+                // message 0. MikroTik RouterOS sends its reset without one and a separate
+                // ACK_V1: the ACK pins the session, and the server's retransmitted reset
+                // is then accepted below.
+                let acks_our_reset =
+                    p.key_id == 0 && p.ack_session_id.is_some() && p.acks.contains(&0);
+                let pins = match p.opcode {
+                    HARD_RESET_SERVER_V2 => p.message_id == Some(0),
+                    ACK_V1 => p.message_id.is_none(),
+                    _ => false,
+                };
+                if !(acks_our_reset && pins) {
                     self.drops.foreign_session += 1;
                     return Ok(false);
                 }
