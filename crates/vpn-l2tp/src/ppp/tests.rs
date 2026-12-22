@@ -263,12 +263,50 @@ fn a_repeated_lcp_request_with_a_new_identifier_is_acknowledged_again() {
     assert_eq!(client.setup.phase(), Phase::Closed);
 }
 
+/// pppd starts over with another magic number when its Ack to us was lost.
+#[test]
+fn the_peer_may_change_its_request_until_ours_is_acknowledged() {
+    let mut client = Client::new(identities(true).0);
+    let request = |id: u8, magic: u8, auth: u8| {
+        let mut out = vec![0xc0, 0x21, 1, id, 0, 14, 3, 4, 0xc2, auth];
+        out.extend([5, 6, magic, 0, 0, 1]);
+        out
+    };
+    let ack = |mut request: Vec<u8>| {
+        request[2] = 2;
+        Ok(Some([&[255, 3][..], &request].concat()))
+    };
+    for (id, magic) in [(1, 7), (2, 8)] {
+        let request = request(id, magic, 0x27);
+        assert_eq!(client.send(&request), ack(request.clone()));
+    }
+    let mut ours = configure_request(1, None)[2..].to_vec();
+    ours[2] = 2;
+    assert_eq!(client.send(&ours), Ok(None));
+    assert_eq!(
+        client.setup.setup.as_ref().unwrap().peer_magic,
+        [8, 0, 0, 1]
+    );
+    assert!(client.send(&IDENTITY).unwrap().is_some(), "EAP begins");
+    assert_eq!(client.send(&request(3, 9, 0x27)), Err(PppError::Link));
+
+    // Starting over does not open the way to another authentication method.
+    let mut client = Client::new(identities(true).0);
+    let first = request(1, 7, 0x27);
+    assert_eq!(client.send(&first), ack(first.clone()));
+    assert!(client.send(&request(2, 8, 0x23)).is_err());
+    assert_eq!(client.setup.phase(), Phase::Closed);
+}
+
 /// The peer opens the link before us when its Ack to us was lost.
 #[test]
 fn an_echo_before_the_link_is_open_is_discarded() {
     let mut client = Client::new(identities(true).0);
-    let echo = [0xc0, 0x21, 9, 1, 0, 8, 1, 2, 3, 4];
-    assert_eq!(client.send(&echo), Ok(None));
+    // Echo-Request, Echo-Reply and Discard-Request.
+    for code in 9..=11 {
+        let echo = [0xc0, 0x21, code, 1, 0, 8, 1, 2, 3, 4];
+        assert_eq!(client.send(&echo), Ok(None));
+    }
     client.lcp();
 }
 

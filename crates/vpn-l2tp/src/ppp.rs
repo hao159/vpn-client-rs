@@ -523,6 +523,13 @@ impl Setup {
             // first when its Ack to us is lost.
             return Ok(None);
         }
+        if code == 1 && !self.local_acked {
+            // The peer may start over while our own request is open (RFC 1661 §4.1, state
+            // Ack-Sent): pppd does, with another magic number, when its Ack to us was
+            // lost and we repeat our request. Authentication has not begun, and the new
+            // request has to name the same method.
+            self.peer_request = None;
+        }
         // A request repeated because our Ack was lost may have a new identifier (RFC 1661
         // §5.1). Other options than the accepted ones are a renegotiation.
         if code != 1
