@@ -140,6 +140,10 @@ name = "live_ipsec"
 required-features = ["ipsec"]
 
 [[test]]
+name = "routeros_lab"
+required-features = ["wireguard"]
+
+[[test]]
 name = "fortissl_offline"
 required-features = ["fortissl"]
 
