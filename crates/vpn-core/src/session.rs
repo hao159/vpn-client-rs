@@ -97,8 +97,8 @@ pub struct SessionOptions {
     ///
     /// The replacement goes through the same authentication and validation as a first
     /// connect, and is taken as a whole. Before the session is `Connected` again it emits
-    /// [`SessionEvent::TunnelConfigChanged`], and
-    /// [`TunnelSession::current_tunnel_config`] returns it.
+    /// [`SessionEvent::TunnelConfigChanged`]. Like every event it is dropped when nobody
+    /// reads the queue; [`TunnelSession::current_tunnel_config`] always has the current one.
     pub accept_new_tunnel_config: bool,
     /// Capacity of each direction of the packet channel.
     pub packet_capacity: usize,
@@ -236,7 +236,7 @@ fn publish_connected(
     rebind: Option<&Rebind<'_>>,
     config: &TunnelConfig,
 ) -> bool {
-    let replaced = rebind.and_then(|rebind| {
+    let mut replaced = rebind.and_then(|rebind| {
         let previous = rebind.current.get();
         (*previous != *config).then(|| (rebind.current, previous, Arc::new(config.clone())))
     });
@@ -245,22 +245,21 @@ fn publish_connected(
     let update = state_update(next, Some(shutdown_intent), &mut illegal);
     let changed = state_tx.send_if_modified(|state| {
         let changed = update(state);
-        if changed && let Some((current, _, config)) = &replaced {
-            current.set(Arc::clone(config));
+        // Both before any watcher of the state can see `Connected`.
+        if changed && let Some((slot, previous, current)) = replaced.take() {
+            slot.set(Arc::clone(&current));
+            tracing::info!(
+                previous = ?previous.addresses,
+                current = ?current.addresses,
+                "the reconnected tunnel has another configuration"
+            );
+            let event = SessionEvent::TunnelConfigChanged { previous, current };
+            if let Err(e) = events_tx.try_send(event) {
+                tracing::debug!(error = %e, "tunnel configuration event not delivered");
+            }
         }
         changed
     });
-    if changed && let Some((_, previous, current)) = replaced {
-        tracing::info!(
-            previous = ?previous.addresses,
-            current = ?current.addresses,
-            "the reconnected tunnel has another configuration"
-        );
-        let event = SessionEvent::TunnelConfigChanged { previous, current };
-        if let Err(e) = events_tx.try_send(event) {
-            tracing::debug!(error = %e, "tunnel configuration event not delivered");
-        }
-    }
     report_state(events_tx, next, changed, illegal);
     changed
 }
