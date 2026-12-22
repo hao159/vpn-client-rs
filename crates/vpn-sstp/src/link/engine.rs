@@ -213,7 +213,10 @@ impl VpnEngine for SstpEngine {
                         | std::io::ErrorKind::TimedOut => VpnError::Handshake("SSTP negotiation interrupted".into()),
                         std::io::ErrorKind::Unsupported => VpnError::Rejected(unsupported.into()),
                         std::io::ErrorKind::PermissionDenied => VpnError::Rejected(format!("SSTP: {err}")),
-                        _ => VpnError::Rejected("SSTP TLS, binding or PPP negotiation failed".into()),
+                        _ => VpnError::Rejected(match crate::https::tls_refusal(&err) {
+                            Some(why) => format!("SSTP TLS: {why}"),
+                            None => "SSTP binding or PPP negotiation failed".into(),
+                        }),
                     })
             } => outcome?,
         };

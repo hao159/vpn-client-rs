@@ -59,6 +59,21 @@ pub(crate) fn is_unauthenticated_record(error: &Error) -> bool {
         })
 }
 
+/// Why the outer TLS connection failed, when TLS itself refused it. A gateway without an
+/// AEAD cipher suite, such as RouterOS 6, answers with a bare handshake failure, so that
+/// alert is explained.
+pub(crate) fn tls_refusal(error: &Error) -> Option<String> {
+    let tls = error.get_ref()?.downcast_ref::<rustls::Error>()?;
+    Some(match tls {
+        rustls::Error::AlertReceived(rustls::AlertDescription::HandshakeFailure) => {
+            "the gateway accepts none of our cipher suites; this client requires TLS 1.2 with \
+             ECDHE and AES-GCM or ChaCha20-Poly1305, or TLS 1.3"
+                .into()
+        }
+        other => other.to_string(),
+    })
+}
+
 /// After the TLS handshake, reports a refused record as an interrupted connection,
 /// like a reset, so the attempt can be retried. Other errors pass through.
 pub(crate) fn interrupted_by_record(error: Error) -> Error {
@@ -211,6 +226,16 @@ async fn call<S: AsyncRead + AsyncWrite + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tls_refusal_says_why_and_other_errors_do_not_match() {
+        let tls = |e: rustls::Error| tls_refusal(&Error::new(BAD, e));
+        let alert = rustls::Error::AlertReceived(rustls::AlertDescription::HandshakeFailure);
+        assert!(tls(alert).unwrap().contains("cipher suites"));
+        let expired = rustls::Error::InvalidCertificate(rustls::CertificateError::Expired);
+        assert!(tls(expired).unwrap().contains("certificate"));
+        assert_eq!(tls_refusal(&Error::from(BAD)), None);
+    }
 
     #[test]
     fn only_refused_records_become_interruptions() {
