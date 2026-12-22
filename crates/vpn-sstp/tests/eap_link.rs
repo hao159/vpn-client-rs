@@ -183,3 +183,66 @@ async fn same_identifier_does_not_replay_a_response_to_a_different_request() {
     .await
     .unwrap();
 }
+
+/// MikroTik RouterOS 7 asks to authenticate the client with MS-CHAPv2 and has no EAP for
+/// PPP. The client must Nak the Authentication-Protocol with EAP (RFC 1661 §6.2), never
+/// Reject it, acknowledge the peer's Terminate-Request, and fail as `Unsupported`.
+#[tokio::test]
+async fn mschap_only_peer_is_naked_with_eap_and_refused_clearly() {
+    let (client, server) = duplex(8192);
+    let Fixture {
+        gateway, auth, tls, ..
+    } = fixture(true);
+    let peer = async {
+        let mut io = tls.accept(server).await.unwrap();
+        open_call(&mut io, 443).await;
+        assert_eq!(read(&mut io, LCP).await, [1, 1, 0, 4]);
+        send(&mut io, LCP, &[2, 1, 0, 4]).await;
+        // MRU 1500, MS-CHAPv2, magic number: RouterOS's Configure-Request.
+        let mschap = [
+            1, 7, 0, 19, 1, 4, 5, 220, 3, 5, 0xc2, 0x23, 0x81, 5, 6, 1, 2, 3, 4,
+        ];
+        send(&mut io, LCP, &mschap).await;
+        assert_eq!(read(&mut io, LCP).await, [3, 7, 0, 8, 3, 4, 0xc2, 0x27]);
+        send(&mut io, LCP, &[5, 8, 0, 4]).await;
+        assert_eq!(read(&mut io, LCP).await, [6, 8, 0, 4]);
+    };
+    timeout(Duration::from_secs(8), async {
+        let (_, result) = tokio::join!(peer, connect(client, gateway, auth));
+        assert_eq!(
+            result.err().unwrap().kind(),
+            std::io::ErrorKind::Unsupported
+        );
+    })
+    .await
+    .unwrap();
+}
+
+/// A peer that keeps asking for MS-CHAPv2 after the Nak is refused the same way.
+#[tokio::test]
+async fn peer_repeating_a_non_eap_protocol_is_refused_as_unsupported() {
+    let (client, server) = duplex(8192);
+    let Fixture {
+        gateway, auth, tls, ..
+    } = fixture(true);
+    let peer = async {
+        let mut io = tls.accept(server).await.unwrap();
+        open_call(&mut io, 443).await;
+        assert_eq!(read(&mut io, LCP).await, [1, 1, 0, 4]);
+        send(&mut io, LCP, &[2, 1, 0, 4]).await;
+        // The client reads 16 LCP packets: the Ack of its request and 15 of these.
+        for id in 0..15u8 {
+            send(&mut io, LCP, &[1, id, 0, 9, 3, 5, 0xc2, 0x23, 0x81]).await;
+            assert_eq!(read(&mut io, LCP).await, [3, id, 0, 8, 3, 4, 0xc2, 0x27]);
+        }
+    };
+    timeout(Duration::from_secs(8), async {
+        let (_, result) = tokio::join!(peer, connect(client, gateway, auth));
+        assert_eq!(
+            result.err().unwrap().kind(),
+            std::io::ErrorKind::Unsupported
+        );
+    })
+    .await
+    .unwrap();
+}

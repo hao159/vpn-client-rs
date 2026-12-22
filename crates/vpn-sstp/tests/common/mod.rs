@@ -18,7 +18,7 @@ use zeroize::Zeroizing;
 
 pub(super) trait Socket: AsyncRead + AsyncWrite + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Unpin> Socket for T {}
-const LCP: u16 = 0xc021;
+pub(super) const LCP: u16 = 0xc021;
 pub(super) const EAP: u16 = 0xc227;
 const IPCP: u16 = 0x8021;
 
@@ -141,6 +141,21 @@ pub(super) async fn read(io: &mut impl Socket, proto: u16) -> Vec<u8> {
 }
 
 pub(super) async fn preface(io: &mut impl Socket, port: u16) {
+    open_call(io, port).await;
+    assert_eq!(read(io, LCP).await, [1, 1, 0, 4]);
+    send(io, LCP, &[2, 1, 0, 4]).await;
+    send(io, LCP, &[1, 9, 0, 12, 1, 4, 5, 120, 3, 4, 0xc2, 0x27]).await;
+    assert_eq!(
+        read(io, LCP).await,
+        [2, 9, 0, 12, 1, 4, 5, 120, 3, 4, 0xc2, 0x27]
+    );
+    send(io, EAP, &[1, 1, 0, 5, 1]).await;
+    assert_eq!(&read(io, EAP).await[5..], b"anonymous");
+    send(io, EAP, &[1, 2, 0, 6, 13, 32]).await;
+}
+
+/// The HTTPS request and the SSTP call connect exchange, up to LCP.
+pub(super) async fn open_call(io: &mut impl Socket, port: u16) {
     let mut request = vec![];
     while !request.ends_with(b"\r\n\r\n") {
         request.push(io.read_u8().await.unwrap());
@@ -167,16 +182,6 @@ pub(super) async fn preface(io: &mut impl Socket, port: u16) {
     ack.extend_from_slice(&[0x91; 32]);
     io.write_all(&ack).await.unwrap();
     io.flush().await.unwrap();
-    assert_eq!(read(io, LCP).await, [1, 1, 0, 4]);
-    send(io, LCP, &[2, 1, 0, 4]).await;
-    send(io, LCP, &[1, 9, 0, 12, 1, 4, 5, 120, 3, 4, 0xc2, 0x27]).await;
-    assert_eq!(
-        read(io, LCP).await,
-        [2, 9, 0, 12, 1, 4, 5, 120, 3, 4, 0xc2, 0x27]
-    );
-    send(io, EAP, &[1, 1, 0, 5, 1]).await;
-    assert_eq!(&read(io, EAP).await[5..], b"anonymous");
-    send(io, EAP, &[1, 2, 0, 6, 13, 32]).await;
 }
 
 async fn deliver(io: &mut impl Socket, id: &mut u8, flight: &[u8], retry: bool) {

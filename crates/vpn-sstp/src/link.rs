@@ -133,6 +133,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
         self.send(LCP, &control(1, 1, &[])).await?;
         let mut local = false;
         let mut remote = None;
+        // The peer asked to authenticate us with something other than EAP.
+        let mut other_auth = false;
         for _ in 0..16 {
             let (proto, packet) = self.next().await?;
             if proto != LCP {
@@ -154,6 +156,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
                                 }
                             }
                             [3, 4, 0xc2, 0x27] => auth = true,
+                            // RFC 1661 §6.2: an unacceptable Authentication-Protocol is
+                            // answered with a Nak naming EAP (below), never a Reject.
+                            [3, ..] => other_auth = true,
                             [5, 6, _, _, _, _] => {}
                             _ => reject.extend_from_slice(option),
                         }
@@ -170,13 +175,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
                     self.send(LCP, &response).await?;
                 }
                 2 if id == 1 && body.is_empty() => local = true,
+                5 => {
+                    self.send(LCP, &control(6, id, &[])).await?;
+                    return Err(no_eap(other_auth));
+                }
                 _ => return Err(Error::from(BAD)),
             }
             if local && let Some(mru) = remote {
                 return Ok(mru);
             }
         }
-        Err(Error::from(BAD))
+        Err(no_eap(other_auth))
     }
 
     async fn authenticate(&mut self, mut peer: Peer) -> Result<()> {
@@ -295,6 +304,16 @@ fn config(address: Ipv4Addr, dns: [Option<Ipv4Addr>; 2]) -> Vec<u8> {
         }
     }
     body
+}
+
+/// LCP ended without EAP: `Unsupported` when the peer only offered other
+/// authentication protocols (RouterOS offers MS-CHAP), else malformed.
+fn no_eap(other_auth: bool) -> Error {
+    if other_auth {
+        Error::new(ErrorKind::Unsupported, "peer offers no EAP authentication")
+    } else {
+        Error::from(BAD)
+    }
 }
 
 fn control(code: u8, id: u8, body: &[u8]) -> Vec<u8> {

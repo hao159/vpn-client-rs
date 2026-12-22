@@ -345,6 +345,15 @@ mod tests {
         }
     }
 
+    /// MikroTik RouterOS 7 answers the duplex request with a status line that has no
+    /// reason phrase and no space after the code, captured from RouterOS 7.24.8.
+    #[test]
+    fn routeros_status_line_without_a_reason_opens_the_call() {
+        let routeros = b"HTTP/1.1 200\r\nContent-Length: 18446744073709551615\r\n\
+            Server: MikroTik-SSTP\r\nDate: Tue, 22 Dec 2026 05:37:33 GMT\r\n\r\n";
+        assert!(validate_response(routeros).is_ok());
+    }
+
     #[test]
     fn only_a_successful_duplex_response_opens_the_call() {
         assert!(validate_response(RESPONSE).is_ok());

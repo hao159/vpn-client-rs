@@ -161,6 +161,9 @@ impl VpnEngine for SstpEngine {
                         | std::io::ErrorKind::ConnectionAborted
                         | std::io::ErrorKind::BrokenPipe
                         | std::io::ErrorKind::TimedOut => VpnError::Handshake("SSTP negotiation interrupted".into()),
+                        std::io::ErrorKind::Unsupported => VpnError::Rejected(
+                            "SSTP gateway offers no EAP authentication; this client requires EAP-TLS".into(),
+                        ),
                         _ => VpnError::Rejected("SSTP TLS, binding or PPP negotiation failed".into()),
                     })
             } => outcome?,
