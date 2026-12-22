@@ -128,8 +128,8 @@ async fn foreground(dir: Option<PathBuf>, args: ProxyArgs) -> ExitCode {
         Ok(lock) => lock,
         Err(code) => return code,
     };
-    let config = match vpn_cli::daemon::load_connect_config(&dir, &args.profile) {
-        Ok(config) => config,
+    let (config, mut options) = match vpn_cli::daemon::load_connect_config(&dir, &args.profile) {
+        Ok(loaded) => loaded,
         Err(e) => return failure(&e),
     };
     let prompter = Arc::new(TerminalPrompter::new(
@@ -138,7 +138,6 @@ async fn foreground(dir: Option<PathBuf>, args: ProxyArgs) -> ExitCode {
         TerminalAnswerer::default(),
     ));
     let _restore = AbandonOnExit(Arc::clone(&prompter));
-    let mut options = ConnectOptions::default();
     if config.needs_prompter() {
         options.session.prompter = Some(Arc::clone(&prompter) as Arc<dyn Prompter>);
     }

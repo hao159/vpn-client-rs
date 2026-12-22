@@ -235,21 +235,25 @@ fn profile_text(section: &ProfileSection) -> Result<String, Error> {
         #[cfg(feature = "openvpn")]
         ProfileSection::OpenVpn(ref s) => toml::to_string(&super::OpenVpnFile {
             protocol,
+            accept_new_address: None,
             openvpn: Some(s.clone()),
         }),
         #[cfg(feature = "ipsec")]
         ProfileSection::Ipsec(ref s) => toml::to_string(&super::IpsecFile {
             protocol,
+            accept_new_address: None,
             ipsec: Some(s.clone()),
         }),
         #[cfg(feature = "sstp")]
         ProfileSection::Sstp(ref s) => toml::to_string(&super::SstpFile {
             protocol,
+            accept_new_address: None,
             sstp: Some(s.clone()),
         }),
         #[cfg(feature = "l2tp")]
         ProfileSection::L2tp(ref s) => toml::to_string(&super::L2tpFile {
             protocol,
+            accept_new_address: None,
             l2tp: Some(s.clone()),
         }),
     };

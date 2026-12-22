@@ -422,11 +422,15 @@ impl Daemon {
         daemon
     }
 
-    /// The connect configuration of profile `name` in `dir`.
-    fn load_config(&self, dir: &Path, name: &str) -> Result<ConnectConfig, Error> {
+    /// The connect configuration and options of profile `name` in `dir`.
+    fn load_config(
+        &self,
+        dir: &Path,
+        name: &str,
+    ) -> Result<(ConnectConfig, ConnectOptions), Error> {
         #[cfg(any(test, feature = "testing"))]
         if let Some(factory) = &self.config_factory {
-            return factory(dir, name);
+            return factory(dir, name).map(|config| (config, ConnectOptions::default()));
         }
         load_connect_config(dir, name)
     }
@@ -554,7 +558,7 @@ impl Daemon {
             })?;
         // A new attempt replaces the record of an earlier failure.
         lock(&self.ended).remove(&key);
-        let config = self
+        let (config, mut options) = self
             .load_config(&key.0, &key.1)
             .map_err(|e| Failure::from_client(&e))?;
         // WireGuard has one fixed endpoint and reports no remote; the other engines name
@@ -571,7 +575,6 @@ impl Daemon {
                 Arc::clone(&notes),
             ))
         });
-        let mut options = ConnectOptions::default();
         options.session.prompter = prompter.clone().map(|p| p as Arc<dyn Prompter>);
         audit_marker("session-begin");
         // A stopping daemon abandons the attempt instead of adding a session after it
@@ -818,11 +821,16 @@ impl Daemon {
     }
 }
 
-/// Loads profile `name` from `dir` into a connect configuration. A profile without a
+/// Loads profile `name` from `dir` into a connect configuration and its options. A profile without a
 /// password file, or with a one-time code, needs a prompter
 /// ([`ConnectConfig::needs_prompter`]).
-pub fn load_connect_config(dir: &Path, name: &str) -> Result<ConnectConfig, Error> {
-    Profile::load(dir, name).and_then(Profile::into_connect_config)
+pub fn load_connect_config(
+    dir: &Path,
+    name: &str,
+) -> Result<(ConnectConfig, ConnectOptions), Error> {
+    let profile = Profile::load(dir, name)?;
+    let options = profile.connect_options();
+    Ok((profile.into_connect_config()?, options))
 }
 
 /// The server a configuration names, for the prefix of its prompts: the configured
@@ -872,6 +880,14 @@ async fn follow_events(
                 if failed {
                     notes.record(warning);
                 }
+            }
+            SessionEvent::TunnelConfigChanged { previous, current } => {
+                tracing::info!(
+                    %profile,
+                    previous = ?previous.addresses,
+                    current = ?current.addresses,
+                    "the tunnel reconnected with another configuration"
+                );
             }
             SessionEvent::SecurityWarning(warning) => {
                 tracing::warn!(%profile, mechanism = %warning.mechanism, %warning, "legacy security");
@@ -1064,9 +1080,15 @@ mod tests {
                 std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
             }
         }
-        let config = load_connect_config(dir.path(), "gw").expect("load");
+        let (config, options) = load_connect_config(dir.path(), "gw").expect("load");
+        assert!(!options.session.accept_new_tunnel_config);
         assert!(config.needs_prompter());
         assert_eq!(remote_label(&config), "192.0.2.1:4500");
+
+        let path = dir.path().join("gw.toml");
+        std::fs::write(&path, format!("accept_new_address = true\n{profile}")).unwrap();
+        let (_, options) = load_connect_config(dir.path(), "gw").expect("load");
+        assert!(options.session.accept_new_tunnel_config);
     }
 
     /// A session that ends on its own (here: its parent token is cancelled, as a failed

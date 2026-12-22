@@ -14,9 +14,17 @@ use vpn_netstack::{NetStack, NetStackConfig, NetStackError, TcpStream, UdpSocket
 use crate::client::{Registry, lock};
 use crate::{DnsError, Error};
 
+/// A tunnel generation's stack and the configuration it was built from. Kept together so a
+/// lookup never asks one generation's DNS servers through another's stack.
+#[derive(Clone)]
+pub(crate) struct Generation {
+    pub(crate) stack: Arc<NetStack>,
+    pub(crate) config: Arc<TunnelConfig>,
+}
+
 /// Internal per-session generation state guarded by a short sync mutex (never held across `.await`).
 struct SlotState {
-    current: Option<Arc<NetStack>>,
+    current: Option<Generation>,
     /// Kept visible while stopping so `netstack_drops()` stays monotonic during retirement.
     retiring: Option<Arc<NetStack>>,
     /// Set synchronously once final teardown begins; blocks any late generation install.
@@ -47,10 +55,17 @@ impl SessionSlot {
         })
     }
 
-    pub(crate) fn with_initial(netstack: NetStack, cancel: CancellationToken) -> Arc<Self> {
+    pub(crate) fn with_initial(
+        netstack: NetStack,
+        config: &TunnelConfig,
+        cancel: CancellationToken,
+    ) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(SlotState {
-                current: Some(Arc::new(netstack)),
+                current: Some(Generation {
+                    stack: Arc::new(netstack),
+                    config: Arc::new(config.clone()),
+                }),
                 retiring: None,
                 closing: false,
                 retired_drops_in: 0,
@@ -65,7 +80,7 @@ impl SessionSlot {
     }
 
     /// Returns a cloned handle to the currently active generation, or `Closed`.
-    pub(crate) fn current_stack(&self) -> Result<Arc<NetStack>, Error> {
+    pub(crate) fn current(&self) -> Result<Generation, Error> {
         let guard = self.lock_state();
         if guard.closing || self.cancel.is_cancelled() {
             return Err(NetStackError::Closed.into());
@@ -76,6 +91,11 @@ impl SessionSlot {
             .ok_or_else(|| NetStackError::Closed.into())
     }
 
+    /// The stack of the currently active generation, or `Closed`.
+    pub(crate) fn current_stack(&self) -> Result<Arc<NetStack>, Error> {
+        Ok(self.current()?.stack)
+    }
+
     /// Checks that a lookup's pinned generation is still active at successful return.
     fn is_current(&self, stack: &Arc<NetStack>) -> bool {
         let guard = self.lock_state();
@@ -83,7 +103,7 @@ impl SessionSlot {
             && guard
                 .current
                 .as_ref()
-                .is_some_and(|current| Arc::ptr_eq(current, stack))
+                .is_some_and(|current| Arc::ptr_eq(&current.stack, stack))
             && !self.cancel.is_cancelled()
     }
 
@@ -91,7 +111,7 @@ impl SessionSlot {
     pub(crate) fn fence_for_shutdown(&self) {
         let mut guard = self.lock_state();
         guard.closing = true;
-        if let Some(ref stack) = guard.current {
+        if let Some(Generation { ref stack, .. }) = guard.current {
             stack.fence_admissions();
         }
     }
@@ -101,7 +121,7 @@ impl SessionSlot {
     pub(crate) async fn retire(&self) {
         let old = {
             let mut guard = self.lock_state();
-            let old = guard.current.take();
+            let old = guard.current.take().map(|generation| generation.stack);
             if let Some(ref stack) = old {
                 stack.fence_admissions();
             }
@@ -133,7 +153,10 @@ impl SessionSlot {
         .map_err(|e| VpnError::Engine(e.to_string()))?;
         // Publish without suspending; core retires this generation if shutdown wins the commit.
         debug_assert!(guard.current.is_none());
-        guard.current = Some(Arc::new(candidate));
+        guard.current = Some(Generation {
+            stack: Arc::new(candidate),
+            config: Arc::new(config.clone()),
+        });
         Ok(())
     }
 
@@ -142,7 +165,7 @@ impl SessionSlot {
         let guard = self.lock_state();
         let mut inbound = guard.retired_drops_in;
         let mut outbound = guard.retired_drops_out;
-        if let Some(ref stack) = guard.current {
+        if let Some(Generation { ref stack, .. }) = guard.current {
             inbound = inbound.saturating_add(stack.dropped_inbound());
             outbound = outbound.saturating_add(stack.dropped_outbound());
         }
@@ -217,9 +240,18 @@ impl Session {
         self.id
     }
 
-    /// Addresses, DNS servers, MTU and routes of the tunnel.
+    /// Addresses, DNS servers, MTU and routes negotiated by the first connect. They never
+    /// change on this session, except that a rebinding session with
+    /// [`SessionOptions::accept_new_tunnel_config`](vpn_core::SessionOptions::accept_new_tunnel_config)
+    /// may have replaced them since: see [`Self::current_tunnel_config`].
     pub fn tunnel_config(&self) -> &TunnelConfig {
         self.tunnel().tunnel_config()
+    }
+
+    /// Addresses, DNS servers, MTU and routes of the tunnel in use or, while reconnecting
+    /// and after the session ended, of the last one.
+    pub fn current_tunnel_config(&self) -> Arc<TunnelConfig> {
+        self.tunnel().current_tunnel_config()
     }
 
     /// Protocol and features of the engine behind this session.
@@ -264,8 +296,8 @@ impl Session {
     /// A lookup is pinned to the tunnel generation active when `resolve` begins and
     /// fails closed if shutdown or retirement wins before it can return addresses.
     pub async fn resolve(&self, name: &str) -> Result<Vec<IpAddr>, Error> {
-        let stack = self.slot.current_stack()?;
-        let addresses = crate::dns::resolve_on_stack(&stack, self.tunnel_config(), name).await?;
+        let Generation { stack, config } = self.slot.current()?;
+        let addresses = crate::dns::resolve_on_stack(&stack, &config, name).await?;
         if !self.slot.is_current(&stack) {
             return Err(DnsError::Net(NetStackError::Closed).into());
         }

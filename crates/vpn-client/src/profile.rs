@@ -24,7 +24,7 @@ use crate::Error;
     feature = "ipsec",
     feature = "sstp"
 ))]
-use crate::client::ConnectConfig;
+use crate::client::{ConnectConfig, ConnectOptions};
 
 #[cfg(any(windows, test))]
 pub(crate) mod acl;
@@ -94,6 +94,7 @@ pub struct Profile {
         allow(dead_code)
     )]
     dir: PathBuf,
+    accept_new_address: bool,
     section: ProfileSection,
 }
 
@@ -143,27 +144,40 @@ impl ProfileSection {
 #[derive(Deserialize)]
 struct ProfileHead {
     protocol: String,
+    /// Checked by the protocol's file type, which refuses it where it has no meaning.
+    #[serde(default)]
+    accept_new_address: bool,
 }
 
-/// A whole profile file for one protocol: `protocol` and that protocol's table, nothing
-/// else.
+/// A whole profile file for one protocol: `protocol`, the options named after the table
+/// and that protocol's table, nothing else.
 macro_rules! profile_file {
-    ($file:ident, $table:ident, $section:ty, $feature:literal) => {
+    ($file:ident, $table:ident, $section:ty, $feature:literal $(, $option:ident)*) => {
         #[cfg(feature = $feature)]
         #[derive(Deserialize, serde::Serialize)]
         #[serde(deny_unknown_fields)]
         struct $file {
             protocol: String,
+            $(
+                #[serde(default, skip_serializing_if = "Option::is_none")]
+                $option: Option<bool>,
+            )*
             #[serde(skip_serializing_if = "Option::is_none")]
             $table: Option<$section>,
         }
     };
 }
 profile_file!(WireGuardFile, wireguard, WireGuardSection, "wireguard");
-profile_file!(OpenVpnFile, openvpn, OpenVpnSection, "openvpn");
-profile_file!(IpsecFile, ipsec, IpsecSection, "ipsec");
-profile_file!(SstpFile, sstp, SstpSection, "sstp");
-profile_file!(L2tpFile, l2tp, L2tpSection, "l2tp");
+profile_file!(
+    OpenVpnFile,
+    openvpn,
+    OpenVpnSection,
+    "openvpn",
+    accept_new_address
+);
+profile_file!(IpsecFile, ipsec, IpsecSection, "ipsec", accept_new_address);
+profile_file!(SstpFile, sstp, SstpSection, "sstp", accept_new_address);
+profile_file!(L2tpFile, l2tp, L2tpSection, "l2tp", accept_new_address);
 
 /// `[wireguard]` table.
 #[doc(hidden)]
@@ -282,6 +296,7 @@ impl Profile {
             name: name.to_owned(),
             protocol: head.protocol,
             dir: dir.to_owned(),
+            accept_new_address: head.accept_new_address,
             section,
         })
     }
@@ -292,8 +307,25 @@ impl Profile {
         &self.section
     }
 
+    /// Default options with the profile's own choice applied: `accept_new_address = true`
+    /// sets [`SessionOptions::accept_new_tunnel_config`](vpn_core::SessionOptions::accept_new_tunnel_config).
+    /// Pass them to [`VpnClient::connect_rebinding`](crate::VpnClient::connect_rebinding)
+    /// with [`Self::into_connect_config`].
+    #[cfg(any(
+        feature = "wireguard",
+        feature = "openvpn",
+        feature = "ipsec",
+        feature = "sstp"
+    ))]
+    pub fn connect_options(&self) -> ConnectOptions {
+        let mut options = ConnectOptions::default();
+        options.session.accept_new_tunnel_config = self.accept_new_address;
+        options
+    }
+
     /// Reads the files the profile names, checking each under the rule for its kind,
-    /// and builds the connect configuration.
+    /// and builds the connect configuration. The profile's session options are separate:
+    /// see [`Self::connect_options`].
     #[cfg(any(
         feature = "wireguard",
         feature = "openvpn",

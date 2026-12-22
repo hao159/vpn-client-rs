@@ -1,6 +1,9 @@
 //! Session state machine and events.
 
+use std::sync::Arc;
+
 use crate::security::SecurityWarning;
+use crate::tunnel::TunnelConfig;
 
 /// Lifecycle state of a tunnel session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +79,17 @@ pub enum SessionEvent {
         direction: Direction,
         /// Number of packets dropped.
         count: u64,
+    },
+    /// A reconnect negotiated another tunnel configuration, and the session took it
+    /// because [`SessionOptions::accept_new_tunnel_config`](crate::SessionOptions::accept_new_tunnel_config)
+    /// is set. Emitted just before the `StateChanged(Connected)` of the new tunnel.
+    /// Sockets of the old tunnel are already closed; open new ones, and drop anything that
+    /// remembers the old addresses, routes or DNS servers.
+    TunnelConfigChanged {
+        /// Configuration of the tunnel that was lost.
+        previous: Arc<TunnelConfig>,
+        /// Configuration now in use.
+        current: Arc<TunnelConfig>,
     },
     /// A non-fatal warning.
     Warning(String),

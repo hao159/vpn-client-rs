@@ -810,3 +810,105 @@ async fn a_tunnel_that_stayed_up_resets_the_backoff() {
     );
     session.disconnect().await.unwrap();
 }
+
+/// Loses its first tunnel, then hands out one with another address.
+struct MovingMock {
+    first: Arc<LosingMock>,
+    connects: std::sync::atomic::AtomicU32,
+}
+
+fn moved_tunnel() -> TunnelConfig {
+    TunnelConfig {
+        addresses: vec!["10.0.0.3/24".parse().unwrap()],
+        ..tunnel()
+    }
+}
+
+#[async_trait::async_trait]
+impl VpnEngine for MovingMock {
+    fn capabilities(&self) -> Capabilities {
+        MockEngine::static_capabilities()
+    }
+
+    async fn connect(&self, ctx: EngineContext) -> Result<EstablishedTunnel> {
+        let mut tunnel = self.first.connect(ctx).await?;
+        let connects = &self.connects;
+        if connects.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0 {
+            tunnel.config = moved_tunnel();
+        }
+        Ok(tunnel)
+    }
+}
+
+/// Ends the session while it installs the second generation.
+struct ShutdownOnSecondInstall {
+    packets: KeepPackets,
+    installs: Mutex<u32>,
+    shutdown: CancellationToken,
+}
+
+#[async_trait::async_trait]
+impl GenerationHandler for ShutdownOnSecondInstall {
+    async fn install(&self, config: &TunnelConfig, packets: NetstackPackets) -> Result<()> {
+        let installs = {
+            let mut installs = self.installs.lock().unwrap();
+            *installs += 1;
+            *installs
+        };
+        if installs == 2 {
+            self.shutdown.cancel();
+        }
+        self.packets.install(config, packets).await
+    }
+
+    async fn retire(&self) {
+        self.packets.retire().await;
+    }
+}
+
+/// A shutdown that wins over the new tunnel leaves the last configuration in place and
+/// announces nothing, although the new one was already installed.
+#[tokio::test]
+async fn a_shutdown_during_the_install_does_not_publish_the_new_address() {
+    let losing = LosingMock::new(Vec::new());
+    let engine = Arc::new(MovingMock {
+        first: Arc::clone(&losing),
+        connects: std::sync::atomic::AtomicU32::new(0),
+    });
+    let shutdown = CancellationToken::new();
+    let handler = Arc::new(ShutdownOnSecondInstall {
+        packets: KeepPackets::default(),
+        installs: Mutex::new(0),
+        shutdown: shutdown.clone(),
+    });
+    let opts = SessionOptions {
+        accept_new_tunnel_config: true,
+        reconnect: fast_policy(3),
+        cancel: shutdown,
+        ..SessionOptions::default()
+    };
+    let mut session = TunnelSession::connect_managed(
+        engine as Arc<dyn VpnEngine>,
+        opts,
+        Arc::clone(&handler) as Arc<dyn GenerationHandler>,
+    )
+    .await
+    .expect("connect_managed ok");
+    let mut events = session.take_events().unwrap();
+    losing.lose.notify_one();
+    let mut state = session.watch_state();
+    timeout(LIMIT, state.wait_for(|s| *s == SessionState::Disconnected))
+        .await
+        .expect("the session did not end")
+        .unwrap();
+    assert_eq!(*handler.installs.lock().unwrap(), 2);
+    assert!(handler.packets.0.lock().unwrap().is_none(), "not retired");
+    assert_eq!(*session.current_tunnel_config(), tunnel());
+    let seen = drain(&mut events);
+    assert!(
+        !seen
+            .iter()
+            .any(|e| matches!(e, SessionEvent::TunnelConfigChanged { .. })),
+        "{seen:?}"
+    );
+}

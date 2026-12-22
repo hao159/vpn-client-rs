@@ -1,8 +1,8 @@
 //! Tunnel session lifecycle: connect with retry, monitoring, managed rebinding and shutdown.
 
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::{mpsc, watch};
@@ -89,6 +89,16 @@ pub struct SessionOptions {
     pub shutdown_timeout: Duration,
     /// Retry policy for connect attempts.
     pub reconnect: ReconnectPolicy,
+    /// Lets a managed rebinding session take another tunnel configuration (addresses,
+    /// routes, DNS servers, MTU) when it reconnects, as from a server that leases
+    /// addresses from a pool. Off by default: such a reconnect then ends the session as
+    /// [`SessionState::Failed`].
+    ///
+    /// The replacement goes through the same authentication and validation as a first
+    /// connect, and is taken as a whole. Before the session is `Connected` again it emits
+    /// [`SessionEvent::TunnelConfigChanged`], and
+    /// [`TunnelSession::current_tunnel_config`] returns it.
+    pub accept_new_tunnel_config: bool,
     /// Capacity of each direction of the packet channel.
     pub packet_capacity: usize,
     /// Capacity of the event channel.
@@ -105,6 +115,7 @@ impl Default for SessionOptions {
             prompter: None,
             shutdown_timeout: Duration::from_secs(5),
             reconnect: ReconnectPolicy::default(),
+            accept_new_tunnel_config: false,
             packet_capacity: DEFAULT_PACKET_CAPACITY,
             event_capacity: 64,
             cancel: CancellationToken::new(),
@@ -120,6 +131,7 @@ impl fmt::Debug for SessionOptions {
             .field("prompter", &self.prompter.as_ref().map(|_| "set"))
             .field("shutdown_timeout", &self.shutdown_timeout)
             .field("reconnect", &self.reconnect)
+            .field("accept_new_tunnel_config", &self.accept_new_tunnel_config)
             .field("packet_capacity", &self.packet_capacity)
             .field("event_capacity", &self.event_capacity)
             .field("cancel", &self.cancel)
@@ -148,6 +160,7 @@ pub trait GenerationHandler: Send + Sync + 'static {
 pub struct TunnelSession {
     id: SessionId,
     config: TunnelConfig,
+    current_config: CurrentConfig,
     capabilities: Capabilities,
     state_tx: watch::Sender<SessionState>,
     events_tx: mpsc::Sender<SessionEvent>,
@@ -160,22 +173,48 @@ pub struct TunnelSession {
     managed: bool,
 }
 
+/// Configuration of the tunnel generation that was published last. Replaced under the
+/// state's write lock, so whoever sees `Connected` reads the configuration it came with.
+/// The lock is internal and never held while taking another one.
+#[derive(Clone)]
+struct CurrentConfig(Arc<Mutex<Arc<TunnelConfig>>>);
+
+impl CurrentConfig {
+    fn new(config: &TunnelConfig) -> Self {
+        Self(Arc::new(Mutex::new(Arc::new(config.clone()))))
+    }
+
+    fn get(&self) -> Arc<TunnelConfig> {
+        Arc::clone(&self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    fn set(&self, config: Arc<TunnelConfig>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = config;
+    }
+}
+
+/// What a reconnect may bring up in place of the generation it replaces.
+struct Rebind<'a> {
+    current: &'a CurrentConfig,
+    accept_new: bool,
+}
+
 fn set_state(
     state_tx: &watch::Sender<SessionState>,
     events_tx: &mpsc::Sender<SessionEvent>,
     next: SessionState,
 ) {
-    set_state_unless_shutdown(state_tx, events_tx, next, None);
+    let mut illegal = false;
+    let changed = state_tx.send_if_modified(state_update(next, None, &mut illegal));
+    report_state(events_tx, next, changed, illegal);
 }
 
-fn set_state_unless_shutdown(
-    state_tx: &watch::Sender<SessionState>,
+fn report_state(
     events_tx: &mpsc::Sender<SessionEvent>,
     next: SessionState,
-    shutdown_intent: Option<&CancellationToken>,
-) -> bool {
-    let mut illegal = false;
-    let changed = state_tx.send_if_modified(state_update(next, shutdown_intent, &mut illegal));
+    changed: bool,
+    illegal: bool,
+) {
     if changed {
         if let Err(e) = events_tx.try_send(SessionEvent::StateChanged(next)) {
             tracing::debug!(?next, error = %e, "state event not delivered");
@@ -183,6 +222,44 @@ fn set_state_unless_shutdown(
     } else if illegal {
         tracing::warn!(?next, "illegal session state transition ignored");
     }
+}
+
+/// Moves to `Connected` unless shutdown was requested first. On a rebind, the generation's
+/// configuration becomes the current one in the same step, and a changed one is announced
+/// before the state event. Nothing is published when this returns false.
+fn publish_connected(
+    state_tx: &watch::Sender<SessionState>,
+    events_tx: &mpsc::Sender<SessionEvent>,
+    shutdown_intent: &CancellationToken,
+    rebind: Option<&Rebind<'_>>,
+    config: &TunnelConfig,
+) -> bool {
+    let replaced = rebind.and_then(|rebind| {
+        let previous = rebind.current.get();
+        (*previous != *config).then(|| (rebind.current, previous, Arc::new(config.clone())))
+    });
+    let next = SessionState::Connected;
+    let mut illegal = false;
+    let update = state_update(next, Some(shutdown_intent), &mut illegal);
+    let changed = state_tx.send_if_modified(|state| {
+        let changed = update(state);
+        if changed && let Some((current, _, config)) = &replaced {
+            current.set(Arc::clone(config));
+        }
+        changed
+    });
+    if changed && let Some((_, previous, current)) = replaced {
+        tracing::info!(
+            previous = ?previous.addresses,
+            current = ?current.addresses,
+            "the reconnected tunnel has another configuration"
+        );
+        let event = SessionEvent::TunnelConfigChanged { previous, current };
+        if let Err(e) = events_tx.try_send(event) {
+            tracing::debug!(error = %e, "tunnel configuration event not delivered");
+        }
+    }
+    report_state(events_tx, next, changed, illegal);
     changed
 }
 
@@ -273,7 +350,7 @@ async fn run_one_attempt(
     opts: &SessionOptions,
     events_tx: &mpsc::Sender<SessionEvent>,
     shutdown_intent: &CancellationToken,
-    expected_config: Option<&TunnelConfig>,
+    rebind: Option<&Rebind<'_>>,
 ) -> OneAttemptOutcome {
     if shutdown_intent.is_cancelled() {
         return OneAttemptOutcome::Terminal(VpnError::Cancelled);
@@ -309,10 +386,13 @@ async fn run_one_attempt(
                 stop_driver(tunnel.driver, attempt_cancel, opts.shutdown_timeout).await;
                 return OneAttemptOutcome::Terminal(VpnError::Cancelled);
             }
-            // A rebind must match the already validated original configuration.
-            // Even an invalid replacement is a terminal mismatch, not a retry.
-            if let Some(expected) = expected_config {
-                if &tunnel.config != expected {
+            // Without the option to take a new one, a rebind must match the configuration
+            // the session already has. Then even an invalid replacement is a terminal
+            // mismatch, not a retry.
+            if let Some(rebind) = rebind
+                && !rebind.accept_new
+            {
+                if tunnel.config != *rebind.current.get() {
                     stop_driver(tunnel.driver, attempt_cancel, opts.shutdown_timeout).await;
                     return OneAttemptOutcome::Terminal(VpnError::Config(
                         "rebind rejected: negotiated tunnel configuration changed".into(),
@@ -375,14 +455,14 @@ async fn connect_attempts_managed(
     state_tx: &watch::Sender<SessionState>,
     events_tx: &mpsc::Sender<SessionEvent>,
     shutdown_intent: &CancellationToken,
-    expected_config: Option<&TunnelConfig>,
+    rebind: Option<&Rebind<'_>>,
     handler: &Arc<dyn GenerationHandler>,
 ) -> Result<(TunnelConfig, JoinHandle<Result<()>>, CancellationToken)> {
     let max_attempts = opts.reconnect.max_attempts.max(1);
     let mut last_err = VpnError::Engine("no connect attempt made".into());
 
     for attempt in 1..=max_attempts {
-        match run_one_attempt(engine, opts, events_tx, shutdown_intent, expected_config).await {
+        match run_one_attempt(engine, opts, events_tx, shutdown_intent, rebind).await {
             OneAttemptOutcome::Established(tunnel, gen_cancel) => {
                 let EstablishedTunnel {
                     config,
@@ -396,12 +476,7 @@ async fn connect_attempts_managed(
                     result = handler.install(&config, packets) => result,
                 };
                 if install_result.is_ok()
-                    && set_state_unless_shutdown(
-                        state_tx,
-                        events_tx,
-                        SessionState::Connected,
-                        Some(shutdown_intent),
-                    )
+                    && publish_connected(state_tx, events_tx, shutdown_intent, rebind, &config)
                 {
                     guard.disarm();
                     return Ok((config, driver, gen_cancel));
@@ -481,6 +556,7 @@ impl TunnelSession {
                 ));
                 Ok(TunnelSession {
                     id: SessionId::next(),
+                    current_config: CurrentConfig::new(&tunnel.config),
                     config: tunnel.config,
                     capabilities: engine.capabilities(),
                     state_tx,
@@ -535,10 +611,11 @@ impl TunnelSession {
         {
             Ok((config, driver, gen_cancel)) => {
                 let shutdown_timeout = opts.shutdown_timeout;
+                let current_config = CurrentConfig::new(&config);
                 let monitor = tokio::spawn(supervise_managed(
                     Arc::clone(&engine),
                     opts,
-                    config.clone(),
+                    current_config.clone(),
                     handler,
                     shutdown_intent.clone(),
                     state_tx.clone(),
@@ -549,6 +626,7 @@ impl TunnelSession {
                 Ok(TunnelSession {
                     id: SessionId::next(),
                     config,
+                    current_config,
                     capabilities: engine.capabilities(),
                     state_tx,
                     events_tx,
@@ -588,9 +666,18 @@ impl TunnelSession {
         self.id
     }
 
-    /// Negotiated tunnel configuration.
+    /// Tunnel configuration negotiated by the first connect. It never changes; a managed
+    /// session with [`SessionOptions::accept_new_tunnel_config`] may have replaced it
+    /// since: see [`Self::current_tunnel_config`].
     pub fn tunnel_config(&self) -> &TunnelConfig {
         &self.config
+    }
+
+    /// Configuration of the tunnel in use, or, while reconnecting and after the session
+    /// ended, of the last one. Whoever has seen [`SessionState::Connected`] after a
+    /// reconnect gets the configuration of that tunnel.
+    pub fn current_tunnel_config(&self) -> Arc<TunnelConfig> {
+        self.current_config.get()
     }
 
     /// Capabilities of the engine that created the session.
@@ -696,7 +783,7 @@ async fn monitor_raw(
 async fn supervise_managed(
     engine: Arc<dyn VpnEngine>,
     opts: SessionOptions,
-    expected_config: TunnelConfig,
+    current_config: CurrentConfig,
     handler: Arc<dyn GenerationHandler>,
     shutdown_intent: CancellationToken,
     state_tx: watch::Sender<SessionState>,
@@ -798,7 +885,10 @@ async fn supervise_managed(
             &state_tx,
             &events_tx,
             &shutdown_intent,
-            Some(&expected_config),
+            Some(&Rebind {
+                current: &current_config,
+                accept_new: opts.accept_new_tunnel_config,
+            }),
             &handler,
         )
         .await

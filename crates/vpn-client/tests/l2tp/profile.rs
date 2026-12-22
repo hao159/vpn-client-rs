@@ -119,6 +119,32 @@ fn rewrite(dir: &TempDir, from: &str, to: &str) {
 }
 
 #[test]
+fn a_new_address_is_accepted_only_when_the_profile_says_so() {
+    let dir = files(section());
+    let accepts = || {
+        Profile::load(dir.path(), "test")
+            .map(|p| p.connect_options().session.accept_new_tunnel_config)
+    };
+    assert!(!accepts().unwrap());
+    let head = "protocol = \"l2tp\"\n";
+    rewrite(&dir, head, &format!("{head}accept_new_address = true\n"));
+    assert!(accepts().unwrap());
+    convert(&dir).unwrap();
+    rewrite(
+        &dir,
+        "accept_new_address = true",
+        "accept_new_address = false",
+    );
+    assert!(!accepts().unwrap());
+    rewrite(
+        &dir,
+        "accept_new_address = false",
+        "accept_new_address = \"yes\"",
+    );
+    assert!(accepts().is_err());
+}
+
+#[test]
 fn ikev1_is_chosen_by_name_and_opted_into() {
     // A 0600 file of the profile serves as the key; its text does not matter.
     let ikev1 = |version, allowed: &[&str]| L2tpSection {

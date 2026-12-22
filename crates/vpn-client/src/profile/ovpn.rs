@@ -1149,6 +1149,7 @@ fn check_loads(
         name: name.to_owned(),
         protocol: "openvpn".to_owned(),
         dir: PathBuf::new(),
+        accept_new_address: false,
         section: ProfileSection::OpenVpn(section.clone()),
     };
     let result = profile.connect_config_with(&mut |path, field, kind| {

@@ -275,6 +275,17 @@ fn profile_names_a_protocol_whose_feature_is_off() {
     );
 }
 
+/// WireGuard's address comes from the profile, so an option about a server handing out
+/// another one is refused rather than ignored.
+#[test]
+fn wireguard_has_no_new_address_to_accept() {
+    let f = Fixture::new();
+    let text = profile_toml("wireguard", "");
+    f.write_profile(&format!("accept_new_address = true\n{text}"));
+    let err = f.load_err().to_string();
+    assert!(err.contains("parse error"), "{err}");
+}
+
 /// A table of another protocol is an unknown field, refused like any typo.
 #[test]
 fn profile_refuses_a_table_of_another_protocol() {

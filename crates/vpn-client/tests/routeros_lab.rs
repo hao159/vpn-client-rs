@@ -256,7 +256,7 @@ async fn assert_unrouted(session: &Session, addr: SocketAddr) {
 /// that costs them one datagram, and forget it after ten minutes, so the first datagrams
 /// may be lost. Once the path is known, a datagram gets a single retry.
 async fn assert_mtu(session: &Session) {
-    let mtu = usize::from(session.tunnel_config().mtu);
+    let mtu = usize::from(session.current_tunnel_config().mtu);
     let fits = vec![b'm'; mtu - 28];
     let lost = udp_echo_within(session, &fits, 6)
         .await
@@ -287,7 +287,7 @@ async fn assert_mtu(session: &Session) {
 async fn assert_dns_through_tunnel(session: &Session) {
     let name = format!("leak-{}.vpnrs.test", nonce());
     let _ = session.resolve(&name).await; // NXDOMAIN is the expected answer.
-    let tunnel = session.tunnel_config().addresses[0].addr();
+    let tunnel = session.current_tunnel_config().addresses[0].addr();
     let log = lab(
         "lab-target",
         &format!("journalctl -u dnsmasq --since -2min --no-pager | grep -F '{name}' || true"),
@@ -1039,6 +1039,14 @@ mod together {
         }
         let mut options = one_attempt(Duration::from_secs(15));
         options.session.reconnect.max_attempts = 40;
+        patient_with(name, config, options).await
+    }
+
+    async fn patient_with(
+        name: &str,
+        config: ConnectConfig,
+        options: ConnectOptions,
+    ) -> (Session, tokio::sync::mpsc::Receiver<SessionEvent>) {
         let mut session = VpnClient::new()
             .connect_rebinding(config, options)
             .await
@@ -1083,6 +1091,14 @@ mod together {
         reconnected
     }
 
+    /// Makes the gateway forget every session.
+    fn drop_every_session() {
+        lab(
+            "vpn-lab",
+            "/ip ipsec active-peers kill-connections; /ppp active remove [find name~\"^vpnrs-\"]",
+        );
+    }
+
     /// The gateway forgets every session at once, as after a reboot; each reconnects.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs the RouterOS lab; ends all its sessions"]
@@ -1092,10 +1108,7 @@ mod together {
         for name in PROFILES.into_iter().filter(|name| *name != "wg-split") {
             sessions.push((name, patient(name).await));
         }
-        lab(
-            "vpn-lab",
-            "/ip ipsec active-peers kill-connections; /ppp active remove [find name~\"^vpnrs-\"]",
-        );
+        drop_every_session();
         sleep(Duration::from_secs(1)).await;
         for (name, (session, mut events)) in sessions {
             let limit = Duration::from_secs(120);
@@ -1213,5 +1226,283 @@ mod together {
         let dropped = Loss::dropped();
         println!("the lossy hop dropped {dropped} packets");
         assert!(dropped > 0, "nothing was lost");
+    }
+
+    /// Protocols whose gateway assigns the client's address.
+    const LEASED: [&str; 5] = [
+        "ovpn-split",
+        "ipsec-split",
+        "sstp-split",
+        "l2tp-ike2",
+        "l2tp-ike1",
+    ];
+
+    /// The gateway leases addresses from another part of its pools, to every user, and
+    /// names a second DNS server. Put back when dropped.
+    struct MovedPools;
+
+    impl MovedPools {
+        fn set() -> Self {
+            let guard = Self;
+            Self::apply(100, 120, "172.30.50.10,172.30.50.1");
+            lab(
+                "vpn-lab",
+                "/ppp secret unset [find comment=\"vpnrs: l2tp\"] remote-address",
+            );
+            guard
+        }
+
+        fn apply(first: u8, last: u8, dns: &str) {
+            let pools = [
+                ("vpnrs-ovpn", 20),
+                ("vpnrs-ike2", 30),
+                ("vpnrs-sstp", 40),
+                ("vpnrs-l2tp", 50),
+            ]
+            .map(|(name, net)| {
+                format!(
+                    "/ip pool set [find name={name}] \
+                     ranges=10.77.{net}.{first}-10.77.{net}.{last}; "
+                )
+            })
+            .concat();
+            lab(
+                "vpn-lab",
+                &format!(
+                    "{pools}/ppp profile set [find name~\"^vpnrs-\"] dns-server={dns}; \
+                     /ip ipsec mode-config set [find name=vpnrs-ike2] static-dns={dns}"
+                ),
+            );
+        }
+    }
+
+    impl Drop for MovedPools {
+        fn drop(&mut self) {
+            Self::apply(10, 99, "172.30.50.10");
+            lab(
+                "vpn-lab",
+                "/ppp secret set [find name=vpnrs-l2tp] remote-address=10.77.50.2; \
+                 /ppp secret set [find name=vpnrs-l2tp-ike1] remote-address=10.77.50.3",
+            );
+        }
+    }
+
+    /// As [`patient`], and willing to take another address.
+    async fn accepting(
+        name: &str,
+        max_attempts: u32,
+    ) -> (Session, tokio::sync::mpsc::Receiver<SessionEvent>) {
+        let mut options = one_attempt(Duration::from_secs(15));
+        options.session.reconnect.max_attempts = max_attempts;
+        options.session.accept_new_tunnel_config = true;
+        patient_with(name, config(name), options).await
+    }
+
+    /// The addresses the gateway has given to live clients.
+    fn leases() -> String {
+        lab(
+            "vpn-lab",
+            ":foreach i in=[/ppp active find name~\"^vpnrs-\"] do={:put [/ppp active get $i address]}; \
+             :foreach i in=[/ip ipsec active-peers find dynamic-address!=\"\"] \
+             do={:put [/ip ipsec active-peers get $i dynamic-address]}",
+        )
+    }
+
+    /// The pools move while the sessions are up, then the gateway drops them: each comes
+    /// back with an address of the new range, tells the application both configurations,
+    /// carries traffic from the new address only and leaves the host alone.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the RouterOS lab; ends all its sessions and moves its address pools"]
+    async fn accepted_new_addresses_from_a_pool_carry_traffic() {
+        tracing();
+        let host = host_snapshot();
+        let mut sessions = Vec::new();
+        for name in LEASED {
+            let (session, events) = accepting(name, 40).await;
+            assert_lan_traffic(&session, name).await;
+            let old = session.current_tunnel_config();
+            let socket = session
+                .udp_bind(SocketAddr::new(old.addresses[0].addr(), 0))
+                .unwrap();
+            sessions.push((name, session, events, old, socket));
+        }
+        let _pools = MovedPools::set();
+        drop_every_session();
+        for (name, session, mut events, old, socket) in sessions {
+            let start = Instant::now();
+            // Changing its mode-config already makes the gateway drop the IKEv2 sessions once,
+            // so one may move twice; each event starts where the last one ended.
+            let mut current = old.clone();
+            while current == old || session.current_tunnel_config() != current {
+                let event = timeout(Duration::from_secs(120), events.recv())
+                    .await
+                    .unwrap_or_else(|_| panic!("{name}: no new address; {:?}", session.state()))
+                    .expect("events");
+                if let SessionEvent::TunnelConfigChanged {
+                    previous,
+                    current: next,
+                } = event
+                {
+                    println!(
+                        "{name}: {} -> {}, dns {:?} -> {:?}, after {:?}",
+                        previous.addresses[0],
+                        next.addresses[0],
+                        previous.dns,
+                        next.dns,
+                        start.elapsed()
+                    );
+                    assert_eq!(previous, current, "{name}");
+                    current = next;
+                }
+            }
+            assert_eq!(*session.tunnel_config(), *old, "{name}");
+            let new_ip = current.addresses[0].addr();
+            let IpAddr::V4(v4) = new_ip else {
+                panic!("{name}: {new_ip}")
+            };
+            assert!(
+                v4.octets()[3] >= 100,
+                "{name}: {new_ip} is not of the moved pool"
+            );
+            assert_ne!(current.dns, old.dns, "{name}");
+
+            let mut state = session.watch_state();
+            timeout(
+                Duration::from_secs(5),
+                state.wait_for(|s| *s == SessionState::Connected),
+            )
+            .await
+            .expect("connected")
+            .unwrap();
+            assert_eq!(session.current_tunnel_config(), current, "{name}");
+            let target = SocketAddr::new(TARGET.into(), 7);
+            assert!(socket.send_to(b"stale", target).await.is_err(), "{name}");
+            let old_ip = old.addresses[0].addr();
+            assert!(session.udp_bind(SocketAddr::new(old_ip, 0)).is_err());
+            assert_lan_traffic(&session, name).await;
+            // The target sees the new address.
+            assert_dns_through_tunnel(&session).await;
+            let leases = leases();
+            assert!(leases.contains(&new_ip.to_string()), "{name}: {leases}");
+            assert!(
+                !leases.lines().any(|l| l.trim() == old_ip.to_string()),
+                "{name}: the gateway still holds {old_ip}: {leases}"
+            );
+            session.disconnect().await.expect("disconnect");
+        }
+        assert_eq!(host, host_snapshot(), "the host changed");
+    }
+
+    /// Without the option, the same move ends every session with the reason, and nothing
+    /// of the refused tunnel is used or left open at the gateway.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the RouterOS lab; ends all its sessions and moves its address pools"]
+    async fn new_addresses_are_refused_by_default() {
+        tracing();
+        let mut sessions = Vec::new();
+        for name in LEASED {
+            sessions.push((name, patient(name).await));
+        }
+        let _pools = MovedPools::set();
+        drop_every_session();
+        for (name, (session, mut events)) in sessions {
+            let mut state = session.watch_state();
+            timeout(
+                Duration::from_secs(120),
+                state.wait_for(|s| *s == SessionState::Failed),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{name} did not end"))
+            .unwrap();
+            // The reason follows the state.
+            sleep(Duration::from_millis(100)).await;
+            let mut refused = false;
+            while let Ok(event) = events.try_recv() {
+                assert!(!matches!(event, SessionEvent::TunnelConfigChanged { .. }));
+                refused |= matches!(&event, SessionEvent::Warning(w) if w.contains("configuration changed"));
+            }
+            assert!(refused, "{name} failed for another reason");
+            assert_eq!(*session.current_tunnel_config(), *session.tunnel_config());
+            assert!(tcp_echo(&session, b"refused\n").await.is_err());
+            session.disconnect().await.expect("disconnect");
+        }
+        let start = Instant::now();
+        while !leases().trim().is_empty() {
+            assert!(
+                start.elapsed() < Duration::from_secs(60),
+                "left at the gateway: {}",
+                leases()
+            );
+            sleep(Duration::from_secs(2)).await;
+        }
+    }
+
+    /// Users with a fixed address reconnect silently even when the option is on, and a
+    /// reconnect the gateway refuses ends the session with nothing published.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the RouterOS lab; ends all its sessions and disables its L2TP users"]
+    async fn an_unchanged_address_is_silent_and_a_refused_reconnect_publishes_nothing() {
+        struct DisabledUsers;
+        impl DisabledUsers {
+            fn set(disabled: &str) {
+                lab(
+                    "vpn-lab",
+                    &format!("/ppp secret set [find comment=\"vpnrs: l2tp\"] disabled={disabled}"),
+                );
+            }
+        }
+        impl Drop for DisabledUsers {
+            fn drop(&mut self) {
+                Self::set("no");
+            }
+        }
+
+        tracing();
+        let mut sessions = Vec::new();
+        for name in ["l2tp-ike2", "l2tp-ike1"] {
+            sessions.push((name, accepting(name, 5).await));
+        }
+        drop_every_session();
+        let is_change = |e: &SessionEvent| matches!(e, SessionEvent::TunnelConfigChanged { .. });
+        for (name, (session, events)) in &mut sessions {
+            let connected = async {
+                let mut lost = false;
+                while let Some(event) = events.recv().await {
+                    assert!(!is_change(&event), "{name}: {event:?}");
+                    match event {
+                        SessionEvent::StateChanged(SessionState::Reconnecting { .. }) => {
+                            lost = true;
+                        }
+                        SessionEvent::StateChanged(SessionState::Connected) if lost => break,
+                        _ => {}
+                    }
+                }
+            };
+            timeout(Duration::from_secs(120), connected)
+                .await
+                .unwrap_or_else(|_| panic!("{name} did not reconnect"));
+            assert_lan_traffic(session, name).await;
+            assert_eq!(*session.current_tunnel_config(), *session.tunnel_config());
+        }
+
+        let _users = DisabledUsers;
+        DisabledUsers::set("yes");
+        drop_every_session();
+        for (name, (session, mut events)) in sessions {
+            let mut state = session.watch_state();
+            timeout(
+                Duration::from_secs(120),
+                state.wait_for(|s| *s == SessionState::Failed),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{name} did not end"))
+            .unwrap();
+            while let Ok(event) = events.try_recv() {
+                assert!(!is_change(&event), "{name}: {event:?}");
+            }
+            assert_eq!(*session.current_tunnel_config(), *session.tunnel_config());
+            assert!(tcp_echo(&session, b"refused\n").await.is_err());
+            session.disconnect().await.expect("disconnect");
+        }
     }
 }
