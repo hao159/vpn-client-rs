@@ -116,7 +116,7 @@ Lower-severity findings that were not fixed are recorded as known limits in SECU
 
 1. Is a smoltcp panic reachable from peer input at the pinned revision? The netstack fuzz target found none in 30 minutes; the client now contains one, but a reviewer should judge the smoltcp ingress code itself.
 2. Which errors does Windows report on a connected UDP socket after ICMP errors (for example `WSAENETRESET`), and are they all classified as transient? No Windows host was available to the agents.
-3. Is accepting wildcard DNS names on IKEv2 gateway certificates, and not checking revocation in either verifier, acceptable for the intended deployments?
+3. Is accepting wildcard DNS names on IKEv2 gateway certificates, and not checking revocation in any verifier (OpenVPN, IKEv2, SSTP and EAP-TLS), acceptable for the intended deployments?
 4. An on-path attacker can strip the AES-GCM proposal so the client runs EAP under AES-CBC/HMAC-SHA2; the gateway catches the tampering only when it checks the client's AUTH. AES-CBC/HMAC-SHA2 is in the default offer since [ADR 0013](adr/0013-secure-by-default-compatibility-by-opt-in.md). Is that acceptable?
 5. Does FortiGate's SAML `auth_id` endpoint answer with a cookie-setting redirect or a direct response? This decides how often a cancelled SAML attempt leaves a gateway session open.
 6. The Windows ACL module is the only `unsafe` code. It was reviewed by reading against the Win32 contracts and is exercised on the Windows CI runner; a reviewer with Windows security experience should confirm the handle, buffer and descriptor handling.

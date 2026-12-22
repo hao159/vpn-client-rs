@@ -189,3 +189,108 @@ already does. This composes with the first fix of M2.
 1. Does RouterOS, as initiator, repeat its third quick mode message without being prompted? That decides how
    often M2 shows in practice.
 2. Should M2 be fixed on this branch? It predates the range.
+
+# Re-check of the fixes
+
+Date: 2026-12-22. Commits `a5e5cb8` and `a00c2fb`; the ADR text as committed at `87216fa`. By reading only: I ran
+no builds or tests, because a lab test and CI were running. strongSwan behaviour was read in its current `master`.
+
+| Id | Verdict |
+|---|---|
+| M1 | Closed |
+| M2 | Closed |
+| L1 | **Not closed.** The client keeps its SAs, but the fix makes strongSwan drop its side of them (N1) |
+| L2 | Closed, with one note (N2) |
+| L3 | Closed in practice |
+
+## New findings
+
+### N1. Low, but fix before merge: deleting the new ISAKMP SA takes the live ESP SAs with it on strongSwan
+
+**Where:** `crates/vpn-ipsec/src/ikev1/driver.rs:499-503`. **Evidence:** reading of both sides, not a live test.
+
+I suggested this delete in L1. That advice was wrong.
+
+**Cause.** As main mode responder, strongSwan queues `adopt_children_job` as soon as main mode completes
+(`main_mode.c`, `MM_AUTH`). For the same peer, identities, addresses and configuration, it moves the child SAs
+from the old ISAKMP SA to the new one and schedules deletion of the old one after 10 s. A delete of an
+ISAKMP SA returns `DESTROY_ME` (`isakmp_delete.c`, `process_r`), and destroying an SA destroys its child SAs
+(`ike_sa.c`, `destroy`).
+
+**Scenario.**
+1. Someone on the path alters one NAT-D hash in message 4 of a replacement, or translation really changed.
+2. Main mode completes. strongSwan moves the ESP pair to the new ISAKMP SA.
+3. The client deletes that SA. strongSwan destroys the ESP pair and does not name it in a delete.
+4. The client keeps sealing on the pair. After 10 s strongSwan deletes the old ISAKMP SA as well; the client
+   negotiates a new one, and dead peer detection on it succeeds.
+
+No traffic passes until the L2TP Hello fails, which starts after 60 s idle. Before the fix the client
+reported `TunnelLost` at once and could reconnect, so on this gateway the outage is now longer.
+
+Leaving out the delete is not enough: strongSwan still drops the old ISAKMP SA, and the client has thrown
+the new one away. The test gateway does the opposite of strongSwan (it returns to `previous`), so
+`forged_address_detection_in_a_replacement_keeps_the_tunnel` cannot show this.
+
+**Fix.** Use the new ISAKMP SA and ignore its NAT flags: remove the comparison and leave `flow.nat` as first
+negotiated. HASH_R has authenticated the SA itself, and only `flow.nat` is used after setup. A forged value then
+has no effect. After a real change, traffic continues while the path carries it, and a child rekey the
+gateway no longer accepts ends the tunnel at the child's expiry. The test should then expect the rekeys to
+succeed, and the gateway in it should move its child SAs to the new ISAKMP SA.
+
+### N2. Info: logging while the state lock is held
+
+**Where:** `crates/vpn-core/src/session.rs:246-262`.
+
+`tracing::info!` and `debug!` now run inside the `send_if_modified` closure. Subscribers run synchronously, so
+an application's subscriber that calls `session.state()` would block on the lock its own thread holds.
+`try_send` itself does not block and only wakes the receiver. **Fix:** keep `current.set` and `try_send` in the
+closure, and log after it returns.
+
+## What I checked
+
+**M1.** Every id we choose while the driver runs is recorded on the SA that seals the message: the first quick
+mode, later offers, probes, acknowledgements and refusals, including those on an older ISAKMP SA
+(`phase1[at]`). The record moves with its SA when a newer one goes in front. Our second and third quick mode
+messages fail verification when reflected, because the IV and the hash prefix differ. The goodbye messages
+are not recorded, and need not be. Our own ids share the 4096 entries: a gateway probe now uses two, which
+still allows about one every 1.7 s for a full hour.
+
+**M2.** The answer goes out again 1, 3, 7 and 15 s after the first and is given up at 31 s, without ending the
+tunnel. It never counts as a sign of life. Confirmation, a repeated request and expiry all clear or reuse
+the same state. strongSwan, as initiator, resends its third message when the second is repeated
+(`task_manager_v1.c`), so the fix works there. I did not check racoon or RouterOS source.
+
+**L3.** An identical refused request gets the same refusal, sealed on the SA it arrived on, with no new id. A
+replay of it draws one datagram for one. Only the latest refusal is kept, which is enough. A request first
+repeated after 31 s is still ignored; our own repeats make that unlikely.
+
+**L2.** The new configuration and the event both precede the visible state, and neither is published when
+shutdown wins. A receiver that then calls `current_tunnel_config()` gets the new one.
+
+## ADR 0013, "IKEv1 behaviour against forged and replayed messages"
+
+It matches the code except for these points:
+- **Other address translation "leaves the ESP SAs in use".** True for the client, not for strongSwan (N1). With the
+  suggested fix, say that the difference is ignored in a replacement.
+- **"A gateway that refuses it ... ends the tunnel".** Only a gateway that proves the key with another
+  identity does so at once. An error notify in main mode is unauthenticated and ignored; with dead peer
+  detection the tunnel then lasts until the ISAKMP SA expires.
+- **"A replayed or reflected message changes nothing".** Correct for state. A repeated quick mode that was
+  refused, or awaits confirmation, is answered again.
+- **"Repeated until the gateway confirms it".** For at most 31 s.
+
+## Unresolved questions
+
+1. What does RouterOS do with child SAs when the newer of two ISAKMP SAs is deleted? The suggested N1 fix makes
+   the answer unimportant.
+
+Status: DONE_WITH_CONCERNS
+Summary: M1, M2, L2 and L3 are closed. L1 is not: deleting the new ISAKMP SA makes strongSwan destroy the live ESP SAs.
+Concerns/Blockers: Fix N1 before merge by keeping the new ISAKMP SA and ignoring its NAT flags. Reading only; no tests were run.
+
+# Resolution of the re-check
+
+Written by the implementer, not the reviewer. N1 is fixed as proposed: the new ISAKMP SA is used and its NAT flags are ignored.
+The test gateway now drops its child SAs when the client deletes the ISAKMP SA, as strongSwan does, and the test fails with
+the earlier code. N2 is fixed: logging happens after the state lock is released. The four ADR points are corrected. This was
+not tested against a live strongSwan IKEv1 gateway.

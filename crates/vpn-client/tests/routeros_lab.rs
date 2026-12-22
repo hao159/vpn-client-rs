@@ -907,8 +907,8 @@ mod together {
                 let client = VpnClient::new();
                 client.connect(config, ConnectOptions::default()).await
             };
-            // RouterOS sometimes ignores one new IKEv2 flow for a while right after its
-            // IPsec profile has changed; the next flow is answered.
+            // Right after a change to the router's IPsec profile, one new IKEv2 flow
+            // sometimes gets no answer at all; the next flow is answered.
             let connected = match connect().await {
                 Err(e) if e.to_string().contains("handshake timed out") => {
                     println!("connect {name}: {e}; once more");
