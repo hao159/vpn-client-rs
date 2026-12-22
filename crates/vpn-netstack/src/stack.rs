@@ -400,7 +400,7 @@ async fn run(
                 let Ok(packet) = rx.try_recv() else {
                     break;
                 };
-                inner.device.push_inbound(packet);
+                inner.device.push_inbound(packet, now());
             }
             // Closure is terminal even when the inbound channel still has buffered packets.
             if cancel.is_cancelled() || rx.is_closed() || tx.is_closed() {
@@ -429,7 +429,7 @@ async fn run(
                     if cancel.is_cancelled() || rx.is_closed() || tx.is_closed() {
                         break;
                     }
-                    shared.lock().device.push_inbound(packet);
+                    shared.lock().device.push_inbound(packet, now());
                 }
                 None => break,
             },

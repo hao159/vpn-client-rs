@@ -285,6 +285,41 @@ async fn broadcast_and_multicast_filtered_by_local_address() {
     .expect("test timed out");
 }
 
+/// A sender that learned of a path narrower than the tunnel MTU fragments inside the
+/// tunnel; the datagram still arrives, also one larger than the tunnel MTU.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fragmented_datagrams_arrive_whole() {
+    timeout(LIMIT, async {
+        let (a_pkts, raw) = pipe(DEFAULT_PACKET_CAPACITY);
+        let a = NetStack::spawn(v4_config("10.0.0.2/24", 1400), a_pkts).expect("spawn A");
+        let sock = a.udp_bind(SocketAddr::from((A_V4, 7011))).expect("bind A");
+        let mut buf = vec![0u8; 4096];
+        for (ident, len) in [(1u16, 1372usize), (2, 4000)] {
+            let payload = pattern(u64::from(ident), len);
+            let whole = raw_udp_v4(B_V4, A_V4, 7, 7011, &payload);
+            let data = &whole[20..];
+            for (i, chunk) in data.chunks(1336).enumerate() {
+                let mut packet = [&whole[..20], chunk].concat();
+                let total = u16::try_from(packet.len()).unwrap();
+                let mut ip = Ipv4Packet::new_unchecked(&mut packet[..]);
+                ip.set_ident(ident);
+                ip.set_dont_frag(false);
+                ip.set_total_len(total);
+                ip.set_more_frags((i + 1) * 1336 < data.len());
+                ip.set_frag_offset(u16::try_from(i * 1336).unwrap());
+                ip.fill_checksum();
+                raw.tx.send(packet.into()).await.expect("send fragment");
+            }
+            let (n, from) = sock.recv_from(&mut buf).await.expect("recv");
+            assert_eq!((n, from), (len, SocketAddr::from((B_V4, 7))));
+            assert_eq!(&buf[..n], &payload[..]);
+        }
+        assert_eq!(a.dropped_inbound(), 0);
+    })
+    .await
+    .expect("test timed out");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn invalid_duplicate_binds_and_port_release() {
     timeout(LIMIT, async {

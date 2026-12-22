@@ -9,10 +9,13 @@ use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::time::Instant;
 use tokio::sync::mpsc;
 
+use crate::reassembly::{Inbound, Reassembler};
+
 /// Packets dropped inside the netstack; shared by the device and the stack handle.
 #[derive(Default)]
 pub(crate) struct DropCounters {
-    /// Inbound packets rejected as malformed or larger than the MTU.
+    /// Inbound packets rejected as malformed or larger than the MTU, and fragments of
+    /// packets that never became whole.
     pub dropped_in: AtomicU64,
     /// Outbound packets lost because the channel was full or closed.
     pub dropped_out: AtomicU64,
@@ -22,6 +25,7 @@ pub(crate) struct DropCounters {
 /// outbound packets go to the engine channel without blocking.
 pub(crate) struct ChannelDevice {
     rx_queue: VecDeque<Bytes>,
+    fragments: Reassembler,
     tx: Option<mpsc::Sender<Bytes>>,
     mtu: usize,
     counters: Arc<DropCounters>,
@@ -33,6 +37,7 @@ impl ChannelDevice {
     pub(crate) fn new(tx: mpsc::Sender<Bytes>, mtu: usize, counters: Arc<DropCounters>) -> Self {
         Self {
             rx_queue: VecDeque::new(),
+            fragments: Reassembler::default(),
             tx: Some(tx),
             mtu,
             counters,
@@ -45,16 +50,26 @@ impl ChannelDevice {
     pub(crate) fn close(&mut self) {
         self.tx = None;
         self.rx_queue.clear();
+        self.fragments.clear();
     }
 
-    /// Queues an inbound packet for the next poll, or counts it as dropped when it is
-    /// not a plausible IP packet of at most `mtu` bytes.
-    pub(crate) fn push_inbound(&mut self, packet: Bytes) {
-        if vpn_core::is_plausible_ip_packet(&packet, self.mtu) {
-            self.rx_queue.push_back(packet);
+    /// Queues an inbound packet for the next poll once all its fragments are in, or counts
+    /// it as dropped when it is not a plausible IP packet of at most `mtu` bytes.
+    pub(crate) fn push_inbound(&mut self, packet: Bytes, now: Instant) {
+        let dropped = if vpn_core::is_plausible_ip_packet(&packet, self.mtu) {
+            match self.fragments.push(packet, now) {
+                Inbound::Packet(packet) => {
+                    self.rx_queue.push_back(packet);
+                    0
+                }
+                Inbound::Held { discarded } | Inbound::Refused { discarded } => discarded,
+            }
         } else {
-            self.counters.dropped_in.fetch_add(1, Ordering::Relaxed);
-        }
+            1
+        };
+        self.counters
+            .dropped_in
+            .fetch_add(dropped as u64, Ordering::Relaxed);
     }
 }
 
