@@ -8,9 +8,12 @@ set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 
 install_packages() {
-    apt-get update -qq
-    apt-get install -y -qq qemu-guest-agent curl ca-certificates iproute2 tcpdump nftables \
-        iperf3 openssl "$@" >/dev/null
+    set -- qemu-guest-agent curl ca-certificates iproute2 tcpdump nftables iperf3 openssl "$@"
+    if ! dpkg-query -W -f '${db:Status-Status}\n' "$@" 2>/dev/null \
+        | awk -v want=$# '$0 == "installed" { n++ } END { exit n != want }'; then
+        apt-get update -qq
+        apt-get install -y -qq "$@" >/dev/null
+    fi
     # The unit is static and has no device to wait for when the agent is off in Proxmox.
     systemctl start qemu-guest-agent 2>/dev/null || echo "note: qemu-guest-agent has no device"
 }

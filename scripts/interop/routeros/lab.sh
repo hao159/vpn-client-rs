@@ -64,11 +64,11 @@ PKI="$LAB_DIR/pki"
 
 issue() {
     # issue NAME CA EXT CN [openssl x509 validity options...]: an ECDSA P-256 leaf (RSA
-    # 3072 with KEY_ALG=rsa) signed by CA (a name under $PKI), or self-signed for "self".
+    # with KEY_ALG=rsa, 3072 bits unless KEY_BITS says so) signed by CA (a name under $PKI), or self-signed for "self".
     local name="$1" ca="$2" ext="$3" cn="$4"; shift 4
     [ -s "$PKI/$name.pem" ] && return 0
     if [ "${KEY_ALG:-ec}" = rsa ]; then
-        (umask 077; openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$PKI/$name.key")
+        (umask 077; openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:${KEY_BITS:-3072} -out "$PKI/$name.key")
     else
         (umask 077; openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$PKI/$name.key")
     fi
@@ -100,6 +100,8 @@ cmd_pki() {
         "${server/digitalSignature/digitalSignature,keyEncipherment}DNS:vpn.vpnrs.test" vpn.vpnrs.test
     issue radius ca "${server}DNS:radius.vpnrs.test" radius.vpnrs.test
     issue alice ca "${client}email:alice@vpnrs.test" alice@vpnrs.test
+    # SoftEther takes no other client key than RSA with at most 2048 bits.
+    KEY_ALG=rsa KEY_BITS=2048 issue alice-rsa ca "${client}email:alice@vpnrs.test" alice@vpnrs.test 2>/dev/null
     issue mallory rogue-ca "${client}email:mallory@vpnrs.test" mallory@vpnrs.test
     issue expired ca "${client}email:expired@vpnrs.test" expired@vpnrs.test \
         -not_before 20250101000000Z -not_after 20250201000000Z

@@ -63,6 +63,21 @@ pub async fn connect(name: &str) -> Session {
         .unwrap_or_else(|e| panic!("connect {name}: {e}"))
 }
 
+/// Prints the session's warnings and state changes as they happen, for a failing test.
+pub fn print_events(session: &mut Session) {
+    let mut events = session.take_events().expect("events");
+    tokio::spawn(async move {
+        while let Some(event) = events.recv().await {
+            if matches!(
+                event,
+                SessionEvent::Warning(_) | SessionEvent::StateChanged(_)
+            ) {
+                println!("{event:?}");
+            }
+        }
+    });
+}
+
 /// Runs a command on the lab host `host` of the OpenSSH config and returns stdout.
 pub fn lab(host: &str, command: &str) -> String {
     let config = std::env::var(super::SSH_CONFIG_ENV)

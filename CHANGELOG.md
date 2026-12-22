@@ -25,7 +25,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added (interop labs)
 
-- Debian lab: stock strongSwan, Libreswan, OpenVPN, WireGuard and xl2tpd with pppd, one server per host, each proven with its stock client first (`scripts/interop/debian-lab`, `crates/vpn-client/tests/debian_lab.rs`). RouterOS 6.49 joins the RouterOS lab (`lab.sh provision v6`, `routeros6_lab.rs`).
+- Debian lab: stock strongSwan, Libreswan, OpenVPN, WireGuard, SoftEther, ocserv and xl2tpd with pppd, one server per host, each proven with its stock client first (`scripts/interop/debian-lab`, `crates/vpn-client/tests/debian_lab.rs`). RouterOS 6.49 joins the RouterOS lab (`lab.sh provision v6`, `routeros6_lab.rs`).
 - Desktop stock peers: the macOS and Windows clients against stock OpenVPN 2.6.14 and strongSwan 6.0.1 in a Debian guest under QEMU's emulator on the same runner (`scripts/interop/desktop-guest/run.py`, workflow `desktop-stock-peer.yml`). Echo, tunnel DNS and a rebind pass for each protocol, each confirmed against the peer's logs, SA list or DNS counters ([report](docs/reports/interop-desktop-stock-peer.md)).
 - NAT lab: IKEv2 (`run-m3.sh nat`) and WireGuard (`run-nat-wireguard.sh`) through a masquerading Linux router in Docker. strongSwan sees the stock control and the Rust client only at the router's translated tuple, matched against the router's `conntrack` table. WireGuard keeps its session and its original TCP stream when the router changes the client's outside address and port ([report](docs/reports/interop-nat-lab.md)). `netstack-peer` gains `-listen`.
 - WireGuard loopback: a peer process restart case (`run-loopback.sh restart|daemon-restart`, also in the daemon workflow). The CLI session re-handshakes with the restarted peer within the failed-rekey window, stays connected with the same session ID, and a new echo passes through the original listener ([CI](docs/reports/ci-matrix-2026-12.md#linux-peer-process-restart)). `netstack-peer` gains `-state-file` and `-resume`.
@@ -37,6 +37,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 
 - Fragmented packets inside a tunnel now arrive. A sender fragments there once a gateway has told it that the path is narrower than the tunnel MTU, and the userspace stack dropped every such IPv4 and IPv6 fragment without a sign. With IPsec this lost all large UDP datagrams from the network behind the gateway.
+- AnyConnect: an IPv6 packet in an IPv4-only tunnel is dropped. It ended the session, and a Linux gateway sends one by itself as soon as its tunnel device is up.
+- OpenVPN: a server that pushes no `peer-id`, such as SoftEther, works. Its data channel uses the older `P_DATA_V1` packets, as the stock client does.
 - SSTP: a TLS refusal names its reason, for example a gateway such as RouterOS 6 that has no AES-GCM cipher suite.
 - L2TP: a message for an earlier tunnel from the same address, which RouterOS sends after its IPsec SAs are gone, no longer ends every reconnect attempt.
 - L2TP: one lost packet no longer ends a connect. The last message of an IKEv1 quick mode is repeated until the gateway uses the new SAs, and a PPP request the gateway repeats under a new identifier is acknowledged again.

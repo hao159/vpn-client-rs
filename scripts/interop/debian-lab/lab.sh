@@ -6,8 +6,9 @@
 #   lab.sh provision SERVER...      install and configure; safe to run again
 #   lab.sh profiles                 write the client profiles the live tests load
 #
-# SERVER is strongswan, openvpn, wireguard, libreswan or l2tp; the OpenSSH config names its host
-# vpn-SERVER. Keys, passwords and the lab CA come from ../routeros/lab.sh keys and stay
+# SERVER is strongswan, openvpn, wireguard, softether, ocserv, libreswan or l2tp; the
+# OpenSSH config names its host vpn-SERVER. SoftEther is compiled in a container here and
+# runs on its host without one. Keys, passwords and the lab CA come from ../routeros/lab.sh keys and stay
 # in $VPNRS_LAB_DIR. They reach a server over SSH into a root-only directory in memory,
 # which is removed afterwards.
 set -euo pipefail
@@ -18,7 +19,7 @@ SSH_CONFIG="${VPNRS_DEBIAN_SSH_CONFIG:-$HOME/.ssh/config.vpnrs-debian}"
 PRIVATE_NET="${VPNRS_DEBIAN_PRIVATE_NET:-172.30.54}"
 SECRETS="$LAB_DIR/secrets"
 PROFILES="${VPNRS_DEBIAN_PROFILES:-$LAB_DIR/profiles-debian}"
-ALL=(strongswan openvpn wireguard libreswan l2tp)
+ALL=(strongswan openvpn wireguard softether ocserv libreswan l2tp)
 
 # server: last octet of its private address, client pool, and the files it needs.
 describe() {
@@ -30,6 +31,11 @@ describe() {
                 secrets/OVPN_TLS_CRYPT secrets/OVPN_TLS_AUTH) ;;
         wireguard) octet=112 pool=10.240.12.0/24
             files=(secrets/WG_A_PUB secrets/WG_B_PUB secrets/WG_B_PSK) ;;
+        softether) octet=113 pool=10.240.13.0/24
+            files=(pki/server-rsa.pem pki/server-rsa.key pki/alice-rsa.pem secrets/OVPN_PASSWORD
+                secrets/IKE_PSK softether) ;;
+        ocserv) octet=114 pool=10.240.14.0/24
+            files=(pki/ca.pem pki/server.pem pki/server.key secrets/OVPN_PASSWORD) ;;
         libreswan) octet=115 pool=10.240.15.0/24 files=(secrets/IKE_PSK) ;;
         l2tp) octet=116 pool=10.240.16.0/24 files=(secrets/IKE_PSK secrets/OVPN_PASSWORD) ;;
         *) echo "unknown server $1" >&2; exit 2 ;;
@@ -44,8 +50,17 @@ static_key() {
     echo '-----END OpenVPN Static key V1-----'
 }
 
+compile_softether() {
+    [ -x "$LAB_DIR/softether/vpnserver" ] && return 0
+    local image=vpnrs-softether-stock
+    sed '/^COPY fixture/d' "$here/../softether/Dockerfile" | docker build -q --target builder -t "$image" - >/dev/null
+    mkdir -p "$LAB_DIR/softether"
+    docker run --rm --network none "$image" tar -C /stock -cf - . | tar -xf - -C "$LAB_DIR/softether"
+}
+
 provision() {
     local name="$1" octet pool files dir=/run/vpnrs-provision rc=0
+    [ "$name" != softether ] || compile_softether
     describe "$name"
     tar -cf - -C "$LAB_DIR" "${files[@]}" -C "$here" base.sh "$name.sh" \
         | on "$name" "sudo sh -c 'rm -rf $dir && install -d -m 700 $dir && tar -xf - --no-same-owner -C $dir'"
@@ -98,10 +113,19 @@ persistent_keepalive = 15
 TOML
 }
 
-openvpn_profile() { # openvpn_profile NAME PORT CA SERVER_NAME CERT|- PASSWORD|- [EXTRA LINE...]
+sstp_profile() { # sstp_profile NAME CA SERVER_NAME LINE...
+    local name="$1" ca="$2" server="$3"; shift 3
+    {
+        printf 'protocol = "sstp"\n\n[sstp]\nendpoint = "%s:443"\n' "$(endpoint softether)"
+        printf 'gateway_name = "%s"\ngateway_ca_file = "%s.pem"\nroutes = ["%s.0/24"]\n' "$server" "$ca" "$PRIVATE_NET"
+        printf '%s\n' "$@"
+    } | profile "$name"
+}
+
+openvpn_profile() { # openvpn_profile NAME PORT CA SERVER_NAME CERT|- PASSWORD|- [LINE...]; the gateway is $gateway
     local name="$1" port="$2" ca="$3" server="$4" cert="$5" password="$6"; shift 6
     {
-        printf 'protocol = "openvpn"\n\n[openvpn]\nremotes = ["%s:%s"]\n' "$(endpoint openvpn)" "$port"
+        printf 'protocol = "openvpn"\n\n[openvpn]\nremotes = ["%s:%s"]\n' "$(endpoint "$gateway")" "$port"
         printf 'ca_file = "%s.pem"\nverify_x509_name = "%s"\n' "$ca" "$server"
         [ "$cert" = - ] || printf 'cert_file = "%s.pem"\nkey_file = "%s.key"\n' "$cert" "$cert"
         [ $# = 0 ] || printf '%s\n' "$@"
@@ -118,10 +142,10 @@ ipsec_profile() { # ipsec_profile NAME GATEWAY_ID LINE...; the gateway is $gatew
     } | profile "$name"
 }
 
-l2tp_profile() { # l2tp_profile NAME PSK PASSWORD OPT_INS LINE...
-    local name="$1" psk="$2" password="$3" opt_ins="$4"; shift 4
+l2tp_profile() { # l2tp_profile NAME GATEWAY_ID PSK PASSWORD OPT_INS LINE...; the gateway is $gateway
+    local name="$1" id="$2" psk="$3" password="$4" opt_ins="$5"; shift 5
     {
-        printf 'protocol = "l2tp"\n\n[l2tp]\ngateway = "%s:4500"\ngateway_id = "vpn.vpnrs.test"\n' "$(endpoint l2tp)"
+        printf 'protocol = "l2tp"\n\n[l2tp]\ngateway = "%s:4500"\ngateway_id = "%s"\n' "$(endpoint "$gateway")" "$id"
         printf 'psk_file = "%s"\nppp_username = "vpnrs-l2tp"\nppp_password_file = "%s"\n' "$psk" "$password"
         printf 'allow_legacy = [%s]\nroutes = ["%s.0/24"]\n' "$opt_ins" "$PRIVATE_NET"
         printf '%s\n' "$@"
@@ -133,8 +157,8 @@ endpoint() { ssh -T -G -F "$SSH_CONFIG" "vpn-$1" | awk '$1 == "hostname" { print
 profiles() {
     local name wg_pub id=vpn.vpnrs.test ca='ca_file = "ca.pem"'
     mkdir -p "$PROFILES" && chmod 700 "$PROFILES"
-    cp "$LAB_DIR"/pki/{ca,rogue-ca,alice,mallory,expired}.pem \
-        "$LAB_DIR"/pki/{alice,mallory,expired}.key "$PROFILES/"
+    cp "$LAB_DIR"/pki/{ca,rogue-ca,alice,alice-rsa,mallory,expired}.pem \
+        "$LAB_DIR"/pki/{alice,alice-rsa,mallory,expired}.key "$PROFILES/"
     for name in EAP_PASSWORD IKE_PSK OVPN_PASSWORD WRONG_PASSWORD OVPN_TLS_CRYPT OVPN_TLS_AUTH; do
         cp "$SECRETS/$name" "$PROFILES/$name"
     done
@@ -145,6 +169,7 @@ profiles() {
     wireguard_profile wg-wrong-psk WG_B_KEY 10.240.12.3 WG_WRONG_PSK
     wireguard_profile wg-unknown-key WG_ROGUE_KEY 10.240.12.4
 
+    local gateway=openvpn
     local crypt='tls_crypt_key_file = "OVPN_TLS_CRYPT"'
     local auth='tls_auth_key_file = "OVPN_TLS_AUTH"' digest='tls_auth_digest = "SHA256"'
     openvpn_profile ovpn-cert 1194 ca $id alice -
@@ -157,7 +182,7 @@ profiles() {
     openvpn_profile ovpn-wrong-password 1195 ca $id - WRONG_PASSWORD "$crypt"
     openvpn_profile ovpn-no-tls-crypt 1195 ca $id - OVPN_PASSWORD
 
-    local gateway=strongswan
+    gateway=strongswan
     local bob='eap_identity = "bob@vpnrs.test"' psk='eap_identity = "psk@vpnrs.test"'
     local eap_ca='eap_ca_file = "ca.pem"' opt_in='allow_legacy = ["ike-preshared-key"]'
     ipsec_profile ike-mschapv2 $id "$ca" "$bob" 'password_file = "EAP_PASSWORD"'
@@ -176,11 +201,26 @@ profiles() {
     ipsec_profile libreswan-psk $id "$psk" 'psk_file = "IKE_PSK"' "$opt_in"
     ipsec_profile libreswan-psk-wrong $id "$psk" 'psk_file = "WRONG_PASSWORD"' "$opt_in"
 
+    gateway=l2tp
     local v2='"ike-preshared-key", "ppp-mschapv2"' who2='eap_identity = "l2tp@vpnrs.test"'
-    l2tp_profile l2tp-ike2 IKE_PSK OVPN_PASSWORD "$v2" "$who2"
-    l2tp_profile l2tp-ike2-wrong-password IKE_PSK WRONG_PASSWORD "$v2" "$who2"
-    l2tp_profile l2tp-ike1 IKE_PSK OVPN_PASSWORD "\"ikev1\", $v2" 'ike_version = 1'
-    l2tp_profile l2tp-ike1-wrong-psk WRONG_PASSWORD OVPN_PASSWORD "\"ikev1\", $v2" 'ike_version = 1'
+    l2tp_profile l2tp-ike2 $id IKE_PSK OVPN_PASSWORD "$v2" "$who2"
+    l2tp_profile l2tp-ike2-wrong-password $id IKE_PSK WRONG_PASSWORD "$v2" "$who2"
+    l2tp_profile l2tp-ike1 $id IKE_PSK OVPN_PASSWORD "\"ikev1\", $v2" 'ike_version = 1'
+    l2tp_profile l2tp-ike1-wrong-psk $id WRONG_PASSWORD OVPN_PASSWORD "\"ikev1\", $v2" 'ike_version = 1'
+
+    gateway=softether
+    local user='username = "vpnrs-sstp"' chap='allow_legacy = ["ppp-mschapv2"]'
+    sstp_profile softether-sstp ca $id "$user" 'password_file = "OVPN_PASSWORD"' "$chap"
+    sstp_profile softether-sstp-wrong-password ca $id "$user" 'password_file = "WRONG_PASSWORD"' "$chap"
+    sstp_profile softether-sstp-rogue-ca rogue-ca $id "$user" 'password_file = "OVPN_PASSWORD"' "$chap"
+    sstp_profile softether-sstp-wrong-name ca other.vpnrs.test "$user" 'password_file = "OVPN_PASSWORD"' "$chap"
+    sstp_profile softether-sstp-tls ca $id 'eap_identity = "alice@vpnrs.test"' "eap_server_name = \"$id\"" \
+        'eap_ca_file = "ca.pem"' 'cert_file = "alice-rsa.pem"' 'key_file = "alice-rsa.key"'
+    openvpn_profile softether-ovpn 1194 ca $id - OVPN_PASSWORD 'allow_legacy = ["openvpn-tls1-prf-data-keys"]'
+    openvpn_profile softether-ovpn-no-opt-in 1194 ca $id - OVPN_PASSWORD
+    openvpn_profile softether-ovpn-wrong-password 1194 ca $id - WRONG_PASSWORD 'allow_legacy = ["openvpn-tls1-prf-data-keys"]'
+    l2tp_profile softether-l2tp "$(endpoint softether)" IKE_PSK OVPN_PASSWORD "\"ikev1\", $v2" 'ike_version = 1'
+    l2tp_profile softether-l2tp-wrong-psk "$(endpoint softether)" WRONG_PASSWORD OVPN_PASSWORD "\"ikev1\", $v2" 'ike_version = 1'
     chmod 600 "$PROFILES"/*
     echo "profiles in $PROFILES"
 }
