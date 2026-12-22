@@ -58,12 +58,27 @@ fn lock_listed() -> std::sync::MutexGuard<'static, Vec<SocketAddr>> {
 /// Our L2TP port in the fixed selectors.
 pub(crate) const LOCAL_PORT: u16 = LOCAL.port();
 
-/// A gateway that confirms the transport child; `untranslated` answers NAT detection
-/// with the loopback addresses it sees, otherwise it sends none, as behind a NAT.
-pub(crate) fn behaviour(untranslated: bool) -> Behaviour {
+/// What the gateway's NAT detection shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Path {
+    /// The loopback addresses it sees.
+    Direct,
+    /// Translators on both sides; it narrows the child to the addresses it sees.
+    Translated,
+    /// Nothing: it does not detect NAT.
+    Undetected,
+}
+
+/// A gateway that confirms the transport child over `path`.
+pub(crate) fn behaviour(path: Path) -> Behaviour {
+    let elsewhere: SocketAddr = "198.51.100.7:4500".parse().unwrap();
     Behaviour {
-        transport: Some(Reply::Confirm),
-        natd_untranslated: untranslated,
+        transport: Some(match path {
+            Path::Translated => Reply::Translated,
+            _ => Reply::Confirm,
+        }),
+        natd: (path == Path::Translated).then_some((elsewhere, elsewhere)),
+        natd_untranslated: path == Path::Direct,
         ..Behaviour::default()
     }
 }
@@ -113,7 +128,7 @@ impl DataPeer for Peer {
 
     fn on_datagram(&mut self, _gw: &mut Gateway, datagram: &[u8]) -> Option<Vec<u8>> {
         let call = self.call.as_mut()?;
-        if let Ok(Some(l2tp)) = call.transport.open(datagram) {
+        if let Some(l2tp) = call.transport.open_translated(datagram) {
             // An LNS that is gone or behind drops the payload, as a lossy path would.
             let _ = call.lns.tx.try_send(l2tp.into());
         }
@@ -165,7 +180,8 @@ pub(crate) async fn serve_l2tp(
 async fn a_gateway_is_listed_only_while_its_task_lives() {
     let ca = TestCa::new("listing");
     for finish in [true, false] {
-        let (addr, task, stop, _peer) = serve_l2tp(Gateway::new(behaviour(true), &ca)).await;
+        let (addr, task, stop, _peer) =
+            serve_l2tp(Gateway::new(behaviour(Path::Direct), &ca)).await;
         assert!(transport_selectors(addr).is_some());
         if finish {
             stop.send(()).unwrap();

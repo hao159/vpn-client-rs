@@ -351,6 +351,7 @@ impl VpnEngine for L2tpEngine {
         if matches!(config.ppp, PppAuth::Mschapv2(_)) {
             legacy.push(LegacyMechanism::PppMschapv2);
         }
+        let nat = ike.nat;
         let (session_side, driver_side) = packet_channel(ctx.packet_capacity);
         let driver_cancel = CancellationToken::new();
         let driver = tokio::spawn(driver::run_with_kind(
@@ -369,7 +370,7 @@ impl VpnEngine for L2tpEngine {
                 // carry CDN and StopCCN, and stops it by returning.
                 cancel: driver_cancel.clone(),
             },
-            ChildKind::Transport { local, remote },
+            ChildKind::Transport { local, remote, nat },
         ));
         let (packets, netstack) = packet_channel(ctx.packet_capacity);
         let session_cancel = ctx.cancel.child_token();

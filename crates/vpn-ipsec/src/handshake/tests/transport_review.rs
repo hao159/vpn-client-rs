@@ -16,6 +16,8 @@ pub(super) enum Reply {
     OtherPort,
     /// Confirm, but keep the configuration reply with its virtual address.
     WithAddress,
+    /// Confirm the flow under the addresses the gateway sees behind translators.
+    Translated,
 }
 
 pub(super) fn udp(ip: Ipv4Addr, port: u16) -> TrafficSelector {
@@ -45,8 +47,12 @@ impl Reply {
         } else {
             1701
         };
-        payloads.push(Payload::TsI(vec![udp(*LOCAL.ip(), LOCAL.port())]));
-        payloads.push(Payload::TsR(vec![udp(*GW.ip(), port)]));
+        let (client, gateway) = match self {
+            Self::Translated => ([203, 0, 113, 9].into(), [10, 9, 8, 7].into()),
+            _ => (*LOCAL.ip(), *GW.ip()),
+        };
+        payloads.push(Payload::TsI(vec![udp(client, LOCAL.port())]));
+        payloads.push(Payload::TsR(vec![udp(gateway, port)]));
     }
 }
 

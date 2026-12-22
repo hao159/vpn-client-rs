@@ -1,5 +1,5 @@
 //! ESP protecting only UDP on the two fixed negotiated IPv4 selectors.
-//! No NAT, outer framing, key negotiation or fallback to bare UDP here.
+//! No outer framing, key negotiation or fallback to bare UDP here.
 
 use std::net::SocketAddrV4;
 use std::time::Instant;
@@ -37,6 +37,23 @@ impl Transport {
         Self { esp, local, remote }
     }
 
+    /// Opens a packet from beyond a translator, as a server does.
+    #[cfg(test)]
+    pub(crate) fn open_translated(&mut self, packet: &[u8]) -> Option<Vec<u8>> {
+        let (esp, local, remote) = (&mut self.esp, self.local, self.remote);
+        match open_udp(
+            esp,
+            local,
+            remote,
+            packet,
+            Instant::now(),
+            Checksum::Ignored,
+        ) {
+            Ok(Some(EspInbound::Packet(p))) => Some(p),
+            _ => None,
+        }
+    }
+
     /// Seals arbitrary bytes as transport-mode UDP plaintext, so the fuzz harness can
     /// hand `open` UDP headers, lengths, ports and checksums that `seal` never builds.
     #[cfg(any(test, feature = "testing"))]
@@ -56,15 +73,20 @@ pub(crate) enum Checksum {
     /// Accept zero, as stock xl2tpd sends: RFC 768 allows it for IPv4, and the ESP
     /// integrity check already covers the datagram. A non-zero wrong checksum still drops it.
     ZeroAllowed,
+    /// Accept any: an address translator changed the addresses the peer computed it over
+    /// (RFC 3948 §3.1.2). The ESP integrity check covers the datagram.
+    Ignored,
 }
 
 /// Seals `payload` into `out` (cleared first) as transport-mode UDP from `local` to
-/// `remote`, with a correct checksum. RFC 4303 transport-mode plaintext starts with the
+/// `remote`, with a correct checksum, or none (zero, RFC 768) when a translator would make
+/// it wrong for the receiver. RFC 4303 transport-mode plaintext starts with the
 /// UDP header, not an IP header.
 pub(crate) fn seal_udp(
     esp: &mut EspSa,
     local: SocketAddrV4,
     remote: SocketAddrV4,
+    checksum: bool,
     payload: &[u8],
     out: &mut Vec<u8>,
 ) -> Result<(), Failure> {
@@ -74,10 +96,12 @@ pub(crate) fn seal_udp(
     udp.set_dst_port(remote.port());
     udp.set_len(len);
     udp.payload_mut().copy_from_slice(payload);
-    udp.fill_checksum(
-        &IpAddress::Ipv4(*local.ip()),
-        &IpAddress::Ipv4(*remote.ip()),
-    );
+    if checksum {
+        udp.fill_checksum(
+            &IpAddress::Ipv4(*local.ip()),
+            &IpAddress::Ipv4(*remote.ip()),
+        );
+    }
     esp.seal_as(Payload::TransportUdp, udp.as_ref(), out)
         .map_err(Failure::Protection)
 }
@@ -114,6 +138,9 @@ fn udp_payload(
     {
         return None;
     }
+    if checksum == Checksum::Ignored {
+        return Some(udp.payload().to_vec());
+    }
     if udp.checksum() == 0 {
         #[cfg(test)]
         if checksum == Checksum::Required {
@@ -134,7 +161,14 @@ impl EspTransport for Transport {
 
     fn seal(&mut self, frame: &[u8]) -> Result<Vec<u8>, Failure> {
         let mut packet = Vec::new();
-        seal_udp(&mut self.esp, self.local, self.remote, frame, &mut packet)?;
+        seal_udp(
+            &mut self.esp,
+            self.local,
+            self.remote,
+            true,
+            frame,
+            &mut packet,
+        )?;
         Ok(packet)
     }
 

@@ -212,7 +212,7 @@ mod scripted_peer {
 
     use super::*;
     use crate::handshake::tests::Gateway;
-    use crate::handshake::tests::l2tp_peer::{self, serve_l2tp};
+    use crate::handshake::tests::l2tp_peer::{self, Path, serve_l2tp};
     use crate::l2tp_session::tests::lns::{self, DNS, LOCAL as LEASE, Lns, REMOTE, message};
     use crate::l2tp_session::tests::netstack;
 
@@ -386,9 +386,18 @@ mod scripted_peer {
 
     #[tokio::test(start_paused = true)]
     async fn managed_l2tp_session_echoes_resolves_and_recovers() {
+        session_echoes_resolves_and_recovers(Path::Direct).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_l2tp_session_through_nat_echoes_resolves_and_recovers() {
+        session_echoes_resolves_and_recovers(Path::Translated).await;
+    }
+
+    async fn session_echoes_resolves_and_recovers(path: Path) {
         let ca = TestCa::new("l2tp engine ca");
         let (addr, gateway, stop, peer) =
-            serve_l2tp(Gateway::new(l2tp_peer::behaviour(true), &ca)).await;
+            serve_l2tp(Gateway::new(l2tp_peer::behaviour(path), &ca)).await;
         let (auth, authority) = eap_tls::repeatable(true);
         let mut ready = answer_calls(peer.calls, authority);
         let engine = L2tpEngine::new_rebinding(peer_config(addr, &ca, auth)).unwrap();
@@ -490,13 +499,13 @@ mod scripted_peer {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_detected_nat_fails_closed_with_unsupported() {
+    async fn a_gateway_without_nat_detection_fails_closed_with_unsupported() {
         let ca = TestCa::new("l2tp engine ca");
-        let nat = "L2TP/IPsec through NAT";
+        let nat = "L2TP/IPsec without NAT detection";
 
         // One attempt, as a one-shot connect makes.
         let (addr, gateway, stop, _peer) =
-            serve_l2tp(Gateway::new(l2tp_peer::behaviour(false), &ca)).await;
+            serve_l2tp(Gateway::new(l2tp_peer::behaviour(Path::Undetected), &ca)).await;
         let (auth, _) = eap_tls::repeatable(true);
         let cancel = CancellationToken::new();
         let (events, _events) = mpsc::channel(64);
@@ -523,7 +532,7 @@ mod scripted_peer {
 
         // A managed session retries under its default policy, and fails the same way.
         let (addr, gateway, stop, _peer) =
-            serve_l2tp(Gateway::new(l2tp_peer::behaviour(false), &ca)).await;
+            serve_l2tp(Gateway::new(l2tp_peer::behaviour(Path::Undetected), &ca)).await;
         let (auth, _) = eap_tls::repeatable(true);
         let engine = L2tpEngine::new_rebinding(peer_config(addr, &ca, auth)).unwrap();
         let (tx, _generations) = mpsc::unbounded_channel();

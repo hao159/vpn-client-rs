@@ -1,7 +1,8 @@
 //! An isolated first-child policy for L2TP/IPsec. Not an IKE engine. The
 //! socket driver, its virtual-address profile and its rekeys never use this.
 //! The caller must first verify the gateway certificate and signature, run
-//! EAP, and retain the authenticated transcript. No NAT or port migration.
+//! EAP, and retain the authenticated transcript. Addresses may differ from ours only on
+//! a side NAT detection found translated; no port migration.
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::num::NonZeroU16;
@@ -26,12 +27,44 @@ pub(crate) fn selector(endpoint: SocketAddrV4) -> TrafficSelector {
     }
 }
 
+/// Which ends of the IKE exchange an address translator rewrites, from NAT detection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Nat {
+    /// The gateway sees another address or port than our own.
+    pub(crate) local: bool,
+    /// The gateway's own address is not the one we send to.
+    pub(crate) peer: bool,
+}
+
+impl Nat {
+    pub(crate) fn any(self) -> bool {
+        self.local || self.peer
+    }
+}
+
+/// Whether `found` names exactly the UDP endpoint `ours`. With `translated`, the gateway
+/// knows that host by another address (RFC 7296 §2.23.1): any single IPv4 host then
+/// matches, still with this protocol and port only, and `ours` stays the one we use.
+pub(crate) fn names(found: &[TrafficSelector], ours: SocketAddrV4, translated: bool) -> bool {
+    let [ts] = found else { return false };
+    *ts == selector(ours)
+        || (translated
+            && ts.start.is_ipv4()
+            && *ts
+                == TrafficSelector {
+                    start: ts.start,
+                    end: ts.start,
+                    ..selector(ours)
+                })
+}
+
 /// One fixed pair of IPv4 hosts, with the responder on UDP/1701 (RFC 3193).
 /// Neither endpoint is the eventual PPP address or the outer NAT-T port.
 pub(crate) struct Offer {
     local: SocketAddrV4,
     peer: SocketAddrV4,
     inbound_spi: [u8; 4],
+    nat: Nat,
 }
 
 /// Confirmed transport parameters only, not a tunnel, key set or installed SA.
@@ -123,7 +156,17 @@ impl Offer {
             local: SocketAddrV4::new(ike_local, source_port.get()),
             peer: SocketAddrV4::new(ike_peer, 1701),
             inbound_spi,
+            nat: Nat::default(),
         })
+    }
+
+    /// The same offer over a path with the address translation `nat`.
+    pub(crate) fn translated(self, nat: Nat) -> Self {
+        Self { nat, ..self }
+    }
+
+    pub(crate) fn nat(&self) -> Nat {
+        self.nat
     }
 
     /// Append to the first encrypted IKE_AUTH request, instead of tunnel CP
@@ -173,8 +216,8 @@ impl Offer {
                     esp = Some(proposal::select_esp(proposals).map_err(|_| Refusal::Proposal)?);
                 }
                 Payload::Sa(_) => return Err(Refusal::Proposal),
-                Payload::TsI(ts) if !local && *ts == [selector(self.local)] => local = true,
-                Payload::TsR(ts) if !peer && *ts == [selector(self.peer)] => peer = true,
+                Payload::TsI(ts) if !local && names(ts, self.local, self.nat.local) => local = true,
+                Payload::TsR(ts) if !peer && names(ts, self.peer, self.nat.peer) => peer = true,
                 Payload::TsI(_) | Payload::TsR(_) | Payload::Cp(_) => {
                     return Err(Refusal::Selectors);
                 }

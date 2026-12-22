@@ -17,7 +17,7 @@ use crate::esp::seal_raw;
 use crate::esp::transport::{Checksum, open_udp, seal_udp};
 use crate::handshake::{ChildSa, HandshakeStats, TunnelParams};
 use crate::keys::{self, DhGroup, KeyShare, Prf};
-use crate::l2tp_policy::{USE_TRANSPORT_MODE, selector};
+use crate::l2tp_policy::{Nat, USE_TRANSPORT_MODE, selector};
 use crate::testing::in_flight::Link;
 use crate::testing::{
     ESP_CLIENT_SPI as CLIENT_SPI, ESP_GATEWAY_SPI as GATEWAY_SPI, any_ipv4, child_rekey_request,
@@ -114,8 +114,8 @@ fn transport_rekey_request(
 /// CHILD SA rekey request carries one empty `USE_TRANSPORT_MODE` right after `REKEY_SA`,
 /// with our selector as TSi and the gateway's as TSr; our answer to the gateway's CHILD SA
 /// rekey carries it right before TSi, with the gateway's selectors echoed. An IKE SA rekey
-/// and a refusal carry none.
-fn assert_keeps_transport(header: &Header, payloads: &[Payload]) {
+/// and a refusal carry none. `seen` is the gateway's own view of both ends, its own first.
+fn assert_keeps_transport(header: &Header, payloads: &[Payload], seen: [SocketAddrV4; 2]) {
     if header.exchange != exchange::CREATE_CHILD_SA {
         return;
     }
@@ -144,7 +144,7 @@ fn assert_keeps_transport(header: &Header, payloads: &[Payload]) {
             matches!(payloads.get(at + 1), Some(Payload::TsI(_))),
             "the mode right before TSi: {payloads:?}"
         );
-        (GATEWAY, CLIENT)
+        (seen[0], seen[1])
     } else {
         assert!(
             at == 1 && matches!(&payloads[0], Payload::Notify(n) if n.kind == notify::REKEY_SA),
@@ -231,6 +231,8 @@ pub(crate) struct Peer {
     old_esp: Option<EspSa>,
     /// The SPI of the last ESP packet from the client: the gateway's inbound SPI.
     last_esp_spi: [u8; 4],
+    /// The gateway's view of its own end and of ours, which a translator changes.
+    seen: [SocketAddrV4; 2],
     /// Distinguishes the gateway's new SPIs.
     rekeys: u8,
 }
@@ -287,7 +289,7 @@ impl Peer {
                 .0
                 .open(&d[4..])
                 .expect("client IKE message authenticates");
-            assert_keeps_transport(&header, &payloads);
+            assert_keeps_transport(&header, &payloads, self.seen);
             Sent::Ike {
                 header,
                 payloads,
@@ -605,7 +607,7 @@ impl Peer {
     /// Sends `payload` as transport-mode UDP from 1701 to our port on the current SA.
     pub(crate) async fn send_udp(&mut self, payload: &[u8]) {
         let mut out = Vec::new();
-        seal_udp(&mut self.esp, GATEWAY, CLIENT, payload, &mut out).unwrap();
+        seal_udp(&mut self.esp, GATEWAY, CLIENT, true, payload, &mut out).unwrap();
         self.send_raw(&out).await;
     }
 
@@ -613,7 +615,7 @@ impl Peer {
     async fn send_udp_old(&mut self, payload: &[u8]) {
         let mut out = Vec::new();
         let old = self.old_esp.as_mut().expect("an old CHILD SA");
-        seal_udp(old, GATEWAY, CLIENT, payload, &mut out).unwrap();
+        seal_udp(old, GATEWAY, CLIENT, true, payload, &mut out).unwrap();
         self.send_raw(&out).await;
     }
 
@@ -823,6 +825,11 @@ pub(crate) struct Rig {
 
 /// A driver running the transport child on `CLIENT` and `GATEWAY`, and its gateway peer.
 pub(crate) async fn rig(dpd_interval: Duration, lifetimes: Lifetimes) -> Rig {
+    rig_over(Nat::default(), dpd_interval, lifetimes).await
+}
+
+/// [`rig`] over a path with the translation `nat`.
+async fn rig_over(nat: Nat, dpd_interval: Duration, lifetimes: Lifetimes) -> Rig {
     let peer_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let ex = Exchanger::connect(
         peer_socket.local_addr().unwrap(),
@@ -852,6 +859,8 @@ pub(crate) async fn rig(dpd_interval: Duration, lifetimes: Lifetimes) -> Rig {
             subnets: vec![],
         },
         auth_lifetime: None,
+        #[cfg(feature = "l2tp")]
+        nat: Default::default(),
         stats: HandshakeStats::default(),
     };
     let esp = EspSa::new(&ike.child).unwrap();
@@ -868,6 +877,7 @@ pub(crate) async fn rig(dpd_interval: Duration, lifetimes: Lifetimes) -> Rig {
         esp: EspSa::new(&esp_child(GATEWAY_SPI, CLIENT_SPI, 2, 1)).unwrap(),
         old_esp: None,
         last_esp_spi: [0; 4],
+        seen: [GATEWAY, CLIENT],
         rekeys: 0,
     };
     let (netstack, engine) = vpn_core::packet_channel(64);
@@ -890,6 +900,7 @@ pub(crate) async fn rig(dpd_interval: Duration, lifetimes: Lifetimes) -> Rig {
         ChildKind::Transport {
             local: CLIENT,
             remote: GATEWAY,
+            nat,
         },
     ));
     Rig {
@@ -1516,6 +1527,55 @@ async fn a_gateway_rekey_changing_selectors_is_refused() {
         assert_eq!(answer.payloads, vec![no_proposal()], "{tsi:?} {tsr:?}");
     }
     first_child_carries(&mut r, 0x61).await;
+}
+
+/// Over a translated path the gateway names each side by the address it sees, and its UDP
+/// checksums cover those addresses. Only the translated side's address may differ.
+#[tokio::test(start_paused = true)]
+async fn a_translated_path_carries_traffic_and_rekeys_with_the_gateways_addresses() {
+    let seen = |ip: [u8; 4], port| SocketAddrV4::new(ip.into(), port);
+    let client_seen = seen([203, 0, 113, 9], CLIENT.port());
+    let gateway_own = seen([10, 9, 8, 7], GATEWAY.port());
+    let ask = async |r: &mut Rig, n: u8, tsi: SocketAddrV4, tsr: SocketAddrV4| {
+        let mut request = transport_rekey_request(GATEWAY_SPI, [0xd1, 0, 0, n], &[0x55; 32], None);
+        set_selectors(&mut request, &[selector(tsi)], &[selector(tsr)]);
+        r.peer.ask(exchange::CREATE_CHILD_SA, &request).await
+    };
+    let both = Nat {
+        local: true,
+        peer: true,
+    };
+    let mut r = rig_over(both, IDLE, Lifetimes::default()).await;
+    r.peer.seen = [gateway_own, client_seen];
+    // A checksum over the addresses the gateway knows.
+    let back = payload(0xc5, 48);
+    r.peer
+        .send_udp_raw(&udp(gateway_own, client_seen, &back))
+        .await;
+    assert!(delivered(&mut r, &back).await);
+    // Another port is still another flow.
+    let other = seen([203, 0, 113, 9], CLIENT.port() + 1);
+    r.peer.send_udp_raw(&udp(gateway_own, other, &back)).await;
+    assert!(!delivered(&mut r, &back).await);
+    let refused = ask(&mut r, 1, gateway_own, other).await;
+    assert_eq!(refused.payloads, vec![no_proposal()]);
+    let answer = ask(&mut r, 2, gateway_own, client_seen).await;
+    let p = &answer.payloads;
+    assert!(p.contains(&mode_notify()), "{p:?}");
+    assert!(p.contains(&Payload::TsI(vec![selector(gateway_own)])));
+    assert!(p.contains(&Payload::TsR(vec![selector(client_seen)])));
+
+    // Only our side is translated: the gateway's address must be the one we use.
+    let ours = Nat {
+        local: true,
+        peer: false,
+    };
+    let mut r = rig_over(ours, IDLE, Lifetimes::default()).await;
+    r.peer.seen = [GATEWAY, client_seen];
+    let refused = ask(&mut r, 1, gateway_own, client_seen).await;
+    assert_eq!(refused.payloads, vec![no_proposal()]);
+    let answer = ask(&mut r, 2, GATEWAY, client_seen).await;
+    assert!(answer.payloads.contains(&mode_notify()));
 }
 
 /// Lets the client rekey its CHILD SA and answers with a success response that `edit`

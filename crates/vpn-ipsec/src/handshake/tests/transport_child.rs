@@ -7,8 +7,12 @@ use std::net::SocketAddrV4;
 
 /// Runs IKE_AUTH in memory for a transport request, to the final step.
 fn negotiate(b: Behaviour) -> (AuthSession, Result<IkeSa, Failure>) {
+    negotiate_over(Nat::default(), b)
+}
+
+fn negotiate_over(nat: Nat, b: Behaviour) -> (AuthSession, Result<IkeSa, Failure>) {
     let (mut auth, mut peer) = pair(b);
-    auth.request_transport(LOCAL, *GW.ip()).unwrap();
+    auth.request_transport(LOCAL, *GW.ip(), nat).unwrap();
     let mut request = auth.first_request().unwrap();
     for _ in 0..8 {
         let response = peer.handle(&request).pop().unwrap();
@@ -38,7 +42,8 @@ fn refused_with(result: Result<IkeSa, Failure>, needle: &str) {
 #[test]
 fn transport_child_is_offered_with_mode_notify_and_exact_selectors() {
     let (mut auth, peer) = pair(Behaviour::default());
-    auth.request_transport(LOCAL, *GW.ip()).unwrap();
+    auth.request_transport(LOCAL, *GW.ip(), Nat::default())
+        .unwrap();
     let request = auth.first_request().unwrap();
     assert_eq!(
         child_offer(&peer, &request),
@@ -102,14 +107,18 @@ fn a_virtual_ip_in_a_transport_response_is_refused() {
 fn a_transport_request_needs_a_fresh_session() {
     let (mut started, _) = pair(Behaviour::default());
     started.first_request().unwrap();
-    assert!(started.request_transport(LOCAL, *GW.ip()).is_err());
+    assert!(
+        started
+            .request_transport(LOCAL, *GW.ip(), Nat::default())
+            .is_err()
+    );
 }
 
 /// The client address and port the gateway sees in these NAT detection checks.
 const SEEN: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 4), 4500));
 
-/// Whether the gateway's IKE_SA_INIT reply with `natd` shows no translation of SEEN.
-fn untranslated(natd: Option<(SocketAddr, SocketAddr)>) -> bool {
+/// The translation of SEEN the gateway's IKE_SA_INIT reply with `natd` shows.
+fn translation(natd: Option<(SocketAddr, SocketAddr)>) -> Option<Nat> {
     let mut peer = Gateway::new(
         Behaviour {
             natd,
@@ -123,26 +132,35 @@ fn untranslated(natd: Option<(SocketAddr, SocketAddr)>) -> bool {
     let InitEvent::Reply(reply) = init.on_message(&response, &rng) else {
         panic!("expected an IKE_SA_INIT reply");
     };
-    init.untranslated(&reply, SEEN, GW.into())
+    init.translation(&reply, SEEN, GW.into())
 }
 
 #[test]
 fn transport_child_without_translation_proceeds_to_ike_auth() {
-    assert!(untranslated(Some((SEEN, GW.into()))));
+    assert_eq!(translation(Some((SEEN, GW.into()))), Some(Nat::default()));
 }
 
 #[test]
 fn nat_detection_spots_a_translated_client_or_gateway() {
     let elsewhere: SocketAddr = "198.51.100.7:4500".parse().unwrap();
     let other_port: SocketAddr = "192.0.2.4:61000".parse().unwrap();
-    for natd in [
-        (elsewhere, GW.into()),
-        (other_port, GW.into()),
-        (SEEN, elsewhere),
+    for (natd, local, peer) in [
+        ((elsewhere, GW.into()), true, false),
+        ((other_port, GW.into()), true, false),
+        ((SEEN, elsewhere), false, true),
+        ((elsewhere, elsewhere), true, true),
     ] {
-        assert!(!untranslated(Some(natd)), "{natd:?}");
+        assert_eq!(
+            translation(Some(natd)),
+            Some(Nat { local, peer }),
+            "{natd:?}"
+        );
     }
-    assert!(!untranslated(None));
+    assert_eq!(
+        translation(None),
+        None,
+        "no detection is not an untranslated path"
+    );
 }
 
 /// `establish_child` for a transport child against the gateway on loopback.
@@ -177,7 +195,10 @@ async fn establish_transport(b: Behaviour) -> (Result<IkeSa, VpnError>, Gateway)
 
 fn fails_closed_before_ike_auth(result: Result<IkeSa, VpnError>, gateway: &Gateway) {
     assert!(
-        matches!(result, Err(VpnError::Unsupported("L2TP/IPsec through NAT"))),
+        matches!(
+            result,
+            Err(VpnError::Unsupported("L2TP/IPsec without NAT detection"))
+        ),
         "{:?}",
         result.err()
     );
@@ -206,15 +227,50 @@ async fn an_untranslated_path_passes_the_nat_check_on_the_first_attempt() {
     assert_eq!(gateway.init_count, 1);
 }
 
-#[tokio::test(start_paused = true)]
-async fn transport_child_behind_nat_fails_closed() {
-    let translated: SocketAddr = "198.51.100.7:4500".parse().unwrap();
-    let (result, gateway) = establish_transport(Behaviour {
-        natd: Some((translated, translated)),
-        ..Behaviour::default()
-    })
-    .await;
-    fails_closed_before_ike_auth(result, &gateway);
+/// The gateway narrows to the addresses it sees; only a detected translation allows that.
+#[test]
+fn translated_selectors_are_accepted_only_for_a_translated_side() {
+    for (nat, accepted) in [
+        (
+            Nat {
+                local: true,
+                peer: true,
+            },
+            true,
+        ),
+        (
+            Nat {
+                local: true,
+                peer: false,
+            },
+            false,
+        ),
+        (
+            Nat {
+                local: false,
+                peer: true,
+            },
+            false,
+        ),
+        (Nat::default(), false),
+    ] {
+        let (_, result) = negotiate_over(
+            nat,
+            Behaviour {
+                transport: Some(Reply::Translated),
+                ..Behaviour::default()
+            },
+        );
+        if !accepted {
+            refused_with(result, "Selectors");
+            continue;
+        }
+        let sa = result.unwrap_or_else(|_| panic!("translated selectors refused"));
+        // Our own view of the flow stays: it is what the L2TP session runs on.
+        assert_eq!(sa.tunnel.local_selectors, [udp(*LOCAL.ip(), LOCAL.port())]);
+        assert_eq!(sa.tunnel.routes, [udp(*GW.ip(), 1701)]);
+        assert_eq!(sa.nat, nat);
+    }
 }
 
 #[tokio::test(start_paused = true)]

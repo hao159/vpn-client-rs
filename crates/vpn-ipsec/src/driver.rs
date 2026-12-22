@@ -168,6 +168,9 @@ pub(crate) enum ChildKind {
     Transport {
         local: std::net::SocketAddrV4,
         remote: std::net::SocketAddrV4,
+        /// The translation between them. The gateway may name a translated host by
+        /// another address, and a UDP checksum over the addresses proves nothing.
+        nat: crate::l2tp_policy::Nat,
     },
 }
 
@@ -198,16 +201,16 @@ impl ChildKind {
 
     /// Whether a CREATE_CHILD_SA message for this child keeps its mode and selectors:
     /// always for a tunnel, whose selectors a rekey may narrow; for a transport child,
-    /// one `USE_TRANSPORT_MODE` and exactly these selectors (TSi of the exchange's
-    /// initiator first).
-    fn kept(self, payloads: &[Payload], tsi: &[TrafficSelector], tsr: &[TrafficSelector]) -> bool {
+    /// one `USE_TRANSPORT_MODE` and exactly its UDP flow. `ours` says we started the
+    /// exchange, so its TSi is our side.
+    fn kept(self, payloads: &[Payload], ours: bool) -> bool {
         #[cfg(feature = "l2tp")]
-        if let ChildKind::Transport { .. } = self {
+        if let ChildKind::Transport { local, remote, nat } = self {
             let mode = payloads
                 .iter()
                 .filter(|p| matches!(p, Payload::Notify(n) if n.kind == crate::l2tp_policy::USE_TRANSPORT_MODE))
                 .collect::<Vec<_>>();
-            let selectors = |want: &[TrafficSelector], tsi: bool| {
+            let selectors = |endpoint, translated, tsi: bool| {
                 let found = payloads
                     .iter()
                     .filter_map(|p| match (p, tsi) {
@@ -215,11 +218,13 @@ impl ChildKind {
                         _ => None,
                     })
                     .collect::<Vec<_>>();
-                found.len() == 1 && found[0] == want
+                matches!(found[..], [ts] if crate::l2tp_policy::names(ts, endpoint, translated))
             };
-            return mode == [&transport_mode()] && selectors(tsi, true) && selectors(tsr, false);
+            return mode == [&transport_mode()]
+                && selectors(local, nat.local, ours)
+                && selectors(remote, nat.peer, !ours);
         }
-        let _ = (payloads, tsi, tsr);
+        let _ = (payloads, ours);
         true
     }
 }
@@ -907,13 +912,17 @@ impl State {
         let opened = match self.kind {
             ChildKind::Tunnel => sa.open(datagram, Instant::now().into_std()).map(Some),
             #[cfg(feature = "l2tp")]
-            ChildKind::Transport { local, remote } => crate::esp::transport::open_udp(
+            ChildKind::Transport { local, remote, nat } => crate::esp::transport::open_udp(
                 sa,
                 local,
                 remote,
                 datagram,
                 Instant::now().into_std(),
-                crate::esp::transport::Checksum::ZeroAllowed,
+                if nat.any() {
+                    crate::esp::transport::Checksum::Ignored
+                } else {
+                    crate::esp::transport::Checksum::ZeroAllowed
+                },
             ),
         };
         match opened {
@@ -1174,10 +1183,7 @@ impl State {
                     });
                 }
                 // The gateway's TSi is its own side.
-                if !self
-                    .kind
-                    .kept(payloads, &self.selectors.1, &self.selectors.0)
-                {
+                if !self.kind.kept(payloads, false) {
                     tracing::debug!("gateway CHILD SA rekey changes the transport child; refused");
                     return Err(Refusal::NoProposal);
                 }
@@ -1328,10 +1334,7 @@ impl State {
         let target = offer.rekeyed;
         let result =
             rekey::complete_child(&mut offer, self.context(slot), payloads).and_then(|done| {
-                if self
-                    .kind
-                    .kept(payloads, &self.selectors.0, &self.selectors.1)
-                {
+                if self.kind.kept(payloads, true) {
                     Ok(done)
                 } else {
                     Err(Declined::Malformed("transport mode or selectors not kept"))
@@ -1542,9 +1545,9 @@ impl State {
         match self.kind {
             ChildKind::Tunnel => sa.seal(p, &mut self.out),
             #[cfg(feature = "l2tp")]
-            ChildKind::Transport { local, remote } => {
+            ChildKind::Transport { local, remote, nat } => {
                 use crate::esp::transport::{Failure, seal_udp};
-                match seal_udp(sa, local, remote, p, &mut self.out) {
+                match seal_udp(sa, local, remote, !nat.any(), p, &mut self.out) {
                     Ok(()) => Ok(()),
                     Err(Failure::Protection(e)) => Err(e),
                     Err(Failure::Size) => unreachable!("outbound() bounds the payload"),

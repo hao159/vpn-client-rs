@@ -739,6 +739,8 @@ async fn rig_with(dpd_interval: Duration, setup: Setup) -> Rig {
             subnets: vec![],
         },
         auth_lifetime: setup.auth_lifetime,
+        #[cfg(feature = "l2tp")]
+        nat: Default::default(),
         stats: HandshakeStats::default(),
     };
     let mut esp = EspSa::new(&ike.child).unwrap();
