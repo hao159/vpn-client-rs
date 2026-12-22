@@ -51,6 +51,7 @@ cmd_keys() {
     new_secret OVPN_PASSWORD random_word
     new_secret EAP_PASSWORD random_word
     new_secret RADIUS_SECRET random_word
+    new_secret IKE_PSK random_word
     new_secret WRONG_PASSWORD random_word
     cmd_pki
     echo "secrets in $SECRETS"
@@ -236,6 +237,39 @@ ipsec_profile() {
     } | write_file 644 "$PROFILES/$1.toml"
 }
 
+ipsec_tls_profile() {
+    # ipsec_tls_profile NAME CLIENT [RADIUS_NAME] [RADIUS_CA_FILE]: EAP-TLS as CLIENT (under $PKI)
+    cp "$PKI/$2.pem" "$PROFILES/$2.pem"; chmod 644 "$PROFILES/$2.pem"
+    cp "$PKI/$2.key" "$PROFILES/$2.key"; chmod 600 "$PROFILES/$2.key"
+    {
+        echo 'protocol = "ipsec"'
+        echo
+        echo '[ipsec]'
+        echo "gateway = \"$ENDPOINT:4500\""
+        echo 'gateway_id = "vpn.vpnrs.test"'
+        echo 'ca_file = "lab-ca.pem"'
+        echo "eap_identity = \"$2@vpnrs.test\""
+        echo "eap_server_name = \"${3:-radius.vpnrs.test}\""
+        echo "eap_ca_file = \"${4:-lab-ca.pem}\""
+        echo "cert_file = \"$2.pem\""
+        echo "key_file = \"$2.key\""
+    } | write_file 644 "$PROFILES/$1.toml"
+}
+
+ipsec_psk_profile() {
+    # ipsec_psk_profile NAME PSK_FILE [GATEWAY_ID] [ALLOW_LEGACY]
+    {
+        echo 'protocol = "ipsec"'
+        echo
+        echo '[ipsec]'
+        echo "gateway = \"$ENDPOINT:4500\""
+        echo "gateway_id = \"${3:-vpn.vpnrs.test}\""
+        echo 'eap_identity = "psk@vpnrs.test"'
+        echo "psk_file = \"$2\""
+        echo "allow_legacy = [${4-\"ike-preshared-key\"}]"
+    } | write_file 644 "$PROFILES/$1.toml"
+}
+
 sstp_profile() {
     # sstp_profile NAME CA_FILE GATEWAY_NAME PASSWORD_FILE [ALLOW_LEGACY]: PPP MS-CHAPv2
     {
@@ -282,6 +316,16 @@ cmd_profiles() {
         ipsec_profile ipsec-wrong-password lab-ca.pem vpn.vpnrs.test wrong.pass
         ipsec_profile ipsec-rogue-ca rogue-ca.pem vpn.vpnrs.test eap.pass
         ipsec_profile ipsec-wrong-id lab-ca.pem other.vpnrs.test eap.pass
+        ipsec_tls_profile ipsec-eap-tls alice
+        ipsec_tls_profile ipsec-eap-tls-rogue-client mallory
+        ipsec_tls_profile ipsec-eap-tls-expired-client expired
+        ipsec_tls_profile ipsec-eap-tls-wrong-server alice other.vpnrs.test
+        ipsec_tls_profile ipsec-eap-tls-rogue-server alice radius.vpnrs.test rogue-ca.pem
+        cp "$SECRETS/IKE_PSK" "$PROFILES/ike.psk"; chmod 600 "$PROFILES/ike.psk"
+        ipsec_psk_profile ipsec-psk ike.psk
+        ipsec_psk_profile ipsec-psk-wrong wrong.pass
+        ipsec_psk_profile ipsec-psk-wrong-id ike.psk other.vpnrs.test
+        ipsec_psk_profile ipsec-psk-strict ike.psk vpn.vpnrs.test ''
     fi
     if ros vpn-lab ':put [/interface sstp-server server get enabled]' | grep -q true; then
         cp "$PKI/ca.pem" "$PROFILES/lab-ca.pem"; chmod 644 "$PROFILES/lab-ca.pem"

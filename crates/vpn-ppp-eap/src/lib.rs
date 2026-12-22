@@ -387,12 +387,10 @@ impl Peer {
             return Err(Error::from(BAD));
         }
         if flags & L != 0 {
-            if self.expected.is_some() {
-                return Err(Error::from(BAD));
-            }
             let (len, more) = data.split_first_chunk().ok_or(Error::from(BAD))?;
             let size = u32::from_be_bytes(*len) as usize;
-            if size > MAX_FLIGHT {
+            // FreeRADIUS repeats the length in every fragment; it may not change.
+            if size > MAX_FLIGHT || self.expected.is_some_and(|n| n != size) {
                 return Err(Error::from(BAD));
             }
             self.expected = Some(size);

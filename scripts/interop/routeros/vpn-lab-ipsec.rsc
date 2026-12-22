@@ -44,3 +44,8 @@
 :if ([:len [find comment="vpnrs: ipsec"]] = 0) do={
   add peer=vpnrs-ike2 auth-method=eap-radius certificate=vpnrs-server my-id=fqdn:vpn.vpnrs.test remote-id=ignore generate-policy=port-strict mode-config=vpnrs-ike2 policy-template-group=vpnrs-ike2 comment="vpnrs: ipsec"
 }
+# A second identity for the client that names itself psk@vpnrs.test: a pre-shared key for
+# both sides, which vpn-client-rs needs its ike-preshared-key opt-in for.
+:if ([:len [find comment="vpnrs: ipsec psk"]] = 0) do={
+  add peer=vpnrs-ike2 auth-method=pre-shared-key secret="@IKE_PSK@" my-id=fqdn:vpn.vpnrs.test match-by=remote-id remote-id=user-fqdn:psk@vpnrs.test generate-policy=port-strict mode-config=vpnrs-ike2 policy-template-group=vpnrs-ike2 comment="vpnrs: ipsec psk"
+}

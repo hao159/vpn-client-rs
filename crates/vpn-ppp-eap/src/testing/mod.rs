@@ -217,6 +217,8 @@ pub struct EapTlsServer {
     id: u8,
     /// Offer EAP-MSCHAPv2 first, as a RADIUS server with that default type does.
     pub other_method_first: bool,
+    /// Repeat the TLS message length in every fragment, as FreeRADIUS does.
+    pub repeat_length: bool,
     incoming: Vec<u8>,
     outgoing: Vec<Vec<u8>>,
     stage: Stage,
@@ -241,6 +243,7 @@ impl EapTlsServer {
             tls,
             id: 1,
             other_method_first: false,
+            repeat_length: false,
             incoming: Vec::new(),
             outgoing: Vec::new(),
             stage: Stage::Identity,
@@ -345,10 +348,13 @@ impl EapTlsServer {
         self.outgoing = flight
             .chunks(FRAGMENT)
             .enumerate()
-            .map(|(n, part)| match (n == 0, n + 1 < parts) {
-                (true, true) => [&[0xc0][..], &total, part].concat(),
-                (_, more) => [&[if more { 0x40 } else { 0 }][..], part].concat(),
-            })
+            .map(
+                |(n, part)| match (n == 0 || self.repeat_length, n + 1 < parts) {
+                    (true, true) => [&[0xc0][..], &total, part].concat(),
+                    (true, false) if self.repeat_length => [&[0x80][..], &total, part].concat(),
+                    (_, more) => [&[if more { 0x40 } else { 0 }][..], part].concat(),
+                },
+            )
             .collect();
         let first = (!self.outgoing.is_empty()).then(|| self.outgoing.remove(0))?;
         Some(self.request(13, &first))

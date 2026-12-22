@@ -350,3 +350,47 @@ fn l2tp_policy_rejects_success_without_a_prior_response_id() {
         assert!(!client.success_id_matches(id));
     }
 }
+
+/// Runs the scripted server against `peer`, after `change` altered each server packet.
+fn converse(
+    mut server: crate::testing::EapTlsServer,
+    peer: &mut Peer,
+    mut change: impl FnMut(&mut Vec<u8>),
+) -> Result<Zeroizing<[u8; 64]>> {
+    let mut packet = server.start();
+    loop {
+        change(&mut packet);
+        match peer.step(&packet)? {
+            Action::Reply(reply) => packet = server.handle(&reply),
+            Action::Authenticated(msk) => {
+                assert_eq!(server.msk().as_deref(), Some(&msk[..]));
+                return Ok(msk);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_length_repeated_in_every_fragment_is_accepted_but_not_a_changed_one() {
+    for version in [&TLS13, &TLS12] {
+        let start = || {
+            let mut server = crate::testing::EapTlsServer::new(server_with(version, true));
+            server.repeat_length = true;
+            server
+        };
+        converse(start(), &mut peer(L2TP), |_| {}).expect("a repeated length is accepted");
+        let mut lengths = 0;
+        let changed = converse(start(), &mut peer(L2TP), |packet| {
+            if packet.len() > 10 && packet[4] == TYPE && packet[5] & L != 0 {
+                lengths += 1;
+                if lengths == 2 {
+                    packet[9] ^= 1;
+                }
+            }
+        });
+        assert_eq!(
+            changed.err().map(|e| e.kind()),
+            Some(ErrorKind::InvalidData)
+        );
+    }
+}

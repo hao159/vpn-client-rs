@@ -602,6 +602,42 @@ mod ipsec {
         refused(&["ipsec-wrong-password", "ipsec-rogue-ca", "ipsec-wrong-id"]).await;
     }
 
+    /// EAP-TLS through the gateway's RADIUS server, whose certificate is checked apart from
+    /// the gateway's.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the RouterOS lab"]
+    async fn eap_tls_carries_traffic_and_reports_no_legacy_mechanism() {
+        split_suite("ipsec-eap-tls").await;
+        assert_eq!(legacy_warnings("ipsec-eap-tls").await, []);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the RouterOS lab"]
+    async fn eap_tls_refuses_bad_clients_and_unproven_authentication_servers() {
+        refused(&[
+            "ipsec-eap-tls-rogue-client",
+            "ipsec-eap-tls-expired-client",
+            "ipsec-eap-tls-wrong-server",
+            "ipsec-eap-tls-rogue-server",
+        ])
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the RouterOS lab"]
+    async fn a_pre_shared_key_needs_its_opt_in_and_carries_traffic() {
+        let strict = Profile::load(&profiles_dir(), "ipsec-psk-strict")
+            .and_then(Profile::into_connect_config)
+            .expect_err("a pre-shared key without the opt-in is refused");
+        assert!(strict.to_string().contains("ike-preshared-key"), "{strict}");
+        split_suite("ipsec-psk").await;
+        assert_eq!(
+            legacy_warnings("ipsec-psk").await,
+            [LegacyMechanism::IkePresharedKey]
+        );
+        refused(&["ipsec-psk-wrong", "ipsec-psk-wrong-id"]).await;
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs the RouterOS lab"]
     async fn idle_session_stays_up() {
