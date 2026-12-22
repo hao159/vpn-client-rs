@@ -76,6 +76,7 @@ UDP and tunnel DNS are verified live for WireGuard on Linux ([PROTOCOL_MATRIX](.
 | `shutdown_timeout` | 5 s | Limit for the engine to stop on disconnect; then it is aborted. |
 | `cancel` | a new token | Parent `CancellationToken`: cancelling it ends the session, also during connect. |
 | `prompter` | none | Answers interactive authentication; see below. |
+| `accept_new_tunnel_config` | `false` | Lets a rebinding session take [a new address](#a-new-address-after-a-reconnect). |
 | `packet_capacity`, `event_capacity` | 1024, 64 | Bounded channel sizes. |
 
 From [`session_events.rs`](../../crates/vpn-client/examples/session_events.rs):
@@ -139,10 +140,32 @@ Run it: `cargo run -p vpn-client-rs --example session_events -- <profiles-dir> <
 - On `connect` and `connect_rebinding`, `take_events` hands out the event receiver once. `SessionEvent` reports state changes, `HandshakeCompleted`, `ConnectionExpired`, `PacketsDropped`, warnings, and, for engines that need them, `OpenBrowser { url }` and `PushPending`. The channel is bounded; events are dropped when you do not read them.
 - With plain `connect`, WireGuard handles idle expiry and re-handshakes inside the same tunnel; a tunnel that fails after `Connected` ends the session as `Failed`.
 - `connect_rebinding` (WireGuard, OpenVPN, IPsec, L2TP, SSTP and CSTP with a fresh-cookie provider; Fortinet SSL VPN, one-shot CSTP and ordinary mock engines return `Unsupported`; check `ConnectConfig::supports_rebinding()`) replaces a lost tunnel with a freshly authenticated one on the same `Session`. A tunnel is lost on WireGuard connection expiry, on OpenVPN `ping-restart` or a server exit notification, and on an IPsec liveness failure, a gateway DELETE of the IKE or child SA, an SA that expires without a successful rekey, or 90 % of a gateway `AUTH_LIFETIME`, which needs a fresh authentication (rekeys in either direction keep the tunnel). For SSTP and CSTP a lost transport or unanswered liveness probe can trigger recovery; an explicit gateway disconnect or failed trust check cannot. The session goes `Reconnecting`, then `Connecting`, and retries under `ReconnectPolicy`. A tunnel lost less than `max_backoff` after it came up counts as a failed attempt: the reconnect first waits the backoff for the number of such tunnels in a row (0.5 s, 1 s, 2 s, ... up to 8 s by default), so a server that ends every tunnel at once cannot make the session reconnect in a tight loop. A tunnel that stayed up longer reconnects at once and resets the count. Sockets and lookups from before the replacement fail closed; open new ones.
-  - A reconnect that negotiates a different address, routes, DNS servers or MTU ends the session as `Failed`, with a warning that the negotiated configuration changed. Against a server with an address pool, give each user a fixed address there.
+  - A reconnect that negotiates a different address, routes, DNS servers or MTU ends the session as `Failed`, with a warning that the negotiated configuration changed, unless you accept [a new address](#a-new-address-after-a-reconnect).
   - A reconnect that needs a prompt the user dismisses ends as `Failed` with a warning naming the dismissed prompt; disconnecting during the reconnect still ends as `Disconnected`.
   - WireGuard rebinding is verified live on Linux (`live_session_rebind`, [M1 interop](../reports/interop-wireguard-m1-2026-12.md)); OpenVPN and IPsec have [Linux rebind results](../reports/interop-openvpn-ipsec-m7-2026-12.md) for ping restart and authentication lifetime, respectively.
 - The CLI daemon and `vpn-client proxy --foreground` use `connect_rebinding` for the three CLI protocols: WireGuard, OpenVPN and IPsec.
+
+### A new address after a reconnect
+
+A server that leases addresses from a pool may give a reconnecting client another
+one. `SessionOptions::accept_new_tunnel_config` (`accept_new_address = true` in a
+[profile](profiles.md#reconnecting-to-another-address)) keeps the session then. It
+is off by default.
+
+```rust
+let mut options = ConnectOptions::default();
+options.session.accept_new_tunnel_config = true;
+let mut session = VpnClient::new().connect_rebinding(config, options).await?;
+// ... in the event loop:
+if let SessionEvent::TunnelConfigChanged { previous, current } = event {
+    println!("address {:?} -> {:?}", previous.addresses, current.addresses);
+}
+```
+
+- The address, routes, DNS servers and MTU change together, before the session is `Connected` again. The event is dropped if you do not read the queue; `current_tunnel_config()` always returns the ones in use, and `tunnel_config()` keeps returning those of the first connect.
+- Sockets of the old tunnel are closed, as on every reconnect. Open new ones, and update whatever remembers the old address.
+- The host has nothing to clean up: a session has no network interface, and changes no host address, route or DNS setting.
+- A reconnect that fails emits no such event. The old address is not restored, because its tunnel is gone; the retry policy continues, and the session ends as `Failed` when it is exhausted.
 
 ## Interactive authentication
 
@@ -221,8 +244,8 @@ config.security = SecurityPolicy::STRICT
 `ipsec.security` and covers PPP too, and `SstpConfig::with_policy` takes it as an
 argument. The policy belongs to one connection and
 changes no other. Nothing falls back: allowing a mechanism only stops the
-refusal. The session then reports each mechanism the server made it use, on the
-first connect and on every reconnect:
+refusal. The session reports each mechanism when it is used, once per connect
+attempt, on the first connect and on every reconnect:
 
 ```rust
 if let SessionEvent::SecurityWarning(warning) = event {
@@ -231,6 +254,12 @@ if let SessionEvent::SecurityWarning(warning) = event {
     show_banner(warning.mechanism.name(), &warning.to_string());
 }
 ```
+
+The warning comes also when the attempt fails afterwards: by then the server may
+have an MS-CHAPv2 response or a proof of the pre-shared key to guess against.
+`session.legacy_mechanisms()` returns every mechanism used so far, for an
+application that missed the event. A first connect that fails returns no session;
+use `connect_with_events` to see its warnings, which are also in the log.
 
 An error about a refused mechanism names the profile setting, so an
 application can offer the choice to its user. Do not allow mechanisms in

@@ -16,7 +16,7 @@ The master prompt (§6) asks for more than a `connect`/`disconnect`/`status` tra
   - the engine's driver task, which owns the protocol state, the transport socket and the timers.
 - Events (state changes, handshakes, warnings, drops) go to the session through a bounded mpsc channel with `try_send`; a full event queue drops events (logged at debug), never blocking the data path.
 - Cancellation uses `tokio_util::sync::CancellationToken` from `EngineContext`; cancelling stops the driver and closes the packet channel.
-- Session-level retry with exponential backoff covers connect failures only. Mid-session re-establishment is engine-internal (WireGuard re-handshakes on its own timers); session-level rebinding of a live session to a new tunnel is not supported yet.
+- Session-level retry with exponential backoff covers connect failures only. Mid-session re-establishment is engine-internal (WireGuard re-handshakes on its own timers); session-level rebinding of a live session to a new tunnel is not supported yet (it is since [ADR 0011](0011-production-openvpn-and-ipsec.md); see also the last amendment).
 
 Protocol registry: the registry is the `ConnectConfig` enum (one variant per compiled-in protocol) plus cargo features (`wireguard`, `openvpn`, `ipsec`, `mock`) plus `pub fn protocols() -> Vec<Capabilities>` in `vpn_client`, which lists the capabilities of compiled-in engines. Each engine exposes an associated `pub fn static_capabilities() -> Capabilities`, so no engine instance is needed to answer `protocols()`.
 
@@ -44,3 +44,13 @@ The decision above is unchanged. [ADR 0008](0008-fortinet.md) adds interactive a
 - Browser logins and push approvals are reported as `SessionEvent::OpenBrowser` and `SessionEvent::PushPending`, not as prompts.
 - An answer is never replayed: each attempt prompts again with a new `PromptId`, and the session tells the prompter (`Prompter::cancel`) when an attempt ends with a prompt still open.
 - `Capabilities::interactive_auth` means "may require interactive authentication"; an engine that can prompt reports `true` whatever its configuration.
+
+## Amendment, 2026-12-22: a reconnect may take a new configuration
+
+A rebinding session used to end as `Failed` whenever a reconnect negotiated another address, route, DNS server or MTU. That stays the default, because sockets, access rules and logs of an application may depend on the address. Servers that lease addresses from a pool (RouterOS, most PPP servers) made such a session unusable, so the application can now accept the change:
+
+- `SessionOptions::accept_new_tunnel_config`, or `accept_new_address = true` in a profile, takes the new configuration as a whole. It does not skip any check: the replacement is authenticated and validated like a first connect, and a profile's own route limits still apply.
+- Every tunnel has its own userspace stack, built from its configuration. The old stack, with its address, routes and sockets, is closed before the replacement is set up, so nothing of it can remain. The host has no tunnel interface, address or route to update, because sessions are userspace only (Mode A).
+- The new configuration becomes current in the same step that makes the session `Connected`. `SessionEvent::TunnelConfigChanged` with the old and the new configuration comes just before that state change. An unchanged configuration is silent.
+- When a replacement cannot be used, its tunnel and stack are dropped together, nothing is announced, and the retry policy decides what follows. There is no return to the old address: the server has already given it up.
+- Name lookups use the DNS servers of the tunnel they run on.

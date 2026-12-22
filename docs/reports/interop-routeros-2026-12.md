@@ -87,29 +87,68 @@ over IKEv1.
 
 ### IKEv1 limitation: `proposal-check=claim`
 
-With `proposal-check=claim` on the RouterOS IPsec profile, and a lifetime there
-shorter than the client's, no IKEv1 session comes up. RouterOS then adds an empty
-`RESPONDER-LIFETIME` notification to its quick mode answer, and the answer's
-authentication hash does not match its content. None of the variants tried
-explains the hash, so this looks like a RouterOS defect. The client ignores the
-answer and the connection fails with `gateway's answer does not match its
-authentication hash`. Accepting it would mean accepting unauthenticated keys.
-Keep the default, `proposal-check=obey`, which works.
+**A RouterOS defect. The library refuses the message, correctly.** With
+`proposal-check=claim` on the RouterOS IPsec profile and an ESP lifetime there
+shorter than the client's, no IKEv1 session comes up. The connection fails with
+`gateway's answer does not match its authentication hash`.
+
+| Layer | Finding |
+| --- | --- |
+| Protocol | No limit. RFC 2407 §4.5.4 lets a responder state its shorter lifetime in a `RESPONDER-LIFETIME` notification, and RFC 2409 §5.5 has HASH(2) cover every payload after the hash. |
+| RouterOS | Its IKEv1 behaves like racoon (ipsec-tools). When it adds the notification behind the identities, in transport mode through a translator, it also has to add NAT-OA. It then overwrites the "next payload" field that announced the notification. The notification is still sent, but as trailing bytes outside the payload chain, while the hash covers it. |
+| Library | No defect. A notification inside the payload chain is accepted and its lifetime is honoured. |
+
+Decrypting the answer showed this: the chain is SA, nonce, two identities and
+NAT-OA; 28 bytes follow it, which are exactly the missing notification (600 s); and
+the hash matches only when those bytes are included. With `obey` nothing trails and
+the hash matches. The racoon source has the same fault (`quick_r2send` and
+`isakmp_add_pl_n` in `isakmp_quick.c`).
+
+There is no workaround in the library. Accepting bytes that the payload chain does
+not announce would loosen the parser of an authenticated message for one gateway
+setting. On the router, keep the default `proposal-check=obey`, or use an ESP lifetime
+of at least one hour, the client's.
 
 ### Two L2TP clients behind one address
 
-RouterOS sees every client behind one translator at one address. When two of them
-protect the same L2TP port, 1701, the newer session connects and the older one
-goes silent. This was reproduced here. Give each client its own `local_port`.
+**A protocol ambiguity that RouterOS does not resolve. The library offers the way
+out.** When two clients behind one translator protect the same L2TP port, 1701, the
+newer session connects and the older one goes silent. This was reproduced here.
+
+| Layer | Finding |
+| --- | --- |
+| Protocol | In transport mode both clients have the same selector: the translator's address, UDP 1701 to 1701. RFC 3948 §5.2 describes this conflict and requires the server to handle it, by refusing the second connection or by other means. |
+| RouterOS | It does neither. It accepts the second SA and sends everything for that flow to it. |
+| Library | No defect. RFC 2661 §8.1 lets the client choose its port, and `local_port` does that. Two clients with different ports work at the same time, also verified here. |
+
+This is more than an outage. The router may encrypt the first client's traffic for
+the second one. That was not observed here, but the shared flow allows it. Treat
+`local_port` as a security setting when clients share an address. The default stays
+1701, because some servers accept only that port.
 
 ### Reconnecting to an address pool
 
-A reconnect that negotiates another address ends the session as `Failed`
-([library guide](../guide/library.md#events-state-and-rebinding)). RouterOS keeps an
-L2TP session, and its pool address, for a while after the IPsec SAs under it are
-gone, so a client that reconnects at once gets another address. Give each user a
-fixed `remote-address` in `/ppp secret` and set `only-one=yes` on the PPP profile,
-as the lab does.
+RouterOS keeps an L2TP session, and its pool address, for a while after the IPsec SAs
+under it are gone, so a client that reconnects at once gets another address. By
+default that ends the session. There are two ways to deal with it:
+
+- `accept_new_address = true` in the profile
+  ([library guide](../guide/library.md#a-new-address-after-a-reconnect)).
+- A fixed `remote-address` in `/ppp secret` with `only-one=yes` on the PPP profile.
+
+The first was tested with the lab's pools moved to another range, and a second DNS
+server added, while the sessions were up. The router then ended all sessions at once:
+
+| Test | OpenVPN | IKEv2 | SSTP | L2TP, IKEv2 | L2TP, IKEv1 |
+| --- | --- | --- | --- | --- | --- |
+| New address accepted: one event with the old and the new address, TCP, UDP and DNS from the new one, the old one unusable | pass | pass | pass | pass | pass |
+| Default: the session ends, naming the changed configuration | pass | pass | pass | pass | pass |
+| Address unchanged with the option on: no event | offline | offline | offline | pass | pass |
+| Reconnect refused by the router: no event, the session ends | offline | offline | offline | pass | pass |
+
+"offline" means the shared session code is tested with a mock engine
+(`crates/vpn-core/tests/session_lifecycle.rs`), not on the router for that protocol.
+The host's addresses, routes and DNS were the same before and after.
 
 ## UDP at the tunnel MTU
 

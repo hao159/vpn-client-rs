@@ -8,15 +8,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
-- `vpn-core`: `SecurityPolicy`, `LegacyMechanism` and `SessionEvent::SecurityWarning`. A connection refuses mechanisms with a known weakness unless its own policy (`allow_legacy` in a profile) names them; nothing falls back, and the session reports each one it uses ([ADR 0013](docs/adr/0013-secure-by-default-compatibility-by-opt-in.md)).
+- `vpn-core`: `SecurityPolicy`, `LegacyMechanism` and `SessionEvent::SecurityWarning`. A connection refuses mechanisms with a known weakness unless its own policy (`allow_legacy` in a profile) names them; nothing falls back, and the session reports each one when it is used, also when the attempt then fails; `legacy_mechanisms()` and `vpn-client status` list them ([ADR 0013](docs/adr/0013-secure-by-default-compatibility-by-opt-in.md)).
 - OpenVPN opt-ins `openvpn-tls12-without-ems` and `openvpn-tls1-prf-data-keys`, separately, for servers such as RouterOS.
 - IKEv2: EAP-TLS, and mutual pre-shared keys as the opt-in `ike-preshared-key`.
 - SSTP and L2TP: PPP MS-CHAPv2 as the opt-in `ppp-mschapv2`. SSTP crypto binding stays required.
 - L2TP/IPsec works through address translation, has TOML profiles, and can use IKEv1 main mode with a pre-shared key as the opt-in `ikev1`.
 - MikroTik RouterOS 7.24.8 lab: WireGuard, OpenVPN, IKEv2, SSTP and L2TP/IPsec carry traffic ([report](docs/reports/interop-routeros-2026-12.md)).
 
+- `SessionOptions::accept_new_tunnel_config` (`accept_new_address` in a profile), off by default: a reconnecting session takes the new address, routes, DNS servers and MTU of a server with an address pool, and announces the old and the new configuration with `SessionEvent::TunnelConfigChanged` ([ADR 0004 amendment](docs/adr/0004-engine-contract.md#amendment-2026-12-22-a-reconnect-may-take-a-new-configuration)).
+
 ### Changed
 
+- With an IKE pre-shared key the client no longer sends `INITIAL_CONTACT`, which could end the session of another client that uses the same key.
+- `ike-rsa-sha1-auth` together with a pre-shared key is a configuration error.
 - IKEv2 offers AES-CBC with HMAC-SHA2 after AES-GCM by default. `fortigate_compat` now only allows an RSA-SHA1 gateway signature.
 
 ### Added (interop labs)

@@ -1,0 +1,191 @@
+# Security review: reconnect configuration, legacy reporting and IKEv1 fixes
+
+Date: 2026-12-22. Range `1f4f696..60bf7b7`, branch `test/routeros-interop-lab`, committed state only.
+
+## Result
+
+No critical or high finding. I found no authentication bypass, no legacy mechanism used without its
+opt-in, and no use that goes unreported. There are two medium and three low findings, plus three notes.
+
+The one to fix before relying on the new IKEv1 text in ADR 0013 is M1: the replay memory does not
+cover the client's own messages, so an attacker who sends them back defeats both things it is for.
+
+| Id | Severity | Finding | Evidence | Introduced by this range |
+|---|---|---|---|---|
+| M1 | Medium | The client accepts its own IKEv1 messages sent back to it | Test | No, but the range claims to close it |
+| M2 | Medium | One lost datagram in a gateway-started rekey stops inbound traffic | Test | No |
+| L1 | Low | Unauthenticated NAT-D in an ISAKMP rekey ends a healthy tunnel | Test | No, left open by the fix |
+| L2 | Low | `Connected` is visible before `TunnelConfigChanged` is queued | Test with a widened window | Yes |
+| L3 | Low | A repeated, already refused quick mode now gets no answer | Reading | Yes |
+
+"Test" means a throwaway test against `60bf7b7`, in a detached worktree that has been removed.
+
+## Findings
+
+### M1. Medium: the client accepts its own IKEv1 messages sent back to it
+
+**Where:** `crates/vpn-ipsec/src/ikev1/driver.rs:100-109` (`is_fresh`), `:432-434`, `:533-540`, `:197-200`, `:341-348`.
+
+**Cause.** IKEv1 uses the same SKEYID_a, SKEYID_e and cookie order in both directions, and HASH(1) has
+no direction in it. A copy of our own INFORMATIONAL message or first quick mode message therefore
+verifies as the gateway's. `seen` records only ids that arrive, never ids we chose, so the first
+reflected copy of each message is "fresh".
+
+**Attacker:** on the path, can read and inject. No key and no ability to drop packets is needed for B.
+
+**Scenario A, a dead gateway looks alive.**
+1. The gateway dies. After `dpd_interval` the client sends `R-U-THERE(n)`.
+2. The attacker sends that datagram back. The client treats it as the gateway's probe, sets `last_rx`
+   and sends `R-U-THERE-ACK(n)`.
+3. The attacker sends the ACK back. It answers the pending liveness check.
+
+Test: with every client datagram reflected and no gateway, the driver was still up after 40 minutes. With
+plain silence it ends in about a minute. In a full tunnel the L2TP Hello should still notice; I tested
+the IPsec driver alone.
+
+**Scenario B, no child SA is ever replaced again.**
+1. After one child rekey, the attacker sends back an older quick mode request of the client. The flow
+   identities are the wrong way round, so the client answers `NO-PROPOSAL-CHOSEN` (`:540`).
+2. The attacker keeps that message. When the client starts its next rekey, the attacker sends it back
+   before the gateway's answer arrives. `refusal` matches and `declined` drops the offer (`:571-575`).
+3. The attacker reflects the request just declined and obtains the next refusal. Repeat.
+
+Test: with a live, honest gateway answering every request, the tunnel ended with
+`child SA expired without a successful rekey`.
+
+**Contradicts** ADR 0013: "A replay changes nothing and does not count as a sign of life."
+
+**Fix.** Record the ids we choose in the same memory: in `informational`, for the ACK built in
+`on_informational` (on the SA `at` that seals it), in `start_quick_mode`, and for the first quick
+mode when `run` starts (`last.message_id`). I tried exactly this: both scenarios then behaved
+correctly and all 32 existing `ikev1` tests passed. Keep both scenarios as regression tests.
+
+### M2. Medium: one lost datagram in a gateway-started rekey stops inbound traffic
+
+**Where:** `crates/vpn-ipsec/src/ikev1/driver.rs:519-546`, `:254-256`, `:374-381`.
+
+**Scenario.**
+1. The gateway starts a quick mode; we answer and keep the new pair in `accepted`.
+2. Its third message is lost. The gateway considers the exchange finished and seals on the new pair.
+3. We do not know that inbound SPI, so every inbound packet is counted as dropped. After about 31 s
+   `accepted` is discarded and the new pair can no longer be installed.
+
+ISAKMP dead peer detection still succeeds, so the IPsec driver sees nothing wrong. The L2TP Hello
+after 60 s idle should end the session, because its answer arrives on the unknown SPI too.
+
+Test: 120 s after the lost confirmation, a packet on the new pair was not delivered and the driver was
+still running. The test gateway does not repeat its third message by itself, which is what RFC 2409
+leads to: only a repeated second message prompts it.
+
+As I recall, racoon as responder retransmits its second message until the third arrives. I did not check its source here.
+
+**Fix.** Either is enough; the first is closest to the reference:
+- retransmit our answer on `LIVENESS_WAITS` while `accepted` is pending; a gateway that finished
+  answers a repeated second message with the third again;
+- treat an authentic ESP packet on the pending inbound SPI as the confirmation and install the pair.
+
+### L1. Low: unauthenticated NAT-D in an ISAKMP rekey ends a healthy tunnel
+
+**Where:** `crates/vpn-ipsec/src/ikev1/driver.rs:468-472`, `phase1.rs:677-680`.
+
+HASH_R covers the public values, the cookies, the SA offer and the identity, but not the NAT-D payloads.
+An attacker who can alter message 4 changes one NAT-D hash. Main mode still completes, `sa.nat`
+differs from `flow.nat`, and the driver returns `TunnelLost`. The commit's rule for this phase is
+"Nothing authentic said so: the current SAs are as good as before", and this path does not follow it.
+
+Test: with only the NAT-D values changed in the rekey, the driver ended with
+`address translation on the path changed`.
+
+Such an attacker can often drop packets as well, hence Low. A second effect: the new ISAKMP SA is
+never stored, so the goodbye does not delete it and it stays on the gateway.
+
+**Fix.** Delete the new SA at the gateway and call `main_mode_failed`. A real change then still ends the
+tunnel when the current ISAKMP SA expires.
+
+### L2. Low: `Connected` is visible before `TunnelConfigChanged` is queued
+
+**Where:** `crates/vpn-core/src/session.rs:246-264`; documented at `:98-101`.
+
+`send_if_modified` wakes `watch_state()` readers first and the event is sent afterwards. An
+application that waits for `Connected` on the watch and then drains its events can miss the change and
+keep its old address. `SessionOptions::accept_new_tunnel_config` promises the event "before the session
+is `Connected` again". The order inside the event queue is correct, and so is `current_tunnel_config()`.
+
+`an_accepted_new_address_replaces_the_whole_configuration` relies on the same order
+(`crates/vpn-client/src/client.rs:1239-1257`), so it can fail on a loaded machine. Test: 0 failures in 1500
+unmodified runs; it failed when I put a 5 ms delay in the window.
+
+**Fix.** Call `try_send` for the event inside the `send_if_modified` closure, after `current.set`. It does
+not block. Also say in the documentation that the event is dropped when the queue is full and that
+`current_tunnel_config()` is authoritative.
+
+### L3. Low: a repeated, already refused quick mode now gets no answer
+
+**Where:** `crates/vpn-ipsec/src/ikev1/driver.rs:533-540`.
+
+The gateway's quick mode is refused, and our one INFORMATIONAL refusal is lost. The gateway repeats the
+same request. It is no longer fresh, so nothing is sent, and the gateway waits for its own timeout. Before
+this range each repeat was refused again. The same happens to a request repeated after `accepted` has
+expired at 31 s.
+
+**Fix.** Keep the last refusal with its request and send it again for an identical body, as `accepted`
+already does. This composes with the first fix of M2.
+
+## Notes (no action required)
+
+- **"The transform goes back unchanged" holds for values, not bytes.** `wire.rs:196-207` re-encodes
+  attributes: a 4-byte lifetime of 3600 returns in the 2-byte form. This is equivalent under RFC 2408 §3.3,
+  but the comment at `phase2.rs:430` claims more.
+- **A forged main mode answer can still stall each replacement.** Messages 2 and 4 are not authenticated in
+  RFC 2409, so an attacker who wins every race ends the tunnel when the ISAKMP SA expires. ADR 0013
+  accepts this for connection attempts; it could name the rekey case too.
+- **A failed first connect prints no legacy warning in the CLI.** Only the daemon log has it. ADR 0013
+  describes this limit.
+
+## Checked and found sound
+
+**Reconnect configuration**
+- Without the opt-in, the comparison is against a value that never changes, so behaviour is as before.
+- With it, validation precedes installation. A failed install or a shutdown retires the stack and stops
+  the driver before anything is published.
+- The configuration is set under the state's write lock, with no lock-order cycle. Shutdown is checked under it.
+- `resolve` takes the stack and its DNS servers from one generation. Old sockets fail after the change.
+- WireGuard profiles refuse `accept_new_address`.
+
+**Legacy mechanisms**
+- Every use has both a policy check and a report: IKEv1 before the first message; the IKE key before our proof
+  in IKEv1 and IKEv2; MS-CHAPv2 before the response in SSTP and L2TP; RSA-SHA1 on acceptance; both OpenVPN
+  mechanisms before anything is sent under the key, and again for renegotiated keys.
+- The L2TP detection offset matches the only header this client sends, and field compression is never negotiated.
+- The session set survives dropped events and covers failed attempts.
+- `INITIAL_CONTACT` is absent with a pre-shared key and still sent with EAP.
+
+**IKEv1**
+- Replayed gateway messages are checked for authenticity first, then recorded, so forgeries cannot fill the memory.
+- 4096 ids cover more than one exchange per second for the one-hour maximum lifetime. Eviction needs authentic messages.
+- IV derivation and chaining, message ids, cookie binding, SPI inequality and refusal of KE match RFC 2408 and 2409.
+- A deleted ISAKMP SA expires after 5 s but is not dropped while its replacement is running. Retries end at
+  expiry, so there is no state that looks up for ever without an ISAKMP SA.
+
+**OpenVPN**
+- Message 0 must be the reset and only the reset. Reordered, repeated and lost packets still work, including
+  the RouterOS order (separate ACK, then a repeated reset) and server-started renegotiation.
+- The key method 2 buffer size is exact for every combination of credentials and token.
+
+**Daemon, fuzzing, lab**
+- `legacy_mechanisms` is optional on read, and `SessionInfo` accepts unknown fields, so old and new builds interoperate.
+- The fuzz entry points stay behind `test` or `testing`.
+- `render` passes secrets on stdin, with `pipefail` set.
+
+## Test runs
+
+- `vpn-core`, `vpn-openvpn`, `vpn-ppp-eap`, `vpn-sstp` with default features: all passed (11 live tests ignored).
+- `vpn-ipsec` `ikev1` tests with all features: the 32 existing tests passed.
+- Not run: the full `vpn-client-rs` and `vpn-cli` suites, and the rest of `vpn-ipsec`. An all-features build filled
+  `/tmp`, so I removed it and used a smaller set. The CLI conclusions come from reading.
+
+## Unresolved questions
+
+1. Does RouterOS, as initiator, repeat its third quick mode message without being prompted? That decides how
+   often M2 shows in practice.
+2. Should M2 be fixed on this branch? It predates the range.

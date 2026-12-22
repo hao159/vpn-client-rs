@@ -26,7 +26,8 @@ The earlier ADRs refuse every mechanism with a known weakness. That is the right
 
 - An opt-in that does not apply to the protocol is a configuration error, not a no-op.
 - There is no global switch and no fallback. An engine never tries a weaker mechanism because a stronger one failed. It only stops refusing what the policy allows.
-- When a peer makes the client use an allowed mechanism, the session emits `SessionEvent::SecurityWarning` with the mechanism and its risk in one sentence, for the application to show.
+- When a connection uses an allowed mechanism, the session emits `SessionEvent::SecurityWarning` with the mechanism and its risk in one sentence, for the application to show. The engine reports it at the point of use, for example as an MS-CHAPv2 response or a pre-shared key proof is sent, once per attempt. A peer that takes the proof and then breaks the connection off therefore does not go unnoticed.
+- The event queue is bounded, so the session also keeps the set: `Session::legacy_mechanisms()`. A first connect that fails returns no session. `connect_with_events` delivers its warnings, and the log has them.
 
 ### Algorithms are not legacy mechanisms
 
@@ -40,7 +41,29 @@ AES-CBC with HMAC-SHA2 is a sound algorithm that RFC 8247 requires of every IKEv
 
 ### What no policy allows
 
-There is no option that turns off certificate or identity checks. DES, 3DES, RC4, MD5 or SHA-1 integrity, MODP groups below 2048 bits, IKEv1 aggressive mode, XAuth, MS-CHAPv1 and PPTP are not implemented.
+There is no option that turns off certificate or identity checks. DES, 3DES, RC4, MD5 or SHA-1 integrity for IPsec or for tunnel data, MODP groups below 2048 bits, IKEv1 aggressive mode, XAuth, MS-CHAPv1 and PPTP are not implemented. OpenVPN's `tls-auth` with HMAC-SHA1 exists since [ADR 0011](0011-production-openvpn-and-ipsec.md): it filters control packets in front of TLS and protects no data.
+
+### TLS-EKM without the Extended Master Secret
+
+RFC 7627 §5.4 says that a client which completes a handshake without the Extended Master Secret must not use the session for exported keying material. With `openvpn-tls12-without-ems` and a server that offers TLS-EKM, the client does use it. This departs from the RFC on purpose:
+
+- The attack behind the rule needs a server that the client authenticates and that is itself malicious. Such a server already ends the tunnel and sees its traffic.
+- OpenVPN uses the exporter for data keys only. No credential is bound to it, so there is nothing to relay.
+- The alternative there is the TLS 1.0 PRF, which is weaker and has the same gap.
+
+The opt-in's warning names the loss.
+
+### IKE pre-shared keys and `INITIAL_CONTACT`
+
+RFC 7296 §2.4 forbids `INITIAL_CONTACT` where the same identity may be in use more than once, and a pre-shared key is often shared. The client does not send it with a pre-shared key, in IKEv1 or IKEv2. It still does with EAP.
+
+### IKEv1 behaviour against forged and replayed messages
+
+- Until main mode is authenticated, a message that is reflected, incomplete or carries other cookies is passed over and the genuine one can still arrive. An attacker on the path who answers first can make an attempt fail, as in any IKEv1 implementation, but not succeed. One who wins this race for every replacement ends the tunnel when the ISAKMP SA expires.
+- Quick mode and INFORMATIONAL messages count once per ISAKMP SA, in either direction: IKEv1 protects both directions with the same keys, so the client also remembers the message ids it chose. A replayed or reflected message changes nothing and does not count as a sign of life.
+- The answer to a quick mode of the gateway is repeated until the gateway confirms it, because a gateway that has confirmed already uses the new SA pair.
+- A replacement of the ISAKMP SA that fails, or that reports other address translation than before (main mode does not authenticate that), leaves the ESP SAs in use and is tried again. A gateway that refuses it, or one that stays silent and does not support dead peer detection, ends the tunnel.
+- The answer to quick mode must match its authentication hash, without exception. RouterOS breaks this with one non-default setting ([report](../reports/interop-routeros-2026-12.md#ikev1-limitation-proposal-checkclaim)).
 
 ## Consequences
 
@@ -48,7 +71,7 @@ There is no option that turns off certificate or identity checks. DES, 3DES, RC4
 - A gateway administrator can downgrade a connection only as far as that connection's policy allows, and the application is told.
 - A pre-shared key that many users share lets each of them pose as the gateway. The warning says so, and the documentation recommends certificates.
 - IKEv1 main mode with a pre-shared key identifies the client by address on many gateways, so all clients behind unknown addresses share one key there.
-- IKEv1 does not send `INITIAL-CONTACT`: with a shared key, a gateway would drop another client that shows the same private address. A session that ends without a DELETE stays on the gateway until its dead peer detection removes it.
+- Without `INITIAL_CONTACT`, a session that ends without a DELETE stays on the gateway until its dead peer detection removes it.
 - `crypto-bigint` joins the dependency tree of the `l2tp` feature for constant-time MODP-2048 arithmetic. It is part of the RustCrypto project, under Apache-2.0 or MIT.
 
 ## Alternatives considered

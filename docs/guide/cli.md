@@ -179,10 +179,10 @@ With no daemon running it prints `no sessions` (or an empty `sessions` list) and
 $ vpn-client status
 corp	connected	session-1	/home/me/.config/vpn-client/profiles	up 11s	drops in 0 out 0	wireguard
 $ vpn-client status --json
-{"schema_version":1,"sessions":[{"profile":"corp","profiles_dir":"/home/me/.config/vpn-client/profiles","session_id":"session-1","state":"connected","uptime_s":11,"netstack_drops":{"inbound":0,"outbound":0},"protocol":"wireguard","last_error":null}]}
+{"schema_version":1,"sessions":[{"profile":"corp","profiles_dir":"/home/me/.config/vpn-client/profiles","session_id":"session-1","state":"connected","uptime_s":11,"netstack_drops":{"inbound":0,"outbound":0},"protocol":"wireguard","last_error":null,"legacy_mechanisms":[]}]}
 ```
 
-A session that fails on its own (a reconnect that is refused, gets another address, or needs a new one-time code) stays listed as `failed`, with its uptime frozen and its `last_error`, until the profile is connected or disconnected again or the daemon exits. It does not keep the daemon from its idle exit.
+A session that fails on its own (a reconnect that is refused, gets another address without `accept_new_address`, or needs a new one-time code) stays listed as `failed`, with its uptime frozen and its `last_error`, until the profile is connected or disconnected again or the daemon exits. It does not keep the daemon from its idle exit.
 
 The JSON document, `schema_version` 1 ([`session_cmds.rs`](../../crates/vpn-cli/src/session_cmds.rs), [`protocol.rs`](../../crates/vpn-cli/src/daemon/protocol.rs)):
 
@@ -198,6 +198,7 @@ The JSON document, `schema_version` 1 ([`session_cmds.rs`](../../crates/vpn-cli/
 | `sessions[].netstack_drops.inbound`, `.outbound` | integer | Packets the userspace network stack dropped in each direction. |
 | `sessions[].protocol` | string | `wireguard`, `openvpn` or `ipsec`. |
 | `sessions[].last_error` | string or null | Why a `failed` session failed, such as `reauthentication needed: run vpn-client connect --profile corp`; `null` otherwise. |
+| `sessions[].legacy_mechanisms` | array | Names of the [legacy mechanisms](profiles.md#legacy-compatibility) the session has used, empty for most. `connect` prints a warning for each on stderr, and the text form of `status` adds `legacy: <names>`. |
 
 Ignore fields you do not know; new ones may appear without a version change. `connect_twice_then_status_json_reports_one_session_in_the_schema` checks the document.
 

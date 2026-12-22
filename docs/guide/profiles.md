@@ -248,7 +248,7 @@ routes = ["10.0.1.0/24"]
 | `ppp_identity`, `eap_server_name`, `eap_ca_file`, `cert_file`, `key_file` | PPP EAP-TLS, as in `[sstp]`. |
 | `ppp_username`, `ppp_password_file` | PPP MS-CHAPv2 instead. |
 | `routes` | 1 to 64 IPv4 split networks, as in `[sstp]`. |
-| `local_port` | Our L2TP port, default 1701. |
+| `local_port` | Our L2TP port, default 1701, which some servers insist on. Give each client a different one when several share a public address: a gateway such as RouterOS otherwise cannot tell them apart and may send one client's traffic to another. |
 | `allow_legacy` | `ike-rsa-sha1-auth`, `ike-preshared-key`, `ikev1`, `ppp-mschapv2`. |
 
 ## Legacy compatibility
@@ -271,10 +271,28 @@ a mechanism is used, the session reports a
 
 RouterOS 7 needs both OpenVPN names, `ppp-mschapv2` for SSTP and L2TP, and
 `ikev1` with `ike-preshared-key` for its automatic L2TP/IPsec setup. Its IKEv2
-server needs none with EAP. An IKE pre-shared key should be long and random.
+server needs none with EAP. An IKE pre-shared key should be long and random, and
+one per user: everyone who knows it can pose as the gateway, and with L2TP also
+collect the MS-CHAPv2 exchange inside. `ike-rsa-sha1-auth` and `fortigate_compat`
+concern a gateway certificate and are refused together with `psk_file`.
 
 Nothing turns off certificate or identity checks. MS-CHAPv1, PPTP, DES, 3DES
 and RC4 are not implemented ([ADR 0013](../adr/0013-secure-by-default-compatibility-by-opt-in.md)).
+
+## Reconnecting to another address
+
+By default a session ends when a reconnect gets another address, route, DNS server
+or MTU. For a server that leases addresses from a pool, accept the change with a key
+beside `protocol`, above the protocol's table:
+
+```toml
+protocol = "l2tp"
+accept_new_address = true
+```
+
+It applies to OpenVPN, IPsec, SSTP and L2TP profiles; a WireGuard profile states its
+own addresses and refuses the key. What the application sees is in the
+[library guide](library.md#a-new-address-after-a-reconnect).
 
 ## Paths and password files
 
