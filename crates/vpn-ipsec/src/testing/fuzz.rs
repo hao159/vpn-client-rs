@@ -92,6 +92,13 @@ pub fn ike_message(data: &[u8]) {
     }
 }
 
+/// IKEv1 messages from a gateway: main mode answers, and quick mode and INFORMATIONAL
+/// payloads behind the authentication; the low two bits of the first byte choose.
+#[cfg(feature = "l2tp")]
+pub fn ikev1_message(data: &[u8]) {
+    crate::ikev1::fuzz::message(data);
+}
+
 /// SK protection for a mode byte: bits 1-2 select AES-256-GCM (0) or AES-256-CBC with
 /// HMAC-SHA2-256, -384 or -512 (1 to 3). Returns the receiving side, then the sender.
 fn sk_suite(mode: u8) -> (IkeSaCrypto, IkeSaCrypto) {
@@ -729,6 +736,11 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
     let sealed = sender.seal(&header, &every_payload()).expect("seals");
     out.push(("ike_message", sealed));
 
+    #[cfg(feature = "l2tp")]
+    for input in crate::ikev1::fuzz::seeds() {
+        out.push(("ikev1_message", input));
+    }
+
     // ike_sk_open: AES-GCM and AES-CBC with HMAC-SHA2-256, both modes, whole and in
     // fragments.
     let header = wire_header(exchange::IKE_AUTH, flags::RESPONSE, 1);
@@ -907,6 +919,12 @@ mod tests {
     #[test]
     fn ike_message_survives_seeds_and_garbage() {
         assert!(run("ike_message", ike_message) >= 10);
+    }
+
+    #[cfg(feature = "l2tp")]
+    #[test]
+    fn ikev1_message_survives_seeds_and_garbage() {
+        assert_eq!(run("ikev1_message", ikev1_message), 4);
     }
 
     #[test]

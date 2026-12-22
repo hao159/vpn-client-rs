@@ -285,6 +285,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "cmov"
+version = "0.5.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
+
+[[package]]
 name = "combine"
 version = "4.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -331,6 +337,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "790eea4361631c5e7d22598ecd5723ff611904e3344ce8720784c93e3d83d40b"
 
 [[package]]
+name = "crypto-bigint"
+version = "0.7.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c20ddcb723ddbfd26159cd407e040dcfd3b07b1021a0d9548a8a63d3bdd47ddd"
+dependencies = [
+ "cpubits",
+ "ctutils",
+ "num-traits",
+ "zeroize",
+]
+
+[[package]]
 name = "crypto-common"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -357,6 +375,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "baaca1c4b237092596f64d571e9db6ce4109c4ef9742e27590f1709594461f21"
 dependencies = [
  "cipher 0.5.2",
+]
+
+[[package]]
+name = "ctutils"
+version = "0.4.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "46e5308b8efe0682b61acf9a49226e64aadfad52dfe9d6e21566550b0bc3ae13"
+dependencies = [
+ "cmov",
 ]
 
 [[package]]
@@ -919,6 +946,16 @@ name = "managed"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0ca88d725a0a943b096803bd34e73a4437208b6077654cc4ecb2947a5f91618d"
+
+[[package]]
+name = "md-5"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69b6441f590336821bb897fb28fc622898ccceb1d6cea3fde5ea86b090c4de98"
+dependencies = [
+ "cfg-if",
+ "digest 0.11.3",
+]
 
 [[package]]
 name = "md4"
@@ -1743,6 +1780,7 @@ dependencies = [
  "vpn-ipsec",
  "vpn-netstack",
  "vpn-openvpn",
+ "vpn-ppp-eap",
  "vpn-sstp",
  "vpn-wireguard",
  "windows-sys 0.101.0",
@@ -1811,10 +1849,9 @@ dependencies = [
  "async-trait",
  "bytes",
  "cbc",
- "des",
+ "crypto-bigint",
  "getrandom 0.4.4",
  "ipnet",
- "md4",
  "ring",
  "rustls-pki-types",
  "rustls-webpki",
@@ -1828,6 +1865,7 @@ dependencies = [
  "tracing",
  "vpn-core",
  "vpn-l2tp",
+ "vpn-ppp-eap",
  "zeroize",
 ]
 
@@ -1865,6 +1903,7 @@ dependencies = [
  "ctr",
  "getrandom 0.4.4",
  "ipnet",
+ "md-5",
  "ring",
  "rustls",
  "rustls-webpki",
@@ -1882,8 +1921,14 @@ dependencies = [
 name = "vpn-ppp-eap"
 version = "0.1.0"
 dependencies = [
+ "des",
+ "getrandom 0.4.4",
+ "md4",
  "rcgen",
+ "ring",
  "rustls",
+ "secrecy",
+ "thiserror",
  "zeroize",
 ]
 

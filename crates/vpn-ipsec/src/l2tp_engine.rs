@@ -1,5 +1,5 @@
-//! [`vpn_core::VpnEngine`] for L2TP/IPsec (experimental): an IKEv2 transport-mode CHILD SA
-//! for UDP between our local port and the gateway's port 1701 (RFC 3193), and over it one
+//! [`vpn_core::VpnEngine`] for L2TP/IPsec (experimental): a transport-mode SA pair, agreed
+//! with IKEv2 or, as a legacy opt-in, IKEv1, for UDP between our local port and the gateway's port 1701 (RFC 3193), and over it one
 //! L2TP tunnel and call carrying PPP with EAP-TLS and IPCP.
 //!
 //! Each connect attempt runs IKE_SA_INIT and IKE_AUTH with the IPsec section's gateway
@@ -17,18 +17,18 @@
 //! with [`VpnError::TunnelLost`], which a managed session rebinds.
 
 use std::fmt;
-use std::net::{IpAddr, SocketAddrV4};
+use std::net::{IpAddr, SocketAddr, SocketAddrV4};
 use std::num::NonZeroU16;
 use std::sync::Mutex;
 use std::time::Duration;
 
 use ipnet::{IpNet, Ipv4Net};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use vpn_core::{
-    Capabilities, EngineContext, EstablishedTunnel, LegacyMechanism, OperatingMode, ProtocolKind,
-    SessionEvent, VpnEngine, VpnError, packet_channel,
+    Capabilities, EngineContext, EnginePackets, EstablishedTunnel, LegacyMechanism, OperatingMode,
+    ProtocolKind, SessionEvent, VpnEngine, VpnError, packet_channel,
 };
 use vpn_l2tp::{Ids, PeerFactory, PppAuth};
 
@@ -36,7 +36,9 @@ use crate::config::IpsecConfig;
 use crate::driver::{self, BUF_SIZE, ChildKind, DriverParams, Lifetimes};
 use crate::engine::{CONNECT_MARGIN, interactive, reach};
 use crate::esp::{ESP_OVERHEAD, EspSa};
-use crate::handshake::{ChildRequest, IkeSa, establish_child};
+use crate::exchange::Exchanger;
+use crate::handshake::{ChildRequest, IkeSa, Interactive, establish_child};
+use crate::ikev1;
 use crate::l2tp_session::{self, DRIVER_MTU, L2TP_EAP_POLICY, SessionConfig, SessionContext};
 use crate::wire::TrafficSelector;
 
@@ -45,12 +47,27 @@ const L2TP_PORT: u16 = 1701;
 /// How long the driver may take to delete the IKE SA once the session has returned.
 const DRIVER_STOP: Duration = Duration::from_secs(5);
 
+/// The IKE version that protects L2TP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IkeVersion {
+    /// IKEv2 (RFC 7296).
+    #[default]
+    V2,
+    /// IKEv1 main mode with a pre-shared key, for gateways without an IKEv2 L2TP server.
+    /// Needs [`LegacyMechanism::IkeV1`] and [`LegacyMechanism::IkePresharedKey`] in the
+    /// connection's policy. The client never falls back to it from IKEv2.
+    V1,
+}
+
 /// Settings of one L2TP/IPsec connection.
 pub struct L2tpConfig {
     /// The IKEv2 gateway and its EAP-MSCHAPv2 credentials, as for [`crate::IpsecEngine`].
     /// Its `mtu` is not used: the transport child is sized for the L2TP tunnel. Its
     /// `security` policy covers the whole connection, PPP included.
     pub ipsec: IpsecConfig,
+    /// The IKE version; IKEv2 by default. With [`IkeVersion::V1`], `ipsec.psk` is required
+    /// and `ipsec.gateway` must accept main mode on UDP port 4500 from the first message.
+    pub ike_version: IkeVersion,
     /// The PPP EAP-TLS identities (the authentication server's name and CA, our
     /// certificate chain and key), or MS-CHAPv2 credentials, which need
     /// [`LegacyMechanism::PppMschapv2`] in `ipsec.security`.
@@ -63,10 +80,11 @@ pub struct L2tpConfig {
 }
 
 impl L2tpConfig {
-    /// A configuration with the default local port.
+    /// A configuration for IKEv2 with the default local port.
     pub fn new(ipsec: IpsecConfig, ppp: impl Into<PppAuth>, routes: Vec<Ipv4Net>) -> Self {
         Self {
             ipsec,
+            ike_version: IkeVersion::V2,
             ppp: ppp.into(),
             routes,
             local_port: L2TP_PORT,
@@ -79,10 +97,21 @@ impl L2tpConfig {
             &[
                 LegacyMechanism::IkeRsaSha1Auth,
                 LegacyMechanism::IkePresharedKey,
+                LegacyMechanism::IkeV1,
                 LegacyMechanism::PppMschapv2,
             ],
             "an L2TP/IPsec tunnel",
         )?;
+        if self.ike_version == IkeVersion::V1 {
+            self.ipsec
+                .security
+                .require(LegacyMechanism::IkeV1, "IKEv1")?;
+            if self.ipsec.psk.is_none() {
+                return Err(VpnError::Config(
+                    "IKEv1 authenticates with a pre-shared key only: set psk".into(),
+                ));
+            }
+        }
         if !(1..=64).contains(&self.routes.len())
             || self
                 .routes
@@ -114,7 +143,8 @@ impl L2tpConfig {
 impl fmt::Debug for L2tpConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut out = f.debug_struct("L2tpConfig");
-        out.field("ipsec", &self.ipsec);
+        out.field("ipsec", &self.ipsec)
+            .field("ike_version", &self.ike_version);
         match &self.ppp {
             PppAuth::EapTls(auth) => out
                 .field("ppp_identity", &auth.identity)
@@ -290,14 +320,111 @@ async fn supervise(
     }
 }
 
+/// The socket and channels the IPsec driver of either IKE version takes over.
+struct Transport {
+    ex: Exchanger,
+    packets: EnginePackets,
+    events: mpsc::Sender<SessionEvent>,
+    cancel: CancellationToken,
+}
+
+/// The running IPsec driver and the legacy mechanisms the gateway made it use.
+type Secured = (JoinHandle<vpn_core::Result<()>>, Vec<LegacyMechanism>);
+
+/// IKEv1 main mode and quick mode, then their driver.
+async fn secure_v1(
+    ipsec: &IpsecConfig,
+    transport: Transport,
+    local_port: NonZeroU16,
+) -> Result<Secured, VpnError> {
+    let established = ikev1::establish(ipsec, &transport.ex, local_port.get()).await?;
+    tracing::debug!("ikev1 handshake for the L2TP transport SA completed");
+    let driver = tokio::spawn(ikev1::driver::run(
+        established,
+        ikev1::driver::Params {
+            exchanger: transport.ex,
+            packets: transport.packets,
+            mtu: DRIVER_MTU,
+            dpd_interval: ipsec.dpd_interval,
+            events: transport.events,
+            cancel: transport.cancel,
+        },
+    ));
+    let legacy = vec![LegacyMechanism::IkeV1, LegacyMechanism::IkePresharedKey];
+    Ok((driver, legacy))
+}
+
+impl L2tpEngine {
+    /// IKE_SA_INIT and IKE_AUTH for the transport-mode child, then its driver.
+    async fn secure_v2(
+        &self,
+        ipsec: &IpsecConfig,
+        transport: Transport,
+        gateway: SocketAddr,
+        interactive: Interactive,
+        local_port: NonZeroU16,
+    ) -> Result<Secured, VpnError> {
+        let mut ike: IkeSa = establish_child(
+            ipsec,
+            &transport.ex,
+            gateway,
+            rustls_pki_types::UnixTime::now,
+            interactive,
+            ChildRequest::Transport { local_port },
+        )
+        .await?;
+        let ready = endpoints(&ike).and_then(|flow| {
+            let esp =
+                EspSa::new(&ike.child).map_err(|e| VpnError::Engine(format!("esp keys: {e}")))?;
+            Ok((flow, esp))
+        });
+        let ((local, remote), esp) = match ready {
+            Ok(r) => r,
+            Err(e) => {
+                // The gateway holds an established IKE SA for us.
+                driver::send_delete(
+                    &transport.ex,
+                    ike.spi_i,
+                    ike.spi_r,
+                    &mut ike.crypto,
+                    &mut ike.next_request_id,
+                );
+                return Err(e);
+            }
+        };
+        tracing::debug!(
+            attempts = ike.stats.attempts,
+            "ikev2 handshake for the L2TP transport child completed"
+        );
+        let legacy = ike.legacy.clone();
+        let nat = ike.nat;
+        let driver = tokio::spawn(driver::run_with_kind(
+            DriverParams {
+                exchanger: transport.ex,
+                ike,
+                esp,
+                packets: transport.packets,
+                routes: vec![IpNet::from(IpAddr::V4(*remote.ip()))],
+                local: IpAddr::V4(*local.ip()),
+                mtu: DRIVER_MTU,
+                dpd_interval: ipsec.dpd_interval,
+                lifetimes: self.lifetimes,
+                events: transport.events,
+                cancel: transport.cancel,
+            },
+            ChildKind::Transport { local, remote, nat },
+        ));
+        Ok((driver, legacy))
+    }
+}
+
 #[async_trait::async_trait]
 impl VpnEngine for L2tpEngine {
     fn capabilities(&self) -> Capabilities {
         Self::static_capabilities()
     }
 
-    /// IKE_SA_INIT and IKE_AUTH for a transport-mode child, then the L2TP tunnel and
-    /// call, LCP, EAP-TLS and IPCP. Fails with its own error `CONNECT_MARGIN` before
+    /// The IKE handshake for a transport-mode SA pair, then the L2TP tunnel and call, LCP, EAP-TLS and IPCP. Fails with its own error `CONNECT_MARGIN` before
     /// `ctx.deadline`.
     async fn connect(&self, ctx: EngineContext) -> vpn_core::Result<EstablishedTunnel> {
         if ctx.packet_capacity == 0 {
@@ -311,67 +438,34 @@ impl VpnEngine for L2tpEngine {
         let interactive = interactive(ipsec, &ctx).await?;
         let deadline = ctx.deadline.with_margin(CONNECT_MARGIN);
         let (gateway, ex) = reach(ipsec, &ctx, deadline.clone()).await?;
-        let mut ike: IkeSa = tokio::select! {
-            biased;
-            _ = ctx.cancel.cancelled() => return Err(VpnError::Cancelled),
-            r = establish_child(
-                ipsec,
-                &ex,
-                gateway,
-                rustls_pki_types::UnixTime::now,
-                interactive,
-                ChildRequest::Transport { local_port },
-            ) => r?,
+        let ids = fresh_ids()?;
+        let (session_side, driver_side) = packet_channel(ctx.packet_capacity);
+        let driver_cancel = CancellationToken::new();
+        let transport = Transport {
+            ex,
+            packets: driver_side,
+            events: ctx.events.clone(),
+            // Its own token: on cancellation the session still needs the driver to carry
+            // CDN and StopCCN, and stops it by returning.
+            cancel: driver_cancel.clone(),
         };
-        let ready = endpoints(&ike).and_then(|flow| {
-            let esp =
-                EspSa::new(&ike.child).map_err(|e| VpnError::Engine(format!("esp keys: {e}")))?;
-            Ok((flow, esp, fresh_ids()?))
-        });
-        let ((local, remote), esp, ids) = match ready {
-            Ok(r) => r,
-            Err(e) => {
-                // The gateway holds an established IKE SA for us.
-                driver::send_delete(
-                    &ex,
-                    ike.spi_i,
-                    ike.spi_r,
-                    &mut ike.crypto,
-                    &mut ike.next_request_id,
-                );
-                return Err(e);
+        let secured = async {
+            match config.ike_version {
+                IkeVersion::V2 => {
+                    self.secure_v2(ipsec, transport, gateway, interactive, local_port)
+                        .await
+                }
+                IkeVersion::V1 => secure_v1(ipsec, transport, local_port).await,
             }
         };
-        tracing::debug!(
-            attempts = ike.stats.attempts,
-            "ikev2 handshake for the L2TP transport child completed"
-        );
-
-        let mut legacy = ike.legacy.clone();
+        let (driver, mut legacy) = tokio::select! {
+            biased;
+            _ = ctx.cancel.cancelled() => return Err(VpnError::Cancelled),
+            r = secured => r?,
+        };
         if matches!(config.ppp, PppAuth::Mschapv2(_)) {
             legacy.push(LegacyMechanism::PppMschapv2);
         }
-        let nat = ike.nat;
-        let (session_side, driver_side) = packet_channel(ctx.packet_capacity);
-        let driver_cancel = CancellationToken::new();
-        let driver = tokio::spawn(driver::run_with_kind(
-            DriverParams {
-                exchanger: ex,
-                ike,
-                esp,
-                packets: driver_side,
-                routes: vec![IpNet::from(IpAddr::V4(*remote.ip()))],
-                local: IpAddr::V4(*local.ip()),
-                mtu: DRIVER_MTU,
-                dpd_interval: ipsec.dpd_interval,
-                lifetimes: self.lifetimes,
-                events: ctx.events.clone(),
-                // Its own token: on cancellation the session still needs the driver to
-                // carry CDN and StopCCN, and stops it by returning.
-                cancel: driver_cancel.clone(),
-            },
-            ChildKind::Transport { local, remote, nat },
-        ));
         let (packets, netstack) = packet_channel(ctx.packet_capacity);
         let session_cancel = ctx.cancel.child_token();
         let (established, published) = oneshot::channel();

@@ -3,8 +3,10 @@ use std::net::Ipv4Addr;
 use vpn_l2tp::{EapTls, Gateway};
 
 use super::*;
+use crate::config::IkePresharedKey;
 use crate::config::tests::config;
 use crate::verifier::tests::{GATEWAY, TestCa};
+use vpn_core::SecurityPolicy;
 
 // The disposable PPP identities, shared by path with the session tests.
 #[allow(clippy::duplicate_mod)]
@@ -577,4 +579,39 @@ fn ppp_mschapv2_needs_its_opt_in_and_hides_the_credentials() {
     );
     // The policy of an L2TP connection does not leak into a plain IKEv2 one.
     assert!(config.ipsec.validate().is_err());
+}
+
+#[test]
+fn ikev1_needs_its_own_opt_in_and_a_pre_shared_key() {
+    let with = |mechanisms: &[LegacyMechanism], psk: bool| {
+        let mut config = l2tp_config();
+        config.ike_version = IkeVersion::V1;
+        config.ipsec.security = mechanisms
+            .iter()
+            .fold(SecurityPolicy::STRICT, |p, m| p.allow(*m));
+        if psk {
+            config.ipsec.psk = Some(IkePresharedKey::new("not-a-real-shared-key".into()));
+            config.ipsec.eap_password = None;
+            config.ipsec.eap_identity.clear();
+        }
+        config.validate()
+    };
+    let (v1, psk) = (LegacyMechanism::IkeV1, LegacyMechanism::IkePresharedKey);
+    with(&[v1, psk], true).unwrap();
+    for (mechanisms, key, reason) in [
+        (&[][..], true, "ike-preshared-key"),
+        (&[psk][..], true, "ikev1"),
+        (&[v1][..], true, "ike-preshared-key"),
+        (&[v1][..], false, "set psk"),
+    ] {
+        assert!(
+            matches!(with(mechanisms, key), Err(VpnError::Config(m)) if m.contains(reason)),
+            "{mechanisms:?}"
+        );
+    }
+    assert_eq!(
+        l2tp_config().ike_version,
+        IkeVersion::V2,
+        "never by default"
+    );
 }

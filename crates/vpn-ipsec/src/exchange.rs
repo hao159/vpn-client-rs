@@ -77,7 +77,7 @@ impl Exchanger {
     }
 
     /// The address to which the protected transport is bound.
-    #[cfg(feature = "l2tp-transport")]
+    #[cfg(any(feature = "l2tp", feature = "l2tp-transport"))]
     pub(crate) fn peer_addr(&self) -> io::Result<SocketAddr> {
         self.socket.peer_addr()
     }

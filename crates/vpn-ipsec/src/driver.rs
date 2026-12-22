@@ -73,14 +73,14 @@ use crate::sk::IkeSaCrypto;
 use crate::wire::{Delete, Header, Payload, TrafficSelector, exchange, flags, notify, protocol};
 
 /// Interval of drop reports.
-const REPORT_INTERVAL: Duration = Duration::from_secs(1);
+pub(crate) const REPORT_INTERVAL: Duration = Duration::from_secs(1);
 /// A NAT keepalive goes out after this long without outbound traffic (RFC 3948 §2.3).
-const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
+pub(crate) const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
 /// A NAT keepalive datagram.
-const KEEPALIVE: [u8; 1] = [0xff];
+pub(crate) const KEEPALIVE: [u8; 1] = [0xff];
 /// Waits between sends of our requests: each is sent once and retransmitted after each
 /// wait but the last; the gateway is lost when the last wait ends unanswered.
-const LIVENESS_WAITS: [Duration; 5] = [
+pub(crate) const LIVENESS_WAITS: [Duration; 5] = [
     Duration::from_secs(1),
     Duration::from_secs(2),
     Duration::from_secs(4),
@@ -90,7 +90,7 @@ const LIVENESS_WAITS: [Duration; 5] = [
 /// How long an SA the gateway deleted after a rekey still receives: for ESP packets in
 /// flight, and for a retransmitted DELETE of an old IKE SA. strongSwan's own value is
 /// `delete_rekeyed_delay`, 5 s.
-const RETIRED_SA_LINGER: Duration = Duration::from_secs(5);
+pub(crate) const RETIRED_SA_LINGER: Duration = Duration::from_secs(5);
 /// Our CHILD SA rekey time, before jitter. Above strongSwan's default (54 to 60 min), so a
 /// default gateway rekeys first and collisions stay rare.
 const CHILD_LIFETIME: Duration = Duration::from_secs(72 * 60);
@@ -102,7 +102,7 @@ const IKE_JITTER: Duration = Duration::from_secs(10 * 60);
 /// space [`EspSa`] stops at.
 pub(crate) const CHILD_PACKET_LIMIT: u64 = 1 << 31;
 /// Shortest wait before a declined rekey is tried again.
-const MIN_REKEY_RETRY: Duration = Duration::from_secs(2);
+pub(crate) const MIN_REKEY_RETRY: Duration = Duration::from_secs(2);
 /// Exit reason when the gateway's authentication lifetime is nearly over.
 pub(crate) const REAUTHENTICATION_DUE: &str = "gateway authentication lifetime";
 /// The earliest a gateway authentication lifetime ends the tunnel, so a tiny or zero
@@ -534,7 +534,7 @@ struct State {
 
 /// Maps a UDP I/O result: errors that ICMP or a local condition can cause are counted
 /// and ignored (`Ok(None)`), as unauthenticated input must not end the tunnel.
-fn check_io<T>(r: io::Result<T>, transient: &mut u64) -> vpn_core::Result<Option<T>> {
+pub(crate) fn check_io<T>(r: io::Result<T>, transient: &mut u64) -> vpn_core::Result<Option<T>> {
     match r {
         Ok(v) => Ok(Some(v)),
         Err(e) if vpn_core::is_transient_udp_error(&e) => {

@@ -729,6 +729,26 @@ mod l2tp {
 
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs the RouterOS lab"]
+    async fn ikev1_transport_through_nat_carries_traffic() {
+        split_suite("l2tp-ike1").await;
+        assert_eq!(
+            legacy_warnings("l2tp-ike1").await,
+            [
+                LegacyMechanism::IkeV1,
+                LegacyMechanism::IkePresharedKey,
+                LegacyMechanism::PppMschapv2
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the RouterOS lab"]
+    async fn ikev1_wrong_secrets_are_refused() {
+        refused(&["l2tp-ike1-wrong-password", "l2tp-ike1-wrong-psk"]).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the RouterOS lab"]
     async fn idle_session_stays_up() {
         idle("l2tp-ike2", 75).await;
     }

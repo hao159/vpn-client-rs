@@ -1,0 +1,540 @@
+//! The client against a scripted IKEv1 gateway over loopback UDP with a paused clock. The
+//! gateway derives its phase 1 keys and proofs here, from the RFC 2409 formulas.
+
+use std::sync::{Arc, Mutex};
+
+use bytes::Bytes;
+use tokio::net::UdpSocket;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
+use vpn_core::{ConnectDeadline, LegacyMechanism, NetstackPackets, SecurityPolicy, packet_channel};
+
+use super::dh::{Group, Share};
+use super::phase1::{self, attribute, notify};
+use super::phase2::Accepted;
+use super::wire::{Header, Raw, Transform};
+use super::*;
+use crate::config::IkePresharedKey;
+use crate::esp::EspInbound;
+use crate::esp::EspSa;
+use crate::esp::transport::{Checksum, open_udp, seal_udp};
+use crate::exchange::NON_ESP_MARKER;
+use crate::keys::Prf;
+use crate::testing::in_flight::Link;
+
+mod driver;
+mod handshake;
+
+const PSK: &str = "not-a-real-shared-key";
+const LOCAL_PORT: u16 = 41_701;
+const GATEWAY_NAME: &str = "gw.example.test";
+
+/// How the scripted gateway departs from a correct one.
+#[derive(Clone)]
+struct Behaviour {
+    psk: &'static str,
+    id: Identification,
+    group: Group,
+    prf: Prf,
+    nat_t: bool,
+    dpd: bool,
+    /// Claims to see the client and itself at other addresses.
+    translated: bool,
+    /// Changes the transform the gateway selects in main mode.
+    tamper_phase1: fn(&mut Transform),
+    /// Replaces the answer to the client's quick mode.
+    quick: Quick,
+    /// Drops the first copy of every message.
+    lossy: bool,
+    /// Lifetime announced for the ISAKMP SA in message 6.
+    phase1_lifetime: Option<u32>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Quick {
+    Answer,
+    Refuse,
+    /// Answers for another UDP port.
+    OtherFlow,
+    /// Answers with a hash over other data.
+    Forge,
+}
+
+impl Default for Behaviour {
+    fn default() -> Self {
+        Self {
+            psk: PSK,
+            id: Identification::new(id_type::FQDN, GATEWAY_NAME.into()),
+            group: Group::Ecp256,
+            prf: Prf::HmacSha256,
+            nat_t: true,
+            dpd: true,
+            translated: false,
+            tamper_phase1: |_| {},
+            quick: Quick::Answer,
+            lossy: false,
+            phase1_lifetime: None,
+        }
+    }
+}
+
+fn config(gateway: SocketAddr) -> IpsecConfig {
+    IpsecConfig {
+        gateway: gateway.to_string(),
+        gateway_id: GATEWAY_NAME.into(),
+        psk: Some(IkePresharedKey::new(PSK.into())),
+        security: SecurityPolicy::STRICT
+            .allow(LegacyMechanism::IkeV1)
+            .allow(LegacyMechanism::IkePresharedKey),
+        ..IpsecConfig::default()
+    }
+}
+
+/// What the gateway saw, for the test to read.
+#[derive(Default, Clone, Debug)]
+struct Log {
+    main_modes: usize,
+    quick_modes: usize,
+    confirmed: usize,
+    probes: usize,
+    acks: Vec<u32>,
+    deleted: Vec<u8>,
+    payloads: Vec<Vec<u8>>,
+}
+
+/// What a test tells the running gateway to do.
+enum Order {
+    /// Send this UDP payload on the newest ESP SA.
+    Data(Vec<u8>),
+    /// Start a quick mode of the gateway's own.
+    Rekey,
+    /// Send an INFORMATIONAL payload built from the ISAKMP SA and the newest child's SPI.
+    Inform(fn(&IsakmpSa, [u8; 4]) -> Raw),
+    /// Send deletes of both SAs whose hash does not verify.
+    Forge,
+    /// Stop answering anything.
+    Silence,
+}
+
+struct Pending {
+    cookie_i: [u8; 8],
+    cookie_r: [u8; 8],
+    sa_body: Vec<u8>,
+    sa: Option<(IsakmpSa, crate::keys::Secret, Vec<u8>, Vec<u8>)>,
+}
+
+struct Peer {
+    socket: UdpSocket,
+    link: Link,
+    client: Option<SocketAddr>,
+    addr: SocketAddr,
+    behaviour: Behaviour,
+    log: Arc<Mutex<Log>>,
+    rng: SystemRandom,
+    pending: Option<Pending>,
+    sa: Option<IsakmpSa>,
+    accepted: Option<Accepted>,
+    offer: Option<Offer>,
+    children: Vec<EspSa>,
+    seen: Vec<Vec<u8>>,
+    /// The answer to each handled message, for retransmissions.
+    answers: Vec<(Vec<u8>, Vec<u8>)>,
+    silent: bool,
+}
+
+fn serve(
+    socket: UdpSocket,
+    behaviour: Behaviour,
+) -> (
+    Arc<Mutex<Log>>,
+    mpsc::UnboundedSender<Order>,
+    JoinHandle<()>,
+) {
+    let log = Arc::new(Mutex::new(Log::default()));
+    let (orders, mut inbox) = mpsc::unbounded_channel();
+    let mut peer = Peer {
+        addr: socket.local_addr().unwrap(),
+        socket,
+        link: Link::install(),
+        client: None,
+        behaviour,
+        log: Arc::clone(&log),
+        rng: SystemRandom::new(),
+        pending: None,
+        sa: None,
+        accepted: None,
+        offer: None,
+        children: Vec::new(),
+        seen: Vec::new(),
+        answers: Vec::new(),
+        silent: false,
+    };
+    let task = tokio::spawn(async move {
+        let mut buf = vec![0; 65_536];
+        loop {
+            tokio::select! {
+                order = inbox.recv() => match order {
+                    Some(order) => peer.obey(order).await,
+                    None => break,
+                },
+                r = peer.socket.recv_from(&mut buf) => {
+                    let Ok((n, from)) = r else { continue };
+                    peer.link.gateway_read();
+                    peer.client = Some(from);
+                    let datagram = buf[..n].to_vec();
+                    peer.on_datagram(&datagram).await;
+                }
+            }
+        }
+        peer.link.close();
+    });
+    (log, orders, task)
+}
+
+impl Peer {
+    async fn send(&self, datagram: &[u8]) {
+        self.link.gateway_sent();
+        let client = self.client.expect("the client spoke first");
+        let _ = self.socket.send_to(datagram, client).await;
+    }
+
+    async fn send_ike(&self, message: &[u8]) {
+        self.send(&[&NON_ESP_MARKER[..], message].concat()).await;
+    }
+
+    fn log(&self, change: impl FnOnce(&mut Log)) {
+        change(&mut self.log.lock().unwrap());
+    }
+
+    /// The UDP flow from the gateway's side.
+    fn flow(&self, nat: Nat) -> Flow {
+        let ip = |a: SocketAddr| match a.ip() {
+            IpAddr::V4(ip) => ip,
+            IpAddr::V6(_) => unreachable!(),
+        };
+        Flow {
+            local: SocketAddrV4::new(ip(self.addr), L2TP_PORT),
+            remote: SocketAddrV4::new(ip(self.client.unwrap()), LOCAL_PORT),
+            nat,
+        }
+    }
+
+    async fn obey(&mut self, order: Order) {
+        match order {
+            Order::Data(payload) => {
+                let flow = self.flow(Nat::default());
+                let mut out = Vec::new();
+                let esp = self.children.last_mut().unwrap();
+                seal_udp(esp, flow.local, flow.remote, true, &payload, &mut out).unwrap();
+                self.send(&out).await;
+            }
+            Order::Rekey => {
+                let flow = self.flow(Nat::default());
+                let offer = Offer::new(self.sa.as_ref().unwrap(), flow, &self.rng).unwrap();
+                self.send_ike(offer.request()).await;
+                self.offer = Some(offer);
+            }
+            Order::Inform(build) => {
+                let sa = self.sa.as_ref().unwrap();
+                let spi = self.children.last().unwrap().inbound_spi();
+                let message = sa.informational(build(sa, spi), &self.rng).unwrap();
+                self.send_ike(&message).await;
+            }
+            Order::Forge => {
+                let sa = self.sa.as_ref().unwrap();
+                let spi = self.children.last().unwrap().inbound_spi();
+                let deletes = [sa.delete(Some(spi)), sa.delete(None)];
+                let id = 0x0102_0304;
+                let covered: [&[u8]; 1] = [b"nope"];
+                let (message, _) =
+                    sa.seal(exchange::INFORMATIONAL, id, &sa.iv(id), &covered, &deletes);
+                self.send_ike(&message).await;
+            }
+            Order::Silence => self.silent = true,
+        }
+    }
+
+    async fn on_datagram(&mut self, datagram: &[u8]) {
+        if self.silent || datagram == [0xff] {
+            return;
+        }
+        let Some(message) = datagram.strip_prefix(&NON_ESP_MARKER) else {
+            let nat = Nat {
+                local: self.behaviour.translated,
+                peer: self.behaviour.translated,
+            };
+            let flow = self.flow(nat);
+            let checksum = if nat.any() {
+                Checksum::Ignored
+            } else {
+                Checksum::Required
+            };
+            let esp = self
+                .children
+                .iter_mut()
+                .find(|c| c.inbound_spi() == datagram[..4])
+                .expect("ESP for a child SA of ours");
+            let now = std::time::Instant::now();
+            let opened = open_udp(esp, flow.local, flow.remote, datagram, now, checksum);
+            let Ok(Some(EspInbound::Packet(p))) = opened else {
+                panic!("the client's ESP does not open");
+            };
+            self.log(|l| l.payloads.push(p));
+            return;
+        };
+        if self.behaviour.lossy && !self.seen.iter().any(|m| m == message) {
+            self.seen.push(message.to_vec());
+            return;
+        }
+        if let Some((_, answer)) = self.answers.iter().find(|(m, _)| m == message) {
+            let answer = answer.clone();
+            self.send_ike(&answer).await;
+            return;
+        }
+        if let Some(answer) = self.on_isakmp(message) {
+            self.answers.push((message.to_vec(), answer.clone()));
+            self.send_ike(&answer).await;
+        }
+    }
+
+    fn on_isakmp(&mut self, message: &[u8]) -> Option<Vec<u8>> {
+        let (header, first, body) = wire::decode(message).unwrap();
+        match header.exchange {
+            exchange::MAIN if header.cookie_r == [0; 8] => self.on_offer(&header, first, body),
+            exchange::MAIN if !header.encrypted => self.on_key_exchange(first, body),
+            exchange::MAIN => self.on_identity(&header, first, body),
+            exchange::QUICK => self.on_quick(header.message_id, first, body),
+            exchange::INFORMATIONAL => self.on_informational(&header, first, body),
+            other => panic!("exchange {other}"),
+        }
+    }
+
+    fn on_offer(&mut self, header: &Header, first: u8, body: &[u8]) -> Option<Vec<u8>> {
+        self.log(|l| l.main_modes += 1);
+        let (payloads, _) = wire::decode_chain(first, body).unwrap();
+        let sa_body = wire::only(&payloads, payload::SA).unwrap();
+        let mut proposal = wire::decode_sa(sa_body).unwrap().remove(0);
+        let hash = match self.behaviour.prf {
+            Prf::HmacSha256 => 4,
+            Prf::HmacSha384 => 5,
+            Prf::HmacSha512 => 6,
+        };
+        let group = u64::from(self.behaviour.group.id());
+        proposal.transforms.retain(|t| {
+            t.get(attribute::HASH) == Some(hash) && t.get(attribute::GROUP) == Some(group)
+        });
+        proposal.transforms.truncate(1);
+        (self.behaviour.tamper_phase1)(&mut proposal.transforms[0]);
+        let cookie_r = crate::handshake::random(&self.rng).unwrap();
+        self.pending = Some(Pending {
+            cookie_i: header.cookie_i,
+            cookie_r,
+            sa_body: sa_body.to_vec(),
+            sa: None,
+        });
+        let mut answer = vec![Raw::new(payload::SA, wire::encode_sa(&proposal))];
+        if self.behaviour.nat_t {
+            answer.push(Raw::new(payload::VENDOR, phase1::VENDOR_NAT_T));
+        }
+        if self.behaviour.dpd {
+            answer.push(Raw::new(payload::VENDOR, phase1::VENDOR_DPD));
+        }
+        Some(self.plain(&answer))
+    }
+
+    fn header(&self, encrypted: bool) -> Header {
+        let p = self.pending.as_ref().unwrap();
+        Header {
+            cookie_i: p.cookie_i,
+            cookie_r: p.cookie_r,
+            exchange: exchange::MAIN,
+            encrypted,
+            message_id: 0,
+        }
+    }
+
+    fn plain(&self, payloads: &[Raw]) -> Vec<u8> {
+        let body = wire::encode_chain(payloads);
+        wire::encode(&self.header(false), payloads[0].kind, &body)
+    }
+
+    fn on_key_exchange(&mut self, first: u8, body: &[u8]) -> Option<Vec<u8>> {
+        let (payloads, _) = wire::decode_chain(first, body).unwrap();
+        let gxi = wire::only(&payloads, payload::KE).unwrap().to_vec();
+        let ni = wire::only(&payloads, payload::NONCE).unwrap();
+        let prf = self.behaviour.prf;
+        let share = Share::generate(self.behaviour.group, &self.rng).unwrap();
+        let gxr = share.public_value().to_vec();
+        let shared = share.agree(&gxi).unwrap();
+        let nr = [7; 20];
+        let pending = self.pending.as_mut().unwrap();
+        let (ci, cr) = (pending.cookie_i, pending.cookie_r);
+        // The client hides its address, so that the gateway always encapsulates ESP.
+        let seen: Vec<&[u8]> = wire::all(&payloads, payload::NAT_D).collect();
+        let client = self.client.unwrap();
+        assert_eq!(seen[0], phase1::nat_hash(prf, [&ci, &cr], self.addr));
+        assert!(!seen.contains(&&phase1::nat_hash(prf, [&ci, &cr], client)[..]));
+
+        let skeyid = prf.prf(self.behaviour.psk.as_bytes(), &[ni, &nr].concat());
+        let d = prf.prf(&skeyid, &[&shared[..], &ci, &cr, &[0]].concat());
+        let a = prf.prf(&skeyid, &[&d[..], &shared, &ci, &cr, &[1]].concat());
+        let mut e = prf.prf(&skeyid, &[&a[..], &shared, &ci, &cr, &[2]].concat());
+        e.truncate(32);
+        let algorithm = match prf {
+            Prf::HmacSha256 => &ring::digest::SHA256,
+            Prf::HmacSha384 => &ring::digest::SHA384,
+            Prf::HmacSha512 => &ring::digest::SHA512,
+        };
+        let iv = ring::digest::digest(algorithm, &[&gxi[..], &gxr].concat());
+        let sa = IsakmpSa {
+            cookie_i: ci,
+            cookie_r: cr,
+            prf,
+            skeyid_d: d,
+            skeyid_a: a,
+            encryption_key: e,
+            phase1_iv: iv.as_ref()[..16].try_into().unwrap(),
+            dpd: true,
+            nat: Nat::default(),
+            lifetime: Duration::from_secs(3600),
+        };
+        pending.sa = Some((sa, skeyid, gxi, gxr.clone()));
+        let hash = |addr: SocketAddr| {
+            let addr = if self.behaviour.translated {
+                SocketAddr::new([203, 0, 113, 9].into(), addr.port())
+            } else {
+                addr
+            };
+            Raw::new(payload::NAT_D, phase1::nat_hash(prf, [&ci, &cr], addr))
+        };
+        Some(self.plain(&[
+            Raw::new(payload::KE, gxr),
+            Raw::new(payload::NONCE, nr),
+            hash(client),
+            hash(self.addr),
+        ]))
+    }
+
+    fn on_identity(&mut self, header: &Header, first: u8, body: &[u8]) -> Option<Vec<u8>> {
+        let pending = self.pending.as_mut().unwrap();
+        let (mut sa, skeyid, gxi, gxr) = pending.sa.take()?;
+        let (ci, cr, prf) = (sa.cookie_i, sa.cookie_r, sa.prf);
+        let read = phase1::decrypt(&sa.encryption_key, &sa.phase1_iv, body)
+            .and_then(|(plain, iv)| Ok((wire::decode_chain(first, &plain)?.0, iv)));
+        let own = [&self.behaviour.id.id_type.to_be_bytes()[..], &[0; 3]].concat();
+        let own = [&own[..], &self.behaviour.id.data].concat();
+        let hash_r = prf.prf(
+            &skeyid,
+            &[&gxr[..], &gxi, &cr, &ci, &pending.sa_body, &own].concat(),
+        );
+        // A gateway with another key reads garbage; a careless one answers all the same.
+        if let Ok((payloads, iv)) = read {
+            let id = wire::only(&payloads, payload::ID).unwrap();
+            assert_eq!(id[1..4], [0; 3]);
+            let hash_i = prf.prf(
+                &skeyid,
+                &[&gxi[..], &gxr, &ci, &cr, &pending.sa_body, id].concat(),
+            );
+            assert_eq!(wire::only(&payloads, payload::HASH).unwrap(), &hash_i[..]);
+            sa.phase1_iv = iv;
+        }
+        let mut answer = vec![
+            Raw::new(payload::ID, own),
+            Raw::new(payload::HASH, hash_r.to_vec()),
+        ];
+        if let Some(seconds) = self.behaviour.phase1_lifetime {
+            let mut life = vec![0x80, 11, 0, 1, 0, 12, 0, 4];
+            life.extend_from_slice(&seconds.to_be_bytes());
+            answer.push(sa.notify(notify::RESPONDER_LIFETIME, &life));
+        }
+        let (message, iv) = phase1::encrypt(&sa.encryption_key, &sa.phase1_iv, header, &answer);
+        sa.phase1_iv = iv;
+        self.sa = Some(sa);
+        Some(message)
+    }
+
+    fn on_quick(&mut self, id: u32, first: u8, body: &[u8]) -> Option<Vec<u8>> {
+        let sa = self.sa.as_ref().unwrap();
+        if let Some(offer) = self.offer.take_if(|o| o.message_id == id) {
+            let Answer::Done(agreement, last) = offer.on_message(sa, first, body) else {
+                panic!("the client's answer is unusable");
+            };
+            self.children.push(EspSa::new(&agreement.child).unwrap());
+            return Some(last);
+        }
+        if let Some(accepted) = self.accepted.take_if(|a| a.message_id == id) {
+            assert!(accepted.confirmed_by(sa, first, body));
+            self.children
+                .push(EspSa::new(&accepted.agreement.child).unwrap());
+            self.log(|l| l.confirmed += 1);
+            return None;
+        }
+        self.log(|l| l.quick_modes += 1);
+        let mut flow = self.flow(Nat {
+            local: self.behaviour.translated,
+            peer: self.behaviour.translated,
+        });
+        if self.behaviour.quick == Quick::Refuse {
+            let refusal = phase1::encode_notify(PROTO_ESP, &[], notify::NO_PROPOSAL_CHOSEN, &[]);
+            return Some(sa.informational(refusal, &self.rng).unwrap());
+        }
+        let accepted = Accepted::new(sa, flow, id, (first, body), &self.rng)
+            .unwrap()
+            .expect("an authentic quick mode")
+            .unwrap_or_else(|_| panic!("a usable quick mode"));
+        if self.behaviour.quick == Quick::Answer {
+            let reply = accepted.reply.clone();
+            self.accepted = Some(accepted);
+            return Some(reply);
+        }
+        // The right answer, changed and sealed again under the right or a wrong hash.
+        let opened = sa.open(first, body, &sa.iv(id)).unwrap();
+        let ni = wire::only(&opened.payloads, payload::NONCE).unwrap();
+        let reply = wire::decode(&accepted.reply).unwrap();
+        let mut answer = sa.open(reply.1, reply.2, &opened.next_iv).unwrap().payloads;
+        flow.local.set_port(1702);
+        let port = flow.local.port().to_be_bytes();
+        let last = answer.iter().rposition(|p| p.kind == payload::ID).unwrap();
+        let mut prefix = id.to_be_bytes();
+        if self.behaviour.quick == Quick::Forge {
+            prefix[0] ^= 1;
+        } else {
+            answer[last].body[2..4].copy_from_slice(&port);
+        }
+        let covered: [&[u8]; 2] = [&prefix, ni];
+        Some(
+            sa.seal(exchange::QUICK, id, &opened.next_iv, &covered, &answer)
+                .0,
+        )
+    }
+
+    fn on_informational(&mut self, header: &Header, first: u8, body: &[u8]) -> Option<Vec<u8>> {
+        let sa = self.sa.as_ref().filter(|sa| sa.owns(header))?;
+        let payloads = sa
+            .open_informational(header, first, body)
+            .expect("authentic");
+        let mut answer = None;
+        for (_, kind, data) in
+            wire::all(&payloads, payload::NOTIFY).filter_map(phase1::decode_notify)
+        {
+            match kind {
+                notify::R_U_THERE => {
+                    self.log(|l| l.probes += 1);
+                    let ack = sa.notify(notify::R_U_THERE_ACK, data);
+                    answer = Some(sa.informational(ack, &self.rng).unwrap());
+                }
+                notify::R_U_THERE_ACK => {
+                    let sequence = u32::from_be_bytes(data.try_into().unwrap());
+                    self.log(|l| l.acks.push(sequence));
+                }
+                _ => {}
+            }
+        }
+        for delete in wire::all(&payloads, payload::DELETE) {
+            self.log(|l| l.deleted.push(delete[4]));
+        }
+        answer
+    }
+}

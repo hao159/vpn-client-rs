@@ -14,7 +14,7 @@ members = ["."]
 
 [dependencies]
 libfuzzer-sys = "0.4"
-vpn-ipsec = { path = "../crates/vpn-ipsec", features = ["testing", "l2tp-transport"] }
+vpn-ipsec = { path = "../crates/vpn-ipsec", features = ["testing", "l2tp", "l2tp-transport"] }
 vpn-openvpn = { path = "../crates/vpn-openvpn", features = ["testing"] }
 vpn-fortissl = { path = "../crates/vpn-fortissl", features = ["testing"] }
 vpn-wireguard = { path = "../crates/vpn-wireguard", features = ["testing"] }
@@ -72,6 +72,13 @@ bench = false
 [[bin]]
 name = "esp_open"
 path = "fuzz_targets/esp_open.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ikev1_message"
+path = "fuzz_targets/ikev1_message.rs"
 test = false
 doc = false
 bench = false

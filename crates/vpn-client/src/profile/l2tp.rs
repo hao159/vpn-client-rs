@@ -1,11 +1,12 @@
-//! The `[l2tp]` profile table: the IKEv2 gateway and its EAP credentials as in `[ipsec]`,
+//! The `[l2tp]` profile table: the IKE gateway and its EAP credentials as in `[ipsec]`,
 //! and the PPP authentication as in `[sstp]`. Only paths, never inline key material.
 
 use std::{fmt, path::PathBuf};
 
 use ipnet::Ipv4Net;
 use serde::{Deserialize, Serialize};
-use vpn_ipsec::{IpsecConfig, L2tpConfig};
+use vpn_core::VpnError;
+use vpn_ipsec::{IkeVersion, IpsecConfig, L2tpConfig};
 
 use super::NamedFiles;
 use super::ipsec::{dpd_interval, ike_auth};
@@ -21,6 +22,9 @@ pub struct L2tpSection {
     pub gateway: String,
     /// The IKE gateway's identity: a DNS name or an IP address.
     pub gateway_id: String,
+    /// 2 when absent; 1 for IKEv1 with `psk_file`, a legacy mechanism.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ike_version: Option<u8>,
     /// File holding the PEM CA certificate(s) of the IKE gateway; required without
     /// `psk_file`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -115,6 +119,13 @@ pub(super) fn connect_config(
     if let Some(port) = section.local_port {
         config.local_port = port;
     }
+    config.ike_version = match section.ike_version {
+        None | Some(2) => IkeVersion::V2,
+        Some(1) => IkeVersion::V1,
+        Some(_) => {
+            return Err(files.invalid(VpnError::Config("ike_version must be 1 or 2".into())));
+        }
+    };
     config.validate().map_err(|e| files.invalid(e))?;
     Ok(ConnectConfig::L2tp(config))
 }

@@ -30,6 +30,8 @@ mod engine;
 mod esp;
 mod exchange;
 mod handshake;
+#[cfg(feature = "l2tp")]
+mod ikev1;
 mod keys;
 #[cfg(feature = "l2tp")]
 mod l2tp_engine;
@@ -50,7 +52,7 @@ pub mod testing;
 pub use config::{DEFAULT_DPD_INTERVAL, DEFAULT_MTU, EapPassword, IkePresharedKey, IpsecConfig};
 pub use engine::IpsecEngine;
 #[cfg(feature = "l2tp")]
-pub use l2tp_engine::{L2tpConfig, L2tpEngine};
+pub use l2tp_engine::{IkeVersion, L2tpConfig, L2tpEngine};
 #[cfg(feature = "l2tp")]
 pub use vpn_l2tp::{
     ChapCredentials, EapTls as L2tpEapTls, Gateway as L2tpGateway, PppAuth as L2tpPppAuth,

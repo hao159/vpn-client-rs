@@ -22,6 +22,7 @@ fn section() -> L2tpSection {
     L2tpSection {
         gateway: "192.0.2.1:4500".into(),
         gateway_id: "gw.example.test".into(),
+        ike_version: None,
         ca_file: Some("ike-ca.pem".into()),
         psk_file: None,
         eap_identity: "user@example.test".into(),
@@ -115,6 +116,45 @@ fn rewrite(dir: &TempDir, from: &str, to: &str) {
     let bad = valid.replacen(from, to, 1);
     assert_ne!(bad, valid, "{from:?} is not in the profile");
     fs::write(&path, bad).unwrap();
+}
+
+#[test]
+fn ikev1_is_chosen_by_name_and_opted_into() {
+    // A 0600 file of the profile serves as the key; its text does not matter.
+    let ikev1 = |version, allowed: &[&str]| L2tpSection {
+        ike_version: Some(version),
+        ca_file: None,
+        password_file: None,
+        eap_identity: String::new(),
+        psk_file: Some("ike.password".into()),
+        allow_legacy: allowed.iter().map(ToString::to_string).collect(),
+        ..section()
+    };
+    let both = ["ikev1", "ike-preshared-key"];
+    let ConnectConfig::L2tp(config) = convert(&files(ikev1(1, &both))).unwrap() else {
+        panic!("not an L2TP configuration");
+    };
+    assert_eq!(config.ike_version, vpn_client::IkeVersion::V1);
+    let ConnectConfig::L2tp(config) = convert(&files(ikev1(2, &both[1..]))).unwrap() else {
+        panic!("not an L2TP configuration");
+    };
+    assert_eq!(config.ike_version, vpn_client::IkeVersion::V2);
+    for (section, reason) in [
+        (ikev1(1, &both[1..]), "allow_legacy = [\"ikev1\"]"),
+        (ikev1(1, &both[..1]), "ike-preshared-key"),
+        (ikev1(3, &both), "ike_version"),
+        (
+            L2tpSection {
+                ike_version: Some(1),
+                allow_legacy: vec!["ikev1".into()],
+                ..section()
+            },
+            "set psk",
+        ),
+    ] {
+        let why = refusal(&files(section));
+        assert!(why.contains(reason), "{why}");
+    }
 }
 
 #[test]

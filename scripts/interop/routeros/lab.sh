@@ -287,18 +287,24 @@ sstp_profile() {
 }
 
 l2tp_profile() {
-    # l2tp_profile NAME PSK_FILE PASSWORD_FILE [ALLOW_LEGACY]: IKEv2, both secrets legacy
+    # l2tp_profile NAME PSK_FILE PASSWORD_FILE [ike1]: both secrets are legacy mechanisms
+    local id='gateway_id = "vpn.vpnrs.test"' legacy='"ike-preshared-key", "ppp-mschapv2"'
+    # The IKEv1 peer names itself by its WAN address and takes any client identity.
+    if [ "${4-}" = ike1 ]; then
+        id=$'gateway_id = "100.64.50.10"\nike_version = 1'
+        legacy="\"ikev1\", $legacy"
+    fi
     {
         echo 'protocol = "l2tp"'
         echo
         echo '[l2tp]'
         echo "gateway = \"$ENDPOINT:4500\""
-        echo 'gateway_id = "vpn.vpnrs.test"'
-        echo 'eap_identity = "l2tp@vpnrs.test"'
+        echo "$id"
+        [ "${4-}" = ike1 ] || echo 'eap_identity = "l2tp@vpnrs.test"'
         echo "psk_file = \"$2\""
         echo 'ppp_username = "vpnrs-l2tp"'
         echo "ppp_password_file = \"$3\""
-        echo "allow_legacy = [${4-\"ike-preshared-key\", \"ppp-mschapv2\"}]"
+        echo "allow_legacy = [$legacy]"
         echo 'routes = ["172.30.50.0/24"]'
     } | write_file 644 "$PROFILES/$1.toml"
 }
@@ -378,6 +384,9 @@ cmd_profiles() {
         l2tp_profile l2tp-ike2 ike.psk ovpn.pass
         l2tp_profile l2tp-ike2-wrong-password ike.psk wrong.pass
         l2tp_profile l2tp-ike2-wrong-psk wrong.pass ovpn.pass
+        l2tp_profile l2tp-ike1 ike.psk ovpn.pass ike1
+        l2tp_profile l2tp-ike1-wrong-password ike.psk wrong.pass ike1
+        l2tp_profile l2tp-ike1-wrong-psk wrong.pass ovpn.pass ike1
     fi
     echo "profiles in $PROFILES"
 }
