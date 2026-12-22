@@ -40,7 +40,7 @@ anyconnect = ["dep:vpn-anyconnect"]
 sstp = ["dep:vpn-sstp", "dep:rustls", "dep:vpn-ppp-eap"]
 mock = ["vpn-core/mock"]
 # Fuzz entry points, for the fuzz crate and benchmarks.
-testing = ["vpn-wireguard?/testing", "dep:rcgen"]
+testing = ["vpn-wireguard?/testing", "vpn-ipsec?/testing", "dep:rcgen"]
 
 [dependencies]
 vpn-core.workspace = true

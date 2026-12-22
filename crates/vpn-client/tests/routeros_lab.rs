@@ -750,12 +750,468 @@ mod l2tp {
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs the RouterOS lab"]
     async fn idle_session_stays_up() {
-        idle("l2tp-ike2", 75).await;
+        // Long enough for an L2TP Hello, an LCP echo and a dead peer detection exchange.
+        // The profiles use different L2TP ports: the gateway sees both clients at one
+        // address, and with one port between them the newer session would silence the older.
+        tokio::join!(idle("l2tp-ike2", 75), idle("l2tp-ike1", 75));
     }
 
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs the RouterOS lab; disrupts its WAN"]
     async fn survives_a_pppoe_wan_outage() {
         wan_outage("l2tp-ike2", Duration::from_secs(180)).await;
+    }
+}
+
+/// All protocols at once: what happens to live traffic when keys or the path change.
+#[cfg(all(
+    feature = "wireguard",
+    feature = "openvpn",
+    feature = "ipsec",
+    feature = "sstp",
+    feature = "l2tp"
+))]
+mod together {
+    use super::*;
+
+    const PROFILES: [&str; 6] = [
+        "wg-split",
+        "ovpn-split",
+        "ipsec-split",
+        "sstp-split",
+        "l2tp-ike2",
+        "l2tp-ike1",
+    ];
+
+    /// Short IPsec lifetimes on the lab objects, put back when dropped.
+    #[cfg(feature = "testing")]
+    struct ShortLifetimes;
+
+    #[cfg(feature = "testing")]
+    impl ShortLifetimes {
+        fn set() -> Self {
+            Self::apply("1m", "2m");
+            Self
+        }
+
+        fn apply(child: &str, ike: &str) {
+            lab(
+                "vpn-lab",
+                &format!(
+                    "/ip ipsec proposal set [find name~\"^vpnrs-\"] lifetime={child}; \
+                     /ip ipsec profile set [find name~\"^vpnrs-\"] lifetime={ike}"
+                ),
+            );
+        }
+    }
+
+    #[cfg(feature = "testing")]
+    impl Drop for ShortLifetimes {
+        fn drop(&mut self) {
+            Self::apply("30m", "1h");
+        }
+    }
+
+    /// The SPIs of every ESP SA the gateway holds.
+    #[cfg(feature = "testing")]
+    fn spis() -> Vec<String> {
+        let list = lab(
+            "vpn-lab",
+            ":foreach i in=[/ip ipsec installed-sa find] do={:put [/ip ipsec installed-sa get $i spi]}",
+        );
+        list.split_whitespace().map(str::to_owned).collect()
+    }
+
+    /// Echoes over TCP and UDP about once a second until `until`; the rounds done and the
+    /// datagrams lost. Every TCP echo must succeed.
+    #[cfg(feature = "testing")]
+    async fn steady(session: &Session, name: &str, until: Instant) -> (u32, u32) {
+        let (mut rounds, mut lost) = (0, 0);
+        while Instant::now() < until {
+            let marker = format!("{name}-{rounds}\n");
+            tcp_echo(session, marker.as_bytes())
+                .await
+                .unwrap_or_else(|e| panic!("{name} round {rounds}: tcp: {e}"));
+            lost += udp_echo_within(session, marker.as_bytes(), 3)
+                .await
+                .unwrap_or_else(|e| panic!("{name} round {rounds}: udp: {e}"));
+            rounds += 1;
+            sleep(Duration::from_secs(1)).await;
+        }
+        (rounds, lost)
+    }
+
+    /// One TCP echo a second until `until` while this client replaces its ESP SAs after
+    /// `child` and its IKE SA after `ike`. A profile has no setting for lifetimes.
+    #[cfg(feature = "testing")]
+    async fn client_rekeys(name: &str, child: u64, ike: u64, until: Instant) {
+        let (child, ike) = (Duration::from_secs(child), Duration::from_secs(ike));
+        let engine: std::sync::Arc<dyn vpn_core::VpnEngine> = match config(name) {
+            ConnectConfig::L2tp(config) => std::sync::Arc::new(
+                vpn_ipsec::L2tpEngine::new(config)
+                    .unwrap()
+                    .with_test_lifetimes(child, ike),
+            ),
+            ConnectConfig::Ipsec(config) => std::sync::Arc::new(
+                vpn_ipsec::IpsecEngine::new(config)
+                    .unwrap()
+                    .with_test_lifetimes(child, ike)
+                    .unwrap(),
+            ),
+            _ => panic!("{name} has no IPsec SAs"),
+        };
+        let mut session = vpn_core::TunnelSession::connect(engine, SessionOptions::default())
+            .await
+            .unwrap_or_else(|e| panic!("connect {name}: {e}"));
+        let settings = vpn_netstack::NetStackConfig::from_tunnel(session.tunnel_config());
+        let packets = session.take_packets().unwrap();
+        let stack = vpn_netstack::NetStack::spawn(settings, packets).unwrap();
+        let mut rounds = 0;
+        while Instant::now() < until {
+            let echo = async {
+                let target = SocketAddr::new(TARGET.into(), 7);
+                let mut stream = stack.tcp_connect(target).await.expect("tcp connect");
+                stream.write_all(b"rekey").await.unwrap();
+                let mut back = [0; 5];
+                stream.read_exact(&mut back).await.unwrap();
+                assert_eq!(&back, b"rekey");
+            };
+            timeout(Duration::from_secs(20), echo)
+                .await
+                .unwrap_or_else(|_| panic!("{name} round {rounds} timed out"));
+            rounds += 1;
+            sleep(Duration::from_secs(1)).await;
+        }
+        println!("{name}: {rounds} rounds");
+        assert_eq!(session.state(), SessionState::Connected);
+        stack.shutdown().await;
+        session.disconnect().await.expect("disconnect");
+    }
+
+    /// Two and a half minutes of traffic while every protocol replaces its keys: WireGuard
+    /// after two minutes, OpenVPN every 40 s and the ESP SAs every minute. RouterOS starts
+    /// the IKEv2 ones and leaves the IKEv1 ones to the client. No session reconnects.
+    #[cfg(feature = "testing")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the RouterOS lab; shortens its IPsec lifetimes for a while"]
+    async fn rekeys_do_not_disturb_traffic() {
+        tracing();
+        let _restore = ShortLifetimes::set();
+        let mut sessions = Vec::new();
+        for name in PROFILES.into_iter().filter(|name| *name != "l2tp-ike1") {
+            let mut config = config(name);
+            if let ConnectConfig::OpenVpn(config) = &mut config {
+                config.reneg_sec = Duration::from_secs(40);
+            }
+            let mut session = VpnClient::new()
+                .connect(config, ConnectOptions::default())
+                .await
+                .unwrap_or_else(|e| panic!("connect {name}: {e}"));
+            let events = session.take_events().expect("events");
+            sessions.push((name, session, events));
+        }
+        let until = Instant::now() + Duration::from_secs(150);
+        let ikev1 = tokio::spawn(client_rekeys("l2tp-ike1", 60, 90, until));
+        sleep(Duration::from_secs(3)).await;
+        let first = spis();
+        assert!(first.len() >= 6, "three SA pairs: {}", first.len());
+        let mut tasks = tokio::task::JoinSet::new();
+        for (name, session, mut events) in sessions {
+            tasks.spawn(async move {
+                let (rounds, lost) = steady(&session, name, until).await;
+                println!("{name}: {rounds} rounds, {lost} datagrams lost");
+                assert_eq!(session.state(), SessionState::Connected);
+                assert!(lost <= 3, "{name} lost {lost} datagrams of {rounds}");
+                while let Ok(event) = events.try_recv() {
+                    assert!(
+                        !matches!(
+                            event,
+                            SessionEvent::StateChanged(SessionState::Reconnecting { .. })
+                        ),
+                        "{name} reconnected"
+                    );
+                }
+                session
+            });
+        }
+        sleep(until.saturating_duration_since(Instant::now()) - Duration::from_secs(5)).await;
+        let now = spis();
+        assert!(now.len() >= 6, "three SA pairs: {}", now.len());
+        assert!(
+            !now.iter().any(|spi| first.contains(spi)),
+            "an ESP SA was never replaced"
+        );
+        let sessions = tasks.join_all().await;
+        ikev1.await.expect("IKEv1 session");
+        for session in sessions {
+            session.disconnect().await.expect("disconnect");
+        }
+    }
+
+    /// The client replaces its own IKEv2 SAs, the IKE SA included, under traffic. RouterOS
+    /// lets an IKE SA outlive its lifetime, so only the client ever starts this.
+    #[cfg(feature = "testing")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the RouterOS lab"]
+    async fn our_own_ikev2_rekeys_do_not_disturb_traffic() {
+        tracing();
+        let ike_spis = || {
+            let list = lab(
+                "vpn-lab",
+                ":foreach i in=[/ip ipsec active-peers find] do={:put [/ip ipsec active-peers get $i spii]}",
+            );
+            list.split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let until = Instant::now() + Duration::from_secs(65);
+        let tasks = ["ipsec-split", "l2tp-ike2"]
+            .map(|name| tokio::spawn(client_rekeys(name, 20, 45, until)));
+        sleep(Duration::from_secs(5)).await;
+        let first = (spis(), ike_spis());
+        assert!(first.0.len() >= 4 && first.1.len() >= 2, "{first:?}");
+        sleep(until.saturating_duration_since(Instant::now()) - Duration::from_secs(5)).await;
+        let now = (spis(), ike_spis());
+        assert!(now.0.len() >= 4 && now.1.len() >= 2, "{now:?}");
+        assert!(
+            !now.0.iter().any(|spi| first.0.contains(spi)),
+            "an ESP SA was never replaced"
+        );
+        assert!(
+            !now.1.iter().any(|spi| first.1.contains(spi)),
+            "an IKE SA was never replaced"
+        );
+        for task in tasks {
+            task.await.expect("session");
+        }
+    }
+
+    /// One WAN cut for every rebinding session at once.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the RouterOS lab; disrupts its WAN"]
+    async fn every_session_survives_the_same_wan_outage() {
+        tracing();
+        let mut sessions = Vec::new();
+        for name in PROFILES {
+            let session = VpnClient::new()
+                .connect_rebinding(config(name), ConnectOptions::default())
+                .await
+                .unwrap_or_else(|e| panic!("connect {name}: {e}"));
+            assert_lan_traffic(&session, name).await;
+            sessions.push((name, session));
+        }
+        lab("vpn-lab", "/interface disable pppoe-wan");
+        sleep(Duration::from_secs(20)).await;
+        lab("vpn-lab", "/interface enable pppoe-wan");
+        let back = Instant::now();
+        let mut tasks = tokio::task::JoinSet::new();
+        for (name, session) in sessions {
+            tasks.spawn(async move {
+                while timeout(Duration::from_secs(3), tcp_echo(&session, b"after\n"))
+                    .await
+                    .map_or(true, |r| r.is_err())
+                {
+                    assert!(
+                        back.elapsed() < Duration::from_secs(180),
+                        "{name}: no traffic; state {:?}",
+                        session.state()
+                    );
+                    sleep(Duration::from_secs(1)).await;
+                }
+                println!(
+                    "{name}: traffic {:?} after the link returned",
+                    back.elapsed()
+                );
+                assert_lan_traffic(&session, name).await;
+                session.disconnect().await.expect("disconnect");
+            });
+        }
+        tasks.join_all().await;
+    }
+
+    /// A session that retries for as long as an outage in these tests lasts.
+    async fn patient(name: &str) -> (Session, tokio::sync::mpsc::Receiver<SessionEvent>) {
+        let mut config = config(name);
+        match &mut config {
+            ConnectConfig::Ipsec(ipsec) => ipsec.dpd_interval = Duration::from_secs(10),
+            ConnectConfig::L2tp(l2tp) => l2tp.ipsec.dpd_interval = Duration::from_secs(10),
+            _ => {}
+        }
+        let mut options = one_attempt(Duration::from_secs(15));
+        options.session.reconnect.max_attempts = 40;
+        let mut session = VpnClient::new()
+            .connect_rebinding(config, options)
+            .await
+            .unwrap_or_else(|e| panic!("connect {name}: {e}"));
+        let events = session.take_events().expect("events");
+        (session, events)
+    }
+
+    /// Waits until TCP echoes return, at most `limit`; whether the session reconnected.
+    async fn recovered(
+        name: &str,
+        session: &Session,
+        events: &mut tokio::sync::mpsc::Receiver<SessionEvent>,
+        limit: Duration,
+    ) -> bool {
+        let start = Instant::now();
+        while timeout(Duration::from_secs(3), tcp_echo(session, b"after\n"))
+            .await
+            .map_or(true, |r| r.is_err())
+        {
+            if session.state() == SessionState::Failed || start.elapsed() > limit {
+                let mut seen = Vec::new();
+                while let Ok(event) = events.try_recv() {
+                    seen.push(event);
+                }
+                panic!("{name}: no traffic; {seen:?}");
+            }
+            sleep(Duration::from_secs(1)).await;
+        }
+        assert_lan_traffic(session, name).await;
+        let mut reconnected = false;
+        while let Ok(event) = events.try_recv() {
+            reconnected |= matches!(
+                event,
+                SessionEvent::StateChanged(SessionState::Reconnecting { .. })
+            );
+        }
+        println!(
+            "{name}: traffic after {:?}, reconnected: {reconnected}",
+            start.elapsed()
+        );
+        reconnected
+    }
+
+    /// The gateway forgets every session at once, as after a reboot; each reconnects.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the RouterOS lab; ends all its sessions"]
+    async fn sessions_the_gateway_dropped_reconnect() {
+        tracing();
+        let mut sessions = Vec::new();
+        for name in PROFILES.into_iter().filter(|name| *name != "wg-split") {
+            sessions.push((name, patient(name).await));
+        }
+        lab(
+            "vpn-lab",
+            "/ip ipsec active-peers kill-connections; /ppp active remove [find name~\"^vpnrs-\"]",
+        );
+        sleep(Duration::from_secs(1)).await;
+        for (name, (session, mut events)) in sessions {
+            let limit = Duration::from_secs(120);
+            assert!(
+                recovered(name, &session, &mut events, limit).await,
+                "{name} never noticed"
+            );
+            session.disconnect().await.expect("disconnect");
+        }
+    }
+
+    /// An outage longer than dead peer detection: the IPsec sessions give the gateway up
+    /// and connect again once it answers.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the RouterOS lab; disrupts its WAN"]
+    async fn dead_peer_detection_ends_in_a_reconnect() {
+        tracing();
+        let mut sessions = Vec::new();
+        for name in ["ipsec-split", "l2tp-ike2", "l2tp-ike1"] {
+            sessions.push((name, patient(name).await));
+        }
+        lab("vpn-lab", "/interface disable pppoe-wan");
+        sleep(Duration::from_secs(55)).await;
+        lab("vpn-lab", "/interface enable pppoe-wan");
+        for (name, (session, mut events)) in sessions {
+            let limit = Duration::from_secs(120);
+            assert!(
+                recovered(name, &session, &mut events, limit).await,
+                "{name} never noticed"
+            );
+            session.disconnect().await.expect("disconnect");
+        }
+    }
+
+    /// Random loss between the client and the gateway, removed when dropped.
+    struct Loss;
+
+    impl Loss {
+        const RULE: &str = "/ip firewall filter remove [find comment=\"vpnrs: loss\"]";
+
+        fn percent(percent: u8) -> Self {
+            lab("ips-lab", Self::RULE);
+            for side in ["src", "dst"] {
+                lab(
+                    "ips-lab",
+                    &format!(
+                        "/ip firewall filter add chain=forward action=drop random={percent} \
+                         {side}-address=100.64.50.10 comment=\"vpnrs: loss\" \
+                         place-before=[:pick [find chain=forward] 0]"
+                    ),
+                );
+            }
+            Self
+        }
+
+        fn dropped() -> u32 {
+            let counts = lab(
+                "ips-lab",
+                ":foreach i in=[/ip firewall filter find comment=\"vpnrs: loss\"] \
+                 do={:put [/ip firewall filter get $i packets]}",
+            );
+            counts
+                .split_whitespace()
+                .map(|n| n.parse::<u32>().unwrap())
+                .sum()
+        }
+    }
+
+    impl Drop for Loss {
+        fn drop(&mut self) {
+            lab("ips-lab", Self::RULE);
+        }
+    }
+
+    /// One packet in twenty is lost each way, while connecting and afterwards: every
+    /// handshake and every byte of TCP still completes, without a reconnect.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the RouterOS lab; makes its uplink lossy for a while"]
+    async fn packet_loss_delays_but_breaks_nothing() {
+        tracing();
+        let _loss = Loss::percent(5);
+        let mut tasks = tokio::task::JoinSet::new();
+        for name in PROFILES {
+            tasks.spawn(async move {
+                let mut session = VpnClient::new()
+                    .connect(config(name), ConnectOptions::default())
+                    .await
+                    .unwrap_or_else(|e| panic!("connect {name}: {e}"));
+                let mut events = session.take_events().expect("events");
+                let bulk: Vec<u8> = (0..32 * 1024).map(|i| (i % 251) as u8).collect();
+                let mut lost = 0;
+                for round in 0..10 {
+                    tcp_echo(&session, &bulk)
+                        .await
+                        .unwrap_or_else(|e| panic!("{name} round {round}: tcp: {e}"));
+                    lost += udp_echo_within(&session, b"loss", 8)
+                        .await
+                        .unwrap_or_else(|e| panic!("{name} round {round}: udp: {e}"));
+                }
+                println!("{name}: 10 rounds of 32 KiB, {lost} datagrams lost");
+                assert_eq!(session.state(), SessionState::Connected);
+                while let Ok(event) = events.try_recv() {
+                    assert!(
+                        !matches!(
+                            event,
+                            SessionEvent::StateChanged(SessionState::Reconnecting { .. })
+                        ),
+                        "{name} reconnected"
+                    );
+                }
+                session.disconnect().await.expect("disconnect");
+            });
+        }
+        tasks.join_all().await;
+        let dropped = Loss::dropped();
+        println!("the lossy hop dropped {dropped} packets");
+        assert!(dropped > 0, "nothing was lost");
     }
 }

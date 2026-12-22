@@ -12,9 +12,14 @@
 :if ([:len [find name=vpnrs-l2tp]] = 0) do={
   add name=vpnrs-l2tp local-address=10.77.50.1 remote-address=vpnrs-l2tp dns-server=172.30.50.10 interface-list=vpnrs-tunnels use-encryption=no use-compression=no comment="vpnrs: l2tp"
 }
+# A user keeps its address, and a new login ends the user's old one. RouterOS holds an L2TP
+# session for a while after its IPsec SAs are gone, and with it an address from the pool; a
+# client that reconnected meanwhile would get another address, which ends its session.
+set [find name=vpnrs-l2tp] only-one=yes
 /ppp secret
 remove [find comment="vpnrs: l2tp"]
-add name=vpnrs-l2tp password="@OVPN_PASSWORD@" service=l2tp profile=vpnrs-l2tp comment="vpnrs: l2tp"
+add name=vpnrs-l2tp password="@OVPN_PASSWORD@" service=l2tp profile=vpnrs-l2tp remote-address=10.77.50.2 comment="vpnrs: l2tp"
+add name=vpnrs-l2tp-ike1 password="@OVPN_PASSWORD@" service=l2tp profile=vpnrs-l2tp remote-address=10.77.50.3 comment="vpnrs: l2tp"
 /interface l2tp-server server
 set enabled=yes use-ipsec=no authentication=mschap2 default-profile=vpnrs-l2tp keepalive-timeout=30
 

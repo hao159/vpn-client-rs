@@ -288,11 +288,13 @@ sstp_profile() {
 
 l2tp_profile() {
     # l2tp_profile NAME PSK_FILE PASSWORD_FILE [ike1]: both secrets are legacy mechanisms
-    local id='gateway_id = "vpn.vpnrs.test"' legacy='"ike-preshared-key", "ppp-mschapv2"'
-    # The IKEv1 peer names itself by its WAN address and takes any client identity.
+    local id='gateway_id = "vpn.vpnrs.test"' legacy='"ike-preshared-key", "ppp-mschapv2"' user=vpnrs-l2tp
+    # The IKEv1 peer names itself by its WAN address and takes any client identity. Its
+    # clients use another L2TP port, so that they can share the translated address with
+    # an IKEv2 one.
     if [ "${4-}" = ike1 ]; then
-        id=$'gateway_id = "100.64.50.10"\nike_version = 1'
-        legacy="\"ikev1\", $legacy"
+        id=$'gateway_id = "100.64.50.10"\nike_version = 1\nlocal_port = 1702'
+        legacy="\"ikev1\", $legacy" user=vpnrs-l2tp-ike1
     fi
     {
         echo 'protocol = "l2tp"'
@@ -302,7 +304,7 @@ l2tp_profile() {
         echo "$id"
         [ "${4-}" = ike1 ] || echo 'eap_identity = "l2tp@vpnrs.test"'
         echo "psk_file = \"$2\""
-        echo 'ppp_username = "vpnrs-l2tp"'
+        echo "ppp_username = \"$user\""
         echo "ppp_password_file = \"$3\""
         echo "allow_legacy = [$legacy]"
         echo 'routes = ["172.30.50.0/24"]'
