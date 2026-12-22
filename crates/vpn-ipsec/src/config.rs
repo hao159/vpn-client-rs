@@ -4,7 +4,7 @@ use std::fmt;
 use std::time::Duration;
 
 use secrecy::{ExposeSecret, SecretString};
-use vpn_core::{OtpMode, VpnError};
+use vpn_core::{LegacyMechanism, OtpMode, SecurityPolicy, VpnError};
 
 use crate::verifier::{GatewayId, GatewayTrust};
 
@@ -82,9 +82,13 @@ pub struct IpsecConfig {
     /// After this long without traffic from the gateway, the client checks that it is
     /// alive; default [`DEFAULT_DPD_INTERVAL`], allowed 10 s to 3600 s.
     pub dpd_interval: Duration,
-    /// Also offer AES-CBC with HMAC-SHA2 after AES-GCM and accept the gateway's legacy
-    /// RSA AUTH (method 1, SHA-1), for FortiGate tunnels configured that way. Off by
-    /// default: without it the offer is AES-GCM only.
+    /// The legacy mechanisms this connection may use; none by default. An IKEv2 tunnel
+    /// knows [`LegacyMechanism::IkeRsaSha1Auth`].
+    pub security: SecurityPolicy,
+    /// Shorthand for allowing [`LegacyMechanism::IkeRsaSha1Auth`] in
+    /// [`security`](Self::security), which FortiGate gateways with an RSA certificate
+    /// need. It changes nothing else: AES-CBC with HMAC-SHA2 is always offered after
+    /// AES-GCM.
     pub fortigate_compat: bool,
     /// With [`OtpMode::Append`], each attempt prompts for a one-time code and sends the
     /// password followed by the code as the MSCHAPv2 secret.
@@ -106,6 +110,7 @@ impl Default for IpsecConfig {
             eap_password: None,
             mtu: DEFAULT_MTU,
             dpd_interval: DEFAULT_DPD_INTERVAL,
+            security: SecurityPolicy::STRICT,
             fortigate_compat: false,
             otp: OtpMode::None,
             push_wait: None,
@@ -117,6 +122,8 @@ impl IpsecConfig {
     /// Checks every field; fails on anything unusable.
     pub fn validate(&self) -> Result<(), VpnError> {
         validate_gateway(&self.gateway)?;
+        self.security
+            .only(&[LegacyMechanism::IkeRsaSha1Auth], "an IKEv2 tunnel")?;
         GatewayTrust::from_pem(&self.ca_pem).map_err(|e| VpnError::Config(format!("ca: {e}")))?;
         GatewayId::parse(&self.gateway_id)
             .map_err(|e| VpnError::Config(format!("gateway_id: {e}")))?;
@@ -150,6 +157,16 @@ impl IpsecConfig {
             )));
         }
         Ok(())
+    }
+
+    /// The legacy mechanisms allowed, with [`fortigate_compat`](Self::fortigate_compat)
+    /// spelled out.
+    pub(crate) fn policy(&self) -> SecurityPolicy {
+        if self.fortigate_compat {
+            self.security.allow(LegacyMechanism::IkeRsaSha1Auth)
+        } else {
+            self.security
+        }
     }
 
     /// True when connecting prompts the user: for the password when it is not set, or

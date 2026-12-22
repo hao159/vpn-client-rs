@@ -18,7 +18,7 @@ fn confirmed() -> (ReviewTransport, Gateway, Transport) {
 
 #[test]
 fn missing_confirmation_and_reauthentication_cannot_install_a_child() {
-    let (auth, _) = pair(Behaviour::default(), false);
+    let (auth, _) = pair(Behaviour::default());
     let (mut pending, _) = ReviewTransport::start(auth, LOCAL, GW).unwrap();
     assert!(matches!(
         pending.start_call(IDS, 1, 1500),

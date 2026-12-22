@@ -119,7 +119,7 @@ pub(crate) struct Behaviour {
     pub(crate) hold_verdict: Option<Duration>,
     /// Answer every IKE_SA_INIT with INVALID_KE_PAYLOAD naming this raw group number.
     invalid_ke_raw: Option<u16>,
-    /// Accept only AES-256-CBC with this integrity (proposal 2 of a compat offer), as a
+    /// Accept only AES-256-CBC with this integrity (proposal 2 of our offer), as a
     /// FortiGate whose policy has no AES-GCM; refuse other offers with
     /// NO_PROPOSAL_CHOSEN.
     pub(crate) cbc_only: Option<Integ>,
@@ -162,7 +162,7 @@ impl Behaviour {
     }
 }
 
-/// The proposal number a compat offer gives `cipher`.
+/// The proposal number our offer gives `cipher`.
 fn proposal_number(cipher: Cipher) -> u8 {
     match cipher {
         Cipher::Gcm { .. } => 1,
@@ -956,15 +956,12 @@ struct Outcome {
 
 async fn run_with(b: Behaviour, password: &str) -> Outcome {
     let ca = TestCa::new("test ca");
-    // A CBC-only gateway is reachable only with the compat offer.
-    let compat = b.cbc_only.is_some();
     let gw = Gateway::new(b, &ca);
     let (addr, task, stop) = serve(gw).await;
     let mut cfg = config(addr, ca.pem.clone());
     cfg.gateway_id = GATEWAY.into();
     cfg.eap_identity = IDENTITY.into();
     cfg.eap_password = Some(crate::config::EapPassword::new(password.into()));
-    cfg.fortigate_compat = compat;
     // The default 15 s connect timeout minus the engine's margin.
     let start = Instant::now();
     let ex = Exchanger::connect(
@@ -1049,7 +1046,7 @@ async fn connects_and_hands_over_the_sa() {
         // Our narrowed selectors, which a CHILD SA rekey we start proposes again.
         assert_eq!(sa.tunnel.local_selectors.len(), 1);
         assert_eq!(sa.tunnel.local_selectors[0].start, IpAddr::V4(ASSIGNED));
-        assert!(!sa.compat);
+        assert!(sa.legacy.is_empty());
         // IKE_AUTH requests: identities, [EAP Identity], MSCHAPv2 response, Success
         // acknowledgement, AUTH. The IV counter moved with the SA.
         assert_eq!(sa.next_request_id, if identity_round { 6 } else { 5 });
@@ -1493,7 +1490,7 @@ async fn fragments_without_negotiated_fragmentation_are_ignored() {
 fn init_exchange_ignores_other_messages() {
     let rng = SystemRandom::new();
     let gw: SocketAddr = "192.0.2.1:4500".parse().unwrap();
-    let mut init = InitExchange::new(gw, false, &rng).unwrap();
+    let mut init = InitExchange::new(gw, &rng).unwrap();
     let req = init.request().to_vec();
     let (h, payloads) = wire::decode_message(&req).unwrap();
     assert_eq!(h.exchange, exchange::IKE_SA_INIT);

@@ -388,6 +388,25 @@ impl NamedFiles<'_, '_> {
         })
     }
 
+    /// The security policy an `allow_legacy` list spells out.
+    #[cfg(any(feature = "openvpn", feature = "ipsec", feature = "sstp"))]
+    pub(crate) fn security_policy(
+        &self,
+        names: &[String],
+    ) -> Result<vpn_core::SecurityPolicy, Error> {
+        names
+            .iter()
+            .map(|name| {
+                vpn_core::LegacyMechanism::from_name(name).ok_or_else(|| {
+                    let known = vpn_core::LegacyMechanism::ALL.map(|m| m.name()).join(", ");
+                    self.invalid(format!(
+                        "allow_legacy: unknown mechanism {name:?} (known: {known})"
+                    ))
+                })
+            })
+            .collect()
+    }
+
     /// A profile error naming this profile.
     pub(crate) fn invalid(&self, why: impl std::fmt::Display) -> Error {
         Error::Profile(format!("invalid profile {}: {why}", self.name))

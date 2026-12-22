@@ -32,7 +32,7 @@ use rustls_pki_types::UnixTime;
 use secrecy::{ExposeSecret, SecretString};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
-use vpn_core::{SessionEvent, VpnError, sanitize_text};
+use vpn_core::{LegacyMechanism, SecurityPolicy, SessionEvent, VpnError, sanitize_text};
 
 use crate::auth::{self, METHOD_SHARED_KEY};
 use crate::config::IpsecConfig;
@@ -41,7 +41,7 @@ use crate::exchange::{ExchangeError, Exchanger, SaContext, Verdict, informationa
 use crate::keys::{self, ChildKeys, DhGroup, IkeKeys, KeyShare, Role, Secret};
 use crate::proposal::{self, Cipher, GROUPS, IkeSuite};
 use crate::sk::{IkeSaCrypto, Reassembly};
-use crate::verifier::{GatewayId, GatewayTrust, VerifiedGateway, verify_gateway};
+use crate::verifier::{AUTH_RSA_SHA1, GatewayId, GatewayTrust, VerifiedGateway, verify_gateway};
 use crate::wire::{
     self, Configuration, Delete, Header, Identification, Notify, Payload, TrafficSelector, cfg,
     exchange, flags, id_type, notify, protocol,
@@ -93,8 +93,8 @@ pub(crate) struct IkeSa {
     pub(crate) next_peer_request_id: u32,
     /// The negotiated algorithms: SK payload protection, PRF and KE group.
     pub(crate) suite: IkeSuite,
-    /// The ESP offer included AES-CBC/HMAC (`fortigate_compat`), so a rekey may select it.
-    pub(crate) compat: bool,
+    /// The legacy mechanisms this handshake used, for the engine to report.
+    pub(crate) legacy: Vec<LegacyMechanism>,
     /// We are the original initiator of this IKE SA (RFC 7296 §2.2) and set the I flag.
     /// True after the handshake; a rekey the gateway starts makes it the original
     /// initiator of the new IKE SA.
@@ -232,7 +232,6 @@ fn nat_hash(spi_i: &[u8; 8], spi_r: &[u8; 8], addr: SocketAddr) -> Vec<u8> {
 /// judgement of each reply.
 pub(crate) struct InitExchange {
     /// Offer, and accept, the AES-CBC/HMAC proposal too.
-    compat: bool,
     spi_i: [u8; 8],
     ni: [u8; NONCE_LEN],
     share: KeyShare,
@@ -290,16 +289,11 @@ pub(crate) struct InitDone {
 
 impl InitExchange {
     /// A fresh exchange: new SPI, nonce and key share for the first offered group.
-    pub(crate) fn new(
-        gateway: SocketAddr,
-        compat: bool,
-        rng: &dyn SecureRandom,
-    ) -> Result<Self, VpnError> {
+    pub(crate) fn new(gateway: SocketAddr, rng: &dyn SecureRandom) -> Result<Self, VpnError> {
         let spi_i = random::<8>(rng)?;
         let share =
             KeyShare::generate(GROUPS[0], rng).map_err(|e| VpnError::Engine(e.to_string()))?;
         let mut init = Self {
-            compat,
             spi_i,
             ni: random(rng)?,
             share,
@@ -334,7 +328,7 @@ impl InitExchange {
             payloads.push(Payload::Notify(Notify::new(notify::COOKIE, cookie.clone())));
         }
         payloads.extend([
-            Payload::Sa(proposal::ike_offer(self.compat)),
+            Payload::Sa(proposal::ike_offer()),
             Payload::Ke {
                 group: self.share.group().id(),
                 data: self.share.public_value().to_vec(),
@@ -458,8 +452,7 @@ impl InitExchange {
         let (Some(sa), Some((group, ke)), Some(nr)) = (sa, ke, nr) else {
             return Err("IKE_SA_INIT reply lacks SA, KE or nonce".into());
         };
-        let suite =
-            proposal::select_ike(sa, self.compat).map_err(|e| format!("IKE_SA_INIT reply: {e}"))?;
+        let suite = proposal::select_ike(sa).map_err(|e| format!("IKE_SA_INIT reply: {e}"))?;
         if suite.group != self.share.group()
             || group != suite.group.id()
             || ke.len() != suite.group.public_len()
@@ -605,7 +598,9 @@ pub(crate) struct AuthSession {
     trust: GatewayTrust,
     now: UnixTime,
     eap: EapPeer,
-    compat: bool,
+    policy: SecurityPolicy,
+    /// The legacy mechanisms used so far.
+    legacy: Vec<LegacyMechanism>,
     inbound_spi: [u8; 4],
     phase: Phase,
     idr: Option<Identification>,
@@ -663,7 +658,8 @@ impl AuthSession {
             trust,
             now,
             eap: EapPeer::new(config.eap_identity.clone(), password),
-            compat: config.fortigate_compat,
+            policy: config.policy(),
+            legacy: Vec::new(),
             inbound_spi: inbound_spi(rng)?,
             phase: Phase::GatewayAuth,
             idr: None,
@@ -675,16 +671,16 @@ impl AuthSession {
 
     /// Asks for a transport-mode CHILD SA on UDP from `local` to the gateway's port 1701
     /// (RFC 3193) instead of a tunnel: no configuration request, no virtual address.
-    /// Only before the first request, and never with the legacy CBC offer.
+    /// Only before the first request.
     #[cfg(feature = "l2tp")]
     pub(crate) fn request_transport(
         &mut self,
         local: std::net::SocketAddrV4,
         gateway: Ipv4Addr,
     ) -> Result<(), VpnError> {
-        if self.phase != Phase::GatewayAuth || self.next_id != 1 || self.compat {
+        if self.phase != Phase::GatewayAuth || self.next_id != 1 {
             return Err(VpnError::Config(
-                "L2TP/IPsec needs AES-GCM (fortigate_compat off)".into(),
+                "L2TP/IPsec transport must be asked for first".into(),
             ));
         }
         let port = std::num::NonZeroU16::new(local.port())
@@ -757,7 +753,7 @@ impl AuthSession {
                     (cfg::INTERNAL_IP4_SUBNET, Vec::new()),
                 ],
             }),
-            Payload::Sa(proposal::esp_offer(self.inbound_spi, self.compat)),
+            Payload::Sa(proposal::esp_offer(self.inbound_spi)),
             Payload::TsI(vec![any]),
             Payload::TsR(vec![any]),
         ]);
@@ -899,8 +895,16 @@ impl AuthSession {
             })?;
         let octets = self.responder_octets(&idr);
         gateway
-            .verify_auth(method, data, &octets, self.compat)
+            .verify_auth(
+                method,
+                data,
+                &octets,
+                self.policy.allows(LegacyMechanism::IkeRsaSha1Auth),
+            )
             .map_err(|e| pre(rejected(format!("gateway AUTH: {e}"))))?;
+        if method == AUTH_RSA_SHA1 {
+            self.legacy.push(LegacyMechanism::IkeRsaSha1Auth);
+        }
         // The gateway is authenticated from here on.
         self.idr = Some(idr);
         let Some(eap) = eap else {
@@ -1022,7 +1026,7 @@ impl AuthSession {
             }
         }
         let tunnel = tunnel_params(cp, tsi, tsr).map_err(fail)?;
-        let esp = proposal::select_esp(sa.as_deref().unwrap_or_default(), self.compat)
+        let esp = proposal::select_esp(sa.as_deref().unwrap_or_default())
             .map_err(|e| fail(format!("child SA: {e}")))?;
         self.finish(esp, tunnel, auth_lifetime)
     }
@@ -1057,7 +1061,7 @@ impl AuthSession {
             next_request_id: self.next_id,
             next_peer_request_id: 0,
             suite: self.init.suite,
-            compat: self.compat,
+            legacy: std::mem::take(&mut self.legacy),
             original_initiator: true,
             sk_d: std::mem::take(&mut self.init.keys.sk_d),
             child: ChildSa {
@@ -1216,7 +1220,7 @@ pub(crate) async fn establish_child(
     let budget = ex.deadline().saturating_duration_since(Instant::now());
     let mut last: Option<VpnError> = None;
     for attempt in 1..=MAX_ATTEMPTS {
-        let mut init = InitExchange::new(gateway, config.fortigate_compat, &rng)?;
+        let mut init = InitExchange::new(gateway, &rng)?;
         let mut note: Option<String> = None;
         let reply = loop {
             let request = init.request().to_vec();

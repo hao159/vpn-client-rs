@@ -45,7 +45,6 @@ async fn establish_child(
     };
     if ex.peer_addr()? != SocketAddr::V4(gateway)
         || config.gateway != gateway.to_string()
-        || config.fortigate_compat
         || config.needs_prompter()
         || config.push_wait.is_some()
     {
@@ -61,7 +60,7 @@ async fn establish_child(
         .ok_or_else(|| VpnError::Config("missing L2TP lab password".into()))?
         .secret();
     let rng = SystemRandom::new();
-    let mut init = InitExchange::new(gateway.into(), false, &rng)?;
+    let mut init = InitExchange::new(gateway.into(), &rng)?;
     let reply = loop {
         let request = init.request().to_vec();
         let result = tokio::select! {

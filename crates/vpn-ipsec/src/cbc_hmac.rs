@@ -1,5 +1,5 @@
-//! AES-CBC with a truncated HMAC-SHA2 tag (RFC 3602, RFC 4868), offered only with
-//! `fortigate_compat` for gateways whose policy has no AES-GCM.
+//! AES-CBC with a truncated HMAC-SHA2 tag (RFC 3602, RFC 4868), offered
+//! after AES-GCM for gateways whose policy has none.
 //!
 //! Both users, SK payloads and ESP, encrypt then MAC: the tag covers the ciphertext and
 //! everything before it, and an inbound message is decrypted only after its tag verified

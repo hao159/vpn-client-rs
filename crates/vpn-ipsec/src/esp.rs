@@ -1,5 +1,5 @@
 //! UDP-encapsulated ESP in tunnel mode (RFC 4303 §2, RFC 3948) with AES-GCM-16
-//! (RFC 4106), or with `fortigate_compat` AES-CBC and a truncated HMAC (RFC 3602,
+//! (RFC 4106), or AES-CBC and a truncated HMAC (RFC 3602,
 //! RFC 4868).
 //!
 //! The plaintext is `inner IP packet | padding 1, 2, 3, … | pad length | next header`.

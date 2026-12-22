@@ -222,8 +222,6 @@ pub(crate) struct Context<'a> {
     pub(crate) suite: IkeSuite,
     /// The IKE SA's `SK_d`.
     pub(crate) sk_d: &'a [u8],
-    /// Our offers included AES-CBC/HMAC.
-    pub(crate) compat: bool,
 }
 
 impl Context<'_> {
@@ -263,7 +261,7 @@ pub(crate) fn answer_child(
 ) -> Result<(Vec<Payload>, ChildSa), Refusal> {
     let ke_group = req.ke.as_ref().map(|ke| ke.group);
     ctx.check_nonce(&req.ni)?;
-    let choice = proposal::select_child_rekey(&req.proposals, current, ctx.compat, ke_group)?;
+    let choice = proposal::select_child_rekey(&req.proposals, current, ke_group)?;
     let nr = random::<NONCE_LEN>(rng).map_err(|_| Refusal::TemporaryFailure)?;
     let exchanged = match (choice.group, &req.ke) {
         (Some(group), Some(ke)) => Some(exchange(group, ke, rng)?),
@@ -361,7 +359,7 @@ pub(crate) fn answer_ike(
     rng: &dyn SecureRandom,
 ) -> Result<(Vec<Payload>, NewIkeSa), Refusal> {
     ctx.check_nonce(&req.ni)?;
-    let choice = proposal::select_ike_rekey(&req.proposals, ctx.suite, ctx.compat, req.ke.group)?;
+    let choice = proposal::select_ike_rekey(&req.proposals, ctx.suite, req.ke.group)?;
     let nr = random::<NONCE_LEN>(rng).map_err(|_| Refusal::TemporaryFailure)?;
     let (public, shared) = exchange(choice.suite.group, &req.ke, rng)?;
     let our_spi = loop {
@@ -745,7 +743,6 @@ mod tests {
         Context {
             suite: SUITE,
             sk_d: &SK_D,
-            compat: false,
         }
     }
 

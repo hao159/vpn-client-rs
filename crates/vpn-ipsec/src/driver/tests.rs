@@ -727,7 +727,7 @@ async fn rig_with(dpd_interval: Duration, setup: Setup) -> Rig {
         next_request_id: FIRST_DRIVER_ID,
         next_peer_request_id: 0,
         suite: SUITE,
-        compat: false,
+        legacy: Vec::new(),
         original_initiator: true,
         sk_d: Zeroizing::new(SK_D.to_vec()),
         child: child(CLIENT_SPI, GATEWAY_SPI, 1, 2),
@@ -1362,9 +1362,15 @@ async fn unacceptable_rekey_requests_are_refused_and_the_tunnel_stays() {
         integ: crate::cbc_hmac::Integ::Sha256,
     };
     let ni = [0x55; 32];
-    // AES-CBC without the opt-in.
-    let not_offered = child_rekey_request(GATEWAY_SPI, [0xd1; 4], &ni, None, cbc);
+    // AES-CBC with an integrity algorithm this client never offers.
+    let mut not_offered = child_rekey_request(GATEWAY_SPI, [0xd1; 4], &ni, None, cbc);
     // MODP-2048, which this client never offers.
+    // HMAC-SHA1 integrity, which no offer of ours holds.
+    for p in &mut not_offered {
+        if let Payload::Sa(s) = p {
+            s[0].transforms[1].id = 2;
+        }
+    }
     let mut modp = child_rekey_request(
         GATEWAY_SPI,
         [0xd2; 4],

@@ -36,7 +36,6 @@ fn answer(gateway: &mut IkeGateway, request: &[u8]) -> (Header, Vec<Payload>, Tr
             group,
         },
         sk_d: &sa.keys.sk_d,
-        compat: false,
     };
     let (mut response, new) = rekey::answer_child(
         &child,

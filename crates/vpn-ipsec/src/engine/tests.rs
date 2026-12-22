@@ -571,8 +571,7 @@ async fn cbc_echo(integ: crate::cbc_hmac::Integ) {
     let mut behaviour = Behaviour::default();
     behaviour.cbc_only = Some(integ);
     let (addr, gateway, stop) = serve(Gateway::new(behaviour, &ca)).await;
-    let mut cfg = mfa_config(addr, &ca, PASSWORD);
-    cfg.fortigate_compat = true;
+    let cfg = mfa_config(addr, &ca, PASSWORD);
     let cancel = CancellationToken::new();
     let (ctx, _events) = context(&cancel);
     let mut tunnel = IpsecEngine::new(cfg).unwrap().connect(ctx).await.unwrap();
@@ -596,26 +595,10 @@ async fn cbc_echo(integ: crate::cbc_hmac::Integ) {
 }
 
 #[tokio::test(start_paused = true)]
-async fn compat_connects_to_a_cbc_only_gateway_with_each_integrity() {
+async fn a_cbc_only_gateway_connects_by_default_with_each_integrity() {
     for integ in crate::cbc_hmac::Integ::ALL {
         cbc_echo(integ).await;
     }
-}
-
-#[tokio::test(start_paused = true)]
-async fn without_compat_a_cbc_only_gateway_is_not_reached() {
-    let ca = TestCa::new("engine ca");
-    let mut behaviour = Behaviour::default();
-    behaviour.cbc_only = Some(crate::cbc_hmac::Integ::Sha256);
-    let (addr, gateway, stop) = serve(Gateway::new(behaviour, &ca)).await;
-    let cfg = mfa_config(addr, &ca, PASSWORD);
-    let cancel = CancellationToken::new();
-    let (ctx, _events) = context(&cancel);
-    let r = IpsecEngine::new(cfg).unwrap().connect(ctx).await;
-    assert!(r.is_err());
-    stop.send(()).unwrap();
-    let gw = gateway.await.unwrap();
-    assert_eq!(gw.init_count, 0, "the gateway never accepted an offer");
 }
 
 /// Hands each installed tunnel generation's packet channel to the test, as a session

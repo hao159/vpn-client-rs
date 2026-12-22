@@ -125,9 +125,10 @@ pub use vpn_anyconnect::AnyConnectConfig;
 #[cfg(feature = "mock")]
 pub use vpn_core::mock::{MockBehavior, MockEngine, MockPeers};
 pub use vpn_core::{
-    Capabilities, ChannelPrompter, Direction, OperatingMode, OtpMode, PendingPrompt, PromptAnswer,
-    PromptAnswers, PromptId, PromptRequest, Prompter, ProtocolKind, ReconnectPolicy, SessionEvent,
-    SessionId, SessionState, TunnelConfig, prompt_channel, sanitize_text,
+    Capabilities, ChannelPrompter, Direction, LegacyMechanism, OperatingMode, OtpMode,
+    PendingPrompt, PromptAnswer, PromptAnswers, PromptId, PromptRequest, Prompter, ProtocolKind,
+    ReconnectPolicy, SecurityPolicy, SecurityWarning, SessionEvent, SessionId, SessionState,
+    TunnelConfig, prompt_channel, sanitize_text,
 };
 #[cfg(feature = "fortissl")]
 pub use vpn_fortissl::{

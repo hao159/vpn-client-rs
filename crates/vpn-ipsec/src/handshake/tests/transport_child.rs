@@ -7,7 +7,7 @@ use std::net::SocketAddrV4;
 
 /// Runs IKE_AUTH in memory for a transport request, to the final step.
 fn negotiate(b: Behaviour) -> (AuthSession, Result<IkeSa, Failure>) {
-    let (mut auth, mut peer) = pair(b, false);
+    let (mut auth, mut peer) = pair(b);
     auth.request_transport(LOCAL, *GW.ip()).unwrap();
     let mut request = auth.first_request().unwrap();
     for _ in 0..8 {
@@ -37,14 +37,14 @@ fn refused_with(result: Result<IkeSa, Failure>, needle: &str) {
 
 #[test]
 fn transport_child_is_offered_with_mode_notify_and_exact_selectors() {
-    let (mut auth, peer) = pair(Behaviour::default(), false);
+    let (mut auth, peer) = pair(Behaviour::default());
     auth.request_transport(LOCAL, *GW.ip()).unwrap();
     let request = auth.first_request().unwrap();
     assert_eq!(
         child_offer(&peer, &request),
         [
             Payload::Notify(Notify::new(MODE, vec![])),
-            Payload::Sa(proposal::esp_offer(auth.inbound_spi, false)),
+            Payload::Sa(proposal::esp_offer(auth.inbound_spi)),
             Payload::TsI(vec![udp(*LOCAL.ip(), LOCAL.port())]),
             Payload::TsR(vec![udp(*GW.ip(), 1701)]),
         ]
@@ -99,10 +99,8 @@ fn a_virtual_ip_in_a_transport_response_is_refused() {
 }
 
 #[test]
-fn a_transport_request_needs_a_fresh_aes_gcm_session() {
-    let (mut legacy, _) = pair(Behaviour::default(), true);
-    assert!(legacy.request_transport(LOCAL, *GW.ip()).is_err());
-    let (mut started, _) = pair(Behaviour::default(), false);
+fn a_transport_request_needs_a_fresh_session() {
+    let (mut started, _) = pair(Behaviour::default());
     started.first_request().unwrap();
     assert!(started.request_transport(LOCAL, *GW.ip()).is_err());
 }
@@ -120,7 +118,7 @@ fn untranslated(natd: Option<(SocketAddr, SocketAddr)>) -> bool {
         &TestCa::new("nat detection"),
     );
     let rng = SystemRandom::new();
-    let mut init = InitExchange::new(GW.into(), false, &rng).unwrap();
+    let mut init = InitExchange::new(GW.into(), &rng).unwrap();
     let response = peer.handle(init.request()).pop().unwrap();
     let InitEvent::Reply(reply) = init.on_message(&response, &rng) else {
         panic!("expected an IKE_SA_INIT reply");

@@ -37,7 +37,6 @@ impl ReviewTransport {
         let invalid = || Failure::Final(VpnError::Config("invalid L2TP review profile".into()));
         if auth.phase != Phase::GatewayAuth
             || auth.next_id != 1
-            || auth.compat
             || !matches!(auth.init.suite.cipher, Cipher::Gcm { .. })
         {
             return Err(invalid());

@@ -10,9 +10,9 @@
 //!
 //! FortiGate gateways (ADR 0008) add RFC 4754 ECDSA AUTH, configuration subnets, an
 //! appended one-time code ([`IpsecConfig::otp`]) and a bounded wait for a push approval
-//! ([`IpsecConfig::push_wait`]). [`IpsecConfig::fortigate_compat`] opts a profile into
-//! AES-CBC with HMAC-SHA2 (offered after AES-GCM) and RSA SHA-1 AUTH; without it the offer
-//! is unchanged.
+//! ([`IpsecConfig::push_wait`]). AES-CBC with HMAC-SHA2 is always offered after AES-GCM.
+//! Legacy mechanisms, such as an RSA SHA-1 gateway AUTH, need an opt-in in
+//! [`IpsecConfig::security`] (ADR 0013).
 //!
 //! Source compatibility: [`IpsecConfig`] gained fields and a `Default`. Struct literals
 //! must end with `..IpsecConfig::default()`.

@@ -39,7 +39,10 @@ pub struct IpsecSection {
     /// Tunnel MTU.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mtu: Option<u16>,
-    /// Also offer AES-CBC and accept the legacy RSA AUTH of FortiGate gateways.
+    /// Legacy mechanisms this connection may use, by name; none when absent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_legacy: Vec<String>,
+    /// Shorthand for `allow_legacy = ["ike-rsa-sha1-auth"]`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub fortigate_compat: bool,
     /// Seconds to wait for an out-of-band push approval.
@@ -96,6 +99,7 @@ pub(super) fn connect_config(
         eap_password,
         mtu: section.mtu.unwrap_or(DEFAULT_MTU),
         dpd_interval: dpd_interval(section.dpd_interval_secs),
+        security: files.security_policy(&section.allow_legacy)?,
         fortigate_compat: section.fortigate_compat,
         otp,
         push_wait: section.push_wait_secs.map(Duration::from_secs),

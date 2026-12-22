@@ -8,7 +8,7 @@
 //! other certificates are intermediates or ignored roots.
 //!
 //! AUTH may use the Digital Signature method (RFC 7427) or RFC 4754 ECDSA (methods 9 and
-//! 10), with ECDSA P-256/SHA-256 or P-384/SHA-384, and, only with `fortigate_compat`,
+//! 10), with ECDSA P-256/SHA-256 or P-384/SHA-384, and, only with the `ike-rsa-sha1-auth` opt-in,
 //! the legacy RSA method 1 (PKCS#1 v1.5 with SHA-1, see [`crate::legacy_sig`]). This
 //! verifier is security-critical.
 
@@ -90,9 +90,9 @@ pub(crate) enum VerifyError {
     /// The AUTH method is not one this client verifies.
     #[error("gateway AUTH method {0} is not allowed")]
     AuthMethod(u8),
-    /// The legacy RSA method needs the profile's `fortigate_compat` opt-in.
-    #[error("gateway AUTH method 1 (RSA with SHA-1) needs fortigate_compat")]
-    RsaNeedsCompat,
+    /// The legacy RSA method needs the connection's `ike-rsa-sha1-auth` opt-in.
+    #[error("gateway AUTH method 1 (RSA with SHA-1) needs the ike-rsa-sha1-auth opt-in")]
+    RsaNotAllowed,
     /// More than one certificate qualifies as the gateway's leaf.
     #[error("more than one gateway certificate names the configured gateway")]
     AmbiguousLeaf,
@@ -371,13 +371,13 @@ impl VerifiedGateway {
     /// - Method 14: `data` is `L | AlgorithmIdentifier (L bytes) | signature` (RFC 7427
     ///   §3), and the signature is a DER `ECDSA-Sig-Value`.
     /// - Methods 9 and 10: `data` is the fixed-length `r ‖ s` (RFC 4754 §7).
-    /// - Method 1, only when `compat`: `data` is a PKCS#1 v1.5 SHA-1 signature.
+    /// - Method 1, only when `allow_rsa_sha1`: `data` is a PKCS#1 v1.5 SHA-1 signature.
     pub(crate) fn verify_auth(
         &self,
         method: u8,
         data: &[u8],
         signed_octets: &[u8],
-        compat: bool,
+        allow_rsa_sha1: bool,
     ) -> Result<(), VerifyError> {
         let leaf = CertificateDer::from(self.leaf.as_slice());
         let cert = EndEntityCert::try_from(&leaf).map_err(|_| VerifyError::BadCertificate)?;
@@ -402,8 +402,10 @@ impl VerifiedGateway {
                     .ok_or(VerifyError::MalformedAuth)?;
                 return check(alg, &der);
             }
-            AUTH_RSA_SHA1 if compat => return check(&crate::legacy_sig::RSA_PKCS1_SHA1, data),
-            AUTH_RSA_SHA1 => return Err(VerifyError::RsaNeedsCompat),
+            AUTH_RSA_SHA1 if allow_rsa_sha1 => {
+                return check(&crate::legacy_sig::RSA_PKCS1_SHA1, data);
+            }
+            AUTH_RSA_SHA1 => return Err(VerifyError::RsaNotAllowed),
             other => return Err(VerifyError::AuthMethod(other)),
         }
         let (&len, rest) = data.split_first().ok_or(VerifyError::MalformedAuth)?;
@@ -924,10 +926,10 @@ pub(crate) mod tests {
                 Err(VerifyError::AuthMethod(method))
             );
         }
-        // RSA with SHA-1 only with fortigate_compat.
+        // RSA with SHA-1 only with its opt-in.
         assert_eq!(
             verified.verify_auth(AUTH_RSA_SHA1, &auth, SIGNED, false),
-            Err(VerifyError::RsaNeedsCompat)
+            Err(VerifyError::RsaNotAllowed)
         );
         // RFC 7427 data is not a fixed-length RFC 4754 signature.
         for method in [AUTH_ECDSA_P256, AUTH_ECDSA_P384] {
@@ -1006,7 +1008,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn legacy_rsa_auth_needs_compat_and_a_2048_bit_key() {
+    fn legacy_rsa_auth_needs_its_opt_in_and_a_2048_bit_key() {
         let trust = GatewayTrust::from_pem(legacy_rsa::CA_PEM).unwrap();
         let id = dns_id();
         let chain = |leaf: &[u8]| {
@@ -1025,7 +1027,7 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(
             v2048.verify_auth(AUTH_RSA_SHA1, legacy_rsa::SIG_2048, SIGNED, false),
-            Err(VerifyError::RsaNeedsCompat)
+            Err(VerifyError::RsaNotAllowed)
         );
         let mut forged = legacy_rsa::SIG_2048.to_vec();
         forged[100] ^= 1;
@@ -1373,9 +1375,9 @@ pub(crate) mod tests {
             // FortiGate sends the leaf, then the issuing root it holds.
             assert_eq!(c.certs.len(), 2, "{name}");
             let v = verify_capture(&c, fortigate::CA_ECDSA).unwrap();
-            for compat in [false, true] {
-                v.verify_auth(c.auth_method, &c.auth_data, &c.octets, compat)
-                    .unwrap_or_else(|e| panic!("{name} (compat {compat}): {e:?}"));
+            for allowed in [false, true] {
+                v.verify_auth(c.auth_method, &c.auth_data, &c.octets, allowed)
+                    .unwrap_or_else(|e| panic!("{name} (RSA-SHA1 {allowed}): {e:?}"));
             }
             let mut forged = c.octets.clone();
             forged[0] ^= 1;
@@ -1388,7 +1390,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_fortigate_rsa_gateway_signs_with_sha1_and_needs_compat() {
+    fn a_fortigate_rsa_gateway_signs_with_sha1_and_needs_the_opt_in() {
         // RSA-2048, and RSA-4096, whose first IKE_AUTH response exceeds 1280 bytes.
         for (name, bytes) in [("rsa-method1", 1200..1280), ("rsa4096-nofrag", 1700..1800)] {
             let c = fortigate::capture(name);
@@ -1404,7 +1406,7 @@ pub(crate) mod tests {
                 .unwrap();
             assert_eq!(
                 v.verify_auth(c.auth_method, &c.auth_data, &c.octets, false),
-                Err(VerifyError::RsaNeedsCompat)
+                Err(VerifyError::RsaNotAllowed)
             );
         }
     }
@@ -1427,9 +1429,9 @@ pub(crate) mod tests {
         let c = fortigate::capture("rsa-method14");
         assert_eq!(c.auth_method, AUTH_DIGITAL_SIGNATURE);
         let v = verify_capture(&c, fortigate::CA_RSA).unwrap();
-        for compat in [false, true] {
+        for allowed in [false, true] {
             assert_eq!(
-                v.verify_auth(c.auth_method, &c.auth_data, &c.octets, compat),
+                v.verify_auth(c.auth_method, &c.auth_data, &c.octets, allowed),
                 Err(VerifyError::SignatureAlgorithm)
             );
         }

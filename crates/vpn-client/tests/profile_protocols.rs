@@ -450,9 +450,36 @@ mtu = 1380
         assert_eq!(config.dpd_interval, std::time::Duration::from_secs(45));
         assert_eq!(config.mtu, 1380);
         assert!(!config.fortigate_compat);
+        assert_eq!(config.security, vpn_client::SecurityPolicy::STRICT);
         assert!(config.needs_prompter(), "the one-time code is prompted");
         let shown = format!("{:?}", ConnectConfig::Ipsec(config));
         assert!(!shown.contains("SECRET"), "{shown}");
+    }
+
+    #[test]
+    fn legacy_mechanisms_are_allowed_by_name_and_only_where_they_apply() {
+        use vpn_client::LegacyMechanism;
+        let with = |list: &str| {
+            fixture(&PROFILE.replace("otp = \"append\"", &format!("allow_legacy = {list}")))
+                .convert()
+        };
+        let config = ipsec(with("[\"ike-rsa-sha1-auth\"]").expect("convert"));
+        assert_eq!(
+            config.security.allowed().collect::<Vec<_>>(),
+            [LegacyMechanism::IkeRsaSha1Auth]
+        );
+        for (list, needle) in [
+            ("[\"all\"]", "unknown mechanism"),
+            ("[\"ppp-mschapv1\"]", "unknown mechanism"),
+            ("[\"ppp-mschapv2\"]", "does not apply to an IKEv2 tunnel"),
+            ("[\"openvpn-tls1-prf-data-keys\"]", "does not apply"),
+        ] {
+            let Err(error) = with(list) else {
+                panic!("{list} accepted")
+            };
+            let error = error.to_string();
+            assert!(error.contains(needle), "{list}: {error}");
+        }
     }
 
     #[test]
@@ -560,6 +587,7 @@ mod writer {
 
     fn section() -> ProfileSection {
         ProfileSection::OpenVpn(OpenVpnSection {
+            allow_legacy: Vec::new(),
             remotes: vec!["vpn.example.com:1194".into()],
             ca_file: "imported-ca.pem".into(),
             cert_file: Some("imported.pem".into()),
@@ -673,6 +701,7 @@ mod writer {
             otp: Some("append".into()),
             dpd_interval_secs: Some(30),
             mtu: Some(1400),
+            allow_legacy: vec!["ike-rsa-sha1-auth".into()],
             fortigate_compat: true,
             push_wait_secs: None,
         });
@@ -889,6 +918,7 @@ password_file = "alice.pass"
 
         let dir = tempfile::tempdir().expect("tempdir");
         let section = ProfileSection::OpenVpn(OpenVpnSection {
+            allow_legacy: Vec::new(),
             remotes: vec!["vpn.example.com:1194".into()],
             ca_file: "ca.pem".into(),
             cert_file: Some("client.pem".into()),

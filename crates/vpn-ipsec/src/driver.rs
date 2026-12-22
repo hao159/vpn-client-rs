@@ -505,8 +505,6 @@ struct State {
     /// Outbound packets still use the previous CHILD SA (RFC 7296 §2.8: the rekey
     /// responder switches on the DELETE or on the first packet on the new SA).
     outbound_on_previous: bool,
-    /// Our offers included AES-CBC/HMAC, so a rekey may select it.
-    compat: bool,
     /// Our and the gateway's traffic selectors, which our CHILD SA rekeys propose.
     selectors: (Vec<TrafficSelector>, Vec<TrafficSelector>),
     lifetimes: Lifetimes,
@@ -641,7 +639,6 @@ impl State {
         rekey::Context {
             suite: entry.suite,
             sk_d: &entry.sk_d,
-            compat: self.compat,
         }
     }
 
@@ -1729,7 +1726,6 @@ pub(crate) async fn run_with_kind(params: DriverParams, kind: ChildKind) -> vpn_
         previous_child: None,
         redundant_child: None,
         outbound_on_previous: false,
-        compat: ike.compat,
         selectors: (ike.tunnel.local_selectors, ike.tunnel.routes),
         lifetimes,
         reauthenticate_at: ike.auth_lifetime.and_then(reauthentication_time),

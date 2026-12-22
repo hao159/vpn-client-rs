@@ -60,9 +60,7 @@ fn encrypted_child_offer_is_transport_only_and_has_no_virtual_address_request() 
         panic!("expected four child-policy payloads");
     };
     assert_eq!(*mode, Payload::Notify(Notify::new(16391, vec![])));
-    assert_eq!(sa.len(), 1);
-    assert_eq!(sa[0].spi, ESP_CLIENT_SPI);
-    assert_eq!(sa[0].protocol, protocol::ESP);
+    assert_eq!(*sa, crate::proposal::esp_offer(ESP_CLIENT_SPI));
     assert_eq!(*tsi, Payload::TsI(vec![udp(LOCAL, 45020)]));
     assert_eq!(*tsr, Payload::TsR(vec![udp(PEER, 1701)]));
 }

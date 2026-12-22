@@ -50,14 +50,13 @@ impl Reply {
     }
 }
 
-pub(super) fn pair(b: Behaviour, compat: bool) -> (AuthSession, Gateway) {
+pub(super) fn pair(b: Behaviour) -> (AuthSession, Gateway) {
     let ca = TestCa::new("temporary transport review");
     let mut peer = Gateway::new(b, &ca);
     let mut cfg = config(GW.into(), ca.pem.clone());
     cfg.gateway_id = GATEWAY.into();
-    cfg.fortigate_compat = compat;
     let rng = SystemRandom::new();
-    let mut init = InitExchange::new(GW.into(), compat, &rng).unwrap();
+    let mut init = InitExchange::new(GW.into(), &rng).unwrap();
     let response = peer.handle(init.request()).pop().unwrap();
     let InitEvent::Reply(reply) = init.on_message(&response, &rng) else {
         panic!("expected completed IKE_SA_INIT");
@@ -111,8 +110,8 @@ pub(super) fn child_offer(peer: &Gateway, request: &[u8]) -> Vec<Payload> {
 
 #[test]
 fn default_request_keeps_virtual_address_dns_wildcards_and_suite_policy() {
-    for compat in [false, true] {
-        let (mut auth, peer) = pair(Behaviour::default(), compat);
+    {
+        let (mut auth, peer) = pair(Behaviour::default());
         let request = auth.first_request().unwrap();
         let child = child_offer(&peer, &request);
         assert_eq!(
@@ -127,7 +126,7 @@ fn default_request_keeps_virtual_address_dns_wildcards_and_suite_policy() {
                         (cfg::INTERNAL_IP4_SUBNET, vec![]),
                     ],
                 }),
-                Payload::Sa(proposal::esp_offer(auth.inbound_spi, compat)),
+                Payload::Sa(proposal::esp_offer(auth.inbound_spi)),
                 Payload::TsI(vec![crate::testing::any_ipv4()]),
                 Payload::TsR(vec![crate::testing::any_ipv4()]),
             ]
@@ -136,13 +135,11 @@ fn default_request_keeps_virtual_address_dns_wildcards_and_suite_policy() {
 }
 
 #[test]
-fn review_opt_in_needs_a_fresh_non_legacy_session_and_the_init_destination() {
-    let (legacy, _) = pair(Behaviour::default(), true);
-    assert!(ReviewTransport::start(legacy, LOCAL, GW).is_err());
-    let (mut tunnel, _) = pair(Behaviour::default(), false);
+fn review_opt_in_needs_a_fresh_session_and_the_init_destination() {
+    let (mut tunnel, _) = pair(Behaviour::default());
     tunnel.first_request().unwrap();
     assert!(ReviewTransport::start(tunnel, LOCAL, GW).is_err());
-    let (fresh, _) = pair(Behaviour::default(), false);
+    let (fresh, _) = pair(Behaviour::default());
     let other = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 9), GW.port());
     assert!(ReviewTransport::start(fresh, LOCAL, other).is_err());
 }
@@ -182,14 +179,14 @@ fn cleanup(client: ReviewTransport, gateway: &mut Gateway) {
 }
 
 fn negotiate(b: Behaviour) -> (Result<ReviewTransport, Failure>, Gateway) {
-    let (auth, mut peer) = pair(b, false);
+    let (auth, mut peer) = pair(b);
     let spi = auth.inbound_spi;
     let (mut review, mut request) = ReviewTransport::start(auth, LOCAL, GW).unwrap();
     assert_eq!(
         child_offer(&peer, &request),
         [
             Payload::Notify(Notify::new(MODE, vec![])),
-            Payload::Sa(proposal::esp_offer(spi, false)),
+            Payload::Sa(proposal::esp_offer(spi)),
             Payload::TsI(vec![udp(*LOCAL.ip(), LOCAL.port())]),
             Payload::TsR(vec![udp(*GW.ip(), 1701)]),
         ]

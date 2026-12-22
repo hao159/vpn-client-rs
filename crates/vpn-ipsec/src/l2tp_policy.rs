@@ -131,7 +131,7 @@ impl Offer {
     pub(crate) fn payloads(&self) -> [Payload; 4] {
         [
             Payload::Notify(Notify::new(USE_TRANSPORT_MODE, vec![])),
-            Payload::Sa(proposal::esp_offer(self.inbound_spi, false)),
+            Payload::Sa(proposal::esp_offer(self.inbound_spi)),
             Payload::TsI(vec![selector(self.local)]),
             Payload::TsR(vec![selector(self.peer)]),
         ]
@@ -170,9 +170,7 @@ impl Offer {
                     confirmed = true;
                 }
                 Payload::Sa(proposals) if esp.is_none() => {
-                    esp = Some(
-                        proposal::select_esp(proposals, false).map_err(|_| Refusal::Proposal)?,
-                    );
+                    esp = Some(proposal::select_esp(proposals).map_err(|_| Refusal::Proposal)?);
                 }
                 Payload::Sa(_) => return Err(Refusal::Proposal),
                 Payload::TsI(ts) if !local && *ts == [selector(self.local)] => local = true,

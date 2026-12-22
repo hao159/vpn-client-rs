@@ -7,7 +7,7 @@
 //!
 //! With AES-GCM there are no integrity keys: `SK_ai`, `SK_ar` and the child integrity
 //! keys are empty, and each encryption key carries its 4-byte salt (RFC 5282 §7.1). The
-//! AES-CBC suites of `fortigate_compat` add HMAC keys and have no salt. Secret values
+//! AES-CBC suites add HMAC keys and have no salt. Secret values
 //! live in [`Zeroizing`] buffers and no `Debug` output shows them.
 
 use std::fmt;

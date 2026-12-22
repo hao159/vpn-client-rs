@@ -221,9 +221,9 @@ fn gateway_addr() -> SocketAddr {
 /// Feeds `IKE_SA_INIT` replies to a fresh exchange, each with our SPI written over its
 /// first eight bytes as a gateway echoes it, until one is accepted; its KE value is then
 /// agreed with ours as the handshake does.
-fn init_replies(compat: bool, data: &[u8]) {
+fn init_replies(data: &[u8]) {
     let rng = SystemRandom::new();
-    let mut init = InitExchange::new(gateway_addr(), compat, &rng).expect("a key share");
+    let mut init = InitExchange::new(gateway_addr(), &rng).expect("a key share");
     for record in records(data) {
         let mut msg = record.to_vec();
         let spi_i = &init.request()[..8];
@@ -258,7 +258,7 @@ pub fn ike_auth_reply(data: &[u8]) {
     };
     let compat = mode & AUTH_COMPAT != 0;
     if mode & AUTH_INIT_REPLY != 0 {
-        init_replies(compat, rest);
+        init_replies(rest);
         return;
     }
     let (mut session, mut gateway) = auth_session(compat);
@@ -425,18 +425,16 @@ const REKEY_SUITE: IkeSuite = IkeSuite {
 };
 /// That IKE SA's `SK_d`.
 const REKEY_SK_D: [u8; 32] = [0x5d; 32];
-/// Mode bit of `ike_create_child_sa`: our offers included AES-CBC/HMAC.
-const REKEY_COMPAT: u8 = 0b1;
 
 /// A gateway's `CREATE_CHILD_SA` request (`rekey::parse`, `answer_child`, `answer_ike`)
 /// as the driver answers it on a fixed IKE SA (AES-256-GCM, PRF-HMAC-SHA2-256, a fixed
-/// `SK_d`) whose CHILD SA uses AES-256-GCM. The first input byte is the mode: bit 0 says
-/// whether our offers included AES-CBC/HMAC. The second is the first payload type and the
+/// `SK_d`) whose CHILD SA uses AES-256-GCM. The first input byte is
+/// unused, kept so that saved corpora still apply. The second is the first payload type and the
 /// rest the decrypted payload chain. An accepted rekey builds the new ESP SA or IKE SA
 /// keys and encodes the response. The answer's nonce, SPI and key share come from the
 /// system random generator; no branch depends on their values.
 pub fn ike_create_child_sa(data: &[u8]) {
-    let Some((&mode, rest)) = data.split_first() else {
+    let Some((_, rest)) = data.split_first() else {
         return;
     };
     let Some((&first, chain)) = rest.split_first() else {
@@ -448,7 +446,6 @@ pub fn ike_create_child_sa(data: &[u8]) {
     let ctx = rekey::Context {
         suite: REKEY_SUITE,
         sk_d: &REKEY_SK_D,
-        compat: mode & REKEY_COMPAT != 0,
     };
     let rng = SystemRandom::new();
     let reply = match rekey::parse(&payloads) {
@@ -511,7 +508,7 @@ fn rekey_seeds() -> Vec<Vec<u8>> {
         integ: Integ::Sha256,
     };
     out.push(rekey_input(
-        REKEY_COMPAT,
+        1,
         &child_rekey_request(ESP_GATEWAY_SPI, new_spi, &ni, None, cbc),
     ));
     let mut additional = child_rekey_request(ESP_GATEWAY_SPI, new_spi, &ni, None, gcm);
@@ -871,10 +868,7 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
     for input in rekey_seeds() {
         out.push(("ike_create_child_sa", input));
     }
-    out.push((
-        "ike_create_child_sa",
-        rekey_input(REKEY_COMPAT, &every_payload()),
-    ));
+    out.push(("ike_create_child_sa", rekey_input(1, &every_payload())));
     out
 }
 
@@ -952,12 +946,10 @@ mod tests {
     fn rekey_seeds_are_accepted() {
         let rng = SystemRandom::new();
         for input in rekey_seeds() {
-            let compat = input[0] & REKEY_COMPAT != 0;
             let payloads = wire::decode_payloads(input[1], &input[2..]).unwrap();
             let ctx = rekey::Context {
                 suite: REKEY_SUITE,
                 sk_d: &REKEY_SK_D,
-                compat,
             };
             let accepted = match rekey::parse(&payloads).unwrap() {
                 rekey::Request::Child(req) => {
