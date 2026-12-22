@@ -94,9 +94,11 @@ pub(crate) fn message(data: &[u8]) {
                 &[&9u32.to_be_bytes()],
             );
             let (header, first, body) = wire::decode(&message).expect("our own");
-            let payloads = sa
-                .open_informational(&header, first, body)
-                .expect("authentic");
+            let Some(payloads) = sa.open_informational(&header, first, body) else {
+                // The HASH in front makes one payload more than a message may have.
+                assert_eq!(payloads.len(), wire::MAX_ITEMS, "authentic, yet refused");
+                return;
+            };
             let _ = phase1::isakmp_lifetime(&payloads);
             let _ = phase2::refusal(&payloads);
             for delete in wire::all(&payloads, payload::DELETE) {
@@ -293,4 +295,13 @@ pub(crate) fn seeds() -> Vec<Vec<u8>> {
         ],
     );
     out
+}
+
+#[cfg(test)]
+#[test]
+fn a_message_with_too_many_payloads_is_refused() {
+    for count in [wire::MAX_ITEMS - 1, wire::MAX_ITEMS, wire::MAX_ITEMS + 1] {
+        let chain = wire::encode_chain(&vec![Raw::new(payload::DELETE, [0; 8]); count]);
+        message(&[&[3, payload::DELETE][..], &chain].concat());
+    }
 }

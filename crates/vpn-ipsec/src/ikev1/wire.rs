@@ -33,7 +33,7 @@ const SITUATION: [u8; 4] = [0, 0, 0, 1];
 const VERSION: u8 = 0x10;
 const FLAG_ENCRYPTED: u8 = 1;
 /// More payloads, proposals or transforms than any gateway sends.
-const MAX_ITEMS: usize = 64;
+pub(super) const MAX_ITEMS: usize = 64;
 
 /// A message that does not decode; it is dropped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
