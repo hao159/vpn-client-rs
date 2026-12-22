@@ -9,7 +9,7 @@ and [other protocol families](research/protocol-landscape.md).
 
 | Protocol | Status | Mode A (userspace) | Mode B (system) | Auth | Verified against | Evidence |
 | --- | --- | --- | --- | --- | --- | --- |
-| WireGuard | experimental | yes | no | static keys + optional PSK | Linux kernel WireGuard 5.15, wireguard-go 0.0.20250522 and boringtun-cli 0.7.1 (Docker; boringtun shares the client's core) | [interop report](reports/interop-wireguard-2026-12.md), [M6 interop](reports/interop-wireguard-m6-2026-12.md); offline `crates/vpn-wireguard/tests/loopback_peer.rs` |
+| WireGuard | experimental | yes | no | static keys + optional PSK | Linux kernel WireGuard 5.15, wireguard-go 0.0.20250522 and boringtun-cli 0.7.1 (Docker; boringtun shares the client's core), MikroTik RouterOS 7.24.8 | [interop report](reports/interop-wireguard-2026-12.md), [M6 interop](reports/interop-wireguard-m6-2026-12.md), [RouterOS interop](reports/interop-routeros-2026-12.md); offline `crates/vpn-wireguard/tests/loopback_peer.rs` |
 | OpenVPN | experimental (non-default feature `openvpn`; UDP only) | yes | no | client certificate, certificate + password, or password only | OpenVPN 2.6.23 (M7), 2.6.14 ([password-only](#feature-matrix-openvpn)) | [OpenVPN M2 interop](reports/interop-openvpn-m2-2026-12.md), [M7 interop](reports/interop-openvpn-ipsec-m7-2026-12.md); [ADR 0006](adr/0006-openvpn-rust-native.md) |
 | IPsec/IKEv2 | experimental (non-default feature `ipsec`; UDP-encapsulated ESP only) | yes | no | gateway certificate (ECDSA) + EAP-MSCHAPv2 | strongSwan 6.0.1 (Docker, kernel-libipsec) | [IKEv2/IPsec M3 interop](reports/interop-ipsec-m3-2026-12.md), [M7 interop](reports/interop-openvpn-ipsec-m7-2026-12.md); [ADR 0007](adr/0007-ipsec-rust-native.md) |
 | Fortinet IPsec | experimental options of `ipsec` | implemented, offline | no | certificate + EAP, optional appended OTP or push wait | no live FortiGate session | [ADR 0008](adr/0008-fortinet.md), [behavior report](reports/interop-behavior-2026-12.md); capture verification alone is not gateway interop |
@@ -45,6 +45,10 @@ negotiated session configuration before using a route or address family.
 | SSTP | [SoftEther DE 5.2.5192](https://github.com/hao159/vpn-client-rs/actions/runs/49140380602/job/151163673216): two authenticated IPv4 leases, UDP both ways and teardown, **not RRAS** | not run | not run |
 | CSTP | [ocserv 1.3.0-2 IPv4](https://github.com/hao159/vpn-client-rs/actions/runs/49137916570/job/151155863305) and [dual stack](https://github.com/hao159/vpn-client-rs/actions/runs/49137916570/job/151155863086): OpenConnect login, Rust leases, split policy, DNS, TCP/UDP both families, teardown and disjoint-policy refusal. Six inbound drops observed during multicast, **not Cisco** | not run | not run |
 | L2TP/IPsec | [Partial only](https://github.com/hao159/vpn-client-rs/actions/runs/49143344404/job/151173137275): strongSwan 6.0.1/XFRM + scripted LNS, mutual EAP-TLS, IPCP, protected UDP/TCP echo, StopCCN + IKE DELETE; stock xl2tpd 1.3.18 SCCRP refused (missing UDP checksum) | not run | not run |
+
+Against MikroTik RouterOS 7.24.8 only WireGuard passes; OpenVPN, IKEv2, SSTP and
+L2TP fail for the RouterOS limits and library policies in the
+[RouterOS interop report](reports/interop-routeros-2026-12.md).
 
 The table records historical peer runs, not results on the latest revision. It excludes **purely** [scripted adapters](reports/interop-adapters-2026-12.md)
 and workspace CI. A successful Windows client test with a scripted peer does not

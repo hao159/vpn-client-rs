@@ -39,6 +39,24 @@ Milestones are ordered; each starts only after the previous one meets its exit c
    [`v0.1.0`](../plans/261209-0421-m5-hardening-and-release/phase-07-release-0-1-0.md).
    Independent human review ([scope](security-review-scope.md)) remains open and
    does not replace those checks.
+4. **MikroTik RouterOS interop.** WireGuard passes against RouterOS 7.24.8; OpenVPN,
+   IKEv2, SSTP and L2TP do not, for reasons classified in the
+   [RouterOS interop report](reports/interop-routeros-2026-12.md#open-decisions).
+   Three maintainer decisions are open: AES-CBC/HMAC-SHA2 for the IKE SA, OpenVPN
+   TLS 1.2 without EMS with the TLS 1.0 PRF, and PPP MS-CHAPv2 for SSTP and L2TP.
+   L2TP against RouterOS also needs PPP MS-CHAPv2, and either a manual IKEv2
+   transport policy or IKEv1, plus NAT traversal for the transport child.
+
+## Legacy protocols
+
+Not scheduled. Each needs its own ADR, opt-in and off by default, before work starts:
+
+- IKEv1 (main mode), with PSK and with certificates;
+- XAuth on IKEv1;
+- IKEv2 with PSK authentication;
+- L2TP/IPsec on IKEv1 with PSK, the RouterOS and Windows default.
+
+PPTP is out of scope.
 
 ## M1 — Multi-session hardening (master prompt Phase 3)
 
