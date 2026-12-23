@@ -47,6 +47,8 @@ fn holds_no_list(label: &str) -> bool {
 /// label of a revocation list, or data in another encoding. PEM readers skip a block whose
 /// marker is damaged as if it were a comment, so a list could go missing without a word.
 pub fn has_stray_pem(pem: &[u8]) -> bool {
+    // The end mark that `copy a+b` of Windows adds.
+    let pem = pem.strip_suffix(b"\x1a").unwrap_or(pem);
     let mut inside = false;
     for line in pem.split(|b| matches!(b, b'\r' | b'\n')) {
         let line = line.trim_ascii();
@@ -91,14 +93,8 @@ fn mislabelled_list(block: &str) -> bool {
     };
     let body = body.split("-----END ").next().unwrap_or_default();
     let list = format!("-----BEGIN X509 CRL-----{body}-----END X509 CRL-----\n");
-    CertificateRevocationListDer::from_pem_slice(list.as_bytes()).is_ok_and(|der| {
-        match OwnedCertRevocationList::from_der(&der) {
-            Ok(_) => true,
-            // A certificate request has a version number of its own.
-            Err(webpki::Error::UnsupportedCrlVersion) => !der::is_request(&der),
-            Err(_) => false,
-        }
-    })
+    CertificateRevocationListDer::from_pem_slice(list.as_bytes())
+        .is_ok_and(|der| der::is_list(&der))
 }
 
 /// How many blocks of `pem` are, or may be, revocation lists, by their labels. `None` if

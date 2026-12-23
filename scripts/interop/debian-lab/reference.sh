@@ -175,7 +175,12 @@ connections { vpnrs {
         $server
         id = $id
     }
-    children { vpnrs { remote_ts = ${target%.*}.0/24 } }
+    dpd_delay = 10s
+    children { vpnrs {
+        remote_ts = ${target%.*}.0/24
+        close_action = start
+        dpd_action = restart
+    } }
 } }
 secrets {
     $secrets

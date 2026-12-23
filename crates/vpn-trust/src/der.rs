@@ -48,15 +48,19 @@ pub(crate) fn split_sequence(input: &[u8]) -> Option<(&[u8], &[u8])> {
     Some(input.split_at(input.len() - rest.len()))
 }
 
-/// Whether `der` is built like a certificate request: its signed part starts with version 0,
-/// while that of a list starts with version 1 or, without one, with an algorithm.
-pub(crate) fn is_request(der: &[u8]) -> bool {
-    let version = || {
+/// Whether `der` is built like a revocation list of any kind, supported or not: a version or
+/// none, an algorithm and an issuer, then a time. No certificate, request or key has the time
+/// there.
+pub(crate) fn is_list(der: &[u8]) -> bool {
+    let after_issuer = || {
         let (signed, _) = expect(der, SEQUENCE)?;
         let (info, _) = expect(signed, SEQUENCE)?;
-        Some(expect(info, INTEGER)?.0)
+        let info = expect(info, INTEGER).map_or(info, |(_, rest)| rest);
+        let (_, issuer) = expect(info, SEQUENCE)?;
+        let (_, rest) = expect(issuer, SEQUENCE)?;
+        Some(tlv(rest)?.0)
     };
-    version() == Some(&[0])
+    matches!(after_issuer(), Some(UTC_TIME | GENERALIZED_TIME))
 }
 
 /// The to-be-signed part of a certificate from its serial number on.

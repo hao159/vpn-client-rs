@@ -458,6 +458,11 @@ fn a_damaged_or_mislabelled_list_is_refused() {
     ] {
         damaged.push(list.replace("X509 CRL", label));
     }
+    // A kind of list that is not supported, by its structure: version, algorithm, issuer, time.
+    let unsupported = "MAwwCgIBATAAMAAXATA=";
+    damaged.push(format!(
+        "-----BEGIN PUBLIC KEY-----\n{unsupported}\n-----END PUBLIC KEY-----\n"
+    ));
     for block in &damaged {
         for pem in [format!("{ca_pem}{block}"), format!("{block}\n{ca_pem}")] {
             assert!(
@@ -509,6 +514,6 @@ fn comments_and_other_blocks_beside_a_list_are_fine() {
     );
     let store = TrustStore::from_pem(&pem).unwrap();
     assert_eq!((store.anchors.len(), store.crls.len()), (1, 1));
-    let windows = pem.replace('\n', "\r\n");
+    let windows = pem.replace('\n', "\r\n") + "\x1a";
     assert_eq!(TrustStore::from_pem(&windows).unwrap().crls.len(), 1);
 }

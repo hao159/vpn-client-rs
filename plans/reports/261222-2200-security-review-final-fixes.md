@@ -178,3 +178,54 @@ Written by the author of the fixes, after the review.
 | 6 | Fixed | 600 KiB per socket, so a batch fits at an MTU of 9000. By calculation. |
 
 Whether a caller should see how many lists were loaded stays a question for the owner.
+
+## Second look at b72d2c3
+
+By the reviewer who wrote the findings above, on that commit only, with the same method and limits.
+
+**Result:** findings 2, 3, 4 and 6 are closed. Finding 1 is closed except for one case that ADR 0014 does not name (A). Finding 5 is closed except for a socket error. Some ordinary files are now refused that loaded before (B). Both new findings are low.
+
+| # | Status | Evidence |
+| --- | --- | --- |
+| 1 | Closed for DER, UTF-16, percent-encoding and labels in another case; see A | Probed, in `ca_pem` and, except for the labels, in an SSTP profile |
+| 2 | Closed | Probed with `openssl req -new` and `-newhdr` |
+| 3 | Closed | Probed for OpenVPN and FortiSSL, with a plain list and with `openssl crl -text` output |
+| 4 | Closed | Probed: two bad signatures, then group 14, give `AuthenticationFailed` with the reason |
+| 5 | Closed for every ending probed | The text names both reasons. A socket error after a refusal still drops it (read, `handshake.rs:1441`). |
+| 6 | Closed | Probed at an MTU of 9000: 65 of 65 and 1000 of 1000 full datagrams arrive |
+
+### A. Low: an unsupported list under an ignored label is still dropped
+
+- **Where:** `mislabelled_list` in `crates/vpn-trust/src/lib.rs`. Every error of `from_der` other than `UnsupportedCrlVersion` counts as "no list".
+- **Evidence:** probed with an indirect list from `openssl ca -gencrl`. Under its own label it is refused as `UnsupportedIndirectCrl`. Under `PUBLIC KEY` the bundle loads with 0 lists. The CA files of SSTP and EAP-TLS refuse it (SSTP probed).
+- **Impact:** needs two faults at once, a wrong label and a list that `webpki` does not support. ADR 0014 says that a list under an ignored label is refused, so this rest is not named.
+- **Fix:** also count the other `Unsupported...` errors that `webpki` returns for lists, or name the case in the ADR.
+
+### B. Low: some ordinary files are refused now
+
+All of these fail closed. They loaded at `935a4a9` (read from the old check). Refusal now is probed.
+
+| File | Where | Why |
+| --- | --- | --- |
+| Ends with Ctrl-Z (0x1A) | CA and client certificate | Counts as a byte that no text holds. `copy a.pem+b.pem c.pem` in the Windows command prompt adds this byte, so this is an ordinary way to join a CA and its list. I tested the byte, not Windows. |
+| Holds a `PKCS7` block | Client certificate only | The label is unknown, so the block counts as a list. The error speaks of revocation lists. |
+| Comment with a name or path of 32 or more letters, digits and slashes, such as `friendlyName: MyCompanyRootCertificateAuthority2026` or `# from /etc/ssl/private/company/vpn/gateway/ca` | CA and client certificate | Looks like Base64 |
+| Comment with a SHA-256 value in Base64 and no prefix, or as `sha256//...` | CA and client certificate | Looks like Base64 |
+
+- **Fix for the first row:** allow 0x1A at the end of the text. It should not wait, because the ADR tells users to append the list to the CA file.
+- **The other rows:** a limit of 40 characters would let more names and paths through, but would miss lists with shorter lines. This is a trade-off; naming the offending line in the error would help more.
+
+### Checked and found right
+
+- **These still load:** `openssl x509 -text` and `crl -text`, Bag Attributes with plain and encrypted keys, CRLF, `SHA256:` fingerprints as `ssh-keygen` prints them, fingerprints in hexadecimal digits, `pin-sha256="..."`, accents in comments, the bundles of Debian (148 certificates) and `certifi` (118), and DH, EC, request and `TRUSTED CERTIFICATE` blocks.
+- **Client certificate files** with a private key load for OpenVPN and FortiSSL: plain, after `-text` output, and from `pkcs12` with a plain or encrypted key. An inline `<cert>` or `<ca>` goes through the same functions (read), and the committed `.ovpn` import tests passed. I did not import such a file end to end.
+- **Rest named in the ADR:** without its markers, a list is still ignored if its lines are in quotation marks, start with `>` without a blank, are shorter than 32 characters, or stand in an XML element (probed). "Text that was changed beyond that" covers these.
+- **`unproven`:** all eight combinations of `AUTHENTICATION_FAILED` and `TEMPORARY_FAILURE` have the right class. "An earlier try" is always true, because a refusal clears what came before it. A gateway that wants group 14 from the start still gets that hint. No case ran past the limit of 14 s or used more than three tries.
+- **Memory:** 256 sockets of 600 KiB are 150 MiB, as SECURITY_MODEL says (calculated).
+- **Committed tests:** `vpn-trust`, the handshake tests of `vpn-ipsec`, the UDP tests of `vpn-netstack`, the configuration tests of OpenVPN and FortiSSL, and the profile and SSTP tests of `vpn-client-rs` passed.
+
+**Note:** a comment that contains `X509 CRL` is still refused, as before. So is a byte order mark directly before the first certificate.
+
+### What was done about the second look
+
+A list is now recognised by its structure, so unsupported kinds are refused too. A Ctrl-Z at the end of a file is allowed. The error for a client certificate file no longer blames a list. ADR 0014 names the refused comments. A socket error after a refused IKE try still names only itself.
