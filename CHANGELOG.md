@@ -20,8 +20,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `VpnClient::connect_with_recovery` and `RecoveryPolicy`, or a `[reconnect]` table in a profile: reconnecting with limits on attempts and time, backoff with jitter, and events that name each loss, failed attempt and reason for stopping. It is opt-in and never retries refused credentials, failed certificate checks or policy refusals. New errors: `VpnError::ServerClosed` and `VpnError::AuthenticationFailed` ([ADR 0004 amendment](docs/adr/0004-engine-contract.md#amendment-2026-12-22-a-policy-for-recoveries)).
 - Certificate revocation from supplied CRLs, for every verified peer certificate. `X509 CRL` blocks in a `ca_pem` or in a profile's CA file are enforced; `Gateway::with_crls` (SSTP, and EAP-TLS in SSTP, L2TP and IKEv2) and `AnyConnectConfig::with_crls` take DER lists. With a list, a certificate that is revoked, of unknown status or covered only by an expired list is refused. Nothing is fetched ([ADR 0014](docs/adr/0014-certificate-revocation-by-supplied-crls.md)).
 
+- `Profile::allow_outside_secrets`, and `--allow-outside-secrets` of `vpn-client connect` and `proxy`.
+
 ### Changed
 
+- **Breaking:** a profile's `password_file`, `psk_file` and `ppp_password_file` must lie inside the profiles directory, without `..`, unless the caller allows other places. A profile from someone else could name any file of the user and have it sent to its server.
+- IKEv2: a gateway that does not answer the password in time is a failed attempt that is retried, unless `push_wait` or a one-time code is set. A short network failure ended the session for good. Set `push_wait` for a gateway that sends push approvals, or it may send one for each attempt.
 - A UDP socket inside a tunnel holds 256 received datagrams instead of 8. Bursts, which every tunnel over TCP delivers, lost datagrams before the application could read them.
 - A CA certificate that has expired or is not valid yet no longer verifies a server, in any protocol. It was accepted before, because the trust anchor carries no validity. Other certificates in the same CA file still work.
 - With an IKE pre-shared key the client no longer sends `INITIAL_CONTACT`, which could end the session of another client that uses the same key.
@@ -41,6 +45,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- OpenVPN: a server that sends data after it closed TLS no longer keeps the client in an endless loop.
+- TCP inside a tunnel: every connection has its own random source port and a sequence number from its own random seed. A host in the tunnel could compute those of later connections from three earlier ones.
+- A multicast, broadcast or unspecified tunnel address from a server is refused. It panicked the client.
+- IKEv1: a gateway that names an extreme lifetime no longer panics the driver.
+- IKEv2: a replaced ESP SA stops receiving after its lifetime also when the gateway never deletes it.
+- Held packet fragments no longer keep the whole read buffer they came in.
+- OpenVPN logs only the first malformed push reply as a warning, and AnyConnect and SSTP report dropped packets once a second instead of one event for each.
 - Fortinet SSL VPN: every connection verifies the gateway's certificate again; TLS sessions are not resumed. Names from a certificate are shortened and stripped of control characters in errors.
 - A CA bundle with a PEM block that is no certificate, list, key or parameter set is refused, and so is one with Base64 lines outside a complete block. A revocation list with a damaged marker or under another label was ignored without a word. The same holds for DER or UTF-16 data beside PEM blocks, and for a list beside the client certificate of OpenVPN and Fortinet SSL VPN.
 - OpenVPN: a restart notice during the setup is a failed attempt and not a refusal.

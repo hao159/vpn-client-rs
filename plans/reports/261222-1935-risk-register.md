@@ -1,6 +1,6 @@
 # Security risk register
 
-State of 2026-12-22, commit `974d49d`. No open risk is known that must block a release candidate. A stable release still needs a review by a person who does this work professionally. All reviews so far were done by AI and are not a professional audit.
+State of 2026-12-23, commit `194d763`. An [audit of the whole library](261223-0215-security-audit-summary.md) found one High and four Medium risks that did block a release candidate. They are fixed, and no other such risk is known. A stable release still needs a review by a person who does this work professionally. All reviews so far were done by AI and are not a professional audit.
 
 **Severity** is the damage if it happens. **Exploitability** is what an attacker needs. "On path" means able to read and change the packets between client and server.
 
@@ -32,6 +32,18 @@ State of 2026-12-22, commit `974d49d`. No open risk is known that must block a r
 | Slow UDP readers could hold up to 560 MiB if a server pushed a large MTU | Low | `935a4a9` and later: 600 KiB per socket |
 | Fortinet SSL VPN resumed TLS sessions without checking the certificate again | Low | `edeec8d`, `bcda5c1` |
 
+Found by the audit of the whole library on 2026-12-23:
+
+| Risk | Severity | Fix |
+| --- | --- | --- |
+| An OpenVPN server could keep the client in an endless loop with data after a TLS close | High | `c305358` |
+| A host in the tunnel could compute sequence numbers and ports of later TCP connections | Medium | `5360cb6` |
+| A profile from someone else could have any file sent to its server as a password | Medium | `90ae489` |
+| A multicast or broadcast address from a server panicked the client | Medium | `5360cb6` |
+| An extreme IKEv1 lifetime panicked the driver | Medium | `00fbc8b` |
+| A network failure during the IKEv2 password check ended the session for good | Low | `00fbc8b` |
+| Held fragments kept whole read buffers, about 127 MiB instead of 1 MiB with Fortinet SSL VPN | Low | `5360cb6` |
+
 ### Accepted
 
 | # | Risk | Severity | Exploitability | Why, and what limits it |
@@ -49,6 +61,10 @@ State of 2026-12-22, commit `974d49d`. No open risk is known that must block a r
 
 | A11 | A recovery ends if an IKE gateway refuses the client after it authenticated, also for a full address pool | Low, availability | None | Another try would send the password again |
 | A12 | The time limit of a recovery does not bound a server that keeps accepting and dropping the client | Low | A server the client trusts | The number of attempts does, about 10 minutes with the defaults |
+| A13 | Eight recorded WireGuard handshake initiations, replayed into a new connect, stop its traffic for about 15 s | Low, availability | On path | The fix belongs in boringtun. No key or data is exposed |
+| A14 | On macOS an extended access list that lets another user read a key file is not noticed | Low | An access list the user set | The owner and mode are checked. Not tried on a Mac |
+| A15 | A profile can name a password file of another profile in the same directory | Low | The author of a profile the user installs | Read a profile before you install it |
+| A16 | An IKEv2 gateway that pushes without `push_wait` in the profile may push once for each attempt | Low | None | The owner chose it. `push_wait` prevents it |
 
 ### Open, not security
 

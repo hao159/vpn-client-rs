@@ -47,6 +47,8 @@ Range: `git log main..test/routeros-interop-lab -- crates`. IPsec is by far the 
 | `crates/vpn-openvpn/src/link.rs` | TCP framing, memory bounds, fairness against a flood | `c2b382e`, `202d3ca` |
 | `crates/vpn-netstack/src/reassembly.rs` | Overlapping fragments, memory bound | `3e15d89` |
 | `crates/vpn-netstack/src/udp.rs`, `stack.rs` | Memory per UDP socket, fairness of the stack task | `e422ad9`, `935a4a9` |
+| `reseed` in `crates/vpn-netstack/src/stack.rs` | Is every sequence number drawn from a seed of its own? Does replacing the interface lose anything? | `5360cb6` |
+| `is_inside` in `crates/vpn-client/src/profile.rs` | Can a profile name a password file outside its directory, on Windows too? | `90ae489` |
 | `crates/vpn-l2tp/src` | Parsers for L2TP, LCP and IPCP | `24727c3`, `3b60a4d`, `8720fdc`, `20464fb`, `22f2aeb` |
 
 ## What helps the reviewer

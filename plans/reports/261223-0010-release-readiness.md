@@ -1,20 +1,20 @@
 # Release readiness
 
-**Not yet a release candidate: the 24 hour run is still going.** Everything else that can be done here is done. If the run passes, the branch is ready to be called a release candidate. A stable release additionally needs a security review by a professional person and a test on real macOS and Windows machines.
+**Not yet a release candidate.** An audit of the whole library found five problems that had to be fixed. They are fixed, but the live labs and the 24 hour run have to be repeated on the fixed code. The 24 hour run that is going now uses the code before the fixes. A stable release additionally needs a security review by a professional person and a test on real macOS and Windows machines.
 
-State of 2026-12-23. Library code: `ed31f9a`; later commits change only tests, lab scripts and documents. Nothing was merged, released or published.
+State of 2026-12-23. Library code: `194d763`. **The live, benchmark and trial results below are from the code before the audit fixes** (`ed31f9a` or earlier). Nothing was merged, released or published.
 
 ## Evidence
 
 | Gate | Result |
 | --- | --- |
-| Workspace tests, all features | 1415 pass, 0 fail, 162 need a lab |
+| Workspace tests, all features | 1423 pass, 0 fail, 162 need a lab, on `194d763` |
 | CI on Linux, macOS, Windows; licences and advisories; documentation; leak audit | pass, [run 51263501341](https://github.com/hao159/vpn-client-rs/actions/runs/51263501341) on `ed31f9a` |
 | Live, seven Debian servers | 49 pass. Two more only run inside `path.sh`, next row. One needs an IPv6 route that this host does not have: **not run** |
 | Live, bad paths | 42 of 42, on `c17000b` |
 | Live, RouterOS 6 and 7 | 6 of 6 and 44 of 44 |
 | Fuzzing | Five targets for a minute each after the last changes to their code, no finding |
-| Security reviews | Six AI reviews, all findings fixed or recorded in the [risk register](261222-1935-risk-register.md) |
+| Security reviews | Six AI reviews, an AI [audit of the whole library](261223-0215-security-audit-summary.md) and a [review of its fixes](261223-1000-security-rereview-audit-fixes.md); all findings fixed or recorded in the [risk register](261222-1935-risk-register.md). The last corrections after that review were tested, not reviewed again |
 | Teardown and provision, all seven servers | pass, [lab report](../../docs/reports/interop-debian-lab-2026-12.md) |
 | Benchmark | done, [report](../../docs/reports/benchmark-stock-clients-2026-12.md) |
 | Trial of the long run, 11 and 64 sessions | 62 of 62 lost tunnels came back, none was lost without a fault, nothing left behind |
