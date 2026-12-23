@@ -3,8 +3,8 @@
 # alice@vpnrs.test and EAP-TLS with client certificates of the lab CA only.
 #
 # Run by `lab.sh provision radius`, which uploads ca.pem, radius.pem and radius.key to
-# /root/vpnrs-certs and prepends RADIUS_SECRET, EAP_PASSWORD, NAS_ADDRESS and TEST_CLIENT to this
-# script on stdin, so no secret appears on a command line. Entries this script owns sit
+# /root/vpnrs-certs and prepends RADIUS_SECRET, EAP_PASSWORD, NAS_ADDRESS, NAS_ADDRESS_V6 and
+# TEST_CLIENT to this script on stdin, so no secret appears on a command line. Entries this script owns sit
 # between "vpnrs-begin" and "vpnrs-end" markers; everything else is left as it was.
 set -eu
 : "${RADIUS_SECRET:?}" "${EAP_PASSWORD:?}" "${NAS_ADDRESS:?}"
@@ -26,13 +26,22 @@ replace_block() {
     cat "$tmp" > "$1"; rm -f "$tmp"
 }
 
-# VPN-LAB, and optionally the test host that runs eapol_test directly (TEST_CLIENT).
+# VPN-LAB, the RouterOS 6 router, and optionally the test host that runs eapol_test directly (TEST_CLIENT).
 clients="client vpnrs-vpn-lab {
 	ipaddr = $NAS_ADDRESS
 	secret = \"$RADIUS_SECRET\"
 	require_message_authenticator = yes
 	nas_type = other
 }"
+if [ -n "${NAS_ADDRESS_V6:-}" ]; then
+    clients="$clients
+client vpnrs-v6-lab {
+	ipaddr = $NAS_ADDRESS_V6
+	secret = \"$RADIUS_SECRET\"
+	require_message_authenticator = yes
+	nas_type = other
+}"
+fi
 if [ -n "${TEST_CLIENT:-}" ]; then
     clients="$clients
 client vpnrs-test-host {

@@ -14,6 +14,7 @@ for user in vpnrs vpnrs-two; do
     printf '%s\n%s\n' "$(cat secrets/OVPN_PASSWORD)" "$(cat secrets/OVPN_PASSWORD)" \
         | ocpasswd -c /etc/vpnrs/ocserv/users "$user" >/dev/null
 done
+keep_original /etc/ocserv/ocserv.conf
 cat > /etc/ocserv/ocserv.conf <<'CONF'
 auth = "plain[passwd=/etc/vpnrs/ocserv/users]"
 tcp-port = 443
@@ -59,6 +60,8 @@ SH
 chmod 700 /usr/local/sbin/vpnrs-ocserv-cookie
 # The packaged socket unit would listen beside the service.
 systemctl disable -q --now ocserv.socket 2>/dev/null || true
+# A dependency of the package; the port it wants belongs to systemd-resolved.
+systemctl disable -q --now dnsmasq 2>/dev/null || true
 systemctl enable -q ocserv
 systemctl restart ocserv
 sleep 1

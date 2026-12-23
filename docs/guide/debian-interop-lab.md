@@ -30,12 +30,32 @@ client host ── router ──────────────────
 | Server | Software | Services | Client pool | IPv6 pool |
 | --- | --- | --- | --- | --- |
 | strongswan | strongSwan 6.0.1 | IKEv2 EAP-MSCHAPv2, EAP-TLS, PSK | 10.240.10.0/24 | |
-| openvpn | OpenVPN 2.6.14 | UDP 1194 certificate, 1195 password + tls-crypt, 1196 both + tls-auth, TLS 1.2 | 10.240.11.0/24 | |
+| openvpn | OpenVPN 2.6.14 | seven, see below | 10.240.11.0/24 | |
 | wireguard | kernel 6.12 | UDP 51820, one peer with a PSK, one without | 10.240.12.0/24 | fd54:240:12::/64 |
-| softether | SoftEther 5.2.5192 | TCP 443 SSTP, UDP 1194 OpenVPN, L2TP/IPsec | 10.240.13.0/24 | |
+| softether | SoftEther 5.2.5192 | TCP 443 SSTP and OpenVPN, UDP 1194 OpenVPN, L2TP/IPsec | 10.240.13.0/24 | |
 | ocserv | ocserv 1.3.0 | TCP 443 CSTP, no DTLS | 10.240.14.0/24 | fd54:240:14::/64 |
-| libreswan | Libreswan 5.2 | IKEv2 PSK | 10.240.15.0/24 | |
+| libreswan | Libreswan 5.2 | IKEv2 PSK; ECDSA certificates, stock client only | 10.240.15.0/24 | |
 | l2tp | strongSwan, xl2tpd 1.3.18, pppd 2.5.2 | L2TP over IKEv1 and IKEv2, PSK, MS-CHAPv2 | 10.240.16.0/24 | |
+
+OpenVPN services, each with a /27 of the pool. All use TLS 1.3 and AES-256-GCM except
+where noted:
+
+| Port | Login | Profile |
+| --- | --- | --- |
+| UDP 1194 | certificate | `ovpn-cert` |
+| UDP 1195 | password, tls-crypt | `ovpn-password` |
+| UDP 1196 | certificate and password, tls-auth, TLS 1.2 | `ovpn-tls12` |
+| UDP 1197 | certificate, new keys every 60 s | `ovpn-rekey` |
+| TCP 1194, IPv4 and IPv6 | certificate | `ovpn-tcp`, `ovpn-tcp6` |
+| TCP 1195 | password, tls-crypt | `ovpn-tcp-password` |
+| TCP 1196 | certificate, new keys every 60 s | `ovpn-tcp-rekey` |
+
+`softether-ovpn-tcp` is SoftEther's OpenVPN on TCP 443. `ovpn-tcp6` names the server's
+IPv6 management address, so it needs a client with an IPv6 route to the lab.
+
+The library cannot use Libreswan's certificate login. It proves itself with EAP beside a
+gateway certificate, and Libreswan 5.2 aborts every EAP login
+([issue 2036](https://github.com/libreswan/libreswan/issues/2036)).
 
 ## Reproduce
 
@@ -59,8 +79,9 @@ ssh -F ~/.ssh/config.vpnrs-debian lab-target sh -s < target-networks.sh
 default route alone. On the L2TP server the first run ends with status 75: Debian's cloud
 kernel has no PPP, so it installs the standard kernel and asks for a reboot.
 
-`lab.sh reset SERVER` drops all sessions, `lab.sh teardown SERVER` removes what
-`provision` created, and `target-networks.sh cleanup` does the same on the target.
+`lab.sh reset SERVER` drops all sessions. `lab.sh teardown SERVER` removes what
+`provision` created and fails if anything is left; packages and the L2TP server's kernel
+stay. WireGuard then gets a new server key, so run `lab.sh profiles` again. For the target, `target-networks.sh cleanup` does the same.
 
 SoftEther registers with a public dynamic DNS and relay service by default. Its unit
 allows traffic with private addresses only. Do not open any of these servers to the Internet.
@@ -76,6 +97,13 @@ docker run --rm --cap-add NET_ADMIN --device /dev/net/tun --device /dev/ppp \
     -v ~/vpnrs-lab/profiles-debian:/p:ro -v $PWD:/ref:ro vpnrs-routeros-ref \
     /ref/reference.sh wg      # or another profile, see reference.sh
 ```
+
+- `libreswan-cert` and `ocserv` have no profile. `ocserv` needs `-e VPNRS_OCSERV=ADDRESS`.
+- `-e VPNRS_HOLD=140` keeps the session open first, to see rekeys.
+- The L2TP profiles use the kernel's ESP in the container's own network namespace, which
+  loads the `esp4` module on the Docker host. They also work with the RouterOS profiles:
+  mount that directory and set `VPNRS_LAB_TARGET` to 172.30.53.10 (RouterOS 6) or
+  172.30.50.10 (RouterOS 7).
 
 ## Library tests
 

@@ -1,7 +1,7 @@
-# SoftEther VPN Server 5.2.5192: SSTP, OpenVPN over UDP and L2TP/IPsec (IKEv1) in one
-# process. Debian has no package; lab.sh compiles the published release, whose checksum
-# is pinned in ../softether/Dockerfile. Clients share one Ethernet segment, a TAP device
-# of this host: dnsmasq leases the addresses and the kernel routes, so the target sees the
+# SoftEther VPN Server 5.2.5192: SSTP, OpenVPN over UDP 1194 and TCP 443, and L2TP/IPsec
+# (IKEv1) in one process. Debian has no package; lab.sh compiles the published release,
+# whose checksum is pinned in ../softether/Dockerfile. Clients share one Ethernet segment,
+# a TAP device of this host: dnsmasq leases the addresses and the kernel routes, so the target sees the
 # client's address instead of SoftEther's own translation (SecureNAT stays off).
 . "$(dirname "$0")/base.sh"
 TUNNELS='"tap_vpnrs"'

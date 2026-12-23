@@ -31,8 +31,20 @@ table inet vpnrs_l2tp {
 NFT
 nft -c -f /etc/vpnrs/l2tp.nft
 mkdir -p /etc/systemd/system/xl2tpd.service.d
-printf '[Service]\nExecStartPre=/usr/sbin/nft -f /etc/vpnrs/l2tp.nft\n' \
-    > /etc/systemd/system/xl2tpd.service.d/vpnrs.conf
+# The init script of the package does not wait for the end of the old process, so a restart
+# could keep the old configuration.
+cat > /etc/systemd/system/xl2tpd.service.d/vpnrs.conf <<'UNIT'
+[Service]
+Type=exec
+RemainAfterExit=no
+KillMode=control-group
+Restart=on-failure
+RuntimeDirectory=xl2tpd
+ExecStartPre=/usr/sbin/nft -f /etc/vpnrs/l2tp.nft
+ExecStart=
+ExecStart=/usr/sbin/xl2tpd -D
+ExecStop=
+UNIT
 
 child='children {
             l2tp {
@@ -78,6 +90,7 @@ secrets {
 }
 CONF
 )
+keep_original /etc/xl2tpd/xl2tpd.conf
 cat > /etc/xl2tpd/xl2tpd.conf <<'CONF'
 [global]
 port = 1701

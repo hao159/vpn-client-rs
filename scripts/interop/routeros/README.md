@@ -59,7 +59,8 @@ scripts/interop/routeros/lab.sh profiles               # client profiles for the
 `provision radius` backs up the FreeRADIUS configuration once to
 `/root/freeradius-before-vpnrs.tgz`, replaces its EAP module with one that
 trusts only the lab CA, and adds marked blocks to `clients.conf` and
-`authorize`. `VPNRS_LAB_NAS` sets the RADIUS client address of VPN-LAB.
+`authorize`. `VPNRS_LAB_NAS` and `VPNRS_LAB_NAS_V6` set the RADIUS client addresses of the
+two routers, and `VPNRS_LAB_TEST_HOST` that of a host running `radius-eap.sh`.
 
 The lab PKI is ECDSA P-256 except `server-rsa`, which only SSTP uses, because
 RouterOS's SSTP server offers RSA cipher suites only.
@@ -91,7 +92,7 @@ Reference clients run in a Docker image built from [reference/Dockerfile](refere
 docker build -t vpnrs-routeros-ref scripts/interop/routeros/reference
 ref="docker run --rm --cap-add NET_ADMIN -v $HOME/vpnrs-lab:/lab:ro -v $PWD/scripts/interop/routeros/reference:/ref:ro"
 $ref --device /dev/net/tun -v $HOME/vpnrs-lab/profiles:/profiles:ro vpnrs-routeros-ref /ref/wireguard.sh wg-split
-$ref --device /dev/net/tun vpnrs-routeros-ref /ref/openvpn.sh udp      # or tcp
+$ref --device /dev/net/tun vpnrs-routeros-ref /ref/openvpn.sh udp      # or tcp, v6
 $ref --device /dev/net/tun vpnrs-routeros-ref /ref/ikev2.sh mschapv2                         # tls, tls-rogue/tls-expired expect-fail
 $ref --device /dev/ppp vpnrs-routeros-ref /ref/sstp.sh
 $ref vpnrs-routeros-ref /ref/radius-eap.sh                             # needs a RADIUS client entry for this host
@@ -100,7 +101,11 @@ $ref vpnrs-routeros-ref /ref/radius-eap.sh                             # needs a
 ## RouterOS 6
 
 A second router with RouterOS 6.49 sits beside VPN-LAB and is reached through the same
-port forwards on IPS-LAB, on other ports.
+port forwards on IPS-LAB, on other ports: UDP 4501 for IPsec, TCP 4444 for SSTP and TCP
+1195 for OpenVPN. IKEv2 takes EAP-MSCHAPv2 through the same RADIUS server
+(`v6-ike-eap`), which needs `provision radius` once. OpenVPN on RouterOS 6 has no AES-GCM,
+so the library must refuse `v6-ovpn-tcp`; `openvpn.sh v6` proves the server with the stock
+client.
 
 ```sh
 scripts/interop/routeros/lab.sh provision v6 && scripts/interop/routeros/lab.sh profiles-v6

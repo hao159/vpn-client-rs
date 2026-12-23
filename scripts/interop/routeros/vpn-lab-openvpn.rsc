@@ -2,7 +2,7 @@
 # AES-256-GCM, server certificate vpnrs-server (import it first: lab.sh provision certs).
 #   UDP 1194  split tunnel: pushes 172.30.50.0/24 and DNS 172.30.50.10
 #   UDP 1195  the same plus redirect-gateway, which vpn-client-rs refuses by design
-#   TCP 1194  for the reference client only: vpn-client-rs speaks OpenVPN over UDP
+#   TCP 1194  as UDP 1194
 :local pool "vpnrs-ovpn"
 /ip pool
 :if ([:len [find name=$pool]] = 0) do={ add name=$pool ranges=10.77.20.10-10.77.20.99 comment="vpnrs: openvpn" }

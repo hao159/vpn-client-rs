@@ -121,13 +121,15 @@ render() {
 
 push() {
     # push HOST FILE.rsc: render, upload, import, then delete the copy on the router.
-    local host="$1" rsc="$2" tmp name
+    local host="$1" rsc="$2" tmp name result
     name="vpnrs-$(basename "$rsc")"
     tmp="$(mktemp -d)"; chmod 700 "$tmp"
     render "$rsc" "$tmp/$name"
     scp -q -F "$SSH_CONFIG" "$tmp/$name" "$host:$name"
     rm -rf "$tmp"
-    if ! ros "$host" "/import file-name=$name verbose=no" | tee /dev/stderr | grep -q 'executed successfully'; then
+    result="$(ros "$host" "/import file-name=$name verbose=no" 2>&1)" || true
+    printf '%s\n' "$result" >&2
+    if [[ "$result" != *'executed successfully'* ]]; then
         ros "$host" "/file remove [find name=$name]" || true
         echo "import of $rsc on $host failed" >&2; exit 1
     fi
@@ -147,7 +149,9 @@ upload_certs() {
         scp -q -F "$SSH_CONFIG" "$PKI/$cert.key" "$host:vpnrs-$cert.key"
         # RouterOS 6 refuses a name for the key of a certificate that already has one.
         key_name="name=vpnrs-$cert"; [ "$host" = v6-lab ] && key_name=
-        ros "$host" ":if ([:len [/certificate find name=vpnrs-$cert]] = 0) do={
+        # RouterOS 6 lists an uploaded file only after a moment.
+        ros "$host" ":local n 0; :while ([:len [/file find name=vpnrs-$cert.key]] = 0 && \$n < 20) do={ :delay 500ms; :set n (\$n + 1) }
+            :if ([:len [/certificate find name=vpnrs-$cert]] = 0) do={
             /certificate import file-name=vpnrs-$cert.pem name=vpnrs-$cert passphrase=\"\";
             /certificate import file-name=vpnrs-$cert.key $key_name passphrase=\"\" }" >/dev/null
     done
@@ -160,9 +164,9 @@ provision_radius() {
     ssh -F "$SSH_CONFIG" -o BatchMode=yes lab-radius 'install -d -m 700 /root/vpnrs-certs'
     scp -q -F "$SSH_CONFIG" "$PKI/ca.pem" "$PKI/radius.pem" "$PKI/radius.key" lab-radius:/root/vpnrs-certs/
     {
-        printf "RADIUS_SECRET='%s'\nEAP_PASSWORD='%s'\nNAS_ADDRESS='%s'\nTEST_CLIENT='%s'\n" \
+        printf "RADIUS_SECRET='%s'\nEAP_PASSWORD='%s'\nNAS_ADDRESS='%s'\nNAS_ADDRESS_V6='%s'\nTEST_CLIENT='%s'\n" \
             "$(secret RADIUS_SECRET)" "$(secret EAP_PASSWORD)" "${VPNRS_LAB_NAS:-10.222.1.241}" \
-            "${VPNRS_LAB_TEST_HOST:-}"
+            "${VPNRS_LAB_NAS_V6-10.222.1.242}" "${VPNRS_LAB_TEST_HOST:-}"
         cat "$here/radius-setup.sh"
     } | ssh -F "$SSH_CONFIG" -o BatchMode=yes lab-radius 'sh -s'
 }
@@ -173,7 +177,7 @@ cmd_provision() {
         case "$part" in
             base) push ips-lab "$here/ips-lab.rsc"; push vpn-lab "$here/vpn-lab-base.rsc" ;;
             certs) upload_certs vpn-lab server server-rsa ;;
-            v6) push ips-lab "$here/ips-lab-v6.rsc"; upload_certs v6-lab server-rsa
+            v6) push ips-lab "$here/ips-lab-v6.rsc"; upload_certs v6-lab server server-rsa
                 push v6-lab "$here/v6-lab.rsc" ;;
             wireguard|openvpn|ipsec|sstp|l2tp) push vpn-lab "$here/vpn-lab-$part.rsc" ;;
             radius) provision_radius ;;
@@ -188,6 +192,7 @@ cmd_profiles_v6() {
     mkdir -p "$PROFILES_V6" && chmod 700 "$PROFILES_V6"
     cp "$PKI/ca.pem" "$PROFILES_V6/lab-ca.pem"; cp "$PKI/rogue-ca.pem" "$PROFILES_V6/rogue-ca.pem"
     cp "$SECRETS/IKE_PSK" "$PROFILES_V6/ike.psk"
+    cp "$SECRETS/EAP_PASSWORD" "$PROFILES_V6/eap.pass"
     cp "$SECRETS/OVPN_PASSWORD" "$PROFILES_V6/ovpn.pass"
     cp "$SECRETS/WRONG_PASSWORD" "$PROFILES_V6/wrong.pass"
     PROFILES="$PROFILES_V6"
@@ -196,6 +201,8 @@ cmd_profiles_v6() {
     sstp_profile sstp lab-ca.pem vpn.vpnrs.test ovpn.pass '"ppp-mschapv2"'
     sstp_profile sstp-wrong-password lab-ca.pem vpn.vpnrs.test wrong.pass '"ppp-mschapv2"'
     sstp_profile sstp-rogue-ca rogue-ca.pem vpn.vpnrs.test ovpn.pass '"ppp-mschapv2"'
+    ipsec_profile v6-ike-eap lab-ca.pem vpn.vpnrs.test eap.pass
+    ovpn_profile v6-ovpn-tcp tcp:1195 lab-ca.pem vpn.vpnrs.test ovpn.pass
     l2tp_profile l2tp-ike2 ike.psk ovpn.pass
     l2tp_profile l2tp-ike2-wrong-password ike.psk wrong.pass
     l2tp_profile l2tp-ike1 ike.psk ovpn.pass ike1
@@ -238,15 +245,17 @@ wg_profile() {
 }
 
 ovpn_profile() {
-    # ovpn_profile NAME PORT CA_FILE SERVER_NAME PASSWORD_FILE [LEGACY_MECHANISM...]
+    # ovpn_profile NAME [tcp:]PORT CA_FILE SERVER_NAME PASSWORD_FILE [LEGACY_MECHANISM...]
     # RouterOS 7 needs both OpenVPN mechanisms; they are the default here, `none` allows none.
     local legacy='"openvpn-tls12-without-ems", "openvpn-tls1-prf-data-keys"'
+    local remote="$ENDPOINT:$2"
+    case "$2" in tcp:*) remote="tcp://$ENDPOINT:${2#tcp:}" ;; esac
     case "${6:-}" in none) legacy= ;; ?*) legacy="\"$6\"" ;; esac
     {
         echo 'protocol = "openvpn"'
         echo
         echo '[openvpn]'
-        echo "remotes = [\"$ENDPOINT:$2\"]"
+        echo "remotes = [\"$remote\"]"
         echo "ca_file = \"$3\""
         echo "verify_x509_name = \"$4\""
         echo "allow_legacy = [$legacy]"
@@ -363,6 +372,7 @@ cmd_profiles() {
         cp "$SECRETS/OVPN_PASSWORD" "$PROFILES/ovpn.pass"; cp "$SECRETS/WRONG_PASSWORD" "$PROFILES/wrong.pass"
         chmod 600 "$PROFILES/ovpn.pass" "$PROFILES/wrong.pass"
         ovpn_profile ovpn-split 1194 lab-ca.pem vpn.vpnrs.test ovpn.pass
+        ovpn_profile ovpn-tcp tcp:1194 lab-ca.pem vpn.vpnrs.test ovpn.pass
         ovpn_profile ovpn-strict 1194 lab-ca.pem vpn.vpnrs.test ovpn.pass none
         ovpn_profile ovpn-ems-only 1194 lab-ca.pem vpn.vpnrs.test ovpn.pass openvpn-tls12-without-ems
         ovpn_profile ovpn-full 1195 lab-ca.pem vpn.vpnrs.test ovpn.pass

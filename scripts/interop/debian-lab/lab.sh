@@ -42,7 +42,8 @@ describe() {
                 secrets/IKE_PSK softether) ;;
         ocserv) octet=114 pool=10.240.14.0/24 pool6=fd54:240:14::/64
             files=(pki/ca.pem pki/server.pem pki/server.key secrets/OVPN_PASSWORD) ;;
-        libreswan) octet=115 pool=10.240.15.0/24 files=(secrets/IKE_PSK) ;;
+        libreswan) octet=115 pool=10.240.15.0/24
+            files=(pki/ca.pem pki/server.pem pki/server.key secrets/IKE_PSK) ;;
         l2tp) octet=116 pool=10.240.16.0/24 files=(secrets/IKE_PSK secrets/OVPN_PASSWORD) ;;
         *) echo "unknown server $1" >&2; exit 2 ;;
     esac
@@ -59,7 +60,7 @@ static_key() {
 units() { # the services that make a server work
     case "$1" in
         strongswan) echo strongswan ;;
-        openvpn) echo openvpn-server@vpnrs-cert openvpn-server@vpnrs-password openvpn-server@vpnrs-tls12 ;;
+        openvpn) echo openvpn-server@vpnrs-{cert,password,tls12,rekey,tcp,tcp-password,tcp-rekey} ;;
         wireguard) echo wg-quick@wg-vpnrs ;;
         softether) echo vpnrs-softether vpnrs-softether-dhcp ;;
         ocserv) echo ocserv ;;
@@ -169,9 +170,15 @@ sstp_profile() { # sstp_profile NAME CA SERVER_NAME LINE...
 }
 
 openvpn_profile() { # openvpn_profile NAME PORT CA SERVER_NAME CERT|- PASSWORD|- [LINE...]; the gateway is $gateway
-    local name="$1" port="$2" ca="$3" server="$4" cert="$5" password="$6"; shift 6
+    # PORT is a UDP port, tcp:PORT, or tcp6:PORT for TCP to the gateway's IPv6 address.
+    local name="$1" port="$2" ca="$3" server="$4" cert="$5" password="$6" remote; shift 6
+    case "$port" in
+        tcp6:*) remote="tcp://[$(endpoint6 "$gateway")]:${port#*:}" ;;
+        tcp:*) remote="tcp://$(endpoint "$gateway"):${port#*:}" ;;
+        *) remote="$(endpoint "$gateway"):$port" ;;
+    esac
     {
-        printf 'protocol = "openvpn"\n\n[openvpn]\nremotes = ["%s:%s"]\n' "$(endpoint "$gateway")" "$port"
+        printf 'protocol = "openvpn"\n\n[openvpn]\nremotes = ["%s"]\n' "$remote"
         printf 'ca_file = "%s.pem"\nverify_x509_name = "%s"\n' "$ca" "$server"
         [ "$cert" = - ] || printf 'cert_file = "%s.pem"\nkey_file = "%s.key"\n' "$cert" "$cert"
         [ $# = 0 ] || printf '%s\n' "$@"
@@ -200,6 +207,11 @@ l2tp_profile() { # l2tp_profile NAME GATEWAY_ID PSK PASSWORD OPT_INS LINE...; th
 
 endpoint() { ssh -T -G -F "$SSH_CONFIG" "vpn-$1" | awk '$1 == "hostname" { print $2 }'; }
 
+endpoint6() { # the address its management NIC learned from the router
+    on "$1" 'ip -6 -o address show scope global -temporary dev "$(ip -4 route show default | awk "{print \$5; exit}")"' \
+        | awk '{ sub("/.*", "", $4); print $4; exit }'
+}
+
 profiles() {
     local name wg_pub id=vpn.vpnrs.test ca='ca_file = "ca.pem"'
     mkdir -p "$PROFILES" && chmod 700 "$PROFILES"
@@ -222,6 +234,11 @@ profiles() {
     openvpn_profile ovpn-cert 1194 ca $id alice -
     openvpn_profile ovpn-password 1195 ca $id - OVPN_PASSWORD "$crypt"
     openvpn_profile ovpn-tls12 1196 ca $id alice OVPN_PASSWORD "$auth" "$digest"
+    openvpn_profile ovpn-rekey 1197 ca $id alice -
+    openvpn_profile ovpn-tcp tcp:1194 ca $id alice -
+    openvpn_profile ovpn-tcp6 tcp6:1194 ca $id alice -
+    openvpn_profile ovpn-tcp-password tcp:1195 ca $id - OVPN_PASSWORD "$crypt"
+    openvpn_profile ovpn-tcp-rekey tcp:1196 ca $id alice -
     openvpn_profile ovpn-rogue-client 1194 ca $id mallory -
     openvpn_profile ovpn-expired-client 1194 ca $id expired -
     openvpn_profile ovpn-rogue-ca 1194 rogue-ca $id alice -
@@ -264,6 +281,7 @@ profiles() {
     sstp_profile softether-sstp-tls ca $id 'eap_identity = "alice@vpnrs.test"' "eap_server_name = \"$id\"" \
         'eap_ca_file = "ca.pem"' 'cert_file = "alice-rsa.pem"' 'key_file = "alice-rsa.key"'
     openvpn_profile softether-ovpn 1194 ca $id - OVPN_PASSWORD 'allow_legacy = ["openvpn-tls1-prf-data-keys"]'
+    openvpn_profile softether-ovpn-tcp tcp:443 ca $id - OVPN_PASSWORD 'allow_legacy = ["openvpn-tls1-prf-data-keys"]'
     openvpn_profile softether-ovpn-no-opt-in 1194 ca $id - OVPN_PASSWORD
     openvpn_profile softether-ovpn-wrong-password 1194 ca $id - WRONG_PASSWORD 'allow_legacy = ["openvpn-tls1-prf-data-keys"]'
     l2tp_profile softether-l2tp "$(endpoint softether)" IKE_PSK OVPN_PASSWORD "\"ikev1\", $v2" 'ike_version = 1'

@@ -15,8 +15,16 @@ install_packages() {
         apt-get update -qq
         apt-get install -y -qq "$@" >/dev/null
     fi
-    # The unit is static and has no device to wait for when the agent is off in Proxmox.
-    systemctl start qemu-guest-agent 2>/dev/null || echo "note: qemu-guest-agent has no device"
+    # Without its device, when the agent is off in Proxmox, the unit would wait 90 seconds.
+    if [ -e /dev/virtio-ports/org.qemu.guest_agent.0 ]; then
+        systemctl start qemu-guest-agent
+    else
+        echo "note: qemu-guest-agent has no device"
+    fi
+}
+
+keep_original() { # keep_original FILE: a package's file that we replace; teardown.sh puts it back
+    [ -e "$1.vpnrs-orig" ] || cp -p "$1" "$1.vpnrs-orig"
 }
 
 private_nic() {
