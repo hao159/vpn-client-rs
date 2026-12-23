@@ -32,7 +32,7 @@ fn seen(key_id: u8, secret: &str) -> (u8, String, String) {
 #[test]
 fn credentials_go_in_key_method_2() {
     let creds = Credentials::new("alice".into(), Zeroizing::new("s3cret".into()));
-    let (m, sent_token) = key_method_2(Some(&creds), &[0; 112]);
+    let (m, sent_token) = key_method_2(Some(&creds), &[0; 112], OCC_OPTIONS);
     assert!(!sent_token);
     let mut r = Reader(&m[5 + 112..]);
     let opts_len = usize::from(r.u16().unwrap());

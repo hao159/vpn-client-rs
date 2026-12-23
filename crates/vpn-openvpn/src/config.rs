@@ -118,7 +118,7 @@ impl fmt::Debug for UserAuth {
     }
 }
 
-/// Settings for one OpenVPN server reached over UDP.
+/// Settings for one OpenVPN server reached over UDP or TCP.
 ///
 /// Experimental: TLS-EKM data keys and AES-256-GCM only, no compression. The client
 /// authenticates with a certificate, a username and password, or both. Control packets
@@ -126,8 +126,11 @@ impl fmt::Debug for UserAuth {
 /// either side keep the tunnel up past the server's `reneg-sec`.
 #[derive(Debug)]
 pub struct OpenVpnConfig {
-    /// Server UDP endpoints as `host:port` (`[v6]:port` for an IPv6 literal); 1 to
-    /// [`MAX_REMOTES`]. Each is resolved again on every attempt, and every address it
+    /// Server endpoints as `host:port` (`[v6]:port` for an IPv6 literal); 1 to
+    /// [`MAX_REMOTES`]. `tcp://host:port` reaches the server over TCP; without a scheme,
+    /// or with `udp://`, the transport is UDP. Prefer UDP: TCP inside a TCP tunnel stalls
+    /// when the path loses packets, so list TCP remotes after the UDP ones, for networks
+    /// that block UDP. Each is resolved again on every attempt, and every address it
     /// resolves to is tried. An attempt walks the list from where the previous one left
     /// off: the remote that last connected, or the one after those that failed.
     ///
@@ -250,16 +253,36 @@ impl OpenVpnConfig {
     }
 }
 
-/// `host:port` with a non-empty host of printable ASCII and a non-zero port; an IPv6
+/// How a remote is reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Transport {
+    Udp,
+    Tcp,
+}
+
+/// The transport a remote names, and the rest: its `host:port`.
+pub(crate) fn split_transport(remote: &str) -> (Transport, &str) {
+    if let Some(rest) = remote.strip_prefix("tcp://") {
+        (Transport::Tcp, rest)
+    } else {
+        (
+            Transport::Udp,
+            remote.strip_prefix("udp://").unwrap_or(remote),
+        )
+    }
+}
+
+/// `host:port`, with or without a scheme: a non-empty host of printable ASCII and a non-zero port; an IPv6
 /// literal is bracketed. Resolution happens on each connect attempt.
 fn validate_remote(remote: &str) -> Result<(), VpnError> {
     let bad = || {
         VpnError::Config(format!(
-            "remote {:?}: expected host:port",
+            "remote {:?}: expected host:port or tcp://host:port",
             vpn_core::sanitize_text(remote.as_bytes(), 64)
         ))
     };
-    let (host, port) = remote.rsplit_once(':').ok_or_else(bad)?;
+    let (_, address) = split_transport(remote);
+    let (host, port) = address.rsplit_once(':').ok_or_else(bad)?;
     let host = match host.strip_prefix('[') {
         Some(rest) => {
             let v6 = rest.strip_suffix(']').ok_or_else(bad)?;
@@ -269,7 +292,10 @@ fn validate_remote(remote: &str) -> Result<(), VpnError> {
         None if host.contains(':') => return Err(bad()),
         None => host,
     };
-    let printable = host.bytes().all(|b| (0x21..=0x7e).contains(&b));
+    // A `/` would be another scheme, or a path.
+    let printable = host
+        .bytes()
+        .all(|b| (0x21..=0x7e).contains(&b) && b != b'/');
     if host.is_empty() || host.len() > 253 || !printable {
         return Err(bad());
     }
@@ -394,6 +420,9 @@ mod tests {
             "10.0.0.1:443",
             "[2001:db8::1]:1194",
             "localhost:65535",
+            "tcp://vpn.example.net:443",
+            "tcp://[2001:db8::1]:443",
+            "udp://10.0.0.1:1194",
         ] {
             cfg.remotes = vec![ok.into()];
             cfg.validate().unwrap();
@@ -409,6 +438,11 @@ mod tests {
             "[not-v6]:1194",
             "two words:1194",
             "tab\there:1194",
+            "tcp://",
+            "tcp://host",
+            "tcp6://host:443",
+            "tcp://udp://host:443",
+            "https://host:443",
         ] {
             cfg.remotes = vec![bad.into()];
             assert!(config_error(&cfg).contains("expected host:port"), "{bad:?}");

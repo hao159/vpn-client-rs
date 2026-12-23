@@ -45,6 +45,16 @@ const REPLAY_TIME: Duration = Duration::from_secs(15);
 /// Outbound packet id from which the client asks for a renegotiation (openvpn
 /// `packet_id.h`, `PACKET_ID_WRAP_TRIGGER`), well before the id would wrap.
 pub(crate) const RENEGOTIATE_AT_PACKET_ID: u32 = 0xFF00_0000;
+/// Most AES blocks and packets under one key and direction. Up to here an attacker tells
+/// AES-GCM from an ideal cipher with a probability of at most 2^-57
+/// (draft-irtf-cfrg-aead-limits, the bound openvpn 2.7 uses). Full-size packets reach it
+/// after about a terabyte, long before their ids run out.
+const KEY_USAGE_LIMIT: u64 = 1 << 36;
+/// Usage from which the client asks for a renegotiation.
+const RENEGOTIATE_AT_USAGE: u64 = KEY_USAGE_LIMIT / 8 * 7;
+/// Packets that may fail authentication under one key before it opens nothing more, which
+/// bounds the chance of a forgery.
+const FORGERY_LIMIT: u64 = 1 << 36;
 
 /// One direction's key: cipher key and implicit IV. The implicit IV is zeroized on drop;
 /// ring keeps its expanded AES key schedule in memory it does not zeroize.
@@ -110,7 +120,18 @@ pub(crate) struct DataChannel {
     /// `None`: `DATA_V1` packets.
     peer_id: Option<u32>,
     next_tx_id: u32,
+    /// [`usage`] of everything sealed and opened with this key.
+    tx_usage: u64,
+    rx_usage: u64,
+    /// Packets that failed authentication.
+    forged: u64,
     replay: ReplayWindow,
+}
+
+/// What one packet adds to a key's usage: the blocks of its plaintext, one for the
+/// additional data, and the invocation itself.
+fn usage(plaintext: usize) -> u64 {
+    plaintext.div_ceil(16) as u64 + 2
 }
 
 impl DataChannel {
@@ -141,6 +162,9 @@ impl DataChannel {
             rx,
             peer_id: peer_id.map(|id| id & 0x00ff_ffff),
             next_tx_id: 1,
+            tx_usage: 0,
+            rx_usage: 0,
+            forged: 0,
             replay: ReplayWindow::new(Some(REPLAY_TIME)),
         }
     }
@@ -162,26 +186,32 @@ impl DataChannel {
         if self.peer_id.is_some() { 0 } else { prefix }
     }
 
-    /// True once the next packet id reached [`RENEGOTIATE_AT_PACKET_ID`].
+    /// True once the packet ids or the usage of either direction near their limit. The
+    /// peer's direction counts too: a server without a limit of its own relies on us.
     pub(crate) fn wants_renegotiation(&self) -> bool {
         self.next_tx_id >= RENEGOTIATE_AT_PACKET_ID
+            || self.tx_usage >= RENEGOTIATE_AT_USAGE
+            || self.rx_usage >= RENEGOTIATE_AT_USAGE
+            || self.forged >= FORGERY_LIMIT / 2
     }
 
-    /// True when every packet id is used: [`DataChannel::seal`] fails from now on.
+    /// True when every packet id or the key's usage is spent: [`DataChannel::seal`] fails
+    /// from now on.
     fn exhausted(&self) -> bool {
-        self.next_tx_id == u32::MAX
+        self.next_tx_id == u32::MAX || self.tx_usage >= KEY_USAGE_LIMIT
     }
 
     /// Encrypts `plaintext` into `out` (cleared first). Fails with `TunnelLost` before
-    /// the 32-bit packet id would wrap: the key must not be reused.
+    /// the 32-bit packet id would wrap or the key's usage passes its limit.
     pub(crate) fn seal(&mut self, plaintext: &[u8], out: &mut Vec<u8>) -> Result<(), VpnError> {
         if self.exhausted() {
             return Err(VpnError::TunnelLost(
-                "data channel packet ids exhausted before a renegotiation replaced the key".into(),
+                "data channel key used up before a renegotiation replaced it".into(),
             ));
         }
         let id = self.next_tx_id;
         self.next_tx_id += 1;
+        self.tx_usage += usage(plaintext.len());
         let (prefix, len) = self.prefix();
         let header = len + PACKET_ID;
         out.clear();
@@ -215,6 +245,9 @@ impl DataChannel {
         if !self.replay.check(id, now) {
             return Err(DropReason::Replay);
         }
+        if self.forged >= FORGERY_LIMIT {
+            return Err(DropReason::Auth);
+        }
         let aad = Aad::from(&datagram[self.aad_start(len)..header]);
         let tag = Tag::try_from(&datagram[header..header + TAG]).map_err(|_| DropReason::Header)?;
         let mut buf = datagram[header + TAG..].to_vec();
@@ -222,9 +255,13 @@ impl DataChannel {
             .rx
             .key
             .open_in_place_separate_tag(self.rx.nonce(id), aad, tag, &mut buf, 0..)
-            .map_err(|_| DropReason::Auth)?
+            .map_err(|_| {
+                self.forged += 1;
+                DropReason::Auth
+            })?
             .len();
         buf.truncate(plain_len);
+        self.rx_usage += usage(plain_len);
         self.replay.commit(id, now);
         Ok(if buf == PING_MAGIC {
             Inbound::Ping
@@ -330,15 +367,14 @@ impl DataKeys {
         }
     }
 
-    /// True when the newest key, the one sending ends up on, reached the packet-id
-    /// renegotiation trigger.
+    /// True when the newest key, the one sending ends up on, nears one of its limits.
     pub(crate) fn wants_renegotiation(&self) -> bool {
         self.keys
             .last()
             .is_some_and(DataChannel::wants_renegotiation)
     }
 
-    /// Seals with the send key. A send key whose packet ids are exhausted hands over to
+    /// Seals with the send key. A send key that is used up hands over to
     /// the newest key, when there is a newer one, instead of failing.
     pub(crate) fn seal(&mut self, plaintext: &[u8], out: &mut Vec<u8>) -> Result<(), VpnError> {
         let Some(mut i) = self.position(self.send) else {
@@ -674,5 +710,41 @@ mod tests {
         k.seal(b"x", &mut out).unwrap();
         assert_eq!(split_header(out[0]).1, 1, "exhausted send key hands over");
         assert_eq!(k.send_key_id(), 1);
+    }
+    #[test]
+    fn a_key_near_its_usage_limit_is_replaced_and_never_used_past_it() {
+        let mut k = DataKeys::new(&keys_for(0), Some(7), true);
+        let mut out = Vec::new();
+        k.seal(&[0; 1400], &mut out).unwrap();
+        assert_eq!(k.keys[0].tx_usage, 88 + 2);
+        k.keys[0].tx_usage = RENEGOTIATE_AT_USAGE - 1;
+        assert!(!k.wants_renegotiation());
+        k.seal(b"x", &mut out).unwrap();
+        assert!(k.wants_renegotiation());
+        k.keys[0].tx_usage = KEY_USAGE_LIMIT;
+        let r = k.seal(b"x", &mut out);
+        assert!(matches!(r, Err(VpnError::TunnelLost(_))));
+        k.install(1, &keys_for(1));
+        k.seal(b"x", &mut out).unwrap();
+        assert_eq!(split_header(out[0]).1, 1, "a used up key hands over");
+    }
+
+    #[test]
+    fn received_traffic_and_forgeries_wear_a_key_too() {
+        let now = Instant::now();
+        let mut client = DataKeys::new(&keys_for(0), Some(7), true);
+        let mut server = DataChannel::for_key(0, &keys_for(0), Some(7), false);
+        client.keys[0].rx_usage = RENEGOTIATE_AT_USAGE - 1;
+        client.open(&sealed(&mut server, b"x"), now).unwrap();
+        assert!(client.wants_renegotiation());
+
+        client.keys[0].rx_usage = 0;
+        client.keys[0].forged = FORGERY_LIMIT - 1;
+        let mut forged = sealed(&mut server, b"x");
+        forged[10] ^= 1;
+        assert_eq!(client.open(&forged, now), Err(DropReason::Auth));
+        assert!(client.wants_renegotiation());
+        let genuine = sealed(&mut server, b"x");
+        assert_eq!(client.open(&genuine, now), Err(DropReason::Auth));
     }
 }

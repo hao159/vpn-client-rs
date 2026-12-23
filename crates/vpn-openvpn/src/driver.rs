@@ -1,10 +1,11 @@
 //! Steady-state loop of an established OpenVPN tunnel.
 //!
-//! One task owns the UDP socket, the control channel and the data channel. A single
+//! One task owns the connection to the server, the control channel and the data channel. A single
 //! deadline covers control retransmissions, renegotiation timers, pings, ping-restart
 //! and drop reports; it is checked before every `select!` so a busy packet arm cannot
 //! starve the timers. Channel sends never wait: a full channel drops the packet and the
-//! drop is counted.
+//! drop is counted. While a TCP connection has too much unsent, no packet is taken from
+//! the network stack.
 //!
 //! Renegotiation runs in the control channel; the driver applies the key changes it
 //! reports to the data channel after every control step, and asks for a renegotiation
@@ -13,13 +14,11 @@
 //! `auth-token`, then the latest token, for as long as renegotiations need them, and
 //! drops them with the driver.
 
-use std::io;
 use std::net::IpAddr;
 use std::time::Duration;
 
 use bytes::Bytes;
 use ipnet::IpNet;
-use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -27,6 +26,7 @@ use vpn_core::{Direction, EnginePackets, SessionEvent, VpnError};
 
 use crate::control::{ControlChannel, KeyEvent};
 use crate::data::{DataKeys, Inbound, OCC_EXIT, OCC_MAGIC, PING_MAGIC};
+use crate::link::{Link, LinkEvent};
 use crate::wire;
 
 /// Interval of drop reports.
@@ -34,38 +34,15 @@ const REPORT_INTERVAL: Duration = Duration::from_secs(1);
 /// Receive buffer: one datagram of the largest IP packet plus overhead.
 pub(crate) const BUF_SIZE: usize = vpn_core::MAX_IP_PACKET + 64;
 
-/// Maps a UDP I/O result: errors that ICMP or a local condition can cause are counted
-/// and ignored (`Ok(None)`), as unauthenticated input must not end the tunnel; any
-/// other error ends the caller.
-pub(crate) fn check_io<T>(r: io::Result<T>, transient: &mut u64) -> vpn_core::Result<Option<T>> {
-    match r {
-        Ok(v) => Ok(Some(v)),
-        Err(e) if vpn_core::is_transient_udp_error(&e) => {
-            *transient += 1;
-            Ok(None)
-        }
-        Err(e) => Err(VpnError::Io(e)),
-    }
-}
-
-/// Sends one datagram without waiting, for the best-effort sends on the way out. A direct
-/// non-blocking syscall: tokio's `try_send` refuses without one whenever its cached
-/// readiness says not writable, which would silently drop the exit notification.
-fn send_now(socket: &UdpSocket, datagram: &[u8]) {
-    if let Err(e) = socket2::SockRef::from(socket).send(datagram) {
-        tracing::debug!(error = %e, "best-effort send on exit failed");
-    }
-}
-
-/// Sends every datagram the control channel has ready.
+/// Sends every packet the control channel has ready.
 pub(crate) async fn flush_control(
     control: &mut ControlChannel,
-    socket: &UdpSocket,
+    link: &mut Link,
     now: Instant,
     transient: &mut u64,
 ) -> vpn_core::Result<()> {
     while let Some(d) = control.poll_transmit(now.into_std())? {
-        check_io(socket.send(&d).await, transient)?;
+        link.send(&d, transient).await?;
     }
     Ok(())
 }
@@ -74,8 +51,8 @@ pub(crate) async fn flush_control(
 pub(crate) struct DriverParams {
     pub(crate) control: ControlChannel,
     pub(crate) data: DataKeys,
-    /// UDP socket connected to the server.
-    pub(crate) socket: UdpSocket,
+    /// The connection to the server.
+    pub(crate) link: Link,
     pub(crate) packets: EnginePackets,
     /// Pushed routes plus the tunnel subnet.
     pub(crate) routes: Vec<IpNet>,
@@ -123,15 +100,20 @@ impl State {
         d
     }
 
-    async fn send_data(&mut self, socket: &UdpSocket, plaintext: &[u8]) -> vpn_core::Result<()> {
+    async fn send_data(&mut self, link: &mut Link, plaintext: &[u8]) -> vpn_core::Result<()> {
         self.data.seal(plaintext, &mut self.out)?;
-        check_io(socket.send(&self.out).await, &mut self.transient)?;
+        link.send(&self.out, &mut self.transient).await?;
         self.last_tx = Instant::now();
+        self.renegotiate_worn_key(link).await
+    }
+
+    /// Asks for a renegotiation when the newest data key nears one of its limits.
+    async fn renegotiate_worn_key(&mut self, link: &mut Link) -> vpn_core::Result<()> {
         if self.data.wants_renegotiation() {
+            let now = Instant::now();
             // A no-op while a renegotiation runs.
-            self.control
-                .request_renegotiation(self.last_tx.into_std())?;
-            flush_control(&mut self.control, socket, self.last_tx, &mut self.transient).await?;
+            self.control.request_renegotiation(now.into_std())?;
+            flush_control(&mut self.control, link, now, &mut self.transient).await?;
         }
         Ok(())
     }
@@ -152,7 +134,7 @@ impl State {
 
     async fn timers(
         &mut self,
-        socket: &UdpSocket,
+        link: &mut Link,
         events: &mpsc::Sender<SessionEvent>,
     ) -> vpn_core::Result<()> {
         let now = Instant::now();
@@ -166,11 +148,11 @@ impl State {
         }
         self.control.handle_timeout(now.into_std())?;
         self.apply_key_events();
-        flush_control(&mut self.control, socket, now, &mut self.transient).await?;
+        flush_control(&mut self.control, link, now, &mut self.transient).await?;
         if let Some(p) = self.ping
             && now >= self.last_tx + p
         {
-            self.send_data(socket, &PING_MAGIC).await?;
+            self.send_data(link, &PING_MAGIC).await?;
         }
         if now >= self.next_report {
             for (direction, count) in [
@@ -190,7 +172,7 @@ impl State {
         Ok(())
     }
 
-    async fn inbound(&mut self, socket: &UdpSocket, datagram: &[u8]) -> vpn_core::Result<()> {
+    async fn inbound(&mut self, link: &mut Link, datagram: &[u8]) -> vpn_core::Result<()> {
         let Some(op) = wire::opcode(datagram) else {
             return Ok(());
         };
@@ -202,13 +184,8 @@ impl State {
                 self.last_rx = Instant::now();
             }
             self.apply_key_events();
-            return flush_control(
-                &mut self.control,
-                socket,
-                Instant::now(),
-                &mut self.transient,
-            )
-            .await;
+            return flush_control(&mut self.control, link, Instant::now(), &mut self.transient)
+                .await;
         }
         match self.data.open(datagram, Instant::now().into_std()) {
             Ok(Inbound::Packet(p)) => {
@@ -229,7 +206,7 @@ impl State {
                 self.dropped_in += 1;
             }
         }
-        Ok(())
+        self.renegotiate_worn_key(link).await
     }
 
     /// Plausible, from a routed source, addressed to us.
@@ -243,21 +220,24 @@ impl State {
     }
 
     /// Best-effort OCC exit notification so the server frees the client slot at once
-    /// instead of waiting for ping-restart.
-    fn notify_exit(&mut self, socket: &UdpSocket) {
+    /// instead of waiting for ping-restart. On TCP the end of the stream says the same.
+    fn notify_exit(&mut self, link: &mut Link) {
+        if link.is_stream() {
+            return;
+        }
         let mut exit = OCC_MAGIC.to_vec();
         exit.push(OCC_EXIT);
         if self.data.seal(&exit, &mut self.out).is_ok() {
-            send_now(socket, &self.out);
+            link.send_now(&self.out);
         }
     }
 
-    async fn outbound(&mut self, socket: &UdpSocket, p: &[u8]) -> vpn_core::Result<()> {
+    async fn outbound(&mut self, link: &mut Link, p: &[u8]) -> vpn_core::Result<()> {
         if !self.outbound_allowed(p) {
             self.dropped_out += 1;
             return Ok(());
         }
-        self.send_data(socket, p).await
+        self.send_data(link, p).await
     }
 }
 
@@ -267,7 +247,7 @@ pub(crate) async fn run(params: DriverParams) -> vpn_core::Result<()> {
     let DriverParams {
         control,
         data,
-        socket,
+        mut link,
         packets,
         routes,
         local,
@@ -302,7 +282,7 @@ pub(crate) async fn run(params: DriverParams) -> vpn_core::Result<()> {
     let mut inb = vec![0u8; BUF_SIZE];
     let result = loop {
         if Instant::now() >= st.deadline()
-            && let Err(e) = st.timers(&socket, &events).await
+            && let Err(e) = st.timers(&mut link, &events).await
         {
             break Err(e);
         }
@@ -313,23 +293,23 @@ pub(crate) async fn run(params: DriverParams) -> vpn_core::Result<()> {
                 // Flush what the netstack already queued (typically RSTs).
                 while let Ok(p) = from_netstack.try_recv() {
                     if st.outbound_allowed(&p) && st.data.seal(&p, &mut st.out).is_ok() {
-                        send_now(&socket, &st.out);
+                        link.send_now(&st.out);
                     }
                 }
-                st.notify_exit(&socket);
+                st.notify_exit(&mut link);
                 break Ok(());
             }
-            _ = tokio::time::sleep_until(deadline) => st.timers(&socket, &events).await,
-            r = socket.recv(&mut inb) => match check_io(r, &mut st.transient) {
-                Ok(Some(n)) => st.inbound(&socket, &inb[..n]).await,
-                Ok(None) => Ok(()),
+            _ = tokio::time::sleep_until(deadline) => st.timers(&mut link, &events).await,
+            r = link.recv(&mut inb, &mut st.transient) => match r {
+                Ok(Some(LinkEvent::Packet(n))) => st.inbound(&mut link, &inb[..n]).await,
+                Ok(Some(LinkEvent::Room) | None) => Ok(()),
                 Err(e) => Err(e),
             },
-            p = from_netstack.recv() => match p {
-                Some(p) => st.outbound(&socket, &p).await,
+            p = from_netstack.recv(), if link.has_room() => match p {
+                Some(p) => st.outbound(&mut link, &p).await,
                 None => {
                     // The session retires its netstack before cancelling the tunnel.
-                    st.notify_exit(&socket);
+                    st.notify_exit(&mut link);
                     break Ok(());
                 }
             },
@@ -338,6 +318,7 @@ pub(crate) async fn run(params: DriverParams) -> vpn_core::Result<()> {
             break Err(e);
         }
     };
+    link.close().await;
     let drops = st.control.drops();
     tracing::debug!(
         transient_io = st.transient,
@@ -353,26 +334,4 @@ pub(crate) async fn run(params: DriverParams) -> vpn_core::Result<()> {
         "openvpn driver stopped"
     );
     result
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn transient_errors_are_counted() {
-        let mut n = 0;
-        let r: io::Result<()> = Err(io::ErrorKind::ConnectionRefused.into());
-        assert!(matches!(check_io(r, &mut n), Ok(None)));
-        #[cfg(unix)]
-        {
-            // Protocol unreachable: an ICMP error with no portable ErrorKind.
-            let r: io::Result<()> = Err(io::Error::from_raw_os_error(libc::ENOPROTOOPT));
-            assert!(matches!(check_io(r, &mut n), Ok(None)));
-            n -= 1;
-        }
-        let r: io::Result<()> = Err(io::ErrorKind::InvalidInput.into());
-        assert!(matches!(check_io(r, &mut n), Err(VpnError::Io(_))));
-        assert_eq!(n, 1);
-    }
 }

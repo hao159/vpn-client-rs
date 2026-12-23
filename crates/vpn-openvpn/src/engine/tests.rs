@@ -1,4 +1,4 @@
-//! Engine and driver tests against the in-test server over localhost UDP.
+//! Engine and driver tests against the in-test server over localhost.
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -654,9 +654,18 @@ async fn connect_managed(
     vpn_core::TunnelSession,
     mpsc::UnboundedReceiver<vpn_core::NetstackPackets>,
 ) {
+    manage(engine(pki, addr)).await
+}
+
+async fn manage(
+    engine: OpenVpnEngine,
+) -> (
+    vpn_core::TunnelSession,
+    mpsc::UnboundedReceiver<vpn_core::NetstackPackets>,
+) {
     let (tx, generations) = mpsc::unbounded_channel();
     let session = vpn_core::TunnelSession::connect_managed(
-        Arc::new(engine(pki, addr)),
+        Arc::new(engine),
         vpn_core::SessionOptions::default(),
         Arc::new(Generations(tx)),
     )
@@ -1003,4 +1012,5 @@ async fn wrong_tls_auth_key_direction_times_out_the_connect() {
 }
 
 mod failover;
+mod tcp;
 mod user_auth;

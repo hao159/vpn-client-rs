@@ -64,6 +64,31 @@ pub fn openvpn_packet(data: &[u8]) {
     let _ = ControlPacket::decode(data);
 }
 
+/// The TCP framing: the input's first byte sets the size of the reads. Every packet must
+/// come out whole and in order, whatever the cuts.
+pub fn openvpn_stream(data: &[u8]) {
+    let Some((&chunk, stream)) = data.split_first() else {
+        return;
+    };
+    let mut deframer = crate::link::Deframer::default();
+    let mut out = vec![0u8; 4096];
+    let mut rest = stream;
+    for part in stream.chunks(usize::from(chunk).max(1)) {
+        deframer.push(part);
+        loop {
+            match deframer.next(&mut out) {
+                Ok(Some(n)) => {
+                    assert_eq!(usize::from(u16::from_be_bytes([rest[0], rest[1]])), n);
+                    assert_eq!(rest[2..2 + n], out[..n]);
+                    rest = &rest[2 + n..];
+                }
+                Ok(None) => break,
+                Err(_) => return,
+            }
+        }
+    }
+}
+
 /// Parses `data` as the text of a `PUSH_REPLY` (lossy UTF-8, as the control channel
 /// does before calling the parser), as the first push and as a push after setup.
 pub fn openvpn_push(data: &[u8]) {
@@ -432,6 +457,16 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
         seeds.push(("openvpn_push", reply.into_bytes()));
     }
 
+    // The first byte is the size of the reads.
+    for read_size in [1, 3, 255] {
+        let mut stream = vec![read_size];
+        for packet in [&b"\x38reset"[..], &[7; 300], b"x"] {
+            stream.extend_from_slice(&u16::try_from(packet.len()).unwrap_or(0).to_be_bytes());
+            stream.extend_from_slice(packet);
+        }
+        seeds.push(("openvpn_stream", stream));
+    }
+
     let mut km = vec![0, 0, 0, 0, 2];
     km.extend_from_slice(&[0; 64]);
     km.extend_from_slice(&[0, 2, b'x', 0, 0, 0, 0, 0]);
@@ -496,6 +531,11 @@ mod tests {
     #[test]
     fn push_parse_survives_seeds_and_garbage() {
         run("openvpn_push", openvpn_push);
+    }
+
+    #[test]
+    fn stream_framing_survives_seeds_and_garbage() {
+        run("openvpn_stream", openvpn_stream);
     }
 
     #[test]

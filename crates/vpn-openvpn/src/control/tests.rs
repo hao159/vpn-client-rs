@@ -66,43 +66,31 @@ fn expect_rejected(err: VpnError, needle: &str) {
     }
 }
 
-/// A handshake failure before the server authenticated is retryable, so a forged
-/// handshake record cannot end the session; the reason is kept for the final error.
-fn expect_retryable_before_auth(err: VpnError, needle: &str) {
-    match err {
-        VpnError::Handshake(m) => {
-            assert!(m.contains(needle), "{m}");
-            assert!(m.contains("before the server was authenticated"), "{m}");
-        }
-        other => panic!("expected a retryable Handshake containing {needle}, got {other:?}"),
-    }
-}
-
 #[test]
-fn handshake_signed_by_another_key_is_refused_and_retryable() {
+fn handshake_signed_by_another_key_is_refused_for_good() {
     for versions in [&[&TLS12][..], &[&TLS13][..]] {
         let pki = Pki::new();
         let thief = pki.ca.server();
         let mut c = client(&pki);
         let mut s = TestServer::new(pki.server_config(versions, Some(&thief)));
         let err = run_handshake(&mut c, &mut s, 0, 50).err().unwrap();
-        expect_retryable_before_auth(err, "BadSignature");
+        expect_rejected(err, "BadSignature");
         assert!(s.keys.is_none());
     }
 }
 
 #[test]
-fn tls12_server_without_ems_is_refused_and_retryable() {
+fn tls12_server_without_ems_is_refused_for_good() {
     let pki = Pki::new();
     let mut c = client(&pki);
     let mut s = TestServer::new(pki.server_config(&[&TLS12], None));
     s.strip_ems = true;
     let err = run_handshake(&mut c, &mut s, 0, 50).err().unwrap();
-    expect_retryable_before_auth(err, "ExtendedMasterSecret");
+    expect_rejected(err, "ExtendedMasterSecret");
 }
 
 #[test]
-fn server_from_other_ca_is_refused_and_retryable() {
+fn server_from_other_ca_is_refused_for_good() {
     let pki = Pki::new();
     let other = Pki::new();
     let mut c = client(&pki);
@@ -110,7 +98,7 @@ fn server_from_other_ca_is_refused_and_retryable() {
     let err = run_handshake(&mut c, &mut s, 0, 50).err().unwrap();
     // Both test CAs share a subject name, so webpki finds the wrong issuer and fails
     // on its signature; a differently named CA fails with UnknownIssuer.
-    expect_retryable_before_auth(err, "invalid peer certificate");
+    expect_rejected(err, "invalid peer certificate");
 }
 
 #[test]
@@ -351,7 +339,7 @@ fn push_request_is_retried_until_a_reply_arrives() {
 
 #[test]
 fn key_method_2_layout() {
-    let (m, sent_token) = key_method_2(None, &[9; 112]);
+    let (m, sent_token) = key_method_2(None, &[9; 112], OCC_OPTIONS);
     assert!(!sent_token);
     assert_eq!(&m[..5], &[0, 0, 0, 0, 2]);
     assert_eq!(m[5..5 + 112], [9; 112]);
@@ -394,10 +382,8 @@ fn sanitize_keeps_printable_ascii() {
     assert_eq!(sanitize(&"z".repeat(500)).len(), 128);
 }
 
-/// Before the server has authenticated, a TLS alert may be forged by an on-path
-/// attacker, so it must not end the session without a retry.
-#[test]
-fn alert_before_server_authentication_is_retryable() {
+/// The first error of a client whose server answers its ClientHello with a fatal `alert`.
+fn error_after_alert(alert: u8) -> VpnError {
     let pki = Pki::new();
     let mut c = client(&pki);
     let now = Instant::now();
@@ -409,15 +395,29 @@ fn alert_before_server_authentication_is_retryable() {
         now,
     )
     .unwrap();
-    // Plaintext fatal handshake_failure alert record.
-    let alert = [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28];
-    let err = c
-        .handle_datagram(&raw_with(CONTROL_V1, sid, &[], None, Some(1), &alert), now)
-        .unwrap_err();
+    let alert = [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, alert];
+    c.handle_datagram(&raw_with(CONTROL_V1, sid, &[], None, Some(1), &alert), now)
+        .unwrap_err()
+}
+
+/// A general alert during the handshake says nothing about the credentials.
+#[test]
+fn a_general_alert_during_the_handshake_is_retryable() {
+    let handshake_failure = 40;
+    let err = error_after_alert(handshake_failure);
     assert!(
         matches!(&err, VpnError::Handshake(m) if m.contains("before the server was authenticated")),
         "{err:?}"
     );
+}
+
+/// bad_certificate, unsupported, revoked, expired, unknown, unknown_ca, access_denied and
+/// certificate_required: the server refused our certificate.
+#[test]
+fn an_alert_about_our_certificate_is_final() {
+    for alert in [42, 43, 44, 45, 46, 48, 49, 116] {
+        expect_rejected(error_after_alert(alert), "alert");
+    }
 }
 
 #[test]
@@ -1143,46 +1143,67 @@ mod user_auth;
 mod wrap;
 
 /// MikroTik RouterOS answers the client reset with a `HARD_RESET_SERVER_V2` that carries
-/// no acknowledgement and a separate `ACK_V1` for our message 0, then retransmits the
-/// reset. The ACK pins the session; the retransmitted reset then starts TLS.
+/// no acknowledgement and a separate `ACK_V1` for our message 0, in either order. The ACK
+/// pins the session; TLS starts with the reset, also when it came first and, as over TCP,
+/// only once.
 #[test]
 fn reset_acknowledged_by_a_separate_ack_pins_the_session() {
+    let pki = Pki::new();
+    for reset_first in [true, false] {
+        let mut c = client(&pki);
+        let now = Instant::now();
+        let hello = c.poll_transmit(now).unwrap().unwrap();
+        let local = ControlPacket::decode(&hello).unwrap().session_id;
+        let sid = [0x42; 8];
+        let bare_reset = raw(HARD_RESET_SERVER_V2, sid, &[], None, Some(0));
+        let ack = raw(ACK_V1, sid, &[0], Some(local), None);
+        if reset_first {
+            // The reset alone proves nothing and does not pin.
+            assert!(!c.handle_datagram(&bare_reset, now).unwrap());
+            assert!(c.remote_sid.is_none());
+            assert!(c.poll_transmit(now).unwrap().is_none());
+            c.handle_datagram(&ack, now).unwrap();
+        } else {
+            c.handle_datagram(&ack, now).unwrap();
+            // Only a reset is message 0: a control message in its place does not start TLS.
+            let not_a_reset = raw(CONTROL_V1, sid, &[], None, Some(0));
+            assert!(!c.handle_datagram(&not_a_reset, now).unwrap());
+            assert!(c.poll_transmit(now).unwrap().is_none());
+            c.handle_datagram(&bare_reset, now).unwrap();
+        }
+        assert_eq!(c.remote_sid, Some(sid));
+        // We acknowledge the reset and start TLS on the pinned session.
+        let mut acked = false;
+        let mut client_hello = false;
+        while let Some(d) = c.poll_transmit(now).unwrap() {
+            let p = ControlPacket::decode(&d).unwrap();
+            assert_eq!(p.ack_session_id.unwrap_or(sid), sid);
+            acked |= p.acks.contains(&0);
+            client_hello |= p.opcode == CONTROL_V1;
+        }
+        assert!(
+            acked && client_hello,
+            "acked {acked}, client hello {client_hello}"
+        );
+        assert_eq!(c.drops().foreign_session, 1);
+    }
+}
+
+/// A reset of another session that came before the ACK starts nothing.
+#[test]
+fn an_early_reset_of_another_session_is_dropped() {
     let pki = Pki::new();
     let mut c = client(&pki);
     let now = Instant::now();
     let hello = c.poll_transmit(now).unwrap().unwrap();
     let local = ControlPacket::decode(&hello).unwrap().session_id;
-    let sid = [0x42; 8];
-    let bare_reset = raw(HARD_RESET_SERVER_V2, sid, &[], None, Some(0));
-    // The reset alone proves nothing and does not pin.
-    assert!(!c.handle_datagram(&bare_reset, now).unwrap());
-    assert!(c.remote_sid.is_none());
-    c.handle_datagram(&raw(ACK_V1, sid, &[0], Some(local), None), now)
+    let forged = raw(HARD_RESET_SERVER_V2, [6; 8], &[], None, Some(0));
+    c.handle_datagram(&forged, now).unwrap();
+    c.handle_datagram(&raw(ACK_V1, [0x42; 8], &[0], Some(local), None), now)
         .unwrap();
-    assert_eq!(c.remote_sid, Some(sid));
-    // Only a reset is message 0: a control message in its place does not start TLS.
-    let not_a_reset = raw(CONTROL_V1, sid, &[], None, Some(0));
-    assert!(!c.handle_datagram(&not_a_reset, now).unwrap());
+    assert_eq!(c.remote_sid, Some([0x42; 8]));
     assert!(c.poll_transmit(now).unwrap().is_none());
-    c.handle_datagram(&bare_reset, now).unwrap();
-    // We acknowledge the reset and start TLS on the pinned session.
-    let mut acked = false;
-    let mut client_hello = false;
-    while let Some(d) = c.poll_transmit(now).unwrap() {
-        let p = ControlPacket::decode(&d).unwrap();
-        assert_eq!(p.ack_session_id.unwrap_or(sid), sid);
-        acked |= p.acks.contains(&0);
-        client_hello |= p.opcode == CONTROL_V1;
-    }
-    assert!(
-        acked && client_hello,
-        "acked {acked}, client hello {client_hello}"
-    );
-    assert_eq!(
-        c.drops().foreign_session,
-        2,
-        "the first, unacknowledged reset and the control message"
-    );
+    assert_eq!(c.drops().foreign_session, 2);
 }
 
 /// An ACK can pin only when it acknowledges our reset: not another message, not

@@ -194,7 +194,7 @@ async fn an_unusable_first_address_gives_way_to_the_next() {
     let (ctx, _cancel, mut events) = ctx(Duration::from_secs(10));
     let until = Instant::now() + Duration::from_secs(9);
     let (control, _socket, used) = engine
-        .connect_addresses(&[closed, addr], until, None, &ctx)
+        .connect_addresses(Transport::Udp, &[closed, addr], until, None, &ctx)
         .await
         .unwrap();
     assert!(control.is_established());

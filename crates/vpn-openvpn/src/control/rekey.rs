@@ -243,6 +243,7 @@ impl ControlChannel {
             now,
         )?;
         slot.policy = self.policy;
+        slot.options = self.current.options;
         slot.derivation = self.current.derivation;
         self.rekey.next_key_id = next_key_id(key_id);
         self.rekey.reneg_at = None;
