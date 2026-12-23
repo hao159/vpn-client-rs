@@ -30,8 +30,8 @@ mod der;
 #[doc(hidden)]
 pub mod testing;
 
-/// How a PEM CRL block starts.
-const CRL_BEGIN: &str = "-----BEGIN X509 CRL-----";
+/// How a PEM block starts, up to its label.
+const PEM_BEGIN: &str = "-----BEGIN ";
 
 /// Why CA certificates or CRLs cannot be used. A configuration error.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -48,6 +48,10 @@ pub enum TrustError {
     /// A CRL cannot be used.
     #[error("certificate revocation list unusable: {0}")]
     Crl(webpki::Error),
+    /// A list beside a CA certificate revokes it. As a trust anchor it would be accepted
+    /// all the same, so it must leave the configuration.
+    #[error("a certificate revocation list revokes one of the CA certificates")]
+    RevokedCa,
 }
 
 /// No configured CA certificate is valid now.
@@ -127,8 +131,15 @@ impl TrustStore {
             }
         }
         // The PEM reader skips a block it does not recognize as one, for example an
-        // indented one. A list the caller supplied must not go missing that way.
-        if pem.matches(CRL_BEGIN).count() != crls.len() {
+        // indented one, and one with another label. A list the caller supplied must not go
+        // missing that way.
+        let supplied = pem
+            .split(PEM_BEGIN)
+            .skip(1)
+            .filter_map(|block| block.split("-----").next())
+            .filter(|label| label.contains("CRL"))
+            .count();
+        if supplied != crls.len() {
             return Err(TrustError::Pem);
         }
         Self::new(certs.iter().map(Vec::as_slice), crls)
@@ -153,8 +164,10 @@ impl TrustStore {
         certs: impl IntoIterator<Item = &'a [u8]>,
         crls: Vec<Vec<u8>>,
     ) -> Result<Self, TrustError> {
+        let certs: Vec<_> = certs.into_iter().collect();
         let anchors = certs
-            .into_iter()
+            .iter()
+            .copied()
             .map(|der| {
                 let cert = CertificateDer::from(der);
                 let anchor = webpki::anchor_from_trusted_cert(&cert)
@@ -182,10 +195,45 @@ impl TrustStore {
             })
             .collect::<Result<Vec<_>, _>>()?;
         dated.sort_by_key(|(issued, _)| std::cmp::Reverse(issued.as_secs()));
-        Ok(Self {
+        let store = Self {
             anchors,
             crls: dated.into_iter().map(|(_, crl)| crl).collect(),
-        })
+        };
+        for cert in certs {
+            match store.check_listed(cert) {
+                Ok(()) => {}
+                Err(webpki::Error::CertRevoked) => return Err(TrustError::RevokedCa),
+                Err(e) => return Err(TrustError::Crl(e)),
+            }
+        }
+        Ok(store)
+    }
+
+    /// Refuses the DER certificate `cert` if any list of its issuer names it. webpki
+    /// consults one list for each certificate: with partitioned lists that can be one
+    /// whose scope leaves the certificate out.
+    fn check_listed(&self, cert: &[u8]) -> Result<(), webpki::Error> {
+        let (issuer, serial) = der::issuer_and_serial(cert).ok_or(webpki::Error::BadDer)?;
+        for (crl, _) in self.crls.iter().filter(|(crl, _)| crl.issuer() == issuer) {
+            if crl.find_serial(serial)?.is_some() {
+                return Err(webpki::Error::CertRevoked);
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Self::check_listed`] for a leaf that webpki accepted, and for every certificate
+    /// sent with it, whether the accepted chain used it or not.
+    fn check_all_listed(
+        &self,
+        leaf: &[u8],
+        intermediates: &[CertificateDer<'_>],
+    ) -> Result<(), webpki::Error> {
+        if self.crls.is_empty() {
+            return Ok(());
+        }
+        self.check_listed(leaf)?;
+        intermediates.iter().try_for_each(|c| self.check_listed(c))
     }
 
     /// Every trust anchor, valid now or not.
@@ -218,7 +266,7 @@ impl TrustStore {
     /// left to the caller.
     pub fn verify(
         &self,
-        cert: &EndEntityCert<'_>,
+        cert: &CertificateDer<'_>,
         algorithms: &[&dyn SignatureVerificationAlgorithm],
         intermediates: &[CertificateDer<'_>],
         now: UnixTime,
@@ -234,17 +282,22 @@ impl TrustStore {
                 .with_expiration_policy(ExpirationPolicy::Enforce)
                 .build()
         });
-        cert.verify_for_usage(
-            algorithms,
-            &anchors,
-            intermediates,
-            now,
-            usage,
-            revocation,
-            None,
-        )
-        .map(drop)
-        .map_err(VerifyError::Certificate)
+        EndEntityCert::try_from(cert)
+            .and_then(|parsed| {
+                parsed
+                    .verify_for_usage(
+                        algorithms,
+                        &anchors,
+                        intermediates,
+                        now,
+                        usage,
+                        revocation,
+                        None,
+                    )
+                    .map(drop)
+            })
+            .and_then(|()| self.check_all_listed(cert, intermediates))
+            .map_err(VerifyError::Certificate)
     }
 }
 
@@ -311,13 +364,21 @@ impl ServerCertVerifier for ServerVerifier {
         };
         // The builder checks the whole chain and refuses an unknown status by default, but
         // ignores nextUpdate unless told.
-        WebPkiServerVerifier::builder_with_provider(Arc::new(roots), self.provider.clone())
-            .with_crls(self.store.crls.iter().map(|(_, der)| der.clone()))
-            .enforce_revocation_expiration()
-            .build()
-            .map_err(|e| rustls::Error::from(CertificateError::Other(OtherError(Arc::new(e)))))?
-            .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
-            .map_err(as_certificate_error)
+        let verified =
+            WebPkiServerVerifier::builder_with_provider(Arc::new(roots), self.provider.clone())
+                .with_crls(self.store.crls.iter().map(|(_, der)| der.clone()))
+                .enforce_revocation_expiration()
+                .build()
+                .map_err(|e| rustls::Error::from(CertificateError::Other(OtherError(Arc::new(e)))))?
+                .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+                .map_err(as_certificate_error)?;
+        self.store
+            .check_all_listed(end_entity, intermediates)
+            .map_err(|e| match e {
+                webpki::Error::CertRevoked => CertificateError::Revoked,
+                e => CertificateError::Other(OtherError(Arc::new(e))),
+            })?;
+        Ok(verified)
     }
 
     fn verify_tls12_signature(

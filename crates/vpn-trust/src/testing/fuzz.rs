@@ -17,7 +17,10 @@ pub fn trust_bundle(data: &[u8]) {
         let _ = store.check_validity(UnixTime::now());
     }
     if let Ok(store) = TrustStore::from_pem(&pem) {
-        assert_eq!(store.crls.len(), pem.matches(crate::CRL_BEGIN).count());
+        assert_eq!(
+            store.crls.len(),
+            pem.matches("-----BEGIN X509 CRL-----").count()
+        );
     }
 }
 
@@ -35,7 +38,8 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
     let (expired, _) = authority(2020);
     let (late, _) = authority(2060);
     let empty = super::crl(&issuer, &[], 5);
-    let listed = super::crl(&issuer, &[ca.der(), late.der()], -5);
+    // The PEM bundle below holds the certificate this one revokes, and is refused for it.
+    let listed = super::crl(&issuer, &[late.der()], -5);
     let (empty_pem, listed_pem) = (
         empty.pem().expect("PEM of a CRL"),
         listed.pem().expect("PEM of a CRL"),

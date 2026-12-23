@@ -11,7 +11,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::time::timeout;
 use tokio_rustls::{TlsConnector, client::TlsStream};
 use vpn_trust::{TrustStore, server_verifier};
-use webpki::{EndEntityCert, KeyUsage};
+use webpki::KeyUsage;
 
 use super::{CONNECT_REQUEST, Call, Event, Zeroizing, packet_len};
 
@@ -137,11 +137,14 @@ async fn read_head(stream: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8>> {
 pub(crate) fn validate_response(buf: &[u8]) -> Result<()> {
     let mut slots = [httparse::EMPTY_HEADER; 32];
     let mut res = httparse::Response::new(&mut slots);
-    if res.parse(buf) != Ok(httparse::Status::Complete(buf.len()))
-        || res.version != Some(1)
-        || res.code != Some(200)
-    {
+    if res.parse(buf) != Ok(httparse::Status::Complete(buf.len())) || res.version != Some(1) {
         return Err(Error::from(BAD));
+    }
+    match res.code {
+        Some(200) => {}
+        // The web front end is up before the service behind it, as after a restart.
+        Some(502..=504) => return Err(Error::from(std::io::ErrorKind::ConnectionAborted)),
+        _ => return Err(Error::from(BAD)),
     }
     let mut length = false;
     for header in res.headers {
@@ -222,10 +225,9 @@ async fn call<S: AsyncRead + AsyncWrite + Unpin>(
     // Rustls has already verified TLS, the configured CA, revocation and hostname. In
     // addition require an explicit ServerAuth EKU, not an omitted extension.
     const SERVER_AUTH: &[u8] = &[0x2b, 6, 1, 5, 5, 7, 3, 1];
-    let certificate = EndEntityCert::try_from(leaf).map_err(|_| Error::from(BAD))?;
     trust
         .verify(
-            &certificate,
+            leaf,
             webpki::ALL_VERIFICATION_ALGS,
             intermediates,
             UnixTime::now(),
@@ -503,6 +505,18 @@ mod tests {
             "HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551615\r\nContent-Length: 18446744073709551615\r\n\r\n",
         ] {
             assert!(validate_response(response.as_bytes()).is_err());
+        }
+        // Only these say that the service behind the front end is not up yet.
+        for (code, kind) in [
+            (401, BAD),
+            (403, BAD),
+            (500, BAD),
+            (502, ErrorKind::ConnectionAborted),
+            (503, ErrorKind::ConnectionAborted),
+        ] {
+            let response = format!("HTTP/1.1 {code} No\r\nContent-Length: 0\r\n\r\n");
+            let refused = validate_response(response.as_bytes()).unwrap_err();
+            assert_eq!(refused.kind(), kind, "{code}");
         }
     }
 }

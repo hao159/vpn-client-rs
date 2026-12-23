@@ -95,7 +95,7 @@ fn check(
     intermediates: &[CertificateDer<'_>],
 ) -> Result<(), VerifyError> {
     let direct = TrustStore::from_pem(pem).unwrap().verify(
-        &EndEntityCert::try_from(leaf).unwrap(),
+        leaf,
         provider().signature_verification_algorithms.all,
         intermediates,
         UnixTime::now(),
@@ -190,6 +190,45 @@ fn the_newest_crl_of_an_issuer_decides_whatever_the_order() {
     check(&format!("{pem}{stale}{good}"), &leaf, &[]).unwrap();
 }
 
+/// A list of one partition is the newest but says nothing about the certificate; another
+/// list revokes it.
+#[test]
+fn a_newer_partition_does_not_hide_a_revocation() {
+    let ca = Ca::new("ca");
+    let leaf = ca.leaf();
+    let pem = ca.cert.pem();
+    let partition = |revoked: &[&[u8]], days| {
+        testing::partitioned_crl(&ca.issuer, revoked, days, "http://crl.test/1")
+            .pem()
+            .unwrap()
+    };
+    check(&format!("{pem}{}", partition(&[], 7)), &leaf, &[]).unwrap();
+    for revoking in [ca.crl(&[&leaf], 5), partition(&[&leaf], 5)] {
+        let bundle = format!("{pem}{}{revoking}", partition(&[], 7));
+        assert_eq!(refusal(&bundle, &leaf, &[]), Error::CertRevoked);
+        assert!(matches!(
+            check_named(&bundle, &leaf, &[], NAME),
+            Err(rustls::Error::InvalidCertificate(CertificateError::Revoked))
+        ));
+    }
+}
+
+/// As a trust anchor, an intermediate CA ends the chain before webpki looks at its status.
+#[test]
+fn a_bundle_with_a_revoked_ca_is_refused() {
+    let root = Ca::new("root");
+    let sub = root.intermediate("sub");
+    let bundle = |root_crl: String| {
+        let (root, sub_crl) = (root.cert.pem(), sub.crl(&[], 5));
+        TrustStore::from_pem(&format!("{root}{}{root_crl}{sub_crl}", sub.cert.pem()))
+    };
+    bundle(root.crl(&[], 5)).unwrap();
+    assert_eq!(
+        bundle(root.crl(&[sub.cert.der()], 5)).unwrap_err(),
+        TrustError::RevokedCa
+    );
+}
+
 #[test]
 fn a_ca_outside_its_validity_is_refused() {
     for (from, to) in [(-10, -1), (1, 10)] {
@@ -251,7 +290,8 @@ fn an_unusable_crl_is_never_ignored() {
     let indented = good.replace("-----BEGIN", " -----BEGIN");
     let unterminated = good.replace("-----END X509 CRL-----", "");
     let swallowed = format!("{unterminated}{pem}");
-    for bad in [&indented, &unterminated, &swallowed] {
+    let relabelled = good.replace("X509 CRL", "CRL");
+    for bad in [&indented, &unterminated, &swallowed, &relabelled] {
         assert_eq!(
             TrustStore::from_pem(&format!("{pem}{bad}")).unwrap_err(),
             TrustError::Pem
@@ -281,7 +321,7 @@ fn der_crls_follow_the_ca() {
         TrustStore::from_der(&append_crls(der, crls).unwrap())
             .unwrap()
             .verify(
-                &EndEntityCert::try_from(&leaf).unwrap(),
+                &leaf,
                 webpki::ALL_VERIFICATION_ALGS,
                 &[],
                 UnixTime::now(),
@@ -323,7 +363,7 @@ fn validity_and_serial_match_the_certificate() {
     let near =
         |time: UnixTime, days: i64| (time.as_secs() as i64 - (now + days * 86_400)).abs() < 60;
     assert!(near(from, -3) && near(to, 4), "{from:?} {to:?}");
-    assert!(der::serial(ca.cert.der()).is_some_and(|s| !s.is_empty()));
+    assert!(der::issuer_and_serial(ca.cert.der()).is_some_and(|(_, s)| !s.is_empty()));
 }
 
 /// A version 1 certificate has no version field, which shifts the validity.

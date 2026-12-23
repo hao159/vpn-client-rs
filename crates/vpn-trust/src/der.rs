@@ -79,10 +79,12 @@ pub(crate) fn this_update(crl: &[u8]) -> Option<UnixTime> {
     Some(time(rest)?.0)
 }
 
-/// The contents of a certificate's serial number.
-#[cfg(any(test, feature = "testing"))]
-pub(crate) fn serial(cert: &[u8]) -> Option<&[u8]> {
-    Some(expect(from_serial(cert)?, INTEGER)?.0)
+/// The contents of a certificate's issuer name and serial number, which together name it
+/// in a revocation list.
+pub(crate) fn issuer_and_serial(cert: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (serial, rest) = expect(from_serial(cert)?, INTEGER)?;
+    let (_signature, rest) = expect(rest, SEQUENCE)?;
+    Some((expect(rest, SEQUENCE)?.0, serial))
 }
 
 /// Reads a Time in the only forms RFC 5280 §4.1.2.5 allows: UTCTime `YYMMDDHHMMSSZ` and

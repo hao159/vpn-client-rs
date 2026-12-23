@@ -328,7 +328,7 @@ fn qualify_leaf(
     trust
         .store
         .verify(
-            &cert,
+            der,
             webpki::ALL_VERIFICATION_ALGS,
             intermediates,
             now,

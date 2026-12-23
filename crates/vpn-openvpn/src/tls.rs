@@ -116,7 +116,7 @@ impl ServerVerifier {
     ) -> Result<(), VerifyError> {
         let cert = EndEntityCert::try_from(end_entity).map_err(|_| VerifyError::Encoding)?;
         self.trust.verify(
-            &cert,
+            end_entity,
             self.algs.all,
             intermediates,
             now,

@@ -223,6 +223,19 @@ fn checks_pem_types_counts_key_pair_and_size_before_connect() {
         assert!(refusal.contains("gateway_ca_file"), "{refusal}");
         assert!(refusal.contains(reason), "{refusal}");
     }
+    // The reader skips a marker that does not start a line, as when a file without a final
+    // newline comes first. The list must not go missing with it.
+    let list = ca_text.replace("CERTIFICATE", "X509 CRL");
+    for joined in [
+        format!("{}{list}", ca_text.trim_end()),
+        format!("{ca_text} {list}"),
+        format!("{ca_text}\u{feff}{list}"),
+    ] {
+        fs::write(&https, joined).unwrap();
+        let refusal = refusal(&dir);
+        assert!(refusal.contains("gateway_ca_file"), "{refusal}");
+        assert!(refusal.contains("unexpected"), "{refusal}");
+    }
     fs::write(&https, &ca).unwrap();
 
     let key = dir.path().join("client.key");
