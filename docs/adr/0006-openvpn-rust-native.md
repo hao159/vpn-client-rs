@@ -87,3 +87,13 @@ The defaults above are unchanged: TLS 1.2 only with the Extended Master Secret, 
 - `openvpn-tls1-prf-data-keys` accepts data keys from the TLS 1.0 PRF over the key method 2 random values when the server does not offer TLS-EKM. With a server that offers TLS-EKM, the client still uses it, also when the other opt-in let a handshake without EMS through; [ADR 0013](0013-secure-by-default-compatibility-by-opt-in.md#tls-ekm-without-the-extended-master-secret) gives the reasons.
 
 RouterOS 7.24.8 needs both. Allowing one does not allow the other, neither is tried as a fallback, and the session reports each one it used as a `SecurityWarning`.
+
+## Amendment, 2026-12-22: TCP transport
+
+- A remote written `tcp://host:port` uses openvpn's TCP framing: a 16-bit length before each packet. Plain `host:port` stays UDP. The client never changes the transport by itself; a list of remotes may hold both.
+- Only `crates/vpn-openvpn/src/link.rs` knows the transport. The control channel, TLS, key derivation, data channel and renegotiation are the same code, except that the options string names TCP and that no exit notification is sent, because the end of the connection says it.
+- Unsent bytes are bounded. Above 64 KiB the driver stops taking packets from the tunnel's stack, whose TCP then slows down; control packets still pass, up to 256 KiB. A length of zero or above the buffer ends the connection.
+- A tunnel over TCP carries TCP inside TCP. On a lossy path both retransmit, so UDP stays the recommendation.
+- RouterOS sends its reset before it acknowledges the client's. Over UDP the client waited for the retransmission; over TCP there is none. The client keeps one such reset and uses it only after an acknowledgement has proven the session.
+
+Data keys are renegotiated at 7/8 of 2^36 AES blocks and packets and never used beyond that number; a key that failed to authenticate 2^36 packets ends the tunnel. A server certificate that fails validation is a final refusal, no longer a retryable error.

@@ -73,6 +73,12 @@ This is the starting packet for a human security reviewer of version 0.1.0. Each
 - Reconnecting with a new address: `crates/vpn-core/src/session.rs`, `crates/vpn-client/src/client.rs`, `session.rs`.
 - The agent reviews: [OpenVPN](../plans/reports/261222-0231-security-review-openvpn-legacy.md), [PPP and SSTP](../plans/reports/261222-0231-security-review-ppp-sstp.md), [IKEv2 and the policy](../plans/reports/261222-0231-security-review-ikev2-policy.md), [IKEv1 and L2TP](../plans/reports/261222-0231-security-review-ikev1-l2tp.md), and [the fixes and the reconnect option](../plans/reports/261222-1130-security-review-reconnect-and-fixes.md).
 
+### I. Trust store, OpenVPN over TCP and recoveries (added 2026-12-22)
+
+- CA certificates and CRLs for every verifier: `crates/vpn-trust`, with its own DER reader for validity dates; how each engine maps its refusals.
+- OpenVPN: stream framing and send limits `crates/vpn-openvpn/src/link.rs`, the reset kept before the session is known and the error classes in `control.rs`, usage limits in `data.rs` and `driver.rs`.
+- Recoveries: `crates/vpn-core/src/recovery.rs`, `session.rs` (`supervise_managed`), and which engine errors mean `TunnelLost`, `ServerClosed` or `Rejected`.
+
 ## Testing behind this review
 
 - **Fuzzing:** 38 cargo-fuzz targets, one per parser plus the netstack ingress path. The first 22 each ran for 30 minutes on 2026-12-09 with no crash, timeout or out-of-memory input. Results per target are in `plans/reports/261209-fuzz-campaign.md`. The five targets added or extended for production OpenVPN and IPsec (`openvpn_control_auth`, `openvpn_static_key`, `ike_create_child_sa`, `ovpn_import`, `profile_toml`) ran 30 minutes each on 2026-12-11, also with no finding; see `plans/reports/security-review-261211-m7.md`. Before 0.1.0, the nine targets added for SSTP, CSTP, L2TP, PPP EAP-TLS and transport-mode ESP, plus `esp_open`, `ike_auth_reply` and `profile_toml`, ran 30 minutes each on 2026-12-16/17 with no finding; see `plans/reports/261217-0116-fuzz-campaign-0-1-0.md`. CI replays the committed corpora on every pull request and fuzzes each target for 10 minutes weekly (`.github/workflows/fuzz.yml`). `ikev1_message` (2026-12-21) and `ppp_chap` (2026-12-22) have had no 30-minute run.

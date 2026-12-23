@@ -79,7 +79,7 @@ Field rules come from [`profile/openvpn.rs`](../../crates/vpn-client/src/profile
 
 | Field | Required | Meaning |
 | --- | --- | --- |
-| `remotes` | yes | 1 to 8 server UDP endpoints as `host:port` (`[v6]:port` for an IPv6 literal), tried in order. Host names are resolved on each connect attempt by the operating system's resolver. |
+| `remotes` | yes | 1 to 8 server endpoints, tried in order: `host:port` for UDP, `tcp://host:port` for TCP (`[v6]:port` for an IPv6 literal). Prefer UDP; TCP is for networks that block it, and is slow on lossy paths. Host names are resolved on each connect attempt by the operating system's resolver. |
 | `ca_file` | yes | PEM certificate(s) of the CA that signed the server certificate; the system trust store is never used. May also hold [revocation lists](#certificate-revocation-lists). |
 | `cert_file`, `key_file` | together | The PEM client certificate chain and its private key (secret). Omit both for a server with `verify-client-cert none`, which then needs `user_auth`. |
 | `verify_x509_name` | with `user_auth` | The common name the server certificate must carry (openvpn `verify-x509-name <name> name`). Without it, any server certificate from the CA is accepted, so a profile that sends a password is refused unless it sets `insecure_any_server_name = true`. |
@@ -98,8 +98,8 @@ Field rules come from [`profile/openvpn.rs`](../../crates/vpn-client/src/profile
 
 | Directive | Becomes |
 | --- | --- |
-| `client`, `pull`, `tls-client`, `nobind`, `dev tun`, `proto udp`/`udp4`/`udp6` | Accepted; the client is always a UDP tun client. |
-| `remote host [port] [udp*]` (1 to 8, in order), `port` | `remotes`; a remote without a port takes `port`, default 1194. An IPv6 literal becomes `[v6]:port`. |
+| `client`, `pull`, `tls-client`, `nobind`, `dev tun` | Accepted; the client is always a tun client. |
+| `remote host [port] [udp*\|tcp*]` (1 to 8, in order), `port`, `proto` | `remotes`; a remote without a port takes `port`, default 1194, and one without a transport takes `proto`, default UDP. An IPv6 literal becomes `[v6]:port`. |
 | `ca`, `cert`, `key`, `tls-crypt` (inline block or file) | `ca_file`, `cert_file`, `key_file`, `tls_crypt_key_file`, written as `<name>.ca.crt`, `<name>.crt`, `<name>.key`, `<name>.tc.key`. Without `cert` and `key` the profile has no client certificate. |
 | `tls-auth` with key direction 1 (on its line or as `key-direction 1`), `auth` | `tls_auth_key_file` (`<name>.ta.key`) and `tls_auth_digest` (SHA1, SHA256 or SHA512). Key direction 0, or none, is refused. Without `tls-auth`, `auth` and `key-direction` are ignored with a warning. |
 | `verify-x509-name <name> name` | `verify_x509_name`. |
@@ -109,7 +109,7 @@ Field rules come from [`profile/openvpn.rs`](../../crates/vpn-client/src/profile
 | `auth-user-pass [file]` | `[openvpn.user_auth]` with the file's first line as `username` (or `--username`), and no `password_file`. |
 | `auth-nocache`, `reneg-sec`, `tun-mtu` | Accepted; `reneg_sec` and `mtu`. |
 | `keepalive`, `explicit-exit-notify`, `persist-*`, `resolv-retry`, `verb`, `mute`, `mute-replay-warnings`, `sndbuf`, `rcvbuf`, `allow-compression`, `comp-lzo no`, `compress` [`stub`/`stub-v2`], `setenv` (other than `setenv opt`); scripts and hooks: `script-security`, `up`, `down`, `down-pre`, `up-delay`, `up-restart`, `route-up`, `route-pre-down`, `ipchange`, `plugin` | Ignored with a warning: they have no effect on an in-process client, which runs no scripts. A server that uses compression framing is refused at connect. |
-| `proto tcp*`, `dev tap`, `tls-crypt-v2`, `secret`, `<connection>`, `http-proxy*`, `socks-proxy*`, `pkcs11-*`, `pkcs12`, `cryptoapicert`, `static-challenge`, compression with an algorithm, `verify-x509-name` with the type `subject` (the default) or `name-prefix`, push-only options (`ifconfig`, `route-gateway`, `peer-id`, `auth-token`, ...) | Refused by name. |
+| `proto tcp-server`, `dev tap`, `tls-crypt-v2`, `secret`, `<connection>`, `http-proxy*`, `socks-proxy*`, `pkcs11-*`, `pkcs12`, `cryptoapicert`, `static-challenge`, compression with an algorithm, `verify-x509-name` with the type `subject` (the default) or `name-prefix`, push-only options (`ifconfig`, `route-gateway`, `peer-id`, `auth-token`, ...) | Refused by name. |
 | `redirect-gateway`, `route`, `route-ipv6`, `dhcp-option`, `pull-filter`, `route-nopull`, `block-outside-dns` | Refused by name, even under `setenv opt` or `ignore-unknown-option`: routes and DNS servers come only from the server's push and the profile, and the client never changes the host's. |
 | Anything else | Refused, unless `ignore-unknown-option <directive>` or `setenv opt <directive>` covers it; then ignored with a warning. Neither covers a security setting (`verify-*`, `remote-cert-*`, `tls-*`, `auth-user-pass`, `cipher`, `data-ciphers*`, `ca`, `cert`, `key`, `auth`, `key-direction`, ...), which stays refused. |
 
@@ -314,6 +314,24 @@ accept_new_address = true
 It applies to OpenVPN, IPsec, SSTP and L2TP profiles; a WireGuard profile states its
 own addresses and refuses the key. What the application sees is in the
 [library guide](library.md#a-new-address-after-a-reconnect).
+
+## Reconnecting
+
+Any profile may say what happens after an established tunnel is lost. Without this table the CLI reconnects with three attempts for each loss, and the library does what the application chose.
+
+```toml
+[reconnect]
+max_attempts = 10          # failed attempts in a row before giving up
+initial_backoff_secs = 1   # delay after the first failure; doubles
+max_backoff_secs = 30
+jitter_percent = 50        # up to this share is taken off each delay at random
+timeout_secs = 300         # limit for one recovery; 0 for none
+after_server_close = false # also return after the server ended the tunnel in order
+```
+
+The values shown are the defaults. `enabled = false` turns reconnecting off. The table goes after the protocol's tables or before them, not inside.
+
+A wrong password, a certificate that fails its checks or a refusal by a security policy always ends the session. `after_server_close` helps with an SSTP server that restarts, but the client then also returns after an administrator disconnected it, as long as its login is still accepted.
 
 ## Paths and password files
 

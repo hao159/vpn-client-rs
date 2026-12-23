@@ -143,7 +143,24 @@ Run it: `cargo run -p vpn-client-rs --example session_events -- <profiles-dir> <
   - A reconnect that negotiates a different address, routes, DNS servers or MTU ends the session as `Failed`, with a warning that the negotiated configuration changed, unless you accept [a new address](#a-new-address-after-a-reconnect).
   - A reconnect that needs a prompt the user dismisses ends as `Failed` with a warning naming the dismissed prompt; disconnecting during the reconnect still ends as `Disconnected`.
   - WireGuard rebinding is verified live on Linux (`live_session_rebind`, [M1 interop](../reports/interop-wireguard-m1-2026-12.md)); OpenVPN and IPsec have [Linux rebind results](../reports/interop-openvpn-ipsec-m7-2026-12.md) for ping restart and authentication lifetime, respectively.
-- The CLI daemon and `vpn-client proxy --foreground` use `connect_rebinding` for the three CLI protocols: WireGuard, OpenVPN and IPsec.
+- The CLI daemon and `vpn-client proxy --foreground` use `connect_rebinding` where the protocol supports it, or what the profile's [`[reconnect]` table](profiles.md#reconnecting) says.
+
+### Limits for reconnecting
+
+`connect_with_recovery` takes a `RecoveryPolicy` for tunnels lost after the first connect:
+
+```rust
+let mut policy = RecoveryPolicy::default(); // 10 attempts, 1 s to 30 s, 5 minutes
+policy.max_attempts = 20;
+policy.timeout = Some(Duration::from_secs(900));
+let session = VpnClient::new().connect_with_recovery(config, options, policy).await?;
+```
+
+- `ReconnectAttemptFailed`, `Reconnected` and `TunnelLost` follow a recovery. `ReconnectStopped { cause, reason }` comes after the state `Failed`: `Refused`, `ServerClosed`, `ConfigurationChanged`, `AttemptsExhausted`, `TimedOut`, `PromptDismissed` or `Internal`.
+- A tunnel lost within `max_backoff` counts as a failed attempt of the same recovery.
+- `after_server_close` also reconnects after an orderly disconnect from an SSTP or CSTP gateway (`VpnError::ServerClosed`). It is off, because an administrator who removes a user looks the same as a restart.
+- Refused logins, failed certificate checks and security policy refusals are never retried.
+- `disconnect` and the parent token end a recovery at any point.
 
 ### A new address after a reconnect
 

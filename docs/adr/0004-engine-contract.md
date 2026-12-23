@@ -54,3 +54,14 @@ A rebinding session used to end as `Failed` whenever a reconnect negotiated anot
 - The new configuration becomes current in the same step that makes the session `Connected`. `SessionEvent::TunnelConfigChanged` with the old and the new configuration comes just before that state change. An unchanged configuration is silent.
 - When a replacement cannot be used, its tunnel and stack are dropped together, nothing is announced, and the retry policy decides what follows. There is no return to the old address: the server has already given it up.
 - Name lookups use the DNS servers of the tunnel they run on.
+
+## Amendment, 2026-12-22: a policy for recoveries
+
+`ReconnectPolicy` had one set of numbers for the first connect and for every lost tunnel, no time limit and no jitter, and gave every loss its full number of attempts. Its fields are public and callers write it as a literal, so a new field would break them. A second type governs recoveries alone:
+
+- `TunnelSession::connect_managed_with` and `VpnClient::connect_with_recovery` take a `RecoveryPolicy`: attempts, first and longest delay, jitter, a time limit, and whether to return after an orderly server close. `connect` still never reconnects, and `connect_rebinding` behaves as before.
+- A recovery lasts until a tunnel has stayed up for `max_backoff`. Tunnels lost sooner use up attempts, so a server that accepts and drops the client cannot hold it in a loop.
+- `VpnError::Rejected` ends a recovery at once: refused credentials, failed certificate or identity checks, and security policy refusals. An engine must report these with it, and anything another attempt may cure with another error.
+- `VpnError::ServerClosed` is new, for a tunnel the server ended in order (SSTP Call Disconnect, CSTP disconnect). It ends the session unless `after_server_close` is set, because a client cannot tell a restart from an administrator who removes the user. With the option the client logs in again in full, and a removed user is refused there.
+- Events name the loss, each failed attempt with the delay that follows, the new tunnel with its downtime, and the kind of reason a session gave up for.
+- Between two tunnels the session has no stack. Its sockets and lookups fail; none can leave outside the tunnel.
