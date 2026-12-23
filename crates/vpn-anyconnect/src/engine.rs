@@ -9,7 +9,7 @@ use std::{
 
 use ipnet::{Ipv4Net, Ipv6Net};
 use ring::hmac;
-use rustls::{RootCertStore, pki_types::CertificateDer};
+use rustls::pki_types::UnixTime;
 use tokio::{
     net::TcpStream,
     sync::mpsc::error::TrySendError,
@@ -20,6 +20,7 @@ use vpn_core::{
     ProtocolKind, SessionEvent, TunnelConfig, VpnEngine, VpnError, inbound_allowed, ipv4_source,
     outbound_allowed, packet_channel,
 };
+use vpn_trust::{TrustStore, append_crls};
 use zeroize::Zeroizing;
 
 use crate::{Channel, Connect, Event, Outbound, TransportError, policy};
@@ -91,6 +92,7 @@ pub struct AnyConnectConfig {
     refresh: Option<Refresh>,
     // Boxed: the HMAC key would otherwise dominate the size of `ConnectConfig`.
     used: Box<Used>,
+    /// The CA certificate, followed by its revocation lists if there are any.
     ca_der: Vec<u8>,
     allow: Vec<Ipv4Net>,
     allow6: Vec<Ipv6Net>,
@@ -116,9 +118,8 @@ impl AnyConnectConfig {
         if endpoint.ip().is_unspecified() || endpoint.ip().is_multicast() {
             return Err(VpnError::Config("invalid CSTP TCP endpoint".into()));
         }
-        RootCertStore::empty()
-            .add(CertificateDer::from(ca_der.as_slice()))
-            .map_err(|_| VpnError::Config("invalid CSTP CA certificate".into()))?;
+        TrustStore::from_der(&ca_der)
+            .map_err(|e| VpnError::Config(format!("invalid CSTP CA certificate: {e}")))?;
         policy::validate(&allowed_routes)?;
         Ok(Self {
             endpoint,
@@ -130,6 +131,17 @@ impl AnyConnectConfig {
             allow: allowed_routes,
             allow6: Vec::new(),
         })
+    }
+
+    /// Add DER certificate revocation lists. With at least one, every certificate of
+    /// the gateway's chain needs a list of its issuer that is not past its nextUpdate
+    /// and does not name it; an unknown status refuses the gateway. An unusable list is
+    /// a configuration error. The lists are never refreshed: to use new ones,
+    /// disconnect and connect with a new configuration.
+    pub fn with_crls(mut self, crls: Vec<Vec<u8>>) -> Result<Self, VpnError> {
+        self.ca_der = append_crls(&self.ca_der, crls)
+            .map_err(|e| VpnError::Config(format!("invalid CSTP revocation list: {e}")))?;
+        Ok(self)
     }
 
     /// Opt into a dual-stack tunnel. Require an IPv6 assignment, an MTU
@@ -252,6 +264,12 @@ impl VpnEngine for AnyConnectEngine {
             return Err(VpnError::Config("empty CSTP packet queue".into()));
         }
         let attempt = &self.config;
+        // The transport's errors say nothing about a certificate, so name this cause
+        // here, before the attempt uses up a cookie.
+        TrustStore::from_der(&attempt.ca_der)
+            .map_err(|e| VpnError::Config(format!("invalid CSTP CA certificate: {e}")))?
+            .check_validity(UnixTime::now())
+            .map_err(|e| VpnError::Rejected(format!("CSTP gateway certificate: {e}")))?;
         let _ = ctx.events.try_send(SessionEvent::RemoteSelected {
             remote: attempt.endpoint,
         });

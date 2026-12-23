@@ -40,7 +40,9 @@ use vpn_core::{
 };
 use zeroize::Zeroizing;
 
-use crate::config::{OpenVpnConfig, Transport, parse_certs, split_transport, validate_password};
+use crate::config::{
+    OpenVpnConfig, Transport, parse_ca, parse_certs, split_transport, validate_password,
+};
 use crate::control::{ControlChannel, Credentials, RekeyTimers};
 use crate::control_auth::ControlAuth;
 use crate::data::{DataKeys, OVERHEAD};
@@ -87,8 +89,8 @@ impl OpenVpnEngine {
             )),
             None => None,
         };
-        let tls = tls::client_config(
-            &parse_certs(&config.ca_pem, "ca")?,
+        let tls = tls::client_config_trusting(
+            parse_ca(&config.ca_pem)?,
             client_cert,
             config.verify_x509_name.clone(),
             config.security,

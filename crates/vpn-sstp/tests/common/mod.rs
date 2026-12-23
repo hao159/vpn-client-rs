@@ -43,6 +43,12 @@ pub(super) struct Fixture {
     pub(super) tls: TlsAcceptor,
     pub(super) digest: [u8; 32],
     pub(super) inner: ServerConnection,
+    /// The CAs of the HTTPS and of the EAP server, for revocation lists.
+    #[allow(dead_code)]
+    pub(super) issuers: [Issuer<'static, KeyPair>; 2],
+    /// The certificates of the HTTPS and of the EAP server.
+    #[allow(dead_code)]
+    pub(super) servers: [CertificateDer<'static>; 2],
 }
 
 fn authority() -> (CertificateDer<'static>, Issuer<'static, KeyPair>) {
@@ -70,9 +76,10 @@ pub(super) fn repeatable(mutual: bool) -> (Fixture, Arc<ServerConfig>) {
     let digest = digest(&SHA256, outer.as_ref()).as_ref().try_into().unwrap();
     let https = ServerConfig::builder()
         .with_no_client_auth()
-        .with_single_cert(vec![outer], secret)
+        .with_single_cert(vec![outer.clone()], secret)
         .unwrap();
     let (cert, secret) = certificate(&issuer, "auth.test", ExtendedKeyUsagePurpose::ServerAuth);
+    let servers = [outer, cert.clone()];
     let mut roots = RootCertStore::empty();
     roots.add(trust.clone()).unwrap();
     let server = ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13]);
@@ -106,6 +113,8 @@ pub(super) fn repeatable(mutual: bool) -> (Fixture, Arc<ServerConfig>) {
             tls: TlsAcceptor::from(Arc::new(https)),
             digest,
             inner: ServerConnection::new(cfg.clone()).unwrap(),
+            issuers: [https_issuer, issuer],
+            servers,
         },
         cfg,
     )

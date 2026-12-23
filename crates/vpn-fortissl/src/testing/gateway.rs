@@ -269,6 +269,8 @@ pub struct Gateway {
     pub addr: SocketAddr,
     /// PEM of the CA that signed the portal certificate.
     pub ca_pem: String,
+    issuer: Issuer<'static, KeyPair>,
+    certificate: CertificateDer<'static>,
     shared: Arc<Shared>,
     accept: AbortHandle,
     inner: Mutex<Option<vpn_core::NetstackPackets>>,
@@ -283,7 +285,12 @@ impl Drop for Gateway {
 impl Gateway {
     /// Starts a fixture on an ephemeral loopback port.
     pub async fn start(script: Script) -> Gateway {
-        let (ca_pem, tls) = pki();
+        let Pki {
+            ca_pem,
+            issuer,
+            certificate,
+            tls,
+        } = pki();
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .expect("bind fixture");
@@ -300,7 +307,7 @@ impl Gateway {
             tunnel_end: broadcast::channel(4).0,
         });
         let acceptor = TlsAcceptor::from(tls);
-        let alternate_acceptor = TlsAcceptor::from(pki().1);
+        let alternate_acceptor = TlsAcceptor::from(pki().tls);
         let task = tokio::spawn({
             let shared = Arc::clone(&shared);
             async move {
@@ -333,6 +340,8 @@ impl Gateway {
         Gateway {
             addr,
             ca_pem,
+            issuer,
+            certificate,
             shared,
             accept: task.abort_handle(),
             inner: Mutex::new(Some(vpn_core::NetstackPackets {
@@ -340,6 +349,16 @@ impl Gateway {
                 rx: from_fixture,
             })),
         }
+    }
+
+    /// A PEM revocation list of the CA in [`ca_pem`](Self::ca_pem), with its nextUpdate
+    /// in `days` days. `revoked` lists the portal certificate.
+    pub fn crl(&self, revoked: bool, days: i64) -> String {
+        let portal = [self.certificate.as_ref()];
+        let listed = if revoked { &portal[..] } else { &[] };
+        vpn_trust::testing::crl(&self.issuer, listed, days)
+            .pem()
+            .expect("PEM of a CRL")
     }
 
     /// The gateway side of the inner traffic when [`PppScript::forward_inner`] is set:
@@ -454,8 +473,15 @@ impl Gateway {
     }
 }
 
+struct Pki {
+    ca_pem: String,
+    issuer: Issuer<'static, KeyPair>,
+    certificate: CertificateDer<'static>,
+    tls: Arc<ServerConfig>,
+}
+
 /// A throwaway CA and a server certificate for [`SERVER_NAME`].
-fn pki() -> (String, Arc<ServerConfig>) {
+fn pki() -> Pki {
     let ca_key = KeyPair::generate().expect("ca key");
     let mut ca = CertificateParams::new(Vec::<String>::new()).expect("ca params");
     ca.distinguished_name.push(DnType::CommonName, "fixture ca");
@@ -474,12 +500,14 @@ fn pki() -> (String, Arc<ServerConfig>) {
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
         .expect("versions")
         .with_no_client_auth()
-        .with_single_cert(
-            vec![CertificateDer::from(leaf_cert.der().to_vec())],
-            key_der,
-        )
+        .with_single_cert(vec![leaf_cert.der().clone()], key_der)
         .expect("server config");
-    (ca_cert.pem(), Arc::new(config))
+    Pki {
+        ca_pem: ca_cert.pem(),
+        issuer,
+        certificate: leaf_cert.der().clone(),
+        tls: Arc::new(config),
+    }
 }
 
 /// A request as the fixture reads it.

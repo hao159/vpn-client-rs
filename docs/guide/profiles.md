@@ -80,7 +80,7 @@ Field rules come from [`profile/openvpn.rs`](../../crates/vpn-client/src/profile
 | Field | Required | Meaning |
 | --- | --- | --- |
 | `remotes` | yes | 1 to 8 server UDP endpoints as `host:port` (`[v6]:port` for an IPv6 literal), tried in order. Host names are resolved on each connect attempt by the operating system's resolver. |
-| `ca_file` | yes | PEM certificate(s) of the CA that signed the server certificate; the system trust store is never used. |
+| `ca_file` | yes | PEM certificate(s) of the CA that signed the server certificate; the system trust store is never used. May also hold [revocation lists](#certificate-revocation-lists). |
 | `cert_file`, `key_file` | together | The PEM client certificate chain and its private key (secret). Omit both for a server with `verify-client-cert none`, which then needs `user_auth`. |
 | `verify_x509_name` | with `user_auth` | The common name the server certificate must carry (openvpn `verify-x509-name <name> name`). Without it, any server certificate from the CA is accepted, so a profile that sends a password is refused unless it sets `insecure_any_server_name = true`. |
 | `insecure_any_server_name` | no | `true` allows `user_auth` without `verify_x509_name`; default `false`. |
@@ -142,13 +142,13 @@ Field rules come from [`profile/ipsec.rs`](../../crates/vpn-client/src/profile/i
 | --- | --- | --- |
 | `gateway` | yes | The gateway's UDP endpoint as `host:port`, normally port 4500. A host name is resolved on each connect attempt; its first IPv4 address is used, or its first address when it has none. |
 | `gateway_id` | yes | The gateway's identity, a DNS name or IP address; it must match the gateway's IDr and, except with `psk_file`, a subjectAltName of its certificate. |
-| `ca_file` | without `psk_file` | PEM certificate(s) of the CA that signed the gateway certificate. |
+| `ca_file` | without `psk_file` | PEM certificate(s) of the CA that signed the gateway certificate. May also hold [revocation lists](#certificate-revocation-lists). |
 | `eap_identity` | without `psk_file` | The EAP identity, `user@domain`. With `psk_file`: our IKE identity, or absent for our own address. |
 | `password_file` | no | The EAP password (secret). Without it, the password is asked through the prompter on each connect attempt, before any one-time code. |
 | `otp` | no | `"append"` asks for a one-time code on each attempt and appends it to the password; default `"none"`. |
 | `dpd_interval_secs` | no | Seconds without traffic from the gateway before the client checks it is alive, 10 to 3600; default 30. |
 | `mtu` | no | Tunnel MTU, 576 to 9000; default 1400. |
-| `eap_server_name`, `eap_ca_file`, `cert_file`, `key_file` | together | EAP-TLS instead of a password: the name and single CA certificate of the authentication (RADIUS) server, and the client certificate chain and key (secret). |
+| `eap_server_name`, `eap_ca_file`, `cert_file`, `key_file` | together | EAP-TLS instead of a password: the name and single CA certificate of the authentication (RADIUS) server, optionally with [revocation lists](#certificate-revocation-lists), and the client certificate chain and key (secret). |
 | `psk_file` | no | A pre-shared key (secret, one line) that authenticates both sides, instead of `ca_file` and EAP. Needs `ike-preshared-key` in `allow_legacy`. |
 | `allow_legacy` | no | `ike-rsa-sha1-auth`, `ike-preshared-key`. See [Legacy compatibility](#legacy-compatibility). |
 | `fortigate_compat` | no | `true` is shorthand for `ike-rsa-sha1-auth`, which FortiGate gateways with an RSA certificate need ([ADR 0008](../adr/0008-fortinet.md)); default `false`. AES-CBC with HMAC-SHA2 is always offered after AES-GCM. |
@@ -181,6 +181,7 @@ routes = ["10.0.1.0/24"]
 Every field is required for EAP-TLS. Supply a numeric TCP endpoint (no host DNS lookup),
 the HTTPS and EAP certificate names, and exactly one PEM CA certificate for
 each trust decision. The anchors may be the same if explicitly configured.
+Each file may also hold [revocation lists](#certificate-revocation-lists).
 `cert_file` holds the PEM client chain, leaf first. `key_file` holds one
 matching unencrypted PEM private key, subject to the [secret file
 rules](#file-permission-rules). Never include a key or password in TOML.
@@ -250,6 +251,22 @@ routes = ["10.0.1.0/24"]
 | `routes` | 1 to 64 IPv4 split networks, as in `[sstp]`. |
 | `local_port` | Our L2TP port, default 1701, which some servers insist on. Give each client a different one when several share a public address: a gateway such as RouterOS otherwise cannot tell them apart and may send one client's traffic to another. |
 | `allow_legacy` | `ike-rsa-sha1-auth`, `ike-preshared-key`, `ikev1`, `ppp-mschapv2`. |
+
+## Certificate revocation lists
+
+Every CA file of a profile (`ca_file`, `gateway_ca_file`, `eap_ca_file`) may hold certificate revocation lists (CRLs) beside the CA certificate, as PEM blocks:
+
+```sh
+cat office-ca.crt office-ca.crl > office-ca.pem
+```
+
+With at least one `-----BEGIN X509 CRL-----` block, revocation is enforced for the servers that this file verifies. A server is refused if the CA revoked its certificate, if a list is past its `nextUpdate`, or if a certificate of its chain is covered by no list. A chain with an intermediate CA needs a list of the root and one of the intermediate. A list that cannot be read is an error. Without any list, revocation is not checked.
+
+- The client never downloads a list, because the request would leave outside the tunnel. Replace the file before the `nextUpdate` of its list, then disconnect and connect again: a running session and its reconnects keep the lists they started with.
+- The list must be PEM and version 2 with a `nextUpdate`. Convert a DER list with `openssl crl -inform DER`. `openssl ca -gencrl` writes version 1 if its configuration sets neither `crlnumber` nor `crl_extensions`.
+- The CA file may hold at most 64 KiB, about a thousand revoked certificates.
+
+A CA certificate that has expired or is not valid yet is refused, with or without a list. `ca_file` may hold the old and the new CA certificate during a change. The reasons are in [ADR 0014](../adr/0014-certificate-revocation-by-supplied-crls.md).
 
 ## Legacy compatibility
 

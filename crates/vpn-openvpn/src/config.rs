@@ -7,6 +7,7 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use secrecy::{ExposeSecret, SecretBox, SecretString};
 use vpn_core::{LegacyMechanism, SecurityPolicy, VpnError};
+use vpn_trust::TrustStore;
 
 use crate::static_key::StaticKey;
 
@@ -141,7 +142,9 @@ pub struct OpenVpnConfig {
     /// address pool, or pin clients to fixed addresses.
     pub remotes: Vec<String>,
     /// PEM certificate(s) of the CA that signed the server certificate. Only this CA
-    /// is trusted; the system trust store is never used.
+    /// is trusted; the system trust store is never used. With `X509 CRL` blocks beside it,
+    /// every certificate of the server's chain needs a current revocation list of its
+    /// issuer that does not name it.
     pub ca_pem: String,
     /// Client certificate and key; `None` for a server that asks for no certificate
     /// (`verify-client-cert none`), which then needs `user_auth`.
@@ -198,7 +201,7 @@ impl OpenVpnConfig {
             ],
             "OpenVPN",
         )?;
-        parse_certs(&self.ca_pem, "ca")?;
+        parse_ca(&self.ca_pem)?;
         if let Some(cert) = &self.client_cert {
             parse_certs(&cert.cert_chain_pem, "client certificate")?;
             cert.key.to_der()?;
@@ -326,6 +329,11 @@ pub(crate) fn validate_password(password: &str) -> Result<(), VpnError> {
         )));
     }
     Ok(())
+}
+
+/// The CA certificates and revocation lists in `pem`; at least one certificate is required.
+pub(crate) fn parse_ca(pem: &str) -> Result<TrustStore, VpnError> {
+    TrustStore::from_pem(pem).map_err(|e| VpnError::Config(format!("ca: {e}")))
 }
 
 /// Parses every certificate in `pem`; at least one is required.

@@ -32,6 +32,7 @@ async fn connect() -> (
         mut inner,
         tls,
         digest,
+        ..
     } = fixture(true);
     let config = SstpConfig::new(
         endpoint,
@@ -125,7 +126,7 @@ async fn gateway_disconnect_is_acknowledged_and_not_reported_as_idle_expiry() {
     );
     assert!(matches!(
         timeout(LIMIT, tunnel.driver).await.unwrap().unwrap(),
-        Err(VpnError::Rejected(_))
+        Err(VpnError::ServerClosed(_))
     ));
     while let Ok(event) = events.try_recv() {
         assert!(!matches!(event, SessionEvent::ConnectionExpired));

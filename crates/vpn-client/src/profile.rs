@@ -46,7 +46,7 @@ pub(crate) mod windows_acl;
 mod write;
 
 #[cfg(feature = "sstp")]
-use files::one;
+use files::gateway;
 #[cfg(any(feature = "openvpn", feature = "ipsec", feature = "sstp"))]
 pub(crate) use files::password_text;
 #[cfg(any(

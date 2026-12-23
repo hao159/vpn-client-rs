@@ -13,7 +13,7 @@ workspace = true
 
 [features]
 # Throwaway credentials and fuzz entry points, for tests and the fuzz crate.
-testing = ["dep:rcgen"]
+testing = ["dep:rcgen", "vpn-trust/testing"]
 
 [dependencies]
 des = { workspace = true, features = ["zeroize"] }
@@ -24,7 +24,9 @@ ring.workspace = true
 rustls.workspace = true
 secrecy.workspace = true
 thiserror.workspace = true
+vpn-trust.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+vpn-trust = { workspace = true, features = ["testing"] }
 rcgen.workspace = true

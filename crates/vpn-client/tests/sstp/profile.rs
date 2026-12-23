@@ -127,6 +127,33 @@ async fn checked_profile_authenticates_on_loopback_without_password_or_rebinding
     .unwrap();
 }
 
+#[tokio::test]
+async fn a_revocation_list_in_the_ca_file_is_enforced() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fixture = fixture(true);
+    let dir = files(listener.local_addr().unwrap(), &fixture);
+    let list = vpn_trust::testing::crl(&fixture.issuers[0], &[&fixture.servers[0]], 5);
+    let https = dir.path().join("https.pem");
+    let ca = fs::read_to_string(&https).unwrap();
+    fs::write(&https, format!("{ca}{}", list.pem().unwrap())).unwrap();
+    let config = convert(&dir).unwrap();
+    let client = VpnClient::new();
+    let (accepted, session) = timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            async {
+                let (socket, _) = listener.accept().await.unwrap();
+                fixture.tls.accept(socket).await.is_ok()
+            },
+            client.connect(config, Default::default())
+        )
+    })
+    .await
+    .unwrap();
+    assert!(!accepted);
+    let error = session.err().expect("a revoked gateway").to_string();
+    assert!(error.contains("Revoked"), "{error}");
+}
+
 #[test]
 fn strict_toml_rejects_inline_secrets_host_endpoints_and_default_routes() {
     let dir = files("127.0.0.1:443".parse().unwrap(), &fixture(true));
@@ -182,6 +209,20 @@ fn checks_pem_types_counts_key_pair_and_size_before_connect() {
     let ca = fs::read(&https).unwrap();
     fs::write(&https, ca.repeat(2)).unwrap();
     assert!(refusal(&dir).contains("gateway_ca_file"));
+    let ca_text = String::from_utf8(ca.clone()).unwrap();
+    for (extra, reason) in [
+        (
+            ca_text.replace("CERTIFICATE", "X509 CRL"),
+            "revocation list",
+        ),
+        (ca_text.replace("CERTIFICATE", "PRIVATE KEY"), "unexpected"),
+        (ca_text.replace("CERTIFICATE", "SOMETHING"), "unexpected"),
+    ] {
+        fs::write(&https, format!("{ca_text}{extra}")).unwrap();
+        let refusal = refusal(&dir);
+        assert!(refusal.contains("gateway_ca_file"), "{refusal}");
+        assert!(refusal.contains(reason), "{refusal}");
+    }
     fs::write(&https, &ca).unwrap();
 
     let key = dir.path().join("client.key");

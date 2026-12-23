@@ -7,7 +7,7 @@ use rustls::{ProtocolVersion, ServerConnection};
 use zeroize::Zeroizing;
 
 use crate::testing::fuzz::tls_request;
-use crate::testing::{credentials, server_with};
+use crate::testing::{Rogue, credentials, rogue_server, server, server_crl, server_with};
 use crate::{Action, EapTlsPolicy, L, M, Peer, PeerFactory, START, TLS12_SUITES, TYPE};
 
 /// The tolerances the L2TP path enables for stock pppd.
@@ -179,6 +179,76 @@ fn handshake_ending_at(
         first = first.wrapping_add(last.wrapping_sub(end));
     }
     panic!("no start id made the handshake end at id {last}");
+}
+
+/// The outcome of a handshake that checks `gateway` against `connection`.
+fn handshake_with(gateway: crate::Gateway, connection: ServerConnection) -> Result<u8> {
+    let mut auth = credentials();
+    auth.server = gateway;
+    let mut client = Peer::new(auth)?;
+    Authenticator::new(connection, 1, true).handshake(&mut client)
+}
+
+#[test]
+fn supplied_revocation_lists_are_enforced() {
+    let trusted = || credentials().server;
+    let with = |crls: Vec<_>| trusted().with_crls(crls).unwrap();
+    let refusal = |gateway, connection| {
+        let error = handshake_with(gateway, connection).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        error.to_string()
+    };
+    handshake_with(with(vec![]), server()).unwrap();
+    handshake_with(with(vec![server_crl(false, 5)]), server()).unwrap();
+    let revoked = refusal(with(vec![server_crl(true, 5)]), server());
+    assert!(revoked.contains("Revoked"), "{revoked}");
+    let stale = refusal(with(vec![server_crl(false, -1)]), server());
+    assert!(stale.contains("revocation list expired"), "{stale}");
+    // Added one by one, as with all at once.
+    let both = with(vec![server_crl(false, 3)])
+        .with_crls([server_crl(true, 5)])
+        .unwrap();
+    assert!(refusal(both, server()).contains("Revoked"));
+
+    let mut foreign = trusted();
+    let other = rcgen::KeyPair::generate().unwrap();
+    let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "another issuer");
+    let list = vpn_trust::testing::crl(&rcgen::Issuer::new(params, other), &[], 5);
+    foreign = foreign.with_crls([list.into()]).unwrap();
+    let unknown = refusal(foreign, server());
+    assert!(unknown.contains("UnknownRevocationStatus"), "{unknown}");
+
+    let name = refusal(
+        with(vec![server_crl(false, 5)]),
+        rogue_server(Rogue::OtherName),
+    );
+    assert!(name.contains("not valid for name"), "{name}");
+}
+
+#[test]
+fn an_unusable_revocation_list_or_an_expired_ca_is_refused() {
+    let good = server_crl(false, 5);
+    for bad in [&[][..], b"text", &good[..good.len() - 1]] {
+        let refused = credentials().server.with_crls([bad.to_vec().into()]);
+        let error = refused.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert!(error.to_string().contains("revocation list"), "{error}");
+    }
+    // Bytes behind the CA certificate that are no list.
+    let mut auth = credentials();
+    auth.server.ca = [&auth.server.ca[..], b"text"].concat().into();
+    assert!(PeerFactory::new(auth).is_err());
+
+    let mut expired = credentials().server;
+    expired.ca = vpn_trust::testing::expired_ca().der().clone();
+    let error = handshake_with(expired, server()).unwrap_err();
+    assert!(
+        error.to_string().contains("CA certificate has expired"),
+        "{error}"
+    );
 }
 
 #[test]

@@ -1012,5 +1012,6 @@ async fn wrong_tls_auth_key_direction_times_out_the_connect() {
 }
 
 mod failover;
+mod revocation;
 mod tcp;
 mod user_auth;

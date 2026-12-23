@@ -7,6 +7,7 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use secrecy::{ExposeSecret, SecretString};
 use vpn_core::{OtpMode, VpnError};
+use vpn_trust::TrustStore;
 
 /// PPP MRU requested by default. The value FortiGate expects is not confirmed by a
 /// capture; this matches the size the reference clients use.
@@ -143,7 +144,9 @@ pub struct FortiSslConfig {
     /// Portal address.
     pub gateway: Gateway,
     /// PEM certificate(s) of the CA that signed the gateway certificate. Only this CA
-    /// is trusted; the system trust store is never used.
+    /// is trusted; the system trust store is never used. With `X509 CRL` blocks beside it,
+    /// every certificate of the gateway's chain needs a current revocation list of its
+    /// issuer that does not name it.
     pub ca_pem: String,
     /// Name the gateway certificate must be valid for; also the HTTP `Host`.
     pub server_name: String,
@@ -185,7 +188,7 @@ impl Default for FortiSslConfig {
 impl FortiSslConfig {
     /// Checks every field; fails on anything unusable.
     pub fn validate(&self) -> Result<(), VpnError> {
-        parse_certs(&self.ca_pem, "ca")?;
+        parse_ca(&self.ca_pem)?;
         check_text("gateway host", &self.gateway.host)?;
         if self.gateway.port == 0 {
             return Err(VpnError::Config("gateway port is 0".into()));
@@ -278,6 +281,11 @@ pub(crate) fn is_cookie_value(v: &[u8]) -> bool {
         && v.len() <= MAX_FIELD_LEN * 4
         && v.iter()
             .all(|&b| matches!(b, 0x21 | 0x23..=0x2b | 0x2d..=0x3a | 0x3c..=0x5b | 0x5d..=0x7e))
+}
+
+/// The CA certificates and revocation lists in `pem`; at least one certificate is required.
+pub(crate) fn parse_ca(pem: &str) -> Result<TrustStore, VpnError> {
+    TrustStore::from_pem(pem).map_err(|e| VpnError::Config(format!("ca: {e}")))
 }
 
 /// Parses every certificate in `pem`; at least one is required.

@@ -1,20 +1,20 @@
 //! TLS to the gateway portal.
 //!
 //! This crate builds its own `rustls::ClientConfig`: the ring provider, the profile CA
-//! as the only root, webpki's standard chain and hostname verification, TLS 1.2 and
-//! 1.3. Credentials are written only after the handshake verified the gateway, which
+//! as the only root, webpki's standard chain and hostname verification, the CA's
+//! validity and its revocation lists if there are any, TLS 1.2 and 1.3. Credentials are written only after the handshake verified the gateway, which
 //! rustls guarantees because application data cannot be sent before then.
 
 use std::sync::Arc;
 
-use rustls::client::WebPkiServerVerifier;
+use rustls::ClientConfig;
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-use rustls::{ClientConfig, RootCertStore};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 use vpn_core::VpnError;
+use vpn_trust::{TrustStore, server_verifier};
 
 use crate::config::FortiSslConfig;
 
@@ -29,26 +29,19 @@ pub(crate) fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
-/// Builds the client configuration: `ca` as the only roots, standard hostname
+/// Builds the client configuration: `trust` as the only roots, standard hostname
 /// verification, TLS 1.3 and 1.2, and the optional client certificate.
 pub(crate) fn client_config(
-    ca: &[CertificateDer<'static>],
+    trust: TrustStore,
     client: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>,
 ) -> Result<Arc<ClientConfig>, VpnError> {
     let provider = provider();
-    let mut roots = RootCertStore::empty();
-    for cert in ca {
-        roots
-            .add(cert.clone())
-            .map_err(|e| VpnError::Config(format!("ca certificate unusable: {e}")))?;
-    }
-    let verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
-        .build()
-        .map_err(|e| VpnError::Config(format!("tls verifier: {e}")))?;
+    let verifier = server_verifier(Arc::new(trust), provider.clone());
     let builder = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
         .map_err(|e| VpnError::Config(format!("tls: {e}")))?
-        .with_webpki_verifier(verifier);
+        .dangerous()
+        .with_custom_certificate_verifier(verifier);
     let cfg = match client {
         Some((chain, key)) => builder
             .with_client_auth_cert(chain, key)
@@ -84,7 +77,7 @@ impl Endpoint {
     /// Validates `config` and prepares the TLS configuration.
     pub(crate) fn new(config: &FortiSslConfig) -> Result<Self, VpnError> {
         config.validate()?;
-        let ca = crate::config::parse_certs(&config.ca_pem, "ca")?;
+        let ca = crate::config::parse_ca(&config.ca_pem)?;
         let client = config
             .client_certificate
             .as_ref()
@@ -108,7 +101,7 @@ impl Endpoint {
             port: config.gateway.port,
             server_name,
             authority,
-            tls: client_config(&ca, client)?,
+            tls: client_config(ca, client)?,
             strict: false,
         })
     }

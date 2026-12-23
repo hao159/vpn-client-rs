@@ -4,13 +4,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ring::digest::{SHA256, digest};
-use rustls::client::WebPkiServerVerifier;
+use rustls::ClientConfig;
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{ClientConfig, RootCertStore};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::time::timeout;
 use tokio_rustls::{TlsConnector, client::TlsStream};
+use vpn_trust::{TrustStore, server_verifier};
 use webpki::{EndEntityCert, KeyUsage};
 
 use super::{CONNECT_REQUEST, Call, Event, Zeroizing, packet_len};
@@ -27,15 +27,14 @@ fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
-fn client_config(roots: RootCertStore) -> Result<ClientConfig> {
+fn client_config(trust: Arc<TrustStore>) -> Result<ClientConfig> {
     let provider = provider();
-    let verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
-        .build()
-        .map_err(|_| Error::from(BAD))?;
+    let verifier = server_verifier(trust, provider.clone());
     let mut config = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
         .map_err(|_| Error::from(BAD))?
-        .with_webpki_verifier(verifier)
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
     // Every connection verifies the gateway's certificate. The crypto binding takes that
     // certificate, and TLS 1.2 without Extended Master Secret is only safe without
@@ -194,15 +193,14 @@ pub(crate) async fn open<S: AsyncRead + AsyncWrite + Unpin>(
     host: &str,
     port: u16,
 ) -> Result<(BufReader<TlsStream<S>>, Call)> {
-    let mut roots = RootCertStore::empty();
-    roots.add(ca).map_err(|_| Error::from(BAD))?;
-    let config = client_config(roots.clone())?;
+    let trust = Arc::new(TrustStore::from_der(&ca).map_err(|e| Error::new(BAD, e))?);
+    let config = client_config(trust.clone())?;
     let name = ServerName::try_from(host.to_owned()).map_err(|_| Error::from(BAD))?;
     let tls = TlsConnector::from(Arc::new(config))
         .connect(name, channel)
         .await?;
     // Handshake failures stay as they are; from here on, see `interrupted_by_record`.
-    call(tls, roots, host, port)
+    call(tls, trust, host, port)
         .await
         .map_err(interrupted_by_record)
 }
@@ -211,7 +209,7 @@ pub(crate) async fn open<S: AsyncRead + AsyncWrite + Unpin>(
 /// call connect on the established TLS stream.
 async fn call<S: AsyncRead + AsyncWrite + Unpin>(
     tls: TlsStream<S>,
-    roots: RootCertStore,
+    trust: Arc<TrustStore>,
     host: &str,
     port: u16,
 ) -> Result<(BufReader<TlsStream<S>>, Call)> {
@@ -221,19 +219,17 @@ async fn call<S: AsyncRead + AsyncWrite + Unpin>(
         .peer_certificates()
         .and_then(|certs| certs.split_first())
         .ok_or(Error::from(BAD))?;
-    // Rustls has already verified TLS, the configured CA and hostname. In
+    // Rustls has already verified TLS, the configured CA, revocation and hostname. In
     // addition require an explicit ServerAuth EKU, not an omitted extension.
     const SERVER_AUTH: &[u8] = &[0x2b, 6, 1, 5, 5, 7, 3, 1];
-    EndEntityCert::try_from(leaf)
-        .map_err(|_| Error::from(BAD))?
-        .verify_for_usage(
+    let certificate = EndEntityCert::try_from(leaf).map_err(|_| Error::from(BAD))?;
+    trust
+        .verify(
+            &certificate,
             webpki::ALL_VERIFICATION_ALGS,
-            &roots.roots,
             intermediates,
             UnixTime::now(),
             KeyUsage::required(SERVER_AUTH),
-            None,
-            None,
         )
         .map_err(|_| Error::from(BAD))?;
     let leaf_hash = digest(&SHA256, leaf.as_ref())
@@ -342,6 +338,12 @@ mod tests {
     const SERVER: &str = "sstp.test";
     const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551615\r\n\r\n";
     fn pki(eku: bool) -> (TlsAcceptor, CertificateDer<'static>, [u8; 32]) {
+        let (acceptor, trusted, hash, _) = pki_with_crls(eku);
+        (acceptor, trusted, hash)
+    }
+
+    /// Also the lists of the CA: fresh and empty, revoking the server, and stale.
+    fn pki_with_crls(eku: bool) -> (TlsAcceptor, CertificateDer<'static>, [u8; 32], [Vec<u8>; 3]) {
         let ca_key = KeyPair::generate().unwrap();
         let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
         ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -351,18 +353,21 @@ mod tests {
             params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         }
         let leaf_key = KeyPair::generate().unwrap();
-        let leaf = params
-            .signed_by(&leaf_key, &Issuer::new(ca, ca_key))
-            .unwrap()
-            .der()
-            .clone();
+        let issuer = Issuer::new(ca, ca_key);
+        let leaf = params.signed_by(&leaf_key, &issuer).unwrap().der().clone();
+        let crl = |revoked: &[&[u8]], days| {
+            vpn_trust::testing::crl(&issuer, revoked, days)
+                .der()
+                .to_vec()
+        };
+        let crls = [crl(&[], 5), crl(&[&leaf], 5), crl(&[], -1)];
         let hash = digest(&SHA256, leaf.as_ref()).as_ref().try_into().unwrap();
         let key = PrivateKeyDer::try_from(leaf_key.serialize_der()).unwrap();
         let config = ServerConfig::builder()
             .with_no_client_auth()
             .with_single_cert(vec![leaf], key)
             .unwrap();
-        (TlsAcceptor::from(Arc::new(config)), trusted, hash)
+        (TlsAcceptor::from(Arc::new(config)), trusted, hash, crls)
     }
 
     #[tokio::test]
@@ -436,6 +441,46 @@ mod tests {
             })
             .await
             .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn revocation_and_ca_validity_are_checked_before_post() {
+        let (acceptor, ca, _, [fresh, revoked, stale]) = pki_with_crls(true);
+        let (_, _, _, [foreign, ..]) = pki_with_crls(true);
+        let expired = vpn_trust::testing::expired_ca().der().to_vec();
+        let with = |crl: &[u8]| [&ca[..], crl].concat();
+        for (trust, refusal) in [
+            (with(&fresh), None),
+            (with(&revoked), Some("Revoked")),
+            (with(&stale), Some("revocation list expired")),
+            // The test CAs share one empty name, so this list fails on its signature.
+            (with(&foreign), Some("BadSignature")),
+            (expired, Some("CA certificate has expired")),
+        ] {
+            let (client, server) = duplex(4096);
+            let acceptor = acceptor.clone();
+            let peer = async {
+                let mut tls = acceptor.accept(server).await.ok()?;
+                let head = read_head(&mut tls).await.ok()?;
+                Some(head.starts_with(METHOD.as_bytes()))
+            };
+            let (posted, result) = timeout(Duration::from_secs(5), async {
+                tokio::join!(peer, open(client, trust.into(), SERVER, 443))
+            })
+            .await
+            .unwrap();
+            // The peer never answers the request, so even an accepted call ends.
+            let error = result.err().unwrap();
+            match refusal {
+                None => assert_eq!(posted, Some(true)),
+                Some(why) => {
+                    assert_eq!(posted, None);
+                    let text = tls_refusal(&error).expect("a TLS refusal");
+                    assert!(text.contains(why), "{text}");
+                    assert!(!is_unauthenticated_record(&error));
+                }
+            }
         }
     }
 

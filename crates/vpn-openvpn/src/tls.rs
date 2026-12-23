@@ -2,8 +2,8 @@
 //!
 //! OpenVPN server certificates do not name the server's host, so webpki's hostname
 //! check cannot be used. [`ServerVerifier`] instead requires a chain to the configured
-//! CA only, the serverAuth extended key usage (openvpn `remote-cert-tls server`), and
-//! optionally an exact subject common name (`verify-x509-name <name> name`). Handshake
+//! CA only, not revoked when the CA bundle holds revocation lists, the serverAuth
+//! extended key usage (openvpn `remote-cert-tls server`), and optionally an exact subject common name (`verify-x509-name <name> name`). Handshake
 //! signatures are checked with the provider's algorithms. This verifier is
 //! security-critical.
 
@@ -12,9 +12,10 @@ use std::sync::Arc;
 use rustls::client::Resumption;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, TrustAnchor, UnixTime};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::{CertificateError, ClientConfig, DigitallySignedStruct, OtherError, SignatureScheme};
 use vpn_core::{LegacyMechanism, SecurityPolicy, VpnError};
+use vpn_trust::{CaNotValid, TrustStore};
 use webpki::{EndEntityCert, KeyUsage};
 
 /// DER contents of the serverAuth key purpose OID 1.3.6.1.5.5.7.3.1.
@@ -36,7 +37,10 @@ pub(crate) enum VerifyError {
     /// The end-entity certificate could not be parsed.
     #[error("server certificate is malformed")]
     Encoding,
-    /// Chain, validity period, CA flag or extended key usage check failed.
+    /// No configured CA certificate is valid now.
+    #[error(transparent)]
+    Ca(#[from] CaNotValid),
+    /// Chain, validity period, CA flag, extended key usage or revocation check failed.
     #[error("server certificate rejected: {0}")]
     Chain(webpki::Error),
     /// The subject common name differs from `verify_x509_name`.
@@ -44,9 +48,19 @@ pub(crate) enum VerifyError {
     NameMismatch,
 }
 
+impl From<vpn_trust::VerifyError> for VerifyError {
+    fn from(e: vpn_trust::VerifyError) -> Self {
+        match e {
+            vpn_trust::VerifyError::Ca(e) => VerifyError::Ca(e),
+            vpn_trust::VerifyError::Certificate(e) => VerifyError::Chain(e),
+        }
+    }
+}
+
 impl From<VerifyError> for rustls::Error {
     fn from(e: VerifyError) -> Self {
         let kind = match e {
+            VerifyError::Ca(e) => return e.into(),
             VerifyError::Encoding => CertificateError::BadEncoding,
             VerifyError::NameMismatch => CertificateError::NotValidForName,
             VerifyError::Chain(webpki::Error::UnknownIssuer) => CertificateError::UnknownIssuer,
@@ -57,44 +71,43 @@ impl From<VerifyError> for rustls::Error {
             VerifyError::Chain(webpki::Error::RequiredEkuNotFoundContext(_)) => {
                 CertificateError::InvalidPurpose
             }
+            VerifyError::Chain(webpki::Error::CertRevoked) => CertificateError::Revoked,
+            VerifyError::Chain(webpki::Error::UnknownRevocationStatus) => {
+                CertificateError::UnknownRevocationStatus
+            }
+            VerifyError::Chain(webpki::Error::CrlExpired { time, next_update }) => {
+                CertificateError::ExpiredRevocationListContext { time, next_update }
+            }
             VerifyError::Chain(other) => CertificateError::Other(OtherError(Arc::new(other))),
         };
         rustls::Error::InvalidCertificate(kind)
     }
 }
 
-/// Verifies OpenVPN server certificates against one configured CA.
+/// Verifies OpenVPN server certificates against the configured CA.
 #[derive(Debug)]
 pub(crate) struct ServerVerifier {
-    roots: Vec<TrustAnchor<'static>>,
+    trust: TrustStore,
     expected_cn: Option<String>,
     algs: WebPkiSupportedAlgorithms,
 }
 
 impl ServerVerifier {
-    /// Builds a verifier trusting only `ca`.
+    /// Builds a verifier trusting only `trust`.
     pub(crate) fn new(
-        ca: &[CertificateDer<'_>],
+        trust: TrustStore,
         expected_cn: Option<String>,
         provider: &CryptoProvider,
-    ) -> Result<Self, VpnError> {
-        let roots = ca
-            .iter()
-            .map(|c| {
-                webpki::anchor_from_trusted_cert(c)
-                    .map(|a| a.to_owned())
-                    .map_err(|e| VpnError::Config(format!("ca certificate unusable: {e}")))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(Self {
-            roots,
+    ) -> Self {
+        Self {
+            trust,
             expected_cn,
             algs: provider.signature_verification_algorithms,
-        })
+        }
     }
 
-    /// Chain to the CA, validity at `now`, leaf not a CA, serverAuth EKU required, then
-    /// the optional common name on the already validated certificate.
+    /// Chain to a CA, validity of both at `now`, not revoked if there are revocation lists,
+    /// leaf not a CA, serverAuth EKU required, then the optional common name on the already validated certificate.
     pub(crate) fn verify_chain(
         &self,
         end_entity: &CertificateDer<'_>,
@@ -102,16 +115,13 @@ impl ServerVerifier {
         now: UnixTime,
     ) -> Result<(), VerifyError> {
         let cert = EndEntityCert::try_from(end_entity).map_err(|_| VerifyError::Encoding)?;
-        cert.verify_for_usage(
+        self.trust.verify(
+            &cert,
             self.algs.all,
-            &self.roots,
             intermediates,
             now,
             KeyUsage::required(EKU_SERVER_AUTH),
-            None,
-            None,
-        )
-        .map_err(VerifyError::Chain)?;
+        )?;
         if let Some(expected) = &self.expected_cn {
             let cn = common_name(cert.subject()).ok_or(VerifyError::NameMismatch)?;
             if cn != expected.as_bytes() {
@@ -213,20 +223,35 @@ fn common_name(mut name: &[u8]) -> Option<&[u8]> {
     found
 }
 
-/// TLS client configuration for one OpenVPN connection: ring provider, TLS 1.3 and
-/// 1.2, Extended Master Secret required for 1.2 unless `policy` allows a server without
-/// it, no resumption (every key negotiation
-/// authenticates in full), and [`ServerVerifier`]. With `client_cert` (chain and key)
-/// the client authenticates with that certificate; without it, a server that requests
-/// a certificate gets an empty one, as from openvpn without `cert` and `key`.
+/// [`client_config_trusting`] the first DER certificate of `ca`, or nothing without one.
+#[cfg(any(test, feature = "testing"))]
 pub(crate) fn client_config(
     ca: &[CertificateDer<'static>],
     client_cert: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>,
     expected_cn: Option<String>,
     policy: SecurityPolicy,
 ) -> Result<Arc<ClientConfig>, VpnError> {
+    let trust = match ca.first() {
+        Some(ca) => TrustStore::from_der(ca).map_err(|e| VpnError::Config(format!("ca: {e}")))?,
+        None => TrustStore::default(),
+    };
+    client_config_trusting(trust, client_cert, expected_cn, policy)
+}
+
+/// TLS client configuration for one OpenVPN connection: ring provider, TLS 1.3 and
+/// 1.2, Extended Master Secret required for 1.2 unless `policy` allows a server without
+/// it, no resumption (every key negotiation
+/// authenticates in full), and [`ServerVerifier`]. With `client_cert` (chain and key)
+/// the client authenticates with that certificate; without it, a server that requests
+/// a certificate gets an empty one, as from openvpn without `cert` and `key`.
+pub(crate) fn client_config_trusting(
+    trust: TrustStore,
+    client_cert: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>,
+    expected_cn: Option<String>,
+    policy: SecurityPolicy,
+) -> Result<Arc<ClientConfig>, VpnError> {
     let provider = provider();
-    let verifier = Arc::new(ServerVerifier::new(ca, expected_cn, &provider)?);
+    let verifier = Arc::new(ServerVerifier::new(trust, expected_cn, &provider));
     let builder = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
         .map_err(|e| VpnError::Config(format!("tls: {e}")))?
@@ -344,8 +369,15 @@ pub(crate) mod tests {
 
     impl TestCa {
         pub(crate) fn new(cn: &str) -> Self {
+            Self::valid(cn, -10, 3650)
+        }
+
+        /// A CA valid from `from` to `to` days from now.
+        pub(crate) fn valid(cn: &str, from: i64, to: i64) -> Self {
             let key = KeyPair::generate().unwrap();
             let mut p = CertificateParams::new(Vec::<String>::new()).unwrap();
+            p.not_before = time_now() + time::Duration::days(from);
+            p.not_after = time_now() + time::Duration::days(to);
             p.distinguished_name.push(DnType::CommonName, cn);
             p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
             p.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
@@ -382,6 +414,18 @@ pub(crate) mod tests {
             }
         }
 
+        pub(crate) fn trust(&self) -> TrustStore {
+            TrustStore::from_pem(&self.pem).unwrap()
+        }
+
+        /// The PEM CRL of this CA listing `revoked`, with its nextUpdate in `days` days.
+        pub(crate) fn crl(&self, revoked: &[&Leaf], days: i64) -> String {
+            let certs: Vec<&[u8]> = revoked.iter().map(|leaf| leaf.cert.as_ref()).collect();
+            vpn_trust::testing::crl(&self.issuer, &certs, days)
+                .pem()
+                .unwrap()
+        }
+
         pub(crate) fn server(&self) -> Leaf {
             self.issue("server", &[ExtendedKeyUsagePurpose::ServerAuth], false, 2)
         }
@@ -396,12 +440,7 @@ pub(crate) mod tests {
     }
 
     fn verifier(ca: &TestCa, cn: Option<&str>) -> ServerVerifier {
-        ServerVerifier::new(
-            std::slice::from_ref(&ca.cert),
-            cn.map(String::from),
-            &provider(),
-        )
-        .unwrap()
+        ServerVerifier::new(ca.trust(), cn.map(String::from), &provider())
     }
 
     fn now() -> UnixTime {
@@ -502,6 +541,68 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn revocation_lists_in_the_ca_bundle_are_enforced() {
+        let ca = TestCa::new("ca");
+        let (leaf, other) = (ca.server(), ca.server());
+        let check = |cn: &str, crl: String| {
+            let trust = TrustStore::from_pem(&format!("{}{crl}", ca.pem)).unwrap();
+            ServerVerifier::new(trust, Some(cn.into()), &provider()).verify_chain(
+                &leaf.cert,
+                &[],
+                now(),
+            )
+        };
+        check("server", ca.crl(&[&other], 5)).unwrap();
+        assert!(matches!(
+            check("server2", ca.crl(&[], 5)),
+            Err(VerifyError::NameMismatch)
+        ));
+        let refused = |crl: String| rustls::Error::from(check("server", crl).unwrap_err());
+        use rustls::Error::InvalidCertificate;
+        assert_eq!(
+            refused(ca.crl(&[&leaf], 5)),
+            InvalidCertificate(CertificateError::Revoked)
+        );
+        assert_eq!(
+            refused(TestCa::new("other").crl(&[], 5)),
+            InvalidCertificate(CertificateError::UnknownRevocationStatus)
+        );
+        assert!(matches!(
+            refused(ca.crl(&[], -1)),
+            InvalidCertificate(CertificateError::ExpiredRevocationListContext { .. })
+        ));
+        // The same issuer name, signed by another key.
+        let forged = refused(TestCa::new("ca").crl(&[], 5));
+        assert!(
+            forged.to_string().contains("InvalidCrlSignature"),
+            "{forged}"
+        );
+        assert!(matches!(forged, InvalidCertificate(_)));
+    }
+
+    #[test]
+    fn a_ca_outside_its_validity_is_refused_unless_the_bundle_has_a_valid_one() {
+        let valid = TestCa::new("new");
+        for (from, to) in [(-10, -1), (1, 10)] {
+            let ca = TestCa::valid("old", from, to);
+            let leaf = ca.server();
+            let error = verifier(&ca, None)
+                .verify_chain(&leaf.cert, &[], now())
+                .unwrap_err();
+            assert!(matches!(error, VerifyError::Ca(_)), "{error}");
+            let bundle = TrustStore::from_pem(&format!("{}{}", ca.pem, valid.pem)).unwrap();
+            let verifier = ServerVerifier::new(bundle, None, &provider());
+            verifier
+                .verify_chain(&valid.server().cert, &[], now())
+                .unwrap();
+            assert!(matches!(
+                verifier.verify_chain(&leaf.cert, &[], now()),
+                Err(VerifyError::Chain(webpki::Error::UnknownIssuer))
+            ));
+        }
+    }
+
+    #[test]
     fn garbage_certificate_is_rejected() {
         let ca = TestCa::new("ca");
         assert!(matches!(
@@ -569,13 +670,8 @@ pub(crate) mod tests {
             })
             .expect("the listening port");
 
-        let config = client_config(
-            std::slice::from_ref(&ca.cert),
-            None,
-            Some("server".into()),
-            policy,
-        )
-        .unwrap();
+        let config =
+            client_config_trusting(ca.trust(), None, Some("server".into()), policy).unwrap();
         let name = ServerName::IpAddress(std::net::IpAddr::from([127, 0, 0, 1]).into());
         let mut tls = rustls::ClientConnection::new(config, name).unwrap();
         let mut tcp = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
