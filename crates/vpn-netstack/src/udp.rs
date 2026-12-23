@@ -12,14 +12,19 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use crate::config::NetStackConfig;
 use crate::error::NetStackError;
-use crate::stack::{NetStack, Shared};
+use crate::stack::{INBOUND_BATCH, NetStack, Shared};
 
-/// Maximum datagrams buffered per direction on one UDP socket.
+/// Datagrams that wait on one UDP socket to be sent. A sender waits for a free place.
 ///
 /// Because smoltcp stores payloads in a contiguous byte ring buffer that inserts wrap
 /// padding when a datagram does not fit at the tail, eight is an upper bound rather than
 /// a guaranteed usable queue depth for mixed-size datagrams.
-pub(crate) const UDP_MAX_DATAGRAMS: usize = 8;
+pub(crate) const UDP_TX_DATAGRAMS: usize = 8;
+
+/// Datagrams that wait on one UDP socket to be read; a new one is lost when all places are
+/// taken. The stack hands over a batch before a reader can run, and a tunnel over TCP
+/// delivers in bursts, so a whole batch must fit. The memory is only used once filled.
+pub(crate) const UDP_RX_DATAGRAMS: usize = INBOUND_BATCH;
 
 /// IPv4 (20 B) + UDP (8 B) header overhead.
 const IPV4_UDP_OVERHEAD: usize = 28;
@@ -112,15 +117,13 @@ impl NetStack {
                 return Err(NetStackError::AddressInUse(resolved));
             };
             let bound = SocketAddr::new(resolved.ip(), port);
-            let payload_bytes = UDP_MAX_DATAGRAMS * max_payload;
-            let rx_buf = udp::PacketBuffer::new(
-                vec![udp::PacketMetadata::EMPTY; UDP_MAX_DATAGRAMS],
-                vec![0u8; payload_bytes],
-            );
-            let tx_buf = udp::PacketBuffer::new(
-                vec![udp::PacketMetadata::EMPTY; UDP_MAX_DATAGRAMS],
-                vec![0u8; payload_bytes],
-            );
+            let buffer = |datagrams: usize| {
+                udp::PacketBuffer::new(
+                    vec![udp::PacketMetadata::EMPTY; datagrams],
+                    vec![0u8; datagrams * max_payload],
+                )
+            };
+            let (rx_buf, tx_buf) = (buffer(UDP_RX_DATAGRAMS), buffer(UDP_TX_DATAGRAMS));
             let mut socket = udp::Socket::new(rx_buf, tx_buf);
             socket
                 .bind(IpListenEndpoint {

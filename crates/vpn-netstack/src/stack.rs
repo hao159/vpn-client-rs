@@ -23,7 +23,7 @@ use crate::error::NetStackError;
 use crate::ports::{PortAllocator, UdpPortTable};
 
 /// Inbound packets moved from the channel into the device per loop iteration.
-const INBOUND_BATCH: usize = 256;
+pub(crate) const INBOUND_BATCH: usize = 256;
 /// Wake-up interval when smoltcp has no timer pending.
 const IDLE_POLL: Duration = Duration::from_millis(250);
 /// Lower bound of the wake-up interval.

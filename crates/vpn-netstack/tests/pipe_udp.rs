@@ -203,7 +203,7 @@ async fn short_buffer_consumes_and_reports_truncation() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn rx_overflow_drops_new_datagram() {
+async fn a_burst_fits_and_an_overflow_drops_the_new_datagram() {
     timeout(LIMIT, async {
         let (a_pkts, b_pkts) = bridged_pipe(DEFAULT_PACKET_CAPACITY);
         let a = NetStack::spawn(v4_config("10.0.0.2/24", 1420), a_pkts).expect("spawn A");
@@ -212,27 +212,32 @@ async fn rx_overflow_drops_new_datagram() {
         let a_sock = a.udp_bind(SocketAddr::from((A_V4, 0))).expect("bind A");
         let b_sock = b.udp_bind(SocketAddr::from((B_V4, 7009))).expect("bind B");
 
-        // Send 9 datagrams before receiver reads; RX ceiling is 8 so #8 (the 9th) is dropped.
-        for i in 0u8..9 {
+        // A burst of full datagrams before the receiver reads: one inbound batch of the
+        // stack fits, and the memory stays bounded, so the next one is dropped.
+        const PLACES: u16 = 256;
+        let payload = |i: u16| {
+            let mut data = vec![0x5a; 1420 - 28];
+            data[..2].copy_from_slice(&i.to_be_bytes());
+            data
+        };
+        for i in 0..=PLACES {
             a_sock
-                .send_to(&[i; 16], b_sock.local_addr())
+                .send_to(&payload(i), b_sock.local_addr())
                 .await
                 .expect("send");
-            tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
 
-        let mut buf = [0u8; 32];
-        for i in 0u8..8 {
+        let mut buf = [0u8; 1500];
+        for i in 0..PLACES {
             let (n, _) = b_sock.recv_from(&mut buf).await.expect("recv queued");
-            assert_eq!(n, 16);
-            assert_eq!(&buf[..n], &[i; 16]);
+            assert_eq!(buf[..n], payload(i), "datagram {i}");
         }
         assert!(
             timeout(Duration::from_millis(100), b_sock.recv_from(&mut buf))
                 .await
                 .is_err(),
-            "overflowing 9th datagram should have been dropped"
+            "the datagram after a full queue should have been dropped"
         );
     })
     .await

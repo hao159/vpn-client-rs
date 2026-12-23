@@ -22,6 +22,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- A UDP socket inside a tunnel holds 256 received datagrams instead of 8. Bursts, which every tunnel over TCP delivers, lost datagrams before the application could read them.
 - A CA certificate that has expired or is not valid yet no longer verifies a server, in any protocol. It was accepted before, because the trust anchor carries no validity. Other certificates in the same CA file still work.
 - With an IKE pre-shared key the client no longer sends `INITIAL_CONTACT`, which could end the session of another client that uses the same key.
 - `ike-rsa-sha1-auth` together with a pre-shared key is a configuration error.
