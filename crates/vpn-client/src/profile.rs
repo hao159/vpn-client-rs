@@ -104,7 +104,62 @@ pub struct Profile {
         allow(dead_code)
     )]
     accept_new_address: bool,
+    reconnect: Option<ReconnectSection>,
     section: ProfileSection,
+}
+
+/// `[reconnect]` table: what the session does after it lost an established tunnel.
+/// Absent keys take the defaults of [`RecoveryPolicy`](vpn_core::RecoveryPolicy).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct ReconnectSection {
+    /// `false`: a lost tunnel ends the session. The other keys then have no effect.
+    #[serde(default = "enabled")]
+    enabled: bool,
+    max_attempts: Option<u32>,
+    initial_backoff_secs: Option<u32>,
+    max_backoff_secs: Option<u32>,
+    jitter_percent: Option<u8>,
+    /// 0 for no limit.
+    timeout_secs: Option<u32>,
+    #[serde(default)]
+    after_server_close: bool,
+}
+
+fn enabled() -> bool {
+    true
+}
+
+impl ReconnectSection {
+    fn policy(&self) -> vpn_core::RecoveryPolicy {
+        let secs = |s: u32| std::time::Duration::from_secs(s.into());
+        let mut p = vpn_core::RecoveryPolicy::default();
+        p.max_attempts = self.max_attempts.unwrap_or(p.max_attempts);
+        p.initial_backoff = self.initial_backoff_secs.map_or(p.initial_backoff, secs);
+        p.max_backoff = self.max_backoff_secs.map_or(p.max_backoff, secs);
+        p.jitter_percent = self.jitter_percent.unwrap_or(p.jitter_percent);
+        p.timeout = match self.timeout_secs {
+            Some(0) => None,
+            Some(s) => Some(secs(s)),
+            None => p.timeout,
+        };
+        p.after_server_close = self.after_server_close;
+        p
+    }
+}
+
+/// What a profile says about reconnecting ([`Profile::reconnect`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ProfileReconnect {
+    /// The profile has no `[reconnect]` table: the application decides.
+    Unset,
+    /// `enabled = false`: a lost tunnel ends the session
+    /// ([`VpnClient::connect`](crate::VpnClient::connect)).
+    Off,
+    /// The policy for
+    /// [`VpnClient::connect_with_recovery`](crate::VpnClient::connect_with_recovery).
+    Policy(vpn_core::RecoveryPolicy),
 }
 
 /// The protocol table of a profile, as read from or written to its file. Paths are as
@@ -156,6 +211,7 @@ struct ProfileHead {
     /// Checked by the protocol's file type, which refuses it where it has no meaning.
     #[serde(default)]
     accept_new_address: bool,
+    reconnect: Option<ReconnectSection>,
 }
 
 /// A whole profile file for one protocol: `protocol`, the options named after the table
@@ -171,6 +227,8 @@ macro_rules! profile_file {
                 #[serde(default, skip_serializing_if = "Option::is_none")]
                 $option: Option<bool>,
             )*
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            reconnect: Option<ReconnectSection>,
             #[serde(skip_serializing_if = "Option::is_none")]
             $table: Option<$section>,
         }
@@ -301,11 +359,18 @@ impl Profile {
         let Some(section) = section else {
             return Err(unknown_protocol(&head.protocol));
         };
+        if let Some(reconnect) = &head.reconnect {
+            reconnect
+                .policy()
+                .validate()
+                .map_err(|e| Error::Profile(format!("profile {name}: {e}")))?;
+        }
         Ok(Profile {
             name: name.to_owned(),
             protocol: head.protocol,
             dir: dir.to_owned(),
             accept_new_address: head.accept_new_address,
+            reconnect: head.reconnect,
             section,
         })
     }
@@ -314,6 +379,15 @@ impl Profile {
     #[doc(hidden)]
     pub fn section(&self) -> &ProfileSection {
         &self.section
+    }
+
+    /// The profile's `[reconnect]` table.
+    pub fn reconnect(&self) -> ProfileReconnect {
+        match &self.reconnect {
+            None => ProfileReconnect::Unset,
+            Some(r) if !r.enabled => ProfileReconnect::Off,
+            Some(r) => ProfileReconnect::Policy(r.policy()),
+        }
     }
 
     /// Default options with the profile's own choice applied: `accept_new_address = true`

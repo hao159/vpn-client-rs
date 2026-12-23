@@ -59,6 +59,22 @@ async fn ikev2_pre_shared_key() {
     .await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the RouterOS 6 lab"]
+async fn ikev2_with_eap_mschapv2() {
+    split_suite("v6-ike-eap").await;
+    assert_eq!(legacy_warnings("v6-ike-eap").await, []);
+}
+
+/// RouterOS 6 protects OpenVPN data with AES-CBC and HMAC-SHA1 at best and speaks TCP
+/// only. This client offers AES-GCM alone, and has no setting that would change that.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the RouterOS 6 lab"]
+async fn openvpn_without_an_aead_data_cipher_is_refused() {
+    let errors = refused(&["v6-ovpn-tcp"]).await;
+    println!("{errors:?}");
+}
+
 /// RouterOS 6 has only CBC cipher suites with HMAC-SHA1 for SSTP. This client does not
 /// speak them, says so, and has no setting that would.
 #[tokio::test(flavor = "multi_thread")]

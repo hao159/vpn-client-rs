@@ -591,3 +591,45 @@ mod windows_acl {
         assert!(err.to_string().contains("reparse point"), "{err}");
     }
 }
+
+/// `[reconnect]` belongs to the profile, whatever its protocol; without it the
+/// application decides.
+#[test]
+fn the_reconnect_table_becomes_a_policy() {
+    use std::time::Duration;
+    use vpn_client::{ProfileReconnect, RecoveryPolicy};
+
+    let f = Fixture::new();
+    let text = profile_toml("wireguard", "");
+    let with = |table: &str| f.write_profile(&format!("{text}\n[reconnect]\n{table}"));
+    assert_eq!(f.load().unwrap().reconnect(), ProfileReconnect::Unset);
+
+    with("");
+    let defaults = ProfileReconnect::Policy(RecoveryPolicy::default());
+    assert_eq!(f.load().unwrap().reconnect(), defaults);
+    with("enabled = false\nmax_attempts = 5\n");
+    assert_eq!(f.load().unwrap().reconnect(), ProfileReconnect::Off);
+
+    with(
+        "max_attempts = 5\ninitial_backoff_secs = 2\nmax_backoff_secs = 60\n\
+         jitter_percent = 0\ntimeout_secs = 0\nafter_server_close = true\n",
+    );
+    let ProfileReconnect::Policy(p) = f.load().unwrap().reconnect() else {
+        panic!("no policy");
+    };
+    assert_eq!((p.max_attempts, p.jitter_percent), (5, 0));
+    assert_eq!(p.initial_backoff, Duration::from_secs(2));
+    assert_eq!(p.max_backoff, Duration::from_secs(60));
+    assert_eq!(p.timeout, None);
+    assert!(p.after_server_close);
+
+    for (bad, why) in [
+        ("jitter_percent = 101\n", "jitter_percent"),
+        ("initial_backoff_secs = 31\n", "initial_backoff"),
+        ("retries = 3\n", "parse error"),
+    ] {
+        with(bad);
+        let err = f.load_err().to_string();
+        assert!(err.contains(why), "{bad}: {err}");
+    }
+}

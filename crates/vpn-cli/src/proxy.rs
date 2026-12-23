@@ -126,10 +126,11 @@ async fn foreground(dir: Option<PathBuf>, args: ProxyArgs) -> ExitCode {
         Ok(lock) => lock,
         Err(code) => return code,
     };
-    let (config, mut options) = match vpn_cli::daemon::load_connect_config(&dir, &args.profile) {
-        Ok(loaded) => loaded,
-        Err(e) => return failure(&e),
-    };
+    let (config, mut options, reconnect) =
+        match vpn_cli::daemon::load_connect_config(&dir, &args.profile) {
+            Ok(loaded) => loaded,
+            Err(e) => return failure(&e),
+        };
     let prompter = Arc::new(TerminalPrompter::new(
         &args.profile,
         remote_label(&config),
@@ -140,7 +141,7 @@ async fn foreground(dir: Option<PathBuf>, args: ProxyArgs) -> ExitCode {
         options.session.prompter = Some(Arc::clone(&prompter) as Arc<dyn Prompter>);
     }
     let client = VpnClient::new();
-    let session = match connect_session(&client, config, options).await {
+    let session = match connect_session(&client, config, options, reconnect).await {
         Ok(session) => session,
         Err(e) => {
             // A prompt this process could not show explains the failure better.

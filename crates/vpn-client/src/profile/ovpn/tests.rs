@@ -199,15 +199,36 @@ fn remotes_keep_their_order_ports_and_protocols() {
 }
 
 #[test]
-fn only_udp_and_tun_are_accepted() {
+fn a_remote_uses_its_own_transport_or_the_common_one() {
+    // `proto` applies to every remote that names none, wherever it appears.
+    let imported = ok(&with_pki(
+        "remote b.example 443 udp\nremote 2001:db8::1 443 tcp6\nproto tcp-client\n",
+    ));
+    assert_eq!(
+        imported.section.remotes,
+        [
+            "tcp://vpn.example.com:1194",
+            "b.example:443",
+            "tcp://[2001:db8::1]:443"
+        ]
+    );
+    let imported = ok(&with_pki("remote b.example 443 tcp\n"));
+    assert_eq!(
+        imported.section.remotes,
+        ["vpn.example.com:1194", "tcp://b.example:443"]
+    );
+}
+
+#[test]
+fn only_client_transports_and_tun_are_accepted() {
     ok(&with_pki(
         "proto udp4\nproto udp6\ndev tun0\ndev-type tun\n",
     ));
     for (input, why) in [
-        ("proto tcp-client", "`proto` over TCP is not supported"),
-        ("proto tcp", "`proto` over TCP is not supported"),
+        ("proto tcp-server", "`proto` names a server"),
         ("proto sctp", "unknown transport"),
-        ("remote h 1 tcp", "`remote` over TCP is not supported"),
+        ("remote h 1 tcp6-server", "`remote` names a server"),
+        ("remote h 1 http", "unknown transport"),
         ("dev tap", "`dev` tap"),
         ("dev-type tap", "`dev-type` tap"),
         ("dev null", "unknown device type"),

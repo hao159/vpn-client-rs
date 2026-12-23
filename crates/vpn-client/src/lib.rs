@@ -104,7 +104,6 @@ pub use profile::IpsecSection;
 #[cfg(feature = "l2tp")]
 #[doc(hidden)]
 pub use profile::L2tpSection;
-pub use profile::Profile;
 #[cfg(feature = "sstp")]
 #[doc(hidden)]
 pub use profile::SstpSection;
@@ -119,6 +118,7 @@ pub use profile::{OpenVpnSection, UserAuthSection};
 #[cfg(feature = "wireguard")]
 #[doc(hidden)]
 pub use profile::{PeerSection, WireGuardSection};
+pub use profile::{Profile, ProfileReconnect};
 pub use session::Session;
 #[cfg(feature = "anyconnect")]
 pub use vpn_anyconnect::AnyConnectConfig;
@@ -127,8 +127,8 @@ pub use vpn_core::mock::{MockBehavior, MockEngine, MockPeers};
 pub use vpn_core::{
     Capabilities, ChannelPrompter, Direction, LegacyMechanism, OperatingMode, OtpMode,
     PendingPrompt, PromptAnswer, PromptAnswers, PromptId, PromptRequest, Prompter, ProtocolKind,
-    ReconnectPolicy, SecurityPolicy, SecurityWarning, SessionEvent, SessionId, SessionState,
-    TunnelConfig, prompt_channel, sanitize_text,
+    ReconnectPolicy, RecoveryPolicy, RecoveryStop, SecurityPolicy, SecurityWarning, SessionEvent,
+    SessionId, SessionState, TunnelConfig, prompt_channel, sanitize_text,
 };
 #[cfg(feature = "fortissl")]
 pub use vpn_fortissl::{

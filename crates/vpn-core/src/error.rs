@@ -35,6 +35,11 @@ pub enum VpnError {
     /// An established tunnel lost connectivity in a recoverable way (for example, key expiry).
     #[error("tunnel connection lost: {0}")]
     TunnelLost(String),
+    /// The server ended an established tunnel in order. It ends the session unless
+    /// [`RecoveryPolicy::after_server_close`](crate::RecoveryPolicy::after_server_close)
+    /// is set.
+    #[error("the server closed the tunnel: {0}")]
+    ServerClosed(String),
     /// A session state transition outside the allowed table was requested.
     #[error("invalid session state transition {from:?} -> {to:?}")]
     InvalidTransition {

@@ -309,8 +309,10 @@ struct Material {
 /// The directives read so far.
 #[derive(Default)]
 struct Importer {
-    /// `remote` lines: line, host, port.
-    remotes: Vec<(usize, String, Option<u16>)>,
+    /// `remote` lines: line, host, port, and whether the line itself names TCP or UDP.
+    remotes: Vec<(usize, String, Option<u16>, Option<bool>)>,
+    /// `proto`: whether remotes that name no transport use TCP.
+    tcp: bool,
     port: Option<u16>,
     ca: Option<Material>,
     cert: Option<Material>,
@@ -455,17 +457,16 @@ fn parse_port(line: usize, name: &str, value: &str) -> Result<u16, Error> {
     }
 }
 
-fn check_proto(line: usize, name: &str, value: &str) -> Result<(), Error> {
+/// Whether a transport is TCP. The `4` and `6` variants select an address family for
+/// openvpn; this client tries every address a remote resolves to.
+fn is_tcp(line: usize, name: &str, value: &str) -> Result<bool, Error> {
     match value {
-        "udp" | "udp4" | "udp6" => Ok(()),
-        v if v.starts_with("tcp") => {
-            Err(refused(line, name, "over TCP is not supported, only UDP"))
+        "udp" | "udp4" | "udp6" => Ok(false),
+        "tcp" | "tcp4" | "tcp6" | "tcp-client" | "tcp4-client" | "tcp6-client" => Ok(true),
+        "tcp-server" | "tcp4-server" | "tcp6-server" => {
+            Err(refused(line, name, "names a server; use `tcp-client`"))
         }
-        _ => Err(refused(
-            line,
-            name,
-            "names an unknown transport; only UDP is supported",
-        )),
+        _ => Err(refused(line, name, "names an unknown transport")),
     }
 }
 
@@ -514,7 +515,8 @@ impl Importer {
             }
             "proto" => {
                 expect(line, name, &args, 1, 1)?;
-                check_proto(line, name, &args[0])
+                self.tcp = is_tcp(line, name, &args[0])?;
+                Ok(())
             }
             "remote" => {
                 expect(line, name, &args, 1, 3)?;
@@ -525,9 +527,10 @@ impl Importer {
                     Some(p) => Some(parse_port(line, name, p)?),
                     None => None,
                 };
-                if let Some(proto) = args.get(2) {
-                    check_proto(line, name, proto)?;
-                }
+                let tcp = match args.get(2) {
+                    Some(proto) => Some(is_tcp(line, name, proto)?),
+                    None => None,
+                };
                 if self.remotes.len() == MAX_REMOTES {
                     return Err(at(
                         line,
@@ -536,7 +539,7 @@ impl Importer {
                         ),
                     ));
                 }
-                self.remotes.push((line, args[0].clone(), port));
+                self.remotes.push((line, args[0].clone(), port, tcp));
                 Ok(())
             }
             "port" => {
@@ -777,12 +780,17 @@ impl Importer {
         let remotes = self
             .remotes
             .iter()
-            .map(|(_, host, p)| {
+            .map(|(_, host, p, tcp)| {
                 let p = p.unwrap_or(port);
-                if host.contains(':') && !host.starts_with('[') {
-                    format!("[{host}]:{p}")
+                let scheme = if tcp.unwrap_or(self.tcp) {
+                    "tcp://"
                 } else {
-                    format!("{host}:{p}")
+                    ""
+                };
+                if host.contains(':') && !host.starts_with('[') {
+                    format!("{scheme}[{host}]:{p}")
+                } else {
+                    format!("{scheme}{host}:{p}")
                 }
             })
             .collect();
@@ -1150,6 +1158,7 @@ fn check_loads(
         protocol: "openvpn".to_owned(),
         dir: PathBuf::new(),
         accept_new_address: false,
+        reconnect: None,
         section: ProfileSection::OpenVpn(section.clone()),
     };
     let result = profile.connect_config_with(&mut |path, field, kind| {

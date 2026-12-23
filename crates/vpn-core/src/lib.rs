@@ -12,6 +12,7 @@ pub mod error;
 pub mod mock;
 pub mod packet;
 pub mod prompt;
+pub mod recovery;
 pub mod security;
 pub mod session;
 pub mod state;
@@ -32,6 +33,7 @@ pub use prompt::{
     ChannelPrompter, OtpMode, PendingPrompt, PromptAnswer, PromptAnswers, PromptId, PromptRequest,
     Prompter, prompt_channel,
 };
+pub use recovery::{RecoveryPolicy, RecoveryStop};
 pub use security::{LegacyMechanism, LegacyReporter, SecurityPolicy, SecurityWarning};
 pub use session::{GenerationHandler, ReconnectPolicy, SessionId, SessionOptions, TunnelSession};
 pub use state::{Direction, SessionEvent, SessionState};

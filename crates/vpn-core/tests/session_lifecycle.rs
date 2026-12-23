@@ -12,8 +12,8 @@ use tokio_util::sync::CancellationToken;
 use vpn_core::{
     Capabilities, EngineContext, EstablishedTunnel, GenerationHandler, LegacyMechanism,
     MockBehavior, MockEngine, NetstackPackets, PromptAnswer, PromptId, PromptRequest, Prompter,
-    ReconnectPolicy, Result, SessionEvent, SessionOptions, SessionState, TunnelConfig,
-    TunnelSession, VpnEngine, VpnError, packet_channel,
+    ReconnectPolicy, RecoveryPolicy, RecoveryStop, Result, SessionEvent, SessionOptions,
+    SessionState, TunnelConfig, TunnelSession, VpnEngine, VpnError, packet_channel,
 };
 
 const LIMIT: Duration = Duration::from_secs(5);
@@ -954,4 +954,282 @@ async fn legacy_mechanisms_are_announced_per_attempt_and_kept_by_the_session() {
         .await
         .unwrap();
     assert!(session.legacy_mechanisms().is_empty());
+}
+
+/// What one connect attempt of [`ScriptedMock`] does.
+#[derive(Clone, Copy)]
+enum Step {
+    /// The tunnel comes up and ends after this time with [`Loss`].
+    Up(Duration, Loss),
+    Fail,
+    Refuse,
+    /// The attempt never completes.
+    Hang,
+}
+
+#[derive(Clone, Copy)]
+enum Loss {
+    Network,
+    ServerClosed,
+    Refused,
+}
+
+/// Runs one [`Step`] per attempt; attempts after the last one get a tunnel that stays up.
+struct ScriptedMock {
+    inner: MockEngine,
+    _peers: Mutex<vpn_core::MockPeers>,
+    steps: Mutex<std::collections::VecDeque<Step>>,
+}
+
+impl ScriptedMock {
+    fn new(steps: impl IntoIterator<Item = Step>) -> Arc<Self> {
+        let (inner, peers) = MockEngine::new(MockBehavior {
+            fail_first: 0,
+            connect_delay: Duration::ZERO,
+            tunnel: tunnel(),
+            prompts: vec![],
+        });
+        Arc::new(Self {
+            inner,
+            _peers: Mutex::new(peers),
+            steps: Mutex::new(steps.into_iter().collect()),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl VpnEngine for ScriptedMock {
+    fn capabilities(&self) -> Capabilities {
+        MockEngine::static_capabilities()
+    }
+
+    async fn connect(&self, ctx: EngineContext) -> Result<EstablishedTunnel> {
+        let step = self.steps.lock().unwrap().pop_front();
+        let (lived, loss) = match step {
+            None => return self.inner.connect(ctx).await,
+            Some(Step::Up(lived, loss)) => (lived, loss),
+            Some(Step::Fail) => return Err(VpnError::Handshake("no answer".into())),
+            Some(Step::Refuse) => return Err(VpnError::Rejected("bad password".into())),
+            Some(Step::Hang) => std::future::pending().await,
+        };
+        let mut tunnel = self.inner.connect(ctx).await?;
+        let mut inner_driver = tunnel.driver;
+        tunnel.driver = tokio::spawn(async move {
+            tokio::select! {
+                r = &mut inner_driver => r.unwrap_or(Ok(())),
+                () = tokio::time::sleep(lived) => {
+                    inner_driver.abort();
+                    Err(match loss {
+                        Loss::Network => VpnError::TunnelLost("link down".into()),
+                        Loss::ServerClosed => VpnError::ServerClosed("bye".into()),
+                        Loss::Refused => VpnError::Rejected("access revoked".into()),
+                    })
+                }
+            }
+        });
+        Ok(tunnel)
+    }
+}
+
+const LONG: Duration = Duration::from_secs(3600);
+
+fn exact_policy() -> RecoveryPolicy {
+    let mut p = RecoveryPolicy::default();
+    p.max_attempts = 3;
+    p.jitter_percent = 0;
+    p
+}
+
+/// Runs `steps` under `policy` until the session has a lasting tunnel or fails. Returns
+/// its events after the first connect, and the time from then on.
+async fn recover(
+    steps: impl IntoIterator<Item = Step>,
+    policy: RecoveryPolicy,
+) -> (Vec<SessionEvent>, Duration, SessionState) {
+    let engine = ScriptedMock::new(steps);
+    let handler = Arc::new(KeepPackets::default());
+    let mut session = TunnelSession::connect_managed_with(
+        Arc::clone(&engine) as Arc<dyn VpnEngine>,
+        SessionOptions::default(),
+        Arc::clone(&handler) as Arc<dyn GenerationHandler>,
+        policy,
+    )
+    .await
+    .expect("first connect");
+    let started = tokio::time::Instant::now();
+    let mut events = session.take_events().unwrap();
+    drain(&mut events);
+    let mut state = session.watch_state();
+    let mut last = started;
+    loop {
+        // Nothing for longer than any delay or tunnel of a test: it has settled.
+        match timeout(LONG * 3, state.changed()).await {
+            Ok(r) => r.expect("supervisor gone"),
+            Err(_) => break,
+        }
+        last = tokio::time::Instant::now();
+    }
+    let end = session.state();
+    assert_eq!(
+        handler.0.lock().unwrap().is_some(),
+        end == SessionState::Connected,
+        "a failed session keeps no tunnel"
+    );
+    let seen = drain(&mut events);
+    session.disconnect().await.unwrap();
+    assert!(handler.0.lock().unwrap().is_none());
+    (seen, last - started, end)
+}
+
+fn stop_cause(events: &[SessionEvent]) -> Option<RecoveryStop> {
+    events.iter().find_map(|e| match e {
+        SessionEvent::ReconnectStopped { cause, .. } => Some(*cause),
+        _ => None,
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_recovery_reports_the_loss_each_failure_and_the_new_tunnel() {
+    let (events, took, end) = recover(
+        [Step::Up(LONG, Loss::Network), Step::Fail, Step::Fail],
+        exact_policy(),
+    )
+    .await;
+    assert_eq!(end, SessionState::Connected);
+    assert_eq!(took, LONG + Duration::from_secs(1 + 2));
+    let told: Vec<_> = events
+        .into_iter()
+        .filter(|e| !matches!(e, SessionEvent::StateChanged(_)))
+        .collect();
+    let failed = |attempt, secs| SessionEvent::ReconnectAttemptFailed {
+        attempt,
+        reason: VpnError::Handshake("no answer".into()).to_string(),
+        retry_in: Duration::from_secs(secs),
+    };
+    assert_eq!(
+        told,
+        [
+            SessionEvent::TunnelLost {
+                reason: "link down".into()
+            },
+            failed(1, 1),
+            failed(2, 2),
+            SessionEvent::Reconnected {
+                attempts: 3,
+                downtime: Duration::from_secs(3)
+            },
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_recovery_stops_for_each_reason_and_names_it() {
+    let lost = Step::Up(LONG, Loss::Network);
+    let mut short = exact_policy();
+    short.timeout = Some(Duration::from_secs(20));
+    let cases = [
+        (vec![lost, Step::Refuse], RecoveryStop::Refused, 0),
+        (
+            vec![Step::Up(LONG, Loss::Refused)],
+            RecoveryStop::Refused,
+            0,
+        ),
+        (
+            vec![Step::Up(LONG, Loss::ServerClosed)],
+            RecoveryStop::ServerClosed,
+            0,
+        ),
+        (
+            vec![lost, Step::Fail, Step::Fail, Step::Fail],
+            RecoveryStop::AttemptsExhausted,
+            1 + 2,
+        ),
+        (
+            vec![lost, Step::Hang, Step::Hang],
+            RecoveryStop::TimedOut,
+            20,
+        ),
+    ];
+    for (steps, cause, after) in cases {
+        let (events, took, end) = recover(steps, short.clone()).await;
+        assert_eq!(end, SessionState::Failed, "{cause:?}");
+        assert_eq!(stop_cause(&events), Some(cause), "{events:?}");
+        assert_eq!(took, LONG + Duration::from_secs(after), "{cause:?}");
+    }
+}
+
+/// A server that accepts the client and drops it at once must not keep it reconnecting
+/// for ever.
+#[tokio::test(start_paused = true)]
+async fn tunnels_lost_at_once_use_up_the_attempts() {
+    let flap = Step::Up(Duration::from_secs(1), Loss::Network);
+    let (events, _, end) = recover([flap; 20], exact_policy()).await;
+    assert_eq!(end, SessionState::Failed);
+    assert_eq!(stop_cause(&events), Some(RecoveryStop::AttemptsExhausted));
+    let tunnels = events
+        .iter()
+        .filter(|e| matches!(e, SessionEvent::Reconnected { .. }))
+        .count();
+    assert_eq!(tunnels, 3);
+
+    // Tunnels that lasted start a new recovery each time.
+    let lasting = Step::Up(LONG, Loss::Network);
+    let (events, _, end) = recover([lasting; 6], exact_policy()).await;
+    assert_eq!((end, stop_cause(&events)), (SessionState::Connected, None));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_orderly_server_close_reconnects_only_when_asked() {
+    let mut policy = exact_policy();
+    policy.after_server_close = true;
+    let closed = Step::Up(LONG, Loss::ServerClosed);
+    let (events, _, end) = recover([closed], policy.clone()).await;
+    assert_eq!((end, stop_cause(&events)), (SessionState::Connected, None));
+    // The user lost access: the next authentication says so and nothing more is tried.
+    let (events, took, end) = recover([closed, Step::Refuse], policy).await;
+    assert_eq!(end, SessionState::Failed);
+    assert_eq!(stop_cause(&events), Some(RecoveryStop::Refused));
+    assert_eq!(took, LONG);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_disconnect_ends_a_running_recovery_and_drops_its_attempt() {
+    for steps in [
+        vec![Step::Up(LONG, Loss::Network), Step::Hang],
+        vec![Step::Up(LONG, Loss::Network), Step::Fail, Step::Fail],
+    ] {
+        let engine = ScriptedMock::new(steps);
+        let mut policy = exact_policy();
+        policy.initial_backoff = Duration::from_secs(20);
+        let session = TunnelSession::connect_managed_with(
+            Arc::clone(&engine) as Arc<dyn VpnEngine>,
+            SessionOptions::default(),
+            Arc::new(KeepPackets::default()),
+            policy,
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(LONG + Duration::from_secs(10)).await;
+        assert_ne!(session.state(), SessionState::Connected);
+        let asked = tokio::time::Instant::now();
+        session.disconnect().await.unwrap();
+        assert_eq!(asked.elapsed(), Duration::ZERO);
+        assert_eq!(Arc::strong_count(&engine), 1, "a task still runs");
+    }
+}
+
+#[tokio::test]
+async fn a_meaningless_recovery_policy_is_refused_before_any_attempt() {
+    let engine = ScriptedMock::new([]);
+    let mut policy = RecoveryPolicy::default();
+    policy.jitter_percent = 101;
+    let refused = TunnelSession::connect_managed_with(
+        Arc::clone(&engine) as Arc<dyn VpnEngine>,
+        SessionOptions::default(),
+        Arc::new(KeepPackets::default()),
+        policy,
+    )
+    .await;
+    assert!(matches!(refused, Err(VpnError::Config(_))));
+    assert_eq!(engine.inner.attempts(), 0);
 }

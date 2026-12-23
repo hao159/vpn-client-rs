@@ -18,7 +18,7 @@ use crate::client::ConnectConfig;
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct OpenVpnSection {
-    /// Server UDP endpoints as `host:port`, tried in order.
+    /// Server endpoints, tried in order: `host:port` for UDP, `tcp://host:port` for TCP.
     pub remotes: Vec<String>,
     /// File holding the PEM CA certificate(s).
     pub ca_file: PathBuf,

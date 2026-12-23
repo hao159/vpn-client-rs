@@ -1,7 +1,9 @@
 //! Session state machine and events.
 
 use std::sync::Arc;
+use std::time::Duration;
 
+use crate::recovery::RecoveryStop;
 use crate::security::SecurityWarning;
 use crate::tunnel::TunnelConfig;
 
@@ -90,6 +92,36 @@ pub enum SessionEvent {
         previous: Arc<TunnelConfig>,
         /// Configuration now in use.
         current: Arc<TunnelConfig>,
+    },
+    /// A managed session lost its tunnel. Sockets of that tunnel are closed.
+    TunnelLost {
+        /// What ended it.
+        reason: String,
+    },
+    /// An attempt of a managed session to replace its tunnel failed, and another one
+    /// follows.
+    ReconnectAttemptFailed {
+        /// Number of the failed attempt within this recovery, from 1.
+        attempt: u32,
+        /// Why it failed.
+        reason: String,
+        /// Delay before the next attempt.
+        retry_in: Duration,
+    },
+    /// A managed session has a tunnel again. Emitted just before the
+    /// `StateChanged(Connected)` of that tunnel.
+    Reconnected {
+        /// Attempts it took, this one included.
+        attempts: u32,
+        /// Time since the tunnel was lost.
+        downtime: Duration,
+    },
+    /// A managed session lost its tunnel for good; `StateChanged(Failed)` came just before.
+    ReconnectStopped {
+        /// What kind of reason it was.
+        cause: RecoveryStop,
+        /// The reason in words.
+        reason: String,
     },
     /// A non-fatal warning.
     Warning(String),

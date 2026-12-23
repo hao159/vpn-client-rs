@@ -346,7 +346,7 @@ async fn run(
                 if closing {
                     // A gateway disconnect is authoritative even if its ack fails.
                     let _ = write(&mut writer, &wire, &ctx).await;
-                    return Err(VpnError::Rejected("SSTP peer disconnected".into()));
+                    return Err(VpnError::ServerClosed("SSTP peer disconnected".into()));
                 }
                 write(&mut writer, &wire, &ctx).await?;
             }

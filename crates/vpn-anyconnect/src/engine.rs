@@ -384,7 +384,7 @@ async fn pump(
                         continue;
                     }
                     Event::Reply(_) | Event::Keepalive => continue,
-                    Event::Terminated | Event::Disconnect => return Err(VpnError::Rejected("CSTP peer closed".into())),
+                    Event::Terminated | Event::Disconnect => return Err(VpnError::ServerClosed("CSTP peer closed".into())),
                     Event::Configured(_) => return Err(VpnError::Engine("unexpected CSTP configuration".into())),
                 }
             }

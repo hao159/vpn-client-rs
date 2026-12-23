@@ -21,8 +21,8 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use vpn_client::{
-    ConnectConfig, ConnectOptions, Error, Profile, Prompter, ProtocolKind, Session, SessionEvent,
-    SessionId, SessionState, VpnClient,
+    ConnectConfig, ConnectOptions, Error, Profile, ProfileReconnect, Prompter, ProtocolKind,
+    Session, SessionEvent, SessionId, SessionState, VpnClient,
 };
 
 use self::prompt_relay::{Conversation, Notes, SessionPrompter};
@@ -427,10 +427,11 @@ impl Daemon {
         &self,
         dir: &Path,
         name: &str,
-    ) -> Result<(ConnectConfig, ConnectOptions), Error> {
+    ) -> Result<(ConnectConfig, ConnectOptions, ProfileReconnect), Error> {
         #[cfg(any(test, feature = "testing"))]
         if let Some(factory) = &self.config_factory {
-            return factory(dir, name).map(|config| (config, ConnectOptions::default()));
+            return factory(dir, name)
+                .map(|config| (config, ConnectOptions::default(), ProfileReconnect::Unset));
         }
         load_connect_config(dir, name)
     }
@@ -558,7 +559,7 @@ impl Daemon {
             })?;
         // A new attempt replaces the record of an earlier failure.
         lock(&self.ended).remove(&key);
-        let (config, mut options) = self
+        let (config, mut options, reconnect) = self
             .load_config(&key.0, &key.1)
             .map_err(|e| Failure::from_client(&e))?;
         // WireGuard has one fixed endpoint and reports no remote; the other engines name
@@ -580,7 +581,7 @@ impl Daemon {
         // A stopping daemon abandons the attempt instead of adding a session after it
         // has drained its table.
         let connected = tokio::select! {
-            connected = connect_session(&self.client, config, options) => Some(connected),
+            connected = connect_session(&self.client, config, options, reconnect) => Some(connected),
             () = self.shutdown.cancelled() => None,
         };
         // Later prompts (a reconnect's) are answered without the issuing client.
@@ -821,16 +822,18 @@ impl Daemon {
     }
 }
 
-/// Loads profile `name` from `dir` into a connect configuration and its options. A profile without a
+/// Loads profile `name` from `dir` into a connect configuration, its options and what it
+/// says about reconnecting. A profile without a
 /// password file, or with a one-time code, needs a prompter
 /// ([`ConnectConfig::needs_prompter`]).
 pub fn load_connect_config(
     dir: &Path,
     name: &str,
-) -> Result<(ConnectConfig, ConnectOptions), Error> {
+) -> Result<(ConnectConfig, ConnectOptions, ProfileReconnect), Error> {
     let profile = Profile::load(dir, name)?;
     let options = profile.connect_options();
-    Ok((profile.into_connect_config()?, options))
+    let reconnect = profile.reconnect();
+    Ok((profile.into_connect_config()?, options, reconnect))
 }
 
 /// The server a configuration names, for the prefix of its prompts: the configured
@@ -881,6 +884,22 @@ async fn follow_events(
                     notes.record(warning);
                 }
             }
+            SessionEvent::TunnelLost { reason } => {
+                tracing::warn!(%profile, %reason, "the tunnel was lost; reconnecting");
+            }
+            SessionEvent::ReconnectAttemptFailed {
+                attempt,
+                reason,
+                retry_in,
+            } => {
+                tracing::warn!(%profile, attempt, %reason, ?retry_in, "reconnect attempt failed");
+            }
+            SessionEvent::Reconnected { attempts, downtime } => {
+                tracing::info!(%profile, attempts, ?downtime, "the tunnel is back");
+            }
+            SessionEvent::ReconnectStopped { cause, .. } => {
+                tracing::warn!(%profile, ?cause, "not reconnecting");
+            }
             SessionEvent::TunnelConfigChanged { previous, current } => {
                 tracing::info!(
                     %profile,
@@ -897,18 +916,24 @@ async fn follow_events(
     }
 }
 
-/// Connects `config` through `client`: with session rebinding when the protocol supports
-/// it ([`ConnectConfig::supports_rebinding`]), so a lost tunnel reconnects on the same
-/// session, else with a plain connect.
+/// Connects `config` through `client` as the profile's `[reconnect]` table says. Without
+/// one, a lost tunnel reconnects on the same session when the protocol supports it
+/// ([`ConnectConfig::supports_rebinding`]). A policy for a protocol that does not is an
+/// error.
 pub async fn connect_session(
     client: &VpnClient,
     config: ConnectConfig,
     options: ConnectOptions,
+    reconnect: ProfileReconnect,
 ) -> Result<Session, Error> {
-    if config.supports_rebinding() {
-        client.connect_rebinding(config, options).await
-    } else {
-        client.connect(config, options).await
+    match reconnect {
+        ProfileReconnect::Policy(policy) => {
+            client.connect_with_recovery(config, options, policy).await
+        }
+        ProfileReconnect::Unset if config.supports_rebinding() => {
+            client.connect_rebinding(config, options).await
+        }
+        _ => client.connect(config, options).await,
     }
 }
 
@@ -1086,15 +1111,21 @@ mod tests {
                 std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
             }
         }
-        let (config, options) = load_connect_config(dir.path(), "gw").expect("load");
+        let (config, options, reconnect) = load_connect_config(dir.path(), "gw").expect("load");
         assert!(!options.session.accept_new_tunnel_config);
+        assert_eq!(reconnect, ProfileReconnect::Unset);
         assert!(config.needs_prompter());
         assert_eq!(remote_label(&config), "192.0.2.1:4500");
 
         let path = dir.path().join("gw.toml");
-        std::fs::write(&path, format!("accept_new_address = true\n{profile}")).unwrap();
-        let (_, options) = load_connect_config(dir.path(), "gw").expect("load");
+        std::fs::write(
+            &path,
+            format!("accept_new_address = true\n{profile}[reconnect]\nenabled = false\n"),
+        )
+        .unwrap();
+        let (_, options, reconnect) = load_connect_config(dir.path(), "gw").expect("load");
         assert!(options.session.accept_new_tunnel_config);
+        assert_eq!(reconnect, ProfileReconnect::Off);
     }
 
     /// A session that ends on its own (here: its parent token is cancelled, as a failed
@@ -1184,9 +1215,14 @@ mod tests {
             !config.supports_rebinding(),
             "mock connects without rebinding"
         );
-        let session = connect_session(&daemon.client, config, ConnectOptions::default())
-            .await
-            .expect("mock connect");
+        let session = connect_session(
+            &daemon.client,
+            config,
+            ConnectOptions::default(),
+            ProfileReconnect::Unset,
+        )
+        .await
+        .expect("mock connect");
         let id = session.id();
         let profile_lock = transport::try_lock(&lock_path)
             .expect("open")

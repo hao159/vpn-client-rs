@@ -10,7 +10,9 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use tokio::time::{sleep, timeout};
-use vpn_client::{ConnectOptions, Session, SessionEvent, SessionState, VpnClient};
+use vpn_client::{
+    ConnectOptions, RecoveryPolicy, RecoveryStop, Session, SessionEvent, SessionState, VpnClient,
+};
 
 #[path = "support/lab_traffic.rs"]
 #[allow(dead_code, reason = "each lab uses its own part")]
@@ -230,6 +232,104 @@ mod openvpn {
         assert_recovers(&mut session, Duration::from_secs(120)).await;
         session.disconnect().await.expect("disconnect");
     }
+
+    /// Sends echoes for `seconds`, so that several renegotiations fall inside them.
+    async fn renegotiates_under_traffic(profile: &str, seconds: u64) {
+        let session = connect(profile).await;
+        let (mut tcp, mut lost) = (0, 0);
+        let end = Instant::now() + Duration::from_secs(seconds);
+        while Instant::now() < end {
+            tcp_echo(&session, &[7; 20_000])
+                .await
+                .unwrap_or_else(|e| panic!("{profile}: tcp echo {tcp}: {e}"));
+            tcp += 1;
+            lost += udp_echo_within(&session, b"datagram", 3)
+                .await
+                .unwrap_or_else(|e| panic!("{profile}: {e}"));
+            sleep(Duration::from_millis(200)).await;
+        }
+        println!("{profile}: {tcp} TCP echoes, {lost} datagrams lost");
+        assert_eq!(session.state(), SessionState::Connected);
+        assert_lan_traffic(&session, "renegotiated").await;
+        session.disconnect().await.expect("disconnect");
+    }
+
+    /// The servers of these two profiles renegotiate every minute.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the Debian lab; takes three minutes"]
+    async fn renegotiations_do_not_disturb_traffic_over_either_transport() {
+        tokio::join!(
+            renegotiates_under_traffic("ovpn-rekey", 190),
+            renegotiates_under_traffic("ovpn-tcp-rekey", 190)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the Debian lab"]
+    async fn over_tcp_with_a_certificate_carries_traffic() {
+        modern_suite("ovpn-tcp").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the Debian lab"]
+    async fn over_tcp_with_a_password_and_tls_crypt_carries_traffic() {
+        modern_suite("ovpn-tcp-password").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the Debian lab"]
+    async fn idle_session_over_tcp_stays_up() {
+        idle("ovpn-tcp", 45).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the Debian lab"]
+    async fn clients_over_tcp_and_udp_do_not_disturb_each_other() {
+        let profiles = [
+            "ovpn-tcp",
+            "ovpn-tcp-password",
+            "ovpn-cert",
+            "ovpn-password",
+        ];
+        let [a, b, c, d] = profiles.map(connect);
+        let (a, b, c, d) = tokio::join!(a, b, c, d);
+        let bulk = vec![0x5a; 1024 * 1024];
+        let (ra, rb, rc, rd) = tokio::join!(
+            tcp_echo(&a, &bulk),
+            tcp_echo(&b, &bulk),
+            tcp_echo(&c, &bulk),
+            tcp_echo(&d, &bulk)
+        );
+        assert_eq!([ra, rb, rc, rd], [Ok(()), Ok(()), Ok(()), Ok(())]);
+        a.disconnect().await.expect("disconnect");
+        assert_lan_traffic(&b, "after another client left").await;
+        for s in [b, c, d] {
+            s.disconnect().await.expect("disconnect");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the Debian lab; restarts its server"]
+    async fn over_tcp_survives_a_server_restart() {
+        let mut session = rebinding("ovpn-tcp-password").await;
+        let unit = "openvpn-server@vpnrs-tcp-password";
+        lab("vpn-openvpn", &format!("sudo systemctl restart {unit}"));
+        assert_recovers(&mut session, Duration::from_secs(60)).await;
+        lab(
+            "vpn-openvpn",
+            &format!("sudo systemctl kill -s KILL {unit}; sudo systemctl restart {unit}"),
+        );
+        assert_recovers(&mut session, Duration::from_secs(60)).await;
+        session.disconnect().await.expect("disconnect");
+    }
+
+    /// The server's address family is IPv6. The lab has no IPv6 route from every host, so
+    /// this runs where one exists.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the Debian lab and IPv6 to it"]
+    async fn over_tcp_and_ipv6_carries_traffic() {
+        modern_suite("ovpn-tcp6").await;
+    }
 }
 
 #[cfg(feature = "ipsec")]
@@ -414,6 +514,74 @@ mod softether {
             legacy_warnings("softether-ovpn").await,
             [LegacyMechanism::OpenVpnTls1PrfDataKeys]
         );
+    }
+
+    #[cfg(feature = "openvpn")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the Debian lab"]
+    async fn openvpn_over_tcp_carries_traffic_with_its_opt_in() {
+        split_suite("softether-ovpn-tcp").await;
+        assert_eq!(
+            legacy_warnings("softether-ovpn-tcp").await,
+            [LegacyMechanism::OpenVpnTls1PrfDataKeys]
+        );
+    }
+
+    /// The administrator disconnects every SSTP session, in order.
+    const END_SESSIONS: &str = r#"sudo sh -c '
+        app=/opt/vpnrs-softether; export LD_LIBRARY_PATH=$app
+        v() { $app/vpncmd 127.0.0.1:5555 /SERVER /ADMINHUB:VPNRS /CMD "$@" \
+            < /etc/vpnrs/softether-admin; }
+        for s in $(v SessionList | sed -n "s/^Session Name *|\(SID-VPNRS-SSTP.*\)/\1/p"); do
+            v SessionDisconnect $s > /dev/null && echo "$s"
+        done'"#;
+
+    /// An orderly close ends the session by default. A policy that allows it reconnects
+    /// with a new login, also to a server that restarts, whether that one said goodbye or
+    /// not.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the Debian lab; restarts its server"]
+    async fn sstp_returns_after_an_orderly_close_only_when_asked() {
+        for after_server_close in [false, true] {
+            let mut policy = RecoveryPolicy::default();
+            policy.after_server_close = after_server_close;
+            let mut options = ConnectOptions::default();
+            options.session.accept_new_tunnel_config = true;
+            let mut session = VpnClient::new()
+                .connect_with_recovery(config("softether-sstp"), options, policy)
+                .await
+                .expect("connect");
+            assert_lan_traffic(&session, "before").await;
+            let mut events = session.take_events().expect("events");
+            let ended = lab(HOST, END_SESSIONS);
+            assert!(ended.contains("SID-"), "no session to end: {ended:?}");
+            let (mut lost, mut back, mut stopped) = (None, false, None);
+            let _ = timeout(Duration::from_secs(120), async {
+                while let Some(event) = events.recv().await {
+                    println!("{event:?}");
+                    match event {
+                        SessionEvent::TunnelLost { reason } => lost = Some(reason),
+                        SessionEvent::ReconnectStopped { cause, .. } => stopped = Some(cause),
+                        SessionEvent::Reconnected { .. } => back = true,
+                        _ => {}
+                    }
+                    if back || stopped.is_some() {
+                        break;
+                    }
+                }
+            })
+            .await;
+            if after_server_close {
+                assert!(back && lost.is_some_and(|r| r.contains("server closed")));
+                assert_recovers(&mut session, Duration::from_secs(30)).await;
+                lab(HOST, "sudo systemctl restart vpnrs-softether");
+                assert_recovers(&mut session, Duration::from_secs(90)).await;
+            } else {
+                assert_eq!((back, stopped), (false, Some(RecoveryStop::ServerClosed)));
+                assert_eq!(session.state(), SessionState::Failed);
+            }
+            let _ = session.disconnect().await;
+        }
     }
 
     /// SoftEther protects ESP with HMAC-MD5 or HMAC-SHA1 only, which this client never

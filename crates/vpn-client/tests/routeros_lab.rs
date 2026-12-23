@@ -180,6 +180,12 @@ mod openvpn {
 
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs the RouterOS lab"]
+    async fn over_tcp_carries_traffic() {
+        split_suite("ovpn-tcp").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the RouterOS lab"]
     async fn pushed_redirect_gateway_is_refused() {
         let errors = refused(&["ovpn-full"]).await;
         assert!(errors[0].contains("redirect-gateway"), "{errors:?}");

@@ -448,6 +448,28 @@ impl VpnClient {
         self.connect_managed_engine(engine, options).await
     }
 
+    /// As [`Self::connect_rebinding`], with `recovery` in place of `options.session.reconnect`
+    /// for everything after the first connect: the number of attempts, the delays and their
+    /// random part, a time limit, and whether to return after the server closed the tunnel
+    /// in order.
+    ///
+    /// The session reports a recovery with [`SessionEvent::TunnelLost`],
+    /// [`SessionEvent::ReconnectAttemptFailed`], [`SessionEvent::Reconnected`] and
+    /// [`SessionEvent::ReconnectStopped`], whose cause tells a refusal from a server that
+    /// cannot be reached. Between two tunnels every socket and lookup of the session fails:
+    /// nothing leaves outside the tunnel.
+    pub async fn connect_with_recovery(
+        &self,
+        config: ConnectConfig,
+        options: ConnectOptions,
+        recovery: vpn_core::RecoveryPolicy,
+    ) -> Result<Session, Error> {
+        check_prompter(&config, &options)?;
+        let engine = rebinding_engine(config)?;
+        self.connect_supervised_engine(engine, options, Some(recovery))
+            .await
+    }
+
     /// Opt in to Fortinet SSL recovery after unambiguous transport loss.
     ///
     /// `config` must use an initial caller-owned [`vpn_fortissl::Auth::Cookie`].
@@ -483,9 +505,22 @@ impl VpnClient {
         engine: Arc<dyn VpnEngine>,
         options: ConnectOptions,
     ) -> Result<Session, Error> {
+        self.connect_supervised_engine(engine, options, None).await
+    }
+
+    async fn connect_supervised_engine(
+        &self,
+        engine: Arc<dyn VpnEngine>,
+        options: ConnectOptions,
+        recovery: Option<vpn_core::RecoveryPolicy>,
+    ) -> Result<Session, Error> {
         let slot = SessionSlot::new_empty(options.session.cancel.clone());
         let handler = slot.handler();
-        let tunnel = TunnelSession::connect_managed(engine, options.session, handler).await?;
+        let options = options.session;
+        let tunnel = match recovery {
+            Some(p) => TunnelSession::connect_managed_with(engine, options, handler, p).await?,
+            None => TunnelSession::connect_managed(engine, options, handler).await?,
+        };
         let id = tunnel.id();
         lock(&self.registry).insert(id, SessionSummary { id });
         Ok(Session::new(id, tunnel, slot, Arc::clone(&self.registry)))
