@@ -584,7 +584,10 @@ fn is_inside(dir: &Path, file: &Path, field: &str) -> Result<bool, Error> {
     Ok(match (dir.canonicalize(), folder.canonicalize()) {
         (Ok(dir), Ok(folder)) => folder.starts_with(dir),
         // Such a file cannot be read either; the text decides which error the user sees.
-        _ => path.starts_with(dir),
+        _ if file.is_absolute() => file.starts_with(dir),
+        _ => file
+            .components()
+            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir)),
     })
 }
 
