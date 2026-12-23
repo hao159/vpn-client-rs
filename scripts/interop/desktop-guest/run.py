@@ -4,13 +4,13 @@
 The peers run in a disposable Debian 13 cloud guest under QEMU (TCG, so no hypervisor is
 needed on a hosted macOS or Windows runner). cloud-init fetches peer-setup.sh and the
 Linux lab's configurations from a seed server on the host's loopback; QEMU forwards only
-the host's loopback ports to the guest's OpenVPN (UDP 1194), IKE/ESP (UDP 4500) and
+the host's loopback ports to the guest's OpenVPN (UDP and TCP 1194), IKE/ESP (UDP 4500) and
 control (TCP 9000) ports. The Rust client runs natively on the host, through
 desktop-stock-peer.py, one exact ignored test per case.
 
 After each case the guest's own logs and counters are checked through control.py:
 the client's connection and exit notification for OpenVPN, the failed renegotiation and
-the second connection for its rebind, the established and then removed IKE SA for
+the second connection for its rebind, a connection after the restart for its recovery, the established and then removed IKE SA for
 IKEv2, two IKE SAs for its rebind, and the queries the DNS responders counted.
 
 usage: run.py --disposable-loopback-fixture --work-dir DIR --cache-dir DIR [case ...]
@@ -50,7 +50,8 @@ GUEST_FILES = [
     (INTEROP / "m3-strongswan.conf", "0644"),
     (INTEROP / "m1-dns-peer.py", "0755"),
 ]
-CASES = ["openvpn-echo", "openvpn-dns", "openvpn-rebind", "ikev2-echo", "ikev2-dns", "ikev2-rebind"]
+CASES = ["openvpn-echo", "openvpn-dns", "openvpn-rebind", "openvpn-tcp-echo", "openvpn-tcp-recovery",
+         "ikev2-echo", "ikev2-dns", "ikev2-rebind"]
 # IKEv2 cases: the swanctl connection (one per EAP user) and its pool address.
 IKE_USERS = {
     "ikev2-echo": ("proto", "10.209.0.2"),
@@ -139,6 +140,7 @@ class Guest:
         self.work, self.token = work, token
         self.ovpn, self.ike = free_port(socket.SOCK_DGRAM), free_port(socket.SOCK_DGRAM)
         self.ctl = free_port(socket.SOCK_STREAM)
+        self.ovpn_tcp = free_port(socket.SOCK_STREAM)
         exe = "qemu-system-x86_64" + (".exe" if os.name == "nt" else "")
         img = "qemu-img" + (".exe" if os.name == "nt" else "")
         self.qemu = shutil.which(exe, path=qemu_dir) or sys.exit(f"desktop-guest: {exe} not found")
@@ -153,7 +155,8 @@ class Guest:
     def start(self):
         seed = self.seed.server_address[1]
         fwd = (f"hostfwd=udp:127.0.0.1:{self.ovpn}-:1194,hostfwd=udp:127.0.0.1:{self.ike}-:4500,"
-               f"hostfwd=tcp:127.0.0.1:{self.ctl}-:9000")
+               f"hostfwd=tcp:127.0.0.1:{self.ctl}-:9000,"
+               f"hostfwd=tcp:127.0.0.1:{self.ovpn_tcp}-:1194")
         cmd = [self.qemu, "-machine", "q35", "-accel", "tcg", "-cpu", "max", "-smp", "2",
                "-m", "2048", "-drive", "file=overlay.qcow2,if=virtio,format=qcow2",
                "-netdev", f"user,id=n0,{fwd}", "-device", "virtio-net-pci,netdev=n0",
@@ -242,7 +245,7 @@ def case_env(case, guest, client, run_id):
             del env[name]
     if case.startswith("openvpn"):
         env.update({
-            "VPNRS_OVPN_REMOTE": f"127.0.0.1:{guest.ovpn}",
+            "VPNRS_OVPN_REMOTE": f"127.0.0.1:{guest.ovpn_tcp if '-tcp-' in case else guest.ovpn}",
             "VPNRS_OVPN_CA": str(client / "ca.crt"),
             "VPNRS_OVPN_CERT": str(client / "proto.crt"),
             "VPNRS_OVPN_KEY": str(client / "proto.key"),
@@ -274,6 +277,12 @@ def check_openvpn(case, guest):
         if failed < 1 or peer < 2:
             return False, f"server log: {failed} failed renegotiation(s), {peer} connection(s); want 1 and 2"
         return True, f"server log: the dropped renegotiation failed, then connection {peer} of vpnrs-proto"
+    if case.startswith("openvpn-tcp"):
+        # start_openvpn begins a new log, so after a restart only the new connection counts.
+        if peer < 1:
+            return False, "server log: no connection of vpnrs-proto"
+        again = " after the restart" if case == "openvpn-tcp-recovery" else ""
+        return True, f"server log: vpnrs-proto connected over TCP{again}"
     exits = guest.count("openvpn", r"OCC exit message received")
     if peer < 1 or exits < 1:
         return False, f"server log: {peer} connection(s), {exits} exit notification(s); want both"
@@ -286,6 +295,17 @@ def check_openvpn(case, guest):
         return True, ("server log: vpnrs-proto connected and sent its exit notification; "
                       "the responder answered A, AAAA and the TCP fallback")
     return True, "server log: vpnrs-proto connected and sent its exit notification"
+
+
+def restart_once_connected(guest, done):
+    """Restarts the TCP server five seconds after it reports the client."""
+    while not done.is_set():
+        if guest.count("openvpn", r"\[vpnrs-proto\] Peer Connection Initiated"):
+            if not done.wait(5):
+                guest.request("POST", "/openvpn/tcp", timeout=60)
+                log("server restarted")
+            return
+        done.wait(1)
 
 
 def check_ikev2(case, guest, before):
@@ -352,12 +372,17 @@ def main():
         for case in cases:
             before = 0
             if case.startswith("openvpn"):
-                variant = "tran-window" if case == "openvpn-rebind" else "lab"
+                variant = {"openvpn-rebind": "tran-window", "openvpn-tcp-echo": "tcp",
+                           "openvpn-tcp-recovery": "tcp"}.get(case, "lab")
                 guest.request("POST", f"/openvpn/{variant}", timeout=60)
             else:
                 before = guest.count("charon", rf"IKE_SA rw-{IKE_USERS[case][0]}\[\d+\] established")
+            done = threading.Event()
+            if case == "openvpn-tcp-recovery":
+                threading.Thread(target=restart_once_connected, args=(guest, done), daemon=True).start()
             rc = subprocess.run([sys.executable, str(wrapper), case, "--disposable-loopback-fixture"],
                                 env=case_env(case, guest, client, run_id)).returncode
+            done.set()
             if case.startswith("openvpn"):
                 peer_ok, check = check_openvpn(case, guest)
             else:

@@ -13,7 +13,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::timeout;
 use vpn_client::{
     ClientCert, ClientKey, ConnectConfig, ConnectOptions, OpenVpnConfig, ReconnectPolicy,
-    SessionEvent, SessionState, UserAuth, VpnClient,
+    RecoveryPolicy, SessionEvent, SessionState, UserAuth, VpnClient,
 };
 use zeroize::Zeroizing;
 
@@ -101,6 +101,67 @@ fn lab_options() -> ConnectOptions {
 async fn live_openvpn_echo() {
     let (remote, config) = lab_config();
     session_echo(remote, config).await;
+}
+
+/// The same server on TCP, at `VPNRS_OVPN_REMOTE`.
+fn tcp_config() -> (SocketAddr, OpenVpnConfig) {
+    let (remote, mut config) = lab_config();
+    config.remotes = vec![format!("tcp://{remote}")];
+    (remote, config)
+}
+
+#[tokio::test]
+#[ignore = "needs a stock OpenVPN server on TCP; see scripts/interop/desktop-guest/run.py"]
+async fn live_openvpn_tcp_echo() {
+    let (remote, config) = tcp_config();
+    session_echo(remote, config).await;
+}
+
+/// The harness restarts the server a few seconds after it sees the client. The session
+/// reconnects by its recovery policy, says so, and carries traffic again.
+#[tokio::test]
+#[ignore = "needs a stock OpenVPN server on TCP that restarts; see scripts/interop/desktop-guest/run.py"]
+async fn live_openvpn_tcp_recovery() {
+    let (_, config) = tcp_config();
+    let mut session = VpnClient::new()
+        .connect_with_recovery(
+            ConnectConfig::OpenVpn(config),
+            lab_options(),
+            RecoveryPolicy::default(),
+        )
+        .await
+        .expect("connect to the stock OpenVPN server");
+    let mut events = session.take_events().expect("events");
+    assert!(tcp_echo_once(&session, "before the restart").await);
+    let mut lost = false;
+    let (attempts, downtime) = timeout(Duration::from_secs(90), async {
+        loop {
+            match events.recv().await.expect("event stream open") {
+                SessionEvent::TunnelLost { reason } => {
+                    println!("state lost: {reason}");
+                    lost = true;
+                }
+                SessionEvent::Reconnected { attempts, downtime } => return (attempts, downtime),
+                SessionEvent::ReconnectStopped { cause, reason } => {
+                    panic!("gave up: {cause:?}: {reason}")
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("reconnected in time");
+    assert!(lost, "no TunnelLost before Reconnected");
+    println!("state reconnected after {attempts} attempt(s), {downtime:?}");
+    let mut echoed = false;
+    for _ in 0..10 {
+        echoed = tcp_echo_once(&session, "after the restart").await;
+        if echoed {
+            break;
+        }
+    }
+    assert!(echoed, "no echo on the new tunnel");
+    session.disconnect().await.expect("clean disconnect");
 }
 
 /// No certificate or key files are generated for either client in this variant.

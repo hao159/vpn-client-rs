@@ -75,7 +75,7 @@ jobs:
           -LocalAddress 127.0.0.1 -RemoteAddress 127.0.0.1
           -Program (Join-Path $env:QEMU_DIR qemu-system-x86_64.exe) -Action Allow | Out-Null
 
-      - name: Run the six cases against the guest's stock peers
+      - name: Run the cases against the guest's stock peers
         timeout-minutes: 60
         run: |
           $python = $IsWindows ? 'python' : 'python3'

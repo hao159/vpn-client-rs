@@ -5,7 +5,7 @@ Listens on the guest's TCP port 9000, which QEMU forwards only from the host's l
 and answers requests that carry the per-run token from /opt/vpnrs/token:
 
   GET  /materials            tar of the client's CA, certificate, key and EAP passwords
-  POST /openvpn/<variant>    (re)starts the OpenVPN server: lab, or tran-window with
+  POST /openvpn/<variant>    (re)starts the OpenVPN server: lab, tcp, or tran-window with
                              the first server-started renegotiation dropped
   GET  /count/<log>?re=...   matching lines in openvpn or charon (regular expression)
   GET  /sas/<connection>     the number of IKE SAs of one swanctl connection
@@ -31,6 +31,8 @@ BASE = "/etc/openvpn/vpnrs-base.conf"
 LOGS = {"openvpn": "/var/log/openvpn.log", "charon": "/var/log/charon.log"}
 VARIANTS = {
     "lab": "",
+    # The exit notification of the base file is for UDP only.
+    "tcp": "proto tcp-server\nexplicit-exit-notify 0\n",
     # As run-m2.sh tran-window: a replaced key lives 30 s after its renegotiation starts.
     "tran-window": "reneg-sec 10\nhand-window 5\ntran-window 30\n",
 }

@@ -79,6 +79,6 @@ python3 scripts/interop/desktop-guest/run.py --disposable-loopback-fixture \
     --work-dir <new dir> --cache-dir <image cache> [case ...]
 ```
 
-`--qemu-dir` names QEMU's directory when it is not on `PATH`. With no case named, all six
+`--qemu-dir` names QEMU's directory when it is not on `PATH`. With no case named, all of them
 run. `desktop-stock-peer.py` alone still runs one case against a peer you provide on a
 literal loopback endpoint, with the variables the linked tests document.
