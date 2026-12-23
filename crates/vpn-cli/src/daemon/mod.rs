@@ -427,13 +427,14 @@ impl Daemon {
         &self,
         dir: &Path,
         name: &str,
+        allow_outside_secrets: bool,
     ) -> Result<(ConnectConfig, ConnectOptions, ProfileReconnect), Error> {
         #[cfg(any(test, feature = "testing"))]
         if let Some(factory) = &self.config_factory {
             return factory(dir, name)
                 .map(|config| (config, ConnectOptions::default(), ProfileReconnect::Unset));
         }
-        load_connect_config(dir, name)
+        load_connect_config(dir, name, allow_outside_secrets)
     }
 
     fn is_idle(&self) -> bool {
@@ -560,7 +561,7 @@ impl Daemon {
         // A new attempt replaces the record of an earlier failure.
         lock(&self.ended).remove(&key);
         let (config, mut options, reconnect) = self
-            .load_config(&key.0, &key.1)
+            .load_config(&key.0, &key.1, target.allow_outside_secrets)
             .map_err(|e| Failure::from_client(&e))?;
         // WireGuard has one fixed endpoint and reports no remote; the other engines name
         // the server they use in a session event (see `follow_events`).
@@ -829,8 +830,9 @@ impl Daemon {
 pub fn load_connect_config(
     dir: &Path,
     name: &str,
+    allow_outside_secrets: bool,
 ) -> Result<(ConnectConfig, ConnectOptions, ProfileReconnect), Error> {
-    let profile = Profile::load(dir, name)?;
+    let profile = Profile::load(dir, name)?.allow_outside_secrets(allow_outside_secrets);
     let options = profile.connect_options();
     let reconnect = profile.reconnect();
     Ok((profile.into_connect_config()?, options, reconnect))
@@ -1111,7 +1113,8 @@ mod tests {
                 std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
             }
         }
-        let (config, options, reconnect) = load_connect_config(dir.path(), "gw").expect("load");
+        let (config, options, reconnect) =
+            load_connect_config(dir.path(), "gw", false).expect("load");
         assert!(!options.session.accept_new_tunnel_config);
         assert_eq!(reconnect, ProfileReconnect::Unset);
         assert!(config.needs_prompter());
@@ -1123,7 +1126,7 @@ mod tests {
             format!("accept_new_address = true\n{profile}[reconnect]\nenabled = false\n"),
         )
         .unwrap();
-        let (_, options, reconnect) = load_connect_config(dir.path(), "gw").expect("load");
+        let (_, options, reconnect) = load_connect_config(dir.path(), "gw", false).expect("load");
         assert!(options.session.accept_new_tunnel_config);
         assert_eq!(reconnect, ProfileReconnect::Off);
     }

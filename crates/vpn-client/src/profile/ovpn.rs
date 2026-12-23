@@ -1157,6 +1157,7 @@ fn check_loads(
         name: name.to_owned(),
         protocol: "openvpn".to_owned(),
         dir: PathBuf::new(),
+        allow_outside_secrets: false,
         accept_new_address: false,
         reconnect: None,
         section: ProfileSection::OpenVpn(section.clone()),

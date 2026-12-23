@@ -94,6 +94,7 @@ pub struct Profile {
         allow(dead_code)
     )]
     dir: PathBuf,
+    allow_outside_secrets: bool,
     #[cfg_attr(
         not(any(
             feature = "wireguard",
@@ -369,6 +370,7 @@ impl Profile {
             name: name.to_owned(),
             protocol: head.protocol,
             dir: dir.to_owned(),
+            allow_outside_secrets: false,
             accept_new_address: head.accept_new_address,
             reconnect: head.reconnect,
             section,
@@ -406,6 +408,17 @@ impl Profile {
         options
     }
 
+    /// Whether a password or pre-shared key file may lie outside the profiles directory;
+    /// by default it may not.
+    ///
+    /// Allow it only for a profile you trust: its server receives the content of the file,
+    /// or an answer computed from it.
+    #[must_use]
+    pub fn allow_outside_secrets(mut self, allow: bool) -> Self {
+        self.allow_outside_secrets = allow;
+        self
+    }
+
     /// Reads the files the profile names, checking each under the rule for its kind,
     /// and builds the connect configuration. The profile's session options are separate:
     /// see [`Self::connect_options`].
@@ -435,6 +448,7 @@ impl Profile {
         let files = NamedFiles {
             name: &self.name,
             dir: &self.dir,
+            allow_outside_secrets: self.allow_outside_secrets,
             read,
         };
         match self.section {
@@ -470,6 +484,7 @@ pub(crate) struct NamedFiles<'a, 'r> {
     /// Profile name, for error messages.
     pub(crate) name: &'a str,
     dir: &'a Path,
+    allow_outside_secrets: bool,
     read: &'a mut FileReader<'r>,
 }
 
@@ -490,6 +505,19 @@ impl NamedFiles<'_, '_> {
         field: &str,
         kind: FileKind,
     ) -> Result<(PathBuf, Zeroizing<Vec<u8>>), Error> {
+        // Passwords and pre-shared keys alone are used toward the server the profile names,
+        // and any line of text passes for one. Keys have a form and are never sent.
+        if matches!(kind, FileKind::Password { .. })
+            && !self.allow_outside_secrets
+            && !is_inside(self.dir, file, field)?
+        {
+            return Err(self.invalid(format!(
+                "{field} must name a file inside the profiles directory, by a path without \
+                 `..`: a profile from someone else could send any secret of yours to its \
+                 server. If you trust this profile, allow files outside \
+                 (--allow-outside-secrets)"
+            )));
+        }
         let path = key_path(self.dir, file, field)?;
         let raw = (self.read)(&path, field, kind)?;
         Ok((path, raw))
@@ -530,6 +558,34 @@ impl NamedFiles<'_, '_> {
     pub(crate) fn invalid(&self, why: impl std::fmt::Display) -> Error {
         Error::Profile(format!("invalid profile {}: {why}", self.name))
     }
+}
+
+/// Whether `file`, as a profile in `dir` names it, lies inside `dir`, also when either
+/// path leads through links: a link in `dir` to another folder leads outside. Links in
+/// place of the file itself are refused when it is opened.
+#[cfg_attr(
+    not(any(
+        feature = "wireguard",
+        feature = "openvpn",
+        feature = "ipsec",
+        feature = "sstp"
+    )),
+    allow(dead_code)
+)]
+fn is_inside(dir: &Path, file: &Path, field: &str) -> Result<bool, Error> {
+    use std::path::Component;
+
+    if file.components().any(|c| c == Component::ParentDir) {
+        return Ok(false);
+    }
+    // First, because resolving a network path would already contact its server.
+    let path = key_path(dir, file, field)?;
+    let folder = path.parent().unwrap_or(&path);
+    Ok(match (dir.canonicalize(), folder.canonicalize()) {
+        (Ok(dir), Ok(folder)) => folder.starts_with(dir),
+        // Such a file cannot be read either; the text decides which error the user sees.
+        _ => path.starts_with(dir),
+    })
 }
 
 /// Builds a WireGuard configuration from its section.

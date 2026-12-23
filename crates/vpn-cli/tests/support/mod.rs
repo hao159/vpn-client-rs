@@ -140,6 +140,7 @@ pub fn target(dir: &Path, name: &str) -> ProfileRef {
     ProfileRef {
         profile: name.to_owned(),
         profiles_dir: dir.to_owned(),
+        allow_outside_secrets: false,
     }
 }
 

@@ -28,6 +28,9 @@ pub(crate) struct ConnectArgs {
     /// Profile name
     #[arg(long, value_name = "NAME", value_parser = crate::profile_name)]
     profile: String,
+    /// Read password files outside the profiles directory (only for a profile you trust)
+    #[arg(long)]
+    allow_outside_secrets: bool,
 }
 
 /// Arguments of `vpn-client status`.
@@ -85,6 +88,7 @@ pub(crate) fn profile_ref(dir: Option<PathBuf>, name: &str) -> Result<ProfileRef
     Ok(ProfileRef {
         profile: name.to_owned(),
         profiles_dir,
+        allow_outside_secrets: false,
     })
 }
 
@@ -240,7 +244,10 @@ pub(crate) async fn connect(dir: Option<PathBuf>, verbose: u8, args: ConnectArgs
         profile_ref(dir, &args.profile),
         spawn(verbose),
     ) {
-        (Ok(run), Ok(target), Ok(spawn)) => (run, target, spawn),
+        (Ok(run), Ok(mut target), Ok(spawn)) => {
+            target.allow_outside_secrets = args.allow_outside_secrets;
+            (run, target, spawn)
+        }
         (Err(code), ..) | (_, Err(code), _) | (.., Err(code)) => return code,
     };
     let mut stream = match control::open_or_spawn(&run, &spawn).await {

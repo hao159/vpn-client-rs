@@ -24,6 +24,7 @@ vpn-client disconnect --all --stop
 - **Trust.** Only your OS user can use the daemon: the runtime directory must be private (below), the control channel admits only your user (a peer-uid check on unix, the pipe's DACL on Windows), and before every request the client checks that the daemon knows the secret in `daemon.secret` (an HMAC challenge). No key material crosses the control channel; the daemon reads key files itself with the checks in [profiles.md](profiles.md#file-permission-rules). The only secret on the channel is the answer to a password or one-time-code prompt ([Prompts](#prompts)).
 - **One session per profile.** A session is keyed by (profiles directory, profile name). Connecting a profile that is up returns the same session. The same name from another profiles directory is refused (`profile corp is already connected from <dir>`). A lock on the profile name means a profile never runs in the daemon and in a `proxy --foreground` at once, whichever directory each loads it from (`` profile corp is already in use by the daemon or another `proxy --foreground` ``; `one_profile_never_runs_in_the_daemon_and_a_foreground_proxy_at_once`). The lock is per profile, not per key: two profiles that point at the same key file can run at once, and WireGuard peers then see one key from two endpoints, so give each profile its own key.
 
+- **Files elsewhere.** `--allow-outside-secrets`, on `connect` and `proxy`, lets this profile read password files [outside the profiles directory](profiles.md#paths-and-password-files). It counts for the connect it is given with; a session that is already up is shared as it is.
 - **Upgrades.** The control protocol has a version, now 2; a daemon and a client of different versions refuse each other's requests. After an upgrade, a command that finds the old daemon running says so (`` error: the running daemon speaks control protocol 1 and this vpn-client speaks 2: stop it with `vpn-client disconnect --all --stop`, then retry ``). That command still stops a daemon of the previous version, and its sessions end with it (`a_daemon_of_the_older_protocol_is_reported_and_can_still_be_stopped`).
 
 ### Prompts
@@ -143,10 +144,11 @@ Connect a profile in the per-user daemon (started on demand)
 Usage: vpn-client connect [OPTIONS] --profile <NAME>
 
 Options:
-      --profile <NAME>       Profile name
-      --profiles-dir <PATH>  Directory of `<name>.toml` profiles [default: <config dir>/vpn-client/profiles]
-  -v, --verbose...           Log more on stderr (-v info, -vv debug)
-  -h, --help                 Print help
+      --profile <NAME>         Profile name
+      --profiles-dir <PATH>    Directory of `<name>.toml` profiles [default: <config dir>/vpn-client/profiles]
+      --allow-outside-secrets  Read password files outside the profiles directory (only for a profile you trust)
+  -v, --verbose...             Log more on stderr (-v info, -vv debug)
+  -h, --help                   Print help
 ```
 
 It returns once the tunnel is up and prints the profile and session id. Running it again for a connected profile prints the same session:
@@ -230,14 +232,15 @@ Relay local loopback TCP connections to one remote address through a session
 Usage: vpn-client proxy [OPTIONS] --profile <NAME> --listen <SOCKETADDR> --remote <SOCKETADDR>
 
 Options:
-      --profile <NAME>       Profile name
-      --profiles-dir <PATH>  Directory of `<name>.toml` profiles [default: <config dir>/vpn-client/profiles]
-      --listen <SOCKETADDR>  Local loopback address to listen on
-  -v, --verbose...           Log more on stderr (-v info, -vv debug)
-      --remote <SOCKETADDR>  Address inside the tunnel to relay connections to
-      --max-connections <N>  Maximum number of concurrent relayed connections [default: 64]
-      --foreground           Hold the session in this process instead of the daemon
-  -h, --help                 Print help
+      --profile <NAME>         Profile name
+      --profiles-dir <PATH>    Directory of `<name>.toml` profiles [default: <config dir>/vpn-client/profiles]
+      --listen <SOCKETADDR>    Local loopback address to listen on
+  -v, --verbose...             Log more on stderr (-v info, -vv debug)
+      --remote <SOCKETADDR>    Address inside the tunnel to relay connections to
+      --max-connections <N>    Maximum number of concurrent relayed connections [default: 64]
+      --allow-outside-secrets  Read password files outside the profiles directory (only for a profile you trust)
+      --foreground             Hold the session in this process instead of the daemon
+  -h, --help                   Print help
 ```
 
 Every TCP connection accepted on `--listen` is relayed to `--remote` through the profile's tunnel until you press Ctrl-C. `--remote` is an IP address and port; host names are not resolved. Port 0 in `--listen` picks a free port; the chosen address is printed:

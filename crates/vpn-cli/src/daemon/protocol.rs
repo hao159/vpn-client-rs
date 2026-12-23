@@ -33,6 +33,9 @@ pub struct ProfileRef {
     pub profile: String,
     /// Absolute profiles directory, as the client resolved it.
     pub profiles_dir: PathBuf,
+    /// Whether its password files may lie outside `profiles_dir`; read when it connects.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_outside_secrets: bool,
 }
 
 /// A request from a client to the daemon.
@@ -433,6 +436,7 @@ mod tests {
         ProfileRef {
             profile: "company".into(),
             profiles_dir: PathBuf::from("/profiles"),
+            allow_outside_secrets: false,
         }
     }
 

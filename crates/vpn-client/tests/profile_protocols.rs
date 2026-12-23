@@ -206,6 +206,58 @@ password_file = "alice.pass"
     }
 
     #[test]
+    fn a_password_file_outside_the_profiles_directory_needs_the_callers_consent() {
+        let elsewhere = tempfile::tempdir().expect("tempdir");
+        let outside = elsewhere.path().join("token");
+        fs::write(&outside, "SECRET-token\n").expect("write");
+        chmod(&outside, 0o600);
+        // A missing file is refused the same way: the path is not even looked at.
+        let missing = elsewhere.path().join("missing");
+        let named = |path: &str| fixture(&PROFILE.replace("\"alice.pass\"", &format!("'{path}'")));
+        for path in [
+            outside.to_str().unwrap(),
+            missing.to_str().unwrap(),
+            "../token",
+            "sub/../../token",
+        ] {
+            let error = named(path).error();
+            assert!(error.contains("inside the profiles directory"), "{error}");
+            assert!(error.contains("user_auth.password_file"), "{error}");
+        }
+        let f = named(outside.to_str().unwrap());
+        let profile = Profile::load(f.dir.path(), "company").expect("load");
+        let config = profile.allow_outside_secrets(true).into_connect_config();
+        assert!(
+            openvpn(config.expect("allowed"))
+                .user_auth
+                .unwrap()
+                .password
+                .is_some()
+        );
+        // A linked folder inside leads outside.
+        #[cfg(unix)]
+        {
+            let f = named("sub/token");
+            std::os::unix::fs::symlink(elsewhere.path(), f.path("sub")).expect("link");
+            assert!(f.error().contains("inside the profiles directory"));
+        }
+        // Inside, an absolute path is as good as a relative one.
+        let f = fixture(PROFILE);
+        let inside = f.path("alice.pass");
+        let text = PROFILE.replace("\"alice.pass\"", &format!("'{}'", inside.display()));
+        f.write("company.toml", text.as_bytes(), 0o644);
+        assert!(f.convert().is_ok());
+        // So it is when the caller names the directory by another path.
+        #[cfg(unix)]
+        {
+            let link = elsewhere.path().join("profiles");
+            std::os::unix::fs::symlink(f.dir.path(), &link).expect("link");
+            let profile = Profile::load(&link, "company").expect("load");
+            assert!(profile.into_connect_config().is_ok());
+        }
+    }
+
+    #[test]
     fn a_username_only_profile_without_a_password_file_is_prompted() {
         let f = fixture(
             r#"protocol = "openvpn"
@@ -436,8 +488,19 @@ username = "alice"
             .replace("\"alice.pass\"", &format!("'{absolute}'"));
         fs::write(sub.join("company.toml"), text).expect("write profile");
         chmod(&sub.join("company.toml"), 0o644);
-        Profile::load(&sub, "company")
-            .and_then(Profile::into_connect_config)
+        // The password file alone needs the caller's consent.
+        let load = || Profile::load(&sub, "company").expect("load");
+        let refused = load()
+            .into_connect_config()
+            .expect_err("outside")
+            .to_string();
+        assert!(
+            refused.contains("password_file must name a file inside"),
+            "{refused}"
+        );
+        load()
+            .allow_outside_secrets(true)
+            .into_connect_config()
             .expect("parent-relative and absolute paths refused");
     }
 }
@@ -679,8 +742,19 @@ mtu = 1380
             .replace("\"alice.pass\"", "'../alice.pass'");
         fs::write(sub.join("company.toml"), text).expect("write profile");
         chmod(&sub.join("company.toml"), 0o644);
-        Profile::load(&sub, "company")
-            .and_then(Profile::into_connect_config)
+        // The password file alone needs the caller's consent.
+        let load = || Profile::load(&sub, "company").expect("load");
+        let refused = load()
+            .into_connect_config()
+            .expect_err("outside")
+            .to_string();
+        assert!(
+            refused.contains("password_file must name a file inside"),
+            "{refused}"
+        );
+        load()
+            .allow_outside_secrets(true)
+            .into_connect_config()
             .expect("parent-relative and absolute paths refused");
     }
 }

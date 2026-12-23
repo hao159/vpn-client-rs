@@ -339,7 +339,11 @@ A password file holds one line: a trailing newline (`\n` or `\r\n`) is dropped. 
 
 An OpenVPN username/password or IPsec profile without a password file, or with `otp = "append"`, needs a prompt on every connect attempt. In the library the prompt goes through the `ConnectOptions` prompter ([library.md](library.md)); without one, `connect` refuses the configuration before any attempt (`this profile needs interactive authentication: set SessionOptions::prompter`). The `vpn-client` CLI asks on the terminal of the `connect` or `proxy` command, without echo, and fails without a terminal with `error: profile needs a password; run in a terminal or add password_file`. The daemon keeps a password it was given for the session's reconnects; a one-time code cannot be reused, so a reconnect that needs one ends the session with `reauthentication needed` ([cli.md](cli.md#prompts)). For unattended use, give the profile a `password_file` and no one-time code.
 
-Relative paths resolve against the profiles directory, not the working directory. Absolute paths are used as written. On Windows, a path must be a drive path (`C:\...`) or relative: network (`\\server\share`), device, `\\?\` and `\??\` paths are refused before any file is opened, because a profile written by someone else must not make the client send your credentials to a share or a pipe.
+Relative paths resolve against the profiles directory, not the working directory. Absolute paths are used as written.
+
+Every `password_file`, `psk_file` and `ppp_password_file` must lie inside the profiles directory: a relative path, or an absolute one below the directory, without `..`. Otherwise a profile from someone else could name any file of yours and have its content sent to its own server. To use a file elsewhere, move it, or pass `--allow-outside-secrets` to `connect` or `proxy` (in the library, `Profile::allow_outside_secrets(true)`) for a profile you trust. Certificates and private keys may lie elsewhere. Read a profile you did not write before you install it: it can still name the password file of another profile.
+
+On Windows, a path must be a drive path (`C:\...`) or relative: network (`\\server\share`), device, `\\?\` and `\??\` paths are refused before any file is opened, because a profile written by someone else must not make the client send your credentials to a share or a pipe.
 
 ## File permission rules
 
@@ -389,6 +393,7 @@ error: invalid value 'bad name' for '--profile <NAME>': invalid profile name "ba
 | `must not be readable by group/others` | A key file is not mode 0600. |
 | `must be owned by you or root` | Another user owns the file; they could replace it. |
 | `must not be a symlink` / `must be a regular file` | Point the profile at the real file. |
+| `must name a file inside the profiles directory` | A password file lies elsewhere; see [Paths and password files](#paths-and-password-files). |
 | `is not a valid base64 32-byte key` | The key file does not hold one WireGuard key. |
 | `password file ... holds more than N bytes` / `is empty` / `must hold one line` | The password file breaks the one-line rule above. |
 | `user_auth sends a password: set verify_x509_name ...` | An OpenVPN profile with `user_auth` names no server; set `verify_x509_name`. |

@@ -38,6 +38,9 @@ pub(crate) struct ProxyArgs {
     /// Maximum number of concurrent relayed connections
     #[arg(long, value_name = "N", default_value = "64")]
     max_connections: NonZeroU16,
+    /// Read password files outside the profiles directory (only for a profile you trust)
+    #[arg(long)]
+    allow_outside_secrets: bool,
     /// Hold the session in this process instead of the daemon
     #[arg(long)]
     foreground: bool,
@@ -64,7 +67,10 @@ async fn attached(dir: Option<PathBuf>, verbose: u8, args: ProxyArgs) -> ExitCod
         profile_ref(dir, &args.profile),
         spawn(verbose),
     ) {
-        (Ok(run), Ok(target), Ok(spawn)) => (run, target, spawn),
+        (Ok(run), Ok(mut target), Ok(spawn)) => {
+            target.allow_outside_secrets = args.allow_outside_secrets;
+            (run, target, spawn)
+        }
         (Err(code), ..) | (_, Err(code), _) | (.., Err(code)) => return code,
     };
     // `ctrl_c` registers its handler on first poll: poll it once now, before the listener
@@ -127,7 +133,8 @@ async fn foreground(dir: Option<PathBuf>, args: ProxyArgs) -> ExitCode {
         Err(code) => return code,
     };
     let (config, mut options, reconnect) =
-        match vpn_cli::daemon::load_connect_config(&dir, &args.profile) {
+        match vpn_cli::daemon::load_connect_config(&dir, &args.profile, args.allow_outside_secrets)
+        {
             Ok(loaded) => loaded,
             Err(e) => return failure(&e),
         };
