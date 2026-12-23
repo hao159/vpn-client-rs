@@ -31,8 +31,9 @@ pub enum VpnError {
     Rejected(String),
     /// Authentication failed in a way that another attempt could still change: an IKE
     /// gateway did not prove its identity, or refused ours, in every try of a connect, which
-    /// someone on the path can also cause; or an OpenVPN server refused the password when an
-    /// established session renewed its keys. A session with a
+    /// someone on the path can also cause; an alert that nobody signed refused our certificate
+    /// for OpenVPN; or an OpenVPN server refused the password when an established session
+    /// renewed its keys. A session with a
     /// [`RecoveryPolicy`](crate::RecoveryPolicy) does not retry it; the other sessions treat
     /// it as they do [`Self::Handshake`] and [`Self::TunnelLost`].
     #[error("authentication failed: {0}")]

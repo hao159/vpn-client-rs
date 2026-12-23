@@ -749,7 +749,10 @@ impl TunnelSession {
         let (events_tx, events_rx) = mpsc::channel(opts.event_capacity);
         let shutdown_intent = opts.cancel.child_token();
         let legacy = LegacyReporter::new(events_tx.clone());
-        let first = Recovery::from(&opts.reconnect);
+        // `opts.reconnect` limits the first connect, but the policy already decides what is
+        // worth another attempt.
+        let mut first = Recovery::from(&opts.reconnect);
+        first.bounded = rules.bounded;
 
         match connect_attempts_managed(
             &engine,
@@ -1050,11 +1053,14 @@ async fn supervise_managed(
             reason: reason.clone(),
         });
 
-        if connected_at.elapsed() < rules.lasting() {
+        let lived = lost_at.saturating_duration_since(connected_at);
+        if lived < rules.lasting() {
             // The very first tunnel is no attempt of a recovery.
             if recovered || !rules.bounded {
                 failed = failed.saturating_add(1);
             }
+            // The time limit counts only the time without a tunnel.
+            until = until.and_then(|t: Instant| t.checked_add(lived));
         } else {
             failed = 0;
             until = None;

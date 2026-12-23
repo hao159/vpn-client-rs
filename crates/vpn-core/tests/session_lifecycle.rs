@@ -1221,6 +1221,53 @@ async fn a_socket_error_of_an_established_tunnel_is_a_loss() {
     assert_eq!((end, stop_cause(&events)), (SessionState::Connected, None));
 }
 
+/// The recovery is not over while its tunnel is young, but its time limit then stands still.
+#[tokio::test(start_paused = true)]
+async fn time_with_a_tunnel_does_not_count_against_the_limit() {
+    let mut policy = exact_policy();
+    policy.max_attempts = 9;
+    policy.timeout = Some(Duration::from_secs(15));
+    let young = Step::Up(Duration::from_secs(20), Loss::Network);
+    let lost = Step::Up(LONG, Loss::Network);
+    let (events, _, end) = recover([lost, young, young], policy.clone()).await;
+    assert_eq!((end, stop_cause(&events)), (SessionState::Connected, None));
+    // Time without one still adds up over the losses: 1 + 2 s, then 4 + 8 s.
+    let steps = [lost, Step::Fail, Step::Fail, young, Step::Fail, Step::Fail];
+    let (events, _, end) = recover(steps, policy).await;
+    assert_eq!(end, SessionState::Failed);
+    assert_eq!(stop_cause(&events), Some(RecoveryStop::TimedOut));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_recovery_policy_does_not_retry_an_unproven_peer_in_the_first_connect() {
+    let engine = ScriptedMock::new([Step::Unproven]);
+    let first = TunnelSession::connect_managed_with(
+        Arc::clone(&engine) as Arc<dyn VpnEngine>,
+        SessionOptions::default(),
+        Arc::new(KeepPackets::default()),
+        exact_policy(),
+    )
+    .await;
+    assert!(matches!(first, Err(VpnError::AuthenticationFailed(_))));
+    assert!(engine.steps.lock().unwrap().is_empty());
+    assert_eq!(engine.inner.attempts(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_socket_error_ends_a_session_without_a_recovery_policy() {
+    let engine = ScriptedMock::new([Step::Up(LONG, Loss::Socket)]);
+    let session = TunnelSession::connect_managed(
+        Arc::clone(&engine) as Arc<dyn VpnEngine>,
+        SessionOptions::default(),
+        Arc::new(KeepPackets::default()),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(LONG * 2).await;
+    assert_eq!(session.state(), SessionState::Failed);
+    session.disconnect().await.unwrap();
+}
+
 /// Sessions with only a `ReconnectPolicy` keep retrying what may be forged.
 #[tokio::test(start_paused = true)]
 async fn an_unproven_peer_is_retried_without_a_recovery_policy() {

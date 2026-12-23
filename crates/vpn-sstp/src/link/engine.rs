@@ -206,14 +206,7 @@ impl VpnEngine for SstpEngine {
                     .map_err(|_| VpnError::Handshake("SSTP endpoint unavailable".into()))?;
                 negotiate(stream, gateway, endpoint.port(), auth).await
                     .map_err(|err| match err.kind() {
-                        std::io::ErrorKind::UnexpectedEof
-                        | std::io::ErrorKind::ConnectionReset
-                        | std::io::ErrorKind::ConnectionAborted
-                        | std::io::ErrorKind::BrokenPipe
-                        | std::io::ErrorKind::TimedOut
-                        | std::io::ErrorKind::HostUnreachable
-                        | std::io::ErrorKind::NetworkUnreachable
-                        | std::io::ErrorKind::NetworkDown => VpnError::Handshake("SSTP negotiation interrupted".into()),
+                        kind if interrupted(kind) => VpnError::Handshake("SSTP negotiation interrupted".into()),
                         std::io::ErrorKind::Unsupported => VpnError::Rejected(unsupported.into()),
                         std::io::ErrorKind::PermissionDenied => VpnError::Rejected(format!("SSTP: {err}")),
                         _ => VpnError::Rejected(match crate::https::tls_refusal(&err) {
@@ -248,6 +241,23 @@ impl VpnEngine for SstpEngine {
             driver,
         })
     }
+}
+
+/// Whether an error during the setup came from the network and not from the gateway, so that
+/// another attempt can succeed.
+fn interrupted(kind: std::io::ErrorKind) -> bool {
+    use std::io::ErrorKind::*;
+    matches!(
+        kind,
+        UnexpectedEof
+            | ConnectionReset
+            | ConnectionAborted
+            | BrokenPipe
+            | TimedOut
+            | HostUnreachable
+            | NetworkUnreachable
+            | NetworkDown
+    )
 }
 
 fn lost() -> VpnError {
@@ -391,6 +401,17 @@ mod tests {
 
     fn tls(error: rustls::Error) -> Error {
         Error::new(ErrorKind::InvalidData, error)
+    }
+
+    #[test]
+    fn a_missing_network_is_no_refusal() {
+        use std::io::ErrorKind::*;
+        for kind in [HostUnreachable, NetworkUnreachable, NetworkDown, TimedOut] {
+            assert!(interrupted(kind), "{kind:?}");
+        }
+        for kind in [InvalidData, PermissionDenied, Unsupported] {
+            assert!(!interrupted(kind), "{kind:?}");
+        }
     }
 
     #[test]

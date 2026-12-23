@@ -41,6 +41,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 
 - Fortinet SSL VPN: every connection verifies the gateway's certificate again; TLS sessions are not resumed. Names from a certificate are shortened and stripped of control characters in errors.
+- A CA bundle with a PEM block that is no certificate, list, key or parameter set is refused, also when its marker is damaged. A revocation list under another label was ignored.
+- OpenVPN: a restart notice during the setup is a failed attempt and not a refusal.
 - SSTP: an HTTP 502, 503 or 504, which a front end sends while the service behind it starts, is a failed attempt and not a refusal.
 - OpenVPN: a server that sends its reset before it acknowledges the client's, as RouterOS does, no longer waits for a retransmission.
 - Fragmented packets inside a tunnel now arrive. A sender fragments there once a gateway has told it that the path is narrower than the tunnel MTU, and the userspace stack dropped every such IPv4 and IPv6 fragment without a sign. With IPsec this lost all large UDP datagrams from the network behind the gateway.

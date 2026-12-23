@@ -200,7 +200,7 @@ struct KeySlot {
 /// How far the TLS session of a key is when it fails.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TlsStage {
-    /// The server's first TLS message has not arrived.
+    /// The server cannot have seen our certificate.
     Opening,
     Handshaking,
     Done,
@@ -210,10 +210,12 @@ impl TlsStage {
     fn of(tls: &ClientConnection) -> Self {
         if !tls.is_handshaking() {
             Self::Done
-        } else if tls.protocol_version().is_none() {
-            Self::Opening
-        } else {
+        } else if tls.protocol_version() == Some(rustls::ProtocolVersion::TLSv1_2) {
             Self::Handshaking
+        } else {
+            // The server has not answered, or speaks TLS 1.3: there the client sends its
+            // certificate as its handshake ends.
+            Self::Opening
         }
     }
 }
@@ -226,8 +228,8 @@ impl TlsStage {
 ///
 /// An alert that refuses our certificate is authenticated only once the handshake is done.
 /// Before, it is an authentication failure that the session's rules may retry, and other
-/// remotes are still tried; and before the server's first message it says nothing, because
-/// the server has not seen our certificate. Any other failure while the handshake runs, such
+/// remotes are still tried; and while the server cannot have seen our certificate it says
+/// nothing. Any other failure while the handshake runs, such
 /// as a damaged record or a general alert, is retried.
 fn tls_error(e: rustls::Error, stage: TlsStage) -> VpnError {
     use rustls::AlertDescription as Alert;
@@ -678,8 +680,9 @@ impl KeySlot {
                     sanitize(text)
                 ))));
             }
+            // Another attempt may find the server back.
             "RESTART" => {
-                return Err(SlotError::Server(VpnError::Rejected(format!(
+                return Err(SlotError::Server(VpnError::Handshake(format!(
                     "server: {}",
                     sanitize(text)
                 ))));

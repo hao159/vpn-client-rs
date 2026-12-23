@@ -910,6 +910,22 @@ async fn peer_cdn_is_followed_by_our_stopccn() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_unsupported_control_message_loses_the_tunnel() {
+    let (mut s, lns) = pair(Behaviour::default());
+    let mut lns = lns.set_up().await;
+    s.established().await;
+    let message = lns.unsupported();
+    lns.send(&message).await;
+    let (_remote, net) = packet_channel(1);
+    lns.serve(net).await;
+    let result = s.finished().await;
+    assert!(
+        matches!(&result, Err(VpnError::TunnelLost(why)) if why.contains("Unsupported")),
+        "{result:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn peer_stopccn_is_reacked_through_a_bounded_drain() {
     let (mut s, lns) = pair(Behaviour::default());
     let mut lns = lns.set_up().await;

@@ -34,7 +34,7 @@ pub struct RecoveryPolicy {
     /// once.
     pub jitter_percent: u8,
     /// Time limit of one recovery, with its delays and the time a user takes to answer a
-    /// prompt. `None` leaves only `max_attempts`.
+    /// prompt, but without the time a new tunnel was up. `None` leaves only `max_attempts`.
     pub timeout: Option<Duration>,
     /// Also reconnect after the server ended the tunnel in order, as SSTP and CSTP
     /// gateways do when they restart, but also when an administrator disconnects the user
@@ -46,6 +46,10 @@ pub struct RecoveryPolicy {
     /// none of them says whether the client may return: those are lost tunnels, and the
     /// session authenticates in full again. An OpenVPN server that wants the client to stay
     /// away sends `HALT`, which is final.
+    ///
+    /// All of this is about a tunnel that is up. A gateway that closes the connection while
+    /// a new tunnel is being set up refuses it, except for the restart notice of OpenVPN and
+    /// an HTTP 502 to 504 of SSTP; a CSTP gateway that answers so ends the session.
     pub after_server_close: bool,
 }
 

@@ -159,8 +159,10 @@ let session = VpnClient::new().connect_with_recovery(config, options, policy).aw
 - `ReconnectAttemptFailed`, `Reconnected` and `TunnelLost` follow a recovery. `ReconnectStopped { cause, reason }` comes after the state `Failed`: `Refused`, `ServerClosed`, `ConfigurationChanged`, `AttemptsExhausted`, `TimedOut`, `PromptDismissed` or `Internal`.
 - A tunnel lost within `max_backoff`, or within 30 seconds if that is longer, counts as a failed attempt of the same recovery.
 - `after_server_close` also reconnects after an orderly disconnect from an SSTP or CSTP gateway (`VpnError::ServerClosed`). It is off, because an administrator who removes a user looks the same as a restart.
-- Refused logins, failed certificate checks and security policy refusals are never retried. Some of them are reported as `VpnError::AuthenticationFailed`, because they are not authenticated or may be outdated; `connect` and `connect_rebinding` do retry those within `SessionOptions::reconnect`.
-- After an IKE DELETE, a closed L2TP call or an OpenVPN restart notice the session logs in again whatever `after_server_close` says.
+- Refused logins, failed certificate checks and security policy refusals are never retried. Some of them are reported as `VpnError::AuthenticationFailed`, because they are not authenticated or may be outdated; `connect` and `connect_rebinding` do retry those within `SessionOptions::reconnect`, and `connect_with_recovery` does not, in its first connect either.
+- After an IKE DELETE, a closed L2TP call or an OpenVPN restart notice the session logs in again whatever `after_server_close` says. A server that closes while a new tunnel is being set up ends the session as `Refused`, except for an OpenVPN restart notice and an HTTP 502 to 504 of SSTP.
+- `timeout` counts only time without a tunnel.
+- `ReconnectStopped` is lost if the event queue is full. The state `Failed` is not.
 - `disconnect` and the parent token end a recovery at any point.
 
 ### A new address after a reconnect

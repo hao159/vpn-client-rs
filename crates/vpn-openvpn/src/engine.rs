@@ -208,7 +208,7 @@ impl OpenVpnEngine {
                 Err(e @ (VpnError::Rejected(_) | VpnError::Cancelled)) => return Err(e),
                 Err(e) => {
                     tracing::debug!(%addr, error = %e, "openvpn server address failed");
-                    last = Some(e);
+                    last = Some(telling(last, e));
                 }
             }
         }
@@ -328,11 +328,12 @@ impl OpenVpnEngine {
                 Err(e) => {
                     tracing::debug!(remote = %remote, error = %e, "openvpn remote failed");
                     self.next_remote.store((i + 1) % n, Ordering::Relaxed);
-                    last = Some(e);
+                    last = Some(telling(last, e));
                 }
             }
         }
         Err(match last {
+            Some(e @ VpnError::AuthenticationFailed(_)) => e,
             // Every remote failed before the deadline: report the last failure.
             Some(e) if !deadline.has_passed() => e,
             _ => VpnError::Timeout {
@@ -457,6 +458,15 @@ impl VpnEngine for OpenVpnEngine {
             packets,
             driver,
         })
+    }
+}
+
+/// The failure to report of two in a row: a server that refused our certificate says more
+/// than one that did not answer, whatever their order.
+fn telling(last: Option<VpnError>, next: VpnError) -> VpnError {
+    match last {
+        Some(e @ VpnError::AuthenticationFailed(_)) => e,
+        _ => next,
     }
 }
 

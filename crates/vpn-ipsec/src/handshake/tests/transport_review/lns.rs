@@ -482,6 +482,12 @@ impl Lns {
         self.control(self.pipe.ids.session.get(), message::CDN, &avps)
     }
 
+    /// A CDN with a hidden AVP, which this client does not support.
+    pub(crate) fn unsupported(&mut self) -> Vec<u8> {
+        let avps = [0xc0, 8, 0, 0, 0, 1, 0, 3];
+        self.control(self.pipe.ids.session.get(), message::CDN, &avps)
+    }
+
     /// A new StopCCN from the LNS, closing the tunnel (RFC 2661 §6.4).
     pub(crate) fn stop_ccn(&mut self) -> Vec<u8> {
         // The LNS's assigned tunnel id, 5; result code 1, general clear.

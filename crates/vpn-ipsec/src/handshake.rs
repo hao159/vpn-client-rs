@@ -187,6 +187,7 @@ fn notify_name(kind: u16) -> String {
         notify::INTERNAL_ADDRESS_FAILURE => "INTERNAL_ADDRESS_FAILURE".into(),
         notify::INVALID_SYNTAX => "INVALID_SYNTAX".into(),
         notify::TEMPORARY_FAILURE => "TEMPORARY_FAILURE".into(),
+        notify::NO_ADDITIONAL_SAS => "NO_ADDITIONAL_SAS".into(),
         notify::UNSUPPORTED_CRITICAL_PAYLOAD => "UNSUPPORTED_CRITICAL_PAYLOAD".into(),
         other => format!("notify {other}"),
     }
@@ -208,6 +209,20 @@ pub(crate) fn inbound_spi(rng: &dyn SecureRandom) -> Result<[u8; 4], VpnError> {
             return Ok(spi);
         }
     }
+}
+
+/// A refusal of IKE_AUTH before the gateway authenticated. A state of the gateway that
+/// passes is no failed authentication, so it stays retryable.
+fn refused_unauthenticated(kind: u16) -> Failure {
+    let why = format!("IKE_AUTH refused: {}", notify_name(kind));
+    Failure::Unauthenticated(match kind {
+        notify::TEMPORARY_FAILURE
+        | notify::INTERNAL_ADDRESS_FAILURE
+        | notify::NO_ADDITIONAL_SAS => {
+            VpnError::Handshake(format!("{why} (before the gateway authenticated)"))
+        }
+        _ => rejected(why),
+    })
 }
 
 /// The data of every notify of `kind`, in order.
@@ -968,10 +983,7 @@ impl AuthSession {
     fn on_gateway_auth(&mut self, payloads: &[Payload]) -> Result<AuthStep, Failure> {
         let pre = |e: VpnError| Failure::Unauthenticated(e);
         if let Some(kind) = Self::error_notify(payloads) {
-            return Err(pre(rejected(format!(
-                "IKE_AUTH refused: {}",
-                notify_name(kind)
-            ))));
+            return Err(refused_unauthenticated(kind));
         }
         let mut certs = Vec::new();
         let (mut idr, mut auth, mut eap) = (None, None, None);
@@ -1087,10 +1099,10 @@ impl AuthSession {
             }
         }
         let (Some(idr), Some(received)) = (idr, received) else {
-            return Err(pre(match Self::error_notify(&payloads) {
-                Some(kind) => format!("IKE_AUTH refused: {}", notify_name(kind)),
-                None => "gateway did not authenticate with the pre-shared key".into(),
-            }));
+            return Err(match Self::error_notify(&payloads) {
+                Some(kind) => refused_unauthenticated(kind),
+                None => pre("gateway did not authenticate with the pre-shared key".into()),
+            });
         };
         if !self.gateway_id.matches(&idr) {
             return Err(pre(

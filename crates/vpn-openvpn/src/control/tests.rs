@@ -126,14 +126,19 @@ fn auth_failed_is_terminal_and_sanitized() {
 }
 
 #[test]
-fn halt_and_restart_during_connect_are_terminal() {
-    for msg in ["HALT", "RESTART,server shutting down"] {
+fn halt_during_connect_is_terminal_and_restart_retryable() {
+    for (msg, terminal) in [("HALT", true), ("RESTART,server shutting down", false)] {
         let pki = Pki::new();
         let mut c = client(&pki);
         let mut s = TestServer::new(pki.server_config(&[&TLS13], None));
         s.push_reply = msg.to_owned();
         let err = run_handshake(&mut c, &mut s, 0, 50).err().unwrap();
-        assert!(matches!(err, VpnError::Rejected(_)), "{msg}: {err:?}");
+        let as_expected = match err {
+            VpnError::Rejected(_) => terminal,
+            VpnError::Handshake(_) => !terminal,
+            _ => false,
+        };
+        assert!(as_expected, "{msg}: {err:?}");
     }
 }
 
@@ -419,6 +424,32 @@ fn an_alert_before_the_server_hello_is_retryable() {
     for alert in [42, 43, 44, 45, 46, 48, 49, 116] {
         let err = error_after_alert(alert);
         assert!(matches!(err, VpnError::Handshake(_)), "{alert}: {err:?}");
+    }
+}
+
+/// After the ServerHello as well, unless it chose TLS 1.2: a TLS 1.3 client sends its
+/// certificate only as its handshake ends.
+#[test]
+fn a_server_hello_shows_that_our_certificate_was_seen_only_with_tls12() {
+    for (version, stage) in [(&TLS13, TlsStage::Opening), (&TLS12, TlsStage::Handshaking)] {
+        let pki = Pki::new();
+        let name = "127.0.0.1".try_into().unwrap();
+        let mut tls = ClientConnection::new(pki.client_config(), name).unwrap();
+        assert!(TlsStage::of(&tls) == TlsStage::Opening);
+        let mut server =
+            rustls::ServerConnection::new(pki.server_config(&[version], None)).unwrap();
+        let mut wire = Vec::new();
+        tls.write_tls(&mut wire).unwrap();
+        server.read_tls(&mut wire.as_slice()).unwrap();
+        server.process_new_packets().unwrap();
+        let mut answer = Vec::new();
+        server.write_tls(&mut answer).unwrap();
+        // Only the record with the ServerHello.
+        let end = 5 + usize::from(u16::from_be_bytes([answer[3], answer[4]]));
+        tls.read_tls(&mut &answer[..end]).unwrap();
+        tls.process_new_packets().unwrap();
+        assert_eq!(tls.protocol_version(), Some(version.version));
+        assert!(TlsStage::of(&tls) == stage, "{:?}", version.version);
     }
 }
 

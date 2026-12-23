@@ -1310,6 +1310,30 @@ async fn refusal_before_the_gateway_authenticates_restarts_and_is_never_a_final_
     assert_eq!(o.gateway.deletes, 0);
 }
 
+/// The gateway may be busy or out of addresses for a moment, and one try without an answer
+/// leaves open whether it would have proven itself.
+#[tokio::test(start_paused = true)]
+async fn a_passing_refusal_or_a_silent_try_is_no_failed_authentication() {
+    for (kind, silent_first_sa) in [
+        (notify::TEMPORARY_FAILURE, false),
+        (notify::INTERNAL_ADDRESS_FAILURE, false),
+        (notify::NO_ADDITIONAL_SAS, false),
+        (notify::AUTHENTICATION_FAILED, true),
+    ] {
+        let o = run(Behaviour {
+            first_auth_notify: Some(kind),
+            silent_first_sa,
+            ..Default::default()
+        })
+        .await;
+        assert!(
+            matches!(&o.result, Err(VpnError::Handshake(why)) if why.contains("IKE_AUTH refused")),
+            "{kind}: {:?}",
+            o.result.err()
+        );
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn silence_after_the_init_reply_restarts_within_the_budget() {
     // As after a forged IKE_SA_INIT reply that won the race: the IKE SA it names never

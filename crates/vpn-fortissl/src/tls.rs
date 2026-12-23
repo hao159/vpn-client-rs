@@ -204,6 +204,17 @@ mod tests {
     }
 
     #[test]
+    fn no_connection_resumes_an_earlier_one() {
+        let ca = vpn_trust::testing::expired_ca();
+        let trust = TrustStore::from_pem(&ca.pem()).unwrap();
+        let config = client_config(trust, None).unwrap();
+        assert_eq!(
+            format!("{:?}", config.resumption),
+            format!("{:?}", rustls::client::Resumption::disabled())
+        );
+    }
+
+    #[test]
     fn names_from_a_certificate_cannot_forge_terminal_or_log_lines() {
         let presented = vec!["\u{1b}[2Jevil\nerror: forged".to_owned(); 50];
         let e = classify_tls_error(tls(rustls::Error::InvalidCertificate(

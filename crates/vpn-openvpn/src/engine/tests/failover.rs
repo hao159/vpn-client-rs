@@ -223,3 +223,17 @@ async fn one_icmp_error_does_not_move_to_the_next_remote() {
     cancel.cancel();
     t.driver.await.unwrap().unwrap();
 }
+
+/// A server that refused our certificate decides what is reported, wherever it stands in
+/// the list.
+#[test]
+fn a_refused_certificate_is_reported_whatever_the_order() {
+    let refused = || VpnError::AuthenticationFailed("certificate".into());
+    let silent = || VpnError::Handshake("no answer".into());
+    for order in [[refused(), silent()], [silent(), refused()]] {
+        let last = order
+            .into_iter()
+            .fold(None, |last, e| Some(telling(last, e)));
+        assert!(matches!(last, Some(VpnError::AuthenticationFailed(_))));
+    }
+}
