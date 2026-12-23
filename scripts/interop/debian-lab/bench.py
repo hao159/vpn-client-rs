@@ -31,6 +31,10 @@ def far_end(on):
     ssh("lab-target", stop + (start if on else "true"), input=(HERE / "bench-target.py").read_bytes())
 
 
+def remove_container():
+    subprocess.run(["docker", "rm", "-f", f"vpnrs-bench-{os.getpid()}"], capture_output=True)
+
+
 def command(client, profile, test, binary, extra=()):
     lab = os.environ.get("VPNRS_DEBIAN_PROFILES", str(pathlib.Path.home() / "vpnrs-lab/profiles-debian"))
     return ["docker", "run", "--rm", "--name", f"vpnrs-bench-{os.getpid()}", "--cap-add", "NET_ADMIN", "--device", "/dev/net/tun",
@@ -45,8 +49,7 @@ def one_run(client, profile, args):
             out = subprocess.run(command(client, profile, "one_run", args.binary, env),
                                  capture_output=True, text=True, timeout=240)
         except subprocess.TimeoutExpired:
-            # Ending the docker client leaves its container running.
-            subprocess.run(["docker", "rm", "-f", f"vpnrs-bench-{os.getpid()}"], capture_output=True)
+            remove_container()
             print(f"{profile} {client}: run did not end", file=sys.stderr)
             continue
         for line in out.stdout.splitlines():
@@ -65,19 +68,27 @@ def summary(values):
 
 
 def pauses(profile, client, args):
-    """Interrupts the service `runs` times and returns how long the answers stopped."""
+    """Interrupts the service `runs` times and returns how long the answers stopped.
+
+    Each time with a new session: the library waits longer before it returns to a server that
+    drops it soon after every connect, which is not what is measured here."""
     host, restart = args.pauses.split(":", 1)
-    env = ["-e", f"VPNRS_BENCH_PAUSES={args.runs}"]
-    run = subprocess.Popen(command(client, profile, "pauses", args.binary, env),
-                           stdout=subprocess.PIPE, text=True)
     seen = []
-    for line in run.stdout:
-        if line.startswith("PAUSE "):
-            seen.append(float(line.split()[1]))
-        if line.startswith(("READY", "PAUSE")) and len(seen) < args.runs:
-            time.sleep(3)  # the tunnel must have settled
-            ssh(f"vpn-{host}", restart)
-    run.wait()
+    for _ in range(args.runs):
+        run = subprocess.Popen(command(client, profile, "pauses", args.binary),
+                               stdout=subprocess.PIPE, text=True)
+        try:
+            for line in run.stdout:
+                if line.startswith("PAUSE "):
+                    seen.append(float(line.split()[1]))
+                if line.startswith("READY"):
+                    time.sleep(3)  # the tunnel must have settled
+                    ssh(f"vpn-{host}", restart)
+        finally:
+            # Ending the docker client would leave its container running, which then disturbs
+            # the next one that uses the same key.
+            remove_container()
+            run.wait()
     return seen
 
 
