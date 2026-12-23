@@ -284,7 +284,9 @@ async fn a_refused_tcp_remote_gives_way_to_the_next_and_transports_mix() {
     let started = Instant::now();
     let engine = OpenVpnEngine::new(config(&pki, remotes)).unwrap();
     let mut t = engine.connect(ctx).await.unwrap();
-    assert!(started.elapsed() < Duration::from_secs(2));
+    // Before the first remote's half of the ten seconds ends. Windows takes two seconds to
+    // report a refused connection.
+    assert!(started.elapsed() < Duration::from_millis(4500));
     assert_echoes(&mut t, 1, 60).await;
     cancel.cancel();
     t.driver.await.unwrap().unwrap();

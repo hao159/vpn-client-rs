@@ -52,7 +52,8 @@ fn an_unusable_revocation_list_is_a_configuration_error() {
     let crl = pki
         .ca
         .crl(&[], 5)
-        .replace("X509 CRL-----\n", "X509 CRL-----\nAAAA");
+        // The generator ends lines as the platform does.
+        .replace("BEGIN X509 CRL-----", "BEGIN X509 CRL-----\nAAAA");
     let mut config = config(&pki, vec!["192.0.2.1:1194".into()]);
     config.ca_pem = format!("{}{crl}", pki.ca.pem);
     assert!(matches!(
