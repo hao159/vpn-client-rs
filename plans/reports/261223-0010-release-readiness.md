@@ -14,7 +14,7 @@ State of 2026-12-23. Library code: `ed31f9a`; later commits change only tests, l
 | Live, bad paths | 42 of 42, on `c17000b` |
 | Live, RouterOS 6 and 7 | 6 of 6 and 44 of 44 |
 | Fuzzing | Five targets for a minute each after the last changes to their code, no finding |
-| Security reviews | Five AI reviews, all findings fixed or recorded in the [risk register](261222-1935-risk-register.md) |
+| Security reviews | Six AI reviews, all findings fixed or recorded in the [risk register](261222-1935-risk-register.md) |
 | Teardown and provision, all seven servers | pass, [lab report](../../docs/reports/interop-debian-lab-2026-12.md) |
 | Benchmark | done, [report](../../docs/reports/benchmark-stock-clients-2026-12.md) |
 | Trial of the long run, 11 and 64 sessions | 62 of 62 lost tunnels came back, none was lost without a fault, nothing left behind |
