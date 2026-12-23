@@ -16,9 +16,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - MikroTik RouterOS 7.24.8 lab: WireGuard, OpenVPN, IKEv2, SSTP and L2TP/IPsec carry traffic ([report](docs/reports/interop-routeros-2026-12.md)).
 
 - `SessionOptions::accept_new_tunnel_config` (`accept_new_address` in a profile), off by default: a reconnecting session takes the new address, routes, DNS servers and MTU of a server with an address pool, and announces the old and the new configuration with `SessionEvent::TunnelConfigChanged` ([ADR 0004 amendment](docs/adr/0004-engine-contract.md#amendment-2026-12-22-a-reconnect-may-take-a-new-configuration)).
+- Certificate revocation from supplied CRLs, for every verified peer certificate. `X509 CRL` blocks in a `ca_pem` or in a profile's CA file are enforced; `Gateway::with_crls` (SSTP, and EAP-TLS in SSTP, L2TP and IKEv2) and `AnyConnectConfig::with_crls` take DER lists. With a list, a certificate that is revoked, of unknown status or covered only by an expired list is refused. Nothing is fetched ([ADR 0014](docs/adr/0014-certificate-revocation-by-supplied-crls.md)).
 
 ### Changed
 
+- A CA certificate that has expired or is not valid yet no longer verifies a server, in any protocol. It was accepted before, because the trust anchor carries no validity. Other certificates in the same CA file still work.
 - With an IKE pre-shared key the client no longer sends `INITIAL_CONTACT`, which could end the session of another client that uses the same key.
 - `ike-rsa-sha1-auth` together with a pre-shared key is a configuration error.
 - IKEv2 offers AES-CBC with HMAC-SHA2 after AES-GCM by default. `fortigate_compat` now only allows an RSA-SHA1 gateway signature.

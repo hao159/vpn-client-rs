@@ -287,6 +287,10 @@ With IKEv2 and EAP-TLS, the default, no opt-in is needed.
 
 `ConnectConfig` also has `OpenVpn`, `Ipsec` and `FortiSsl` variants behind the non-default features of the same names. They are experimental and may change in any release. OpenVPN (UDP) and IKEv2/IPsec (EAP-MSCHAPv2 or EAP-TLS, UDP-encapsulated ESP) have [profile](profiles.md) and [CLI](cli.md) support and evidence against [stock Linux servers](../reports/interop-openvpn-ipsec-m7-2026-12.md) and [MikroTik RouterOS](../reports/interop-routeros-2026-12.md). The Fortinet SSL engine is library-only and has not been verified against a FortiGate. OpenVPN accepts a username and password (`UserAuth`, with or without a `ClientCert`) and tries up to eight remotes in turn. Password-only login, echo and token renewal without a client certificate passed against [stock OpenVPN 2.6.14 on Linux](../PROTOCOL_MATRIX.md#feature-matrix-openvpn). An OpenVPN configuration whose `UserAuth` has no password asks for it through `SessionOptions::prompter` on each connect attempt (`ConnectConfig::needs_prompter` says so). Read [PROTOCOL_MATRIX](../PROTOCOL_MATRIX.md) before you use them, and the rustdoc of `OpenVpnConfig`, `IpsecConfig` and `FortiSslConfig` for their fields. `vpn_client::protocols()` lists the capabilities of the compiled-in engines.
 
+### Certificate revocation
+
+Revocation is checked against the lists (CRLs) you supply with the CA; the library never fetches one. Append PEM `X509 CRL` blocks to `ca_pem` of `OpenVpnConfig`, `IpsecConfig` or `FortiSslConfig`. Where the API takes a DER CA, add DER lists with `with_crls`: on `SstpGateway`, `IpsecEapTlsServer` and `L2tpGateway`, and on `AnyConnectConfig`. The lists stay in use until you connect with a new configuration. [Profiles](profiles.md#certificate-revocation-lists) describes what is refused.
+
 ### Experimental library adapters
 
 `VpnClient::connect` and `connect_with_events` make **one attempt only** for
