@@ -870,6 +870,34 @@ mod together {
     }
 }
 
+/// Certificate revocation lists beside the CA, against the servers of three protocols.
+mod revocation {
+    use super::*;
+
+    const SERVERS: [&str; 4] = ["ovpn", "ovpn-tcp", "ike", "softether-sstp"];
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the Debian lab"]
+    async fn a_current_list_without_the_server_lets_it_in() {
+        for server in SERVERS {
+            let session = connect(&format!("{server}-crl")).await;
+            assert_lan_traffic(&session, server).await;
+            session.disconnect().await.expect("disconnect");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the Debian lab"]
+    async fn a_revoked_server_and_a_stale_list_are_refused() {
+        for (kind, reason) in [("revoked", "revoked"), ("stale", "expired")] {
+            let names = SERVERS.map(|server| format!("{server}-{kind}"));
+            for error in refused(&names.each_ref().map(String::as_str)).await {
+                assert!(error.to_lowercase().contains(reason), "{error}");
+            }
+        }
+    }
+}
+
 /// The stock openconnect client logs in on the server's host; the library gets the cookie.
 #[cfg(feature = "anyconnect")]
 mod ocserv {

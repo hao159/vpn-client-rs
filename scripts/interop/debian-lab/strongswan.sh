@@ -1,5 +1,5 @@
 # strongSwan IKEv2 gateway (charon-systemd, swanctl). The client's identity selects the
-# login: bob EAP-MSCHAPv2, alice EAP-TLS, psk a pre-shared key.
+# login: bob and soak-NN EAP-MSCHAPv2, alice EAP-TLS, psk a pre-shared key.
 . "$(dirname "$0")/base.sh"
 TUNNELS=
 install_packages charon-systemd strongswan-swanctl libcharon-extra-plugins \
@@ -44,6 +44,7 @@ CONF
     connection mschapv2 pubkey eap-mschapv2 bob@vpnrs.test
     connection tls pubkey eap-tls alice@vpnrs.test
     connection psk psk psk psk@vpnrs.test
+    connection soak pubkey eap-mschapv2 '*@soak.vpnrs.test'
     cat <<CONF
 }
 pools {
@@ -59,10 +60,18 @@ pools {
         addrs = 10.240.10.64/27
         dns = 172.30.54.10
     }
+    vpnrs-soak {
+        addrs = 10.240.10.96/27
+        dns = 172.30.54.10
+    }
 }
 secrets {
     eap-bob {
         id = bob@vpnrs.test
+        secret = "$(cat secrets/EAP_PASSWORD)"
+    }
+    eap-soak {
+$(for n in $(seq -w 10); do echo "        id-$n = $n@soak.vpnrs.test"; done)
         secret = "$(cat secrets/EAP_PASSWORD)"
     }
     ike-psk {
@@ -85,5 +94,5 @@ CONF
 systemctl enable -q strongswan
 systemctl restart strongswan
 swanctl --load-all >/dev/null
-[ "$(swanctl --list-conns | grep -c '^vpnrs-')" = 3 ]
+[ "$(swanctl --list-conns | grep -c '^vpnrs-')" = 4 ]
 report_versions charon-systemd strongswan-swanctl

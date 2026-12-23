@@ -17,8 +17,8 @@ install -d -m 750 "$etc/vpnrs"
 install -m 644 pki/ca.pem pki/server.pem "$etc/vpnrs/"
 install -m 600 pki/server.key secrets/OVPN_TLS_CRYPT secrets/OVPN_TLS_AUTH "$etc/vpnrs/"
 # The verifier runs without privileges, so it gets a digest of the random password.
-printf 'vpnrs-ovpn %s\n' "$(tr -d '\n' < secrets/OVPN_PASSWORD | sha256sum | cut -d' ' -f1)" \
-    > /etc/vpnrs/openvpn-users
+digest="$(tr -d '\n' < secrets/OVPN_PASSWORD | sha256sum | cut -d' ' -f1)"
+for user in vpnrs-ovpn soak-{01..10}; do echo "$user $digest"; done > /etc/vpnrs/openvpn-users
 chmod 644 /etc/vpnrs/openvpn-users
 cat > /etc/vpnrs/openvpn-verify <<'SH'
 #!/bin/sh

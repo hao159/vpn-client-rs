@@ -45,7 +45,7 @@ random_word() { head -c 18 /dev/urandom | base64 | tr '+/' '-_'; }
 cmd_keys() {
     mkdir -p "$SECRETS" && chmod 700 "$LAB_DIR" "$SECRETS"
     local who
-    for who in A B ROGUE; do
+    for who in A B ROGUE SOAK_{01..10}; do
         new_secret "WG_${who}_KEY" wg_private
         new_secret "WG_${who}_PUB" wg_public "WG_${who}_KEY"
     done

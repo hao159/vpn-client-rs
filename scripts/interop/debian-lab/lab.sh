@@ -36,7 +36,7 @@ describe() {
             files=(pki/ca.pem pki/server.pem pki/server.key secrets/OVPN_PASSWORD
                 secrets/OVPN_TLS_CRYPT secrets/OVPN_TLS_AUTH) ;;
         wireguard) octet=112 pool=10.240.12.0/24 pool6=fd54:240:12::/64
-            files=(secrets/WG_A_PUB secrets/WG_B_PUB secrets/WG_B_PSK) ;;
+            files=(secrets/WG_{A,B,SOAK_{01..10}}_PUB secrets/WG_B_PSK) ;;
         softether) octet=113 pool=10.240.13.0/24
             files=(pki/server-rsa.pem pki/server-rsa.key pki/alice-rsa.pem secrets/OVPN_PASSWORD
                 secrets/IKE_PSK softether) ;;
@@ -134,6 +134,23 @@ profile() { # profile NAME < TOML
     (umask 077; cat > "$PROFILES/$1.toml")
 }
 
+revocation_list() { # revocation_list BUNDLE CRL_OPTIONS CERT...: the lab CA and a list that revokes CERT...
+    local bundle="$1" options="$2" pki="$LAB_DIR/pki" dir cert; shift 2
+    dir="$(mktemp -d)"
+    : > "$dir/index"; echo 01 > "$dir/number"
+    printf '[ca]\ndefault_ca=lab\n[lab]\ndatabase=%s\ncrlnumber=%s\ndefault_md=sha256\ncrl_extensions=crl\n[crl]\nauthorityKeyIdentifier=keyid\n' \
+        "$dir/index" "$dir/number" > "$dir/conf"
+    for cert in "$@"; do
+        printf 'R\t491231235959Z\t250101000000Z,keyCompromise\t%s\tunknown\t/CN=%s\n' \
+            "$(openssl x509 -in "$pki/$cert.pem" -noout -serial | cut -d= -f2)" "$cert" >> "$dir/index"
+    done
+    # The options are words of their own.
+    # shellcheck disable=SC2086
+    openssl ca -gencrl -config "$dir/conf" -cert "$pki/ca.pem" -keyfile "$pki/ca.key" $options -out "$dir/crl" 2>/dev/null
+    cat "$pki/ca.pem" "$dir/crl" > "$PROFILES/$bundle.pem"
+    rm -rf "$dir"
+}
+
 wireguard_profile() { # wireguard_profile NAME KEY ADDRESS PSK|- [ADDRESS6]
     # Quotes inside an expansion do not survive a here-document, so they are added here.
     local psk_line="" address6="" allowed6=""
@@ -182,7 +199,7 @@ openvpn_profile() { # openvpn_profile NAME PORT CA SERVER_NAME CERT|- PASSWORD|-
         printf 'ca_file = "%s.pem"\nverify_x509_name = "%s"\n' "$ca" "$server"
         [ "$cert" = - ] || printf 'cert_file = "%s.pem"\nkey_file = "%s.key"\n' "$cert" "$cert"
         [ $# = 0 ] || printf '%s\n' "$@"
-        [ "$password" = - ] || printf '\n[openvpn.user_auth]\nusername = "vpnrs-ovpn"\npassword_file = "%s"\n' "$password"
+        [ "$password" = - ] || printf '\n[openvpn.user_auth]\nusername = "%s"\npassword_file = "%s"\n' "${ovpn_user:-vpnrs-ovpn}" "$password"
     } | profile "$name"
 }
 
@@ -223,6 +240,8 @@ profiles() {
 
     wg_pub="$(on wireguard cat /etc/vpnrs/wireguard.pub)"
     wireguard_profile wg WG_A_KEY 10.240.12.2 -
+    # For comparisons: the MTU reference.sh gives the stock client, which needs no fragments.
+    sed '/^\[wireguard\]/a mtu = 1360' "$PROFILES/wg.toml" | profile wg-mtu1360
     wireguard_profile wg6 WG_A_KEY 10.240.12.2 - fd54:240:12::2
     wireguard_profile wg-psk WG_B_KEY 10.240.12.3 WG_B_PSK
     wireguard_profile wg-wrong-psk WG_B_KEY 10.240.12.3 WG_WRONG_PSK
@@ -286,6 +305,29 @@ profiles() {
     openvpn_profile softether-ovpn-wrong-password 1194 ca $id - WRONG_PASSWORD 'allow_legacy = ["openvpn-tls1-prf-data-keys"]'
     l2tp_profile softether-l2tp "$(endpoint softether)" IKE_PSK OVPN_PASSWORD "\"ikev1\", $v2" 'ike_version = 1'
     l2tp_profile softether-l2tp-wrong-psk "$(endpoint softether)" WRONG_PASSWORD OVPN_PASSWORD "\"ikev1\", $v2" 'ike_version = 1'
+    # The same servers with revocation lists of three kinds beside the CA.
+    revocation_list ca-crl "-crldays 365"
+    revocation_list ca-revoked "-crldays 365" server server-rsa
+    revocation_list ca-stale "-crl_lastupdate 20250101000000Z -crl_nextupdate 20250201000000Z"
+    local kind
+    for kind in crl revoked stale; do
+        gateway=openvpn; openvpn_profile "ovpn-$kind" 1194 "ca-$kind" $id alice -
+        openvpn_profile "ovpn-tcp-$kind" tcp:1194 "ca-$kind" $id alice -
+        gateway=strongswan
+        ipsec_profile "ike-$kind" $id "ca_file = \"ca-$kind.pem\"" "$bob" 'password_file = "EAP_PASSWORD"'
+        sstp_profile "softether-sstp-$kind" "ca-$kind" $id "$user" 'password_file = "OVPN_PASSWORD"' "$chap"
+    done
+
+    # One login for each client of the long run.
+    local n ovpn_user
+    for n in {01..10}; do
+        wireguard_profile "soak-wg-$n" "WG_SOAK_${n}_KEY" "10.240.12.1$n" -
+        ovpn_user="soak-$n" gateway=openvpn
+        openvpn_profile "soak-ovpn-$n" 1195 ca $id - OVPN_PASSWORD "$crypt"
+        openvpn_profile "soak-ovpn-tcp-$n" tcp:1195 ca $id - OVPN_PASSWORD "$crypt"
+        gateway=strongswan
+        ipsec_profile "soak-ike-$n" $id "$ca" "eap_identity = \"$n@soak.vpnrs.test\"" 'password_file = "EAP_PASSWORD"'
+    done
     chmod 600 "$PROFILES"/*
     echo "profiles in $PROFILES"
 }
