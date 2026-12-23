@@ -44,6 +44,16 @@ SERVERS = {
 # How long after the end of a fault a loss still belongs to it: the longest time in which an
 # engine notices a silent server, which is OpenVPN's ping-restart of 60 s and the retries of IKE.
 GRACE = 240
+# Log lines of the library that report new keys on a running tunnel.
+REKEYED = {
+    "openvpn renegotiation completed": "OpenVPN",
+    "child SA rekeyed": "CHILD SA, by the client",
+    "gateway rekeyed the child SA": "CHILD SA, by the gateway",
+    "IKE SA rekeyed": "IKE SA, by the client",
+    "gateway rekeyed the IKE SA": "IKE SA, by the gateway",
+}
+# Each "ip netns exec" has mounts of its own, and Docker mounts this one read-only.
+WRITABLE = "mount -o remount,rw /proc/sys"
 # Prints the number of sessions a server still holds. WireGuard has no sessions to end.
 LEFT = {
     "openvpn": "cat /run/openvpn-server/status-vpnrs-*.log | grep -c '^CLIENT_LIST' || true",
@@ -69,9 +79,11 @@ class Run:
         self.out.mkdir(parents=True, exist_ok=True)
         self.name = f"vpnrs-soak-{os.getpid()}"
         self.events, self.faults, self.lock = [], [], threading.Lock()
+        self.rekeys = collections.Counter()
         self.log = open(self.out / "events.jsonl", "w", buffering=1)
         self.stage_over = threading.Event()
         self.over = threading.Event()
+        self.no_faults_from = float("inf")
 
     def add(self, event):
         with self.lock:
@@ -79,23 +91,26 @@ class Run:
             self.log.write(json.dumps(event) + "\n")
 
     def inside(self, script):
-        subprocess.run(["docker", "exec", self.name, "sh", "-c", script], check=True, timeout=60)
+        """Runs `script` between the test and the way out, in the namespace that path.sh names."""
+        subprocess.run(["docker", "exec", self.name, "ip", "netns", "exec", "outside", "sh", "-c", script],
+                       check=True, timeout=60)
 
     # Faults. Each returns after the cause is gone.
     def restart(self, server):
         on(server, SERVERS[server][0])
 
     def cut(self, seconds):
-        self.inside("nft 'table ip cut { chain f { type filter hook forward priority 0; policy drop; } }'")
+        self.inside("nft 'add table ip cut; "
+                    "add chain ip cut f { type filter hook forward priority 0; policy drop; }'")
         self.over.wait(seconds)
         self.inside("nft delete table ip cut")
 
     def nat(self, seconds):
         # The translation forgets a quiet UDP flow after two seconds and then uses a new port.
         key = "/proc/sys/net/netfilter/nf_conntrack_udp_timeout"
-        self.inside(f"cat {key} > /tmp/a; cat {key}_stream > /tmp/b; echo 2 > {key}; echo 2 > {key}_stream")
+        self.inside(f"{WRITABLE}; cat {key} > /tmp/a; cat {key}_stream > /tmp/b; echo 2 > {key}; echo 2 > {key}_stream")
         self.over.wait(seconds)
-        self.inside(f"cat /tmp/a > {key}; cat /tmp/b > {key}_stream")
+        self.inside(f"{WRITABLE}; cat /tmp/a > {key}; cat /tmp/b > {key}_stream")
 
     def rekey(self):
         on("strongswan", "for c in mschapv2 soak; do swanctl --rekey --ike vpnrs-$c; done >/dev/null 2>&1; true")
@@ -107,13 +122,17 @@ class Run:
               for name, (_, names) in SERVERS.items()),
             ("network gone 10 s", everyone, lambda: self.cut(10)),
             ("network gone 90 s", everyone, lambda: self.cut(90)),
-            ("NAT forgets flows for 120 s", everyone, lambda: self.nat(120)),
+            ("network address translation forgets flows for 120 s", everyone, lambda: self.nat(120)),
             ("IKE rekey", (), self.rekey),
         ]
 
     def cause_faults(self):
-        plan, turn = self.plan(), 0
+        plan, turn = [p for p in self.plan() if self.args.only in p[0]], 0
         while not self.over.wait(self.args.every):
+            # A tunnel lost right before the end of a stage would have no time to come back.
+            while time.time() > self.no_faults_from:
+                if self.over.wait(1):
+                    return
             name, names, do = plan[turn % len(plan)]
             turn += 1
             fault = {"t": time.time(), "kind": "fault", "fault": name, "sessions": names, "end": None}
@@ -131,6 +150,8 @@ class Run:
         label = event["session"].split("-", 1)[1]
         for fault in self.faults:
             end = fault["end"] or time.time()
+            if "error" in fault:
+                continue
             if fault["t"] <= event["t"] <= end + GRACE and any(label.startswith(n) for n in fault["sessions"]):
                 return fault["fault"]
         return None
@@ -138,7 +159,7 @@ class Run:
     def run(self):
         command = ["docker", "run", "--rm", "--name", self.name, "--cap-add", "NET_ADMIN", "--cap-add", "SYS_ADMIN",
                    "--security-opt", "apparmor=unconfined", "-e", f"VPNRS_SOAK_STAGES={self.args.stages}",
-                   "-e", "RUST_LOG=error",
+                   "-e", "NO_COLOR=1", "-e", "RUST_LOG=error,vpn_openvpn::control=debug,vpn_ipsec::driver=debug",
                    "-v", f"{pathlib.Path(self.args.binary).resolve()}:/debian_lab:ro",
                    "-v", f"{PROFILES}:/p:ro", "-v", f"{HERE}:/ref:ro", IMAGE, "/ref/path.sh", "none", "soak"]
         process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -146,14 +167,20 @@ class Run:
         other = collections.deque(maxlen=60)
         for line in process.stdout:
             if not line.startswith("SOAK "):
-                other.append(line.rstrip()[:300])
+                rekeyed = next((name for text, name in REKEYED.items() if text in line), None)
+                if rekeyed:
+                    self.rekeys[rekeyed] += 1
+                else:
+                    other.append(line.rstrip()[:300])
                 continue
             event = json.loads(line[5:])
             self.add(event)
             if event["kind"] == "baseline":
-                self.inside("mount -o remount,rw /proc/sys; nft flush chain ip path out; "
+                self.inside("nft flush chain ip path out; "
                             "nft add rule ip path out oifname eth0 masquerade random")
                 faults.start()
+            if event["kind"] == "stage_begin":
+                self.no_faults_from = event["t"] + event["seconds"] - min(GRACE + 130, event["seconds"] / 3)
             if event["kind"] in ("baseline", "stage_begin", "stage_end"):
                 print(time.strftime("%H:%M:%S"), json.dumps(event), flush=True)
         code = process.wait()
@@ -205,6 +232,7 @@ class Run:
         summary = {
             "passed": all(checks.values()), "checks": checks, "exit_status": code,
             "seconds": round(sum(s[0] for s in spans)), "stages": ends, "baseline": of("baseline"),
+            "rekeys": {**self.rekeys, "WireGuard handshakes": add("wg_handshakes")},
             "tcp_ok": add("tcp_ok"), "tcp_failed": add("tcp_failed"), "udp": add("udp"),
             "udp_lost": add("udp_lost"), "lost": len(lost), "lost_by_fault": dict(planned),
             "unexpected": unexpected[:50], "reconnected": len(back),
@@ -227,6 +255,7 @@ def main():
     parser.add_argument("--output", required=True)
     parser.add_argument("--stages", default="11:10800,16:10800,32:21600,64:43500", help="SESSIONS:SECONDS,...")
     parser.add_argument("--every", type=float, default=1200, help="seconds between two faults")
+    parser.add_argument("--only", default="", help="only faults with this text in the name")
     parser.add_argument("--settle", type=float, default=150, help="seconds before the servers are asked")
     run = Run(parser.parse_args())
     try:

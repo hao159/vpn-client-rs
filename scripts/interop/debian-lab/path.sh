@@ -14,6 +14,8 @@
 set -eu
 profile="$1" test="$2"; shift 2
 ip netns add client
+# docker exec enters the namespace of the test; soak.py reaches this one by its name.
+ip netns attach outside $$
 ip link add up0 type veth peer name eth0 netns client
 ip address add 10.99.0.1/24 dev up0
 ip link set up0 up

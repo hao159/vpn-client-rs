@@ -30,6 +30,8 @@ conn vpnrs-common
     ikev2=insist
     narrowing=yes
     rekey=no
+    # Without it, sessions whose client vanished stay for eight hours.
+    dpddelay=20
 
 conn vpnrs-psk
     also=vpnrs-common
