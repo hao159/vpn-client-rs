@@ -195,6 +195,11 @@ impl DataChannel {
             || self.forged >= FORGERY_LIMIT / 2
     }
 
+    /// True when the key opens no more packets.
+    fn inbound_spent(&self) -> bool {
+        self.rx_usage >= KEY_USAGE_LIMIT || self.forged >= FORGERY_LIMIT
+    }
+
     /// True when every packet id or the key's usage is spent: [`DataChannel::seal`] fails
     /// from now on.
     fn exhausted(&self) -> bool {
@@ -245,7 +250,7 @@ impl DataChannel {
         if !self.replay.check(id, now) {
             return Err(DropReason::Replay);
         }
-        if self.forged >= FORGERY_LIMIT {
+        if self.inbound_spent() {
             return Err(DropReason::Auth);
         }
         let aad = Aad::from(&datagram[self.aad_start(len)..header]);
@@ -372,6 +377,12 @@ impl DataKeys {
         self.keys
             .last()
             .is_some_and(DataChannel::wants_renegotiation)
+    }
+
+    /// True when the newest key received as much as one key may, or as many forgeries. An
+    /// older key in that state only stops opening packets.
+    pub(crate) fn inbound_spent(&self) -> bool {
+        self.keys.last().is_some_and(DataChannel::inbound_spent)
     }
 
     /// Seals with the send key. A send key that is used up hands over to
@@ -744,7 +755,16 @@ mod tests {
         forged[10] ^= 1;
         assert_eq!(client.open(&forged, now), Err(DropReason::Auth));
         assert!(client.wants_renegotiation());
+        assert!(client.inbound_spent());
         let genuine = sealed(&mut server, b"x");
         assert_eq!(client.open(&genuine, now), Err(DropReason::Auth));
+
+        client.keys[0].forged = 0;
+        assert!(!client.inbound_spent());
+        client.keys[0].rx_usage = KEY_USAGE_LIMIT;
+        assert_eq!(client.open(&genuine, now), Err(DropReason::Auth));
+        // The key that replaces it goes on.
+        client.install(1, &keys_for(1));
+        assert!(!client.inbound_spent());
     }
 }

@@ -246,6 +246,10 @@ impl OpenVpnEngine {
         let mut inb = vec![0u8; BUF_SIZE];
         let mut transient = 0u64;
         while !control.is_established() {
+            // The select below may always find a packet first.
+            if Instant::now() >= until {
+                return Err(timed_out());
+            }
             flush_control(&mut control, &mut link, Instant::now(), &mut transient)
                 .await
                 .map_err(before_established)?;

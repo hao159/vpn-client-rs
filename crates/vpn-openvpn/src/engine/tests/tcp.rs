@@ -13,6 +13,14 @@ enum Writes {
     Bytewise,
     /// Packets collected for a moment, then written at once.
     Collected,
+    /// Junk data packets of one byte without a pause around the real ones, from the
+    /// client's first data packet on.
+    Flooded,
+}
+
+/// Many frames, each a data packet that is too short to be one.
+fn junk() -> Vec<u8> {
+    [0, 1, crate::wire::DATA_V2 << 3].repeat(20_000)
 }
 
 /// Accepts connections on `bind` and relays each to the UDP server at `server`. Sending
@@ -43,18 +51,35 @@ async fn relay(stream: TcpStream, server: SocketAddr, writes: Writes) {
     let udp = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
     udp.connect(server).await.unwrap();
     let up = udp.clone();
+    let has_data = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen_data = has_data.clone();
     let upstream = async move {
         while let Ok(len) = from_client.read_u16().await {
             let mut p = vec![0; usize::from(len)];
             from_client.read_exact(&mut p).await.unwrap();
+            if crate::wire::opcode(&p).is_some_and(crate::wire::is_data) {
+                seen_data.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             up.send(&p).await.unwrap();
         }
     };
     let downstream = async move {
         let mut buf = vec![0; 70_000];
+        let junk = junk();
         loop {
             let mut out = Vec::new();
-            let n = udp.recv(&mut buf).await.unwrap();
+            let flooding = has_data.load(std::sync::atomic::Ordering::Relaxed);
+            let n = if matches!(writes, Writes::Flooded) && flooding {
+                loop {
+                    match udp.try_recv(&mut buf) {
+                        Ok(n) => break n,
+                        Err(_) if to_client.write_all(&junk).await.is_err() => return,
+                        Err(_) => {}
+                    }
+                }
+            } else {
+                udp.recv(&mut buf).await.unwrap()
+            };
             out.extend_from_slice(&(n as u16).to_be_bytes());
             out.extend_from_slice(&buf[..n]);
             let sent = match writes {
@@ -65,6 +90,7 @@ async fn relay(stream: TcpStream, server: SocketAddr, writes: Writes) {
                     }
                     sent
                 }
+                Writes::Flooded => to_client.write_all(&out).await,
                 Writes::Collected => {
                     let until = Instant::now() + Duration::from_millis(5);
                     while let Ok(n) = tokio::time::timeout_at(until, udp.recv(&mut buf)).await {
@@ -280,4 +306,81 @@ async fn cancelling_during_a_tcp_handshake_ends_it_and_closes_the_stream() {
     let _ = tokio::time::timeout(Duration::from_secs(2), peer.read_to_end(&mut rest))
         .await
         .expect("the stream was closed");
+}
+
+/// Writes frames of one byte without a pause until the client hangs up.
+async fn flood(stream: TcpStream) {
+    let frames = junk();
+    let (_rd, mut wr) = stream.into_split();
+    while wr.write_all(&frames).await.is_ok() {}
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_established_tunnel_still_sends_while_the_server_floods() {
+    let pki = Pki::new();
+    let (server, obs) = spawn_server(&pki, PUSH_REPLY.into(), Behavior::default()).await;
+    let (addr, _cut) = front(server, "127.0.0.1:0", Writes::Flooded).await;
+    let (ctx, cancel, _events) = ctx(Duration::from_secs(20));
+    let engine = OpenVpnEngine::new(tcp_config(&pki, addr)).unwrap();
+    let t = engine.connect(ctx).await.unwrap();
+    // Looks at the server's side: an answer waits behind the junk the kernel has buffered.
+    for i in 0..20 {
+        let started = Instant::now();
+        t.packets
+            .tx
+            .send(ip(ME, SERVER, 1000).into())
+            .await
+            .unwrap();
+        while obs.lock().unwrap().data_packets.len() <= i {
+            assert!(started.elapsed() < Duration::from_secs(2), "packet {i}");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+    cancel.cancel();
+    t.driver.await.unwrap().unwrap();
+}
+
+/// The flood runs on a thread and runtime of its own, so only the client can be starved.
+fn flooding_server() -> SocketAddr {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let listener = TcpListener::from_std(listener).unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            // Bounded, so that a starved client fails the test instead of hanging it.
+            let _ = tokio::time::timeout(Duration::from_secs(8), flood(stream)).await;
+        });
+    });
+    addr
+}
+
+#[tokio::test]
+async fn a_server_that_floods_the_handshake_starves_neither_the_deadline_nor_other_tasks() {
+    let pki = Pki::new();
+    let config = tcp_config(&pki, flooding_server());
+    let started = std::time::Instant::now();
+    let timer = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        started.elapsed()
+    });
+    let opts = vpn_core::SessionOptions {
+        connect_timeout: Duration::from_secs(2),
+        ..vpn_core::SessionOptions::default()
+    };
+    let engine = Arc::new(OpenVpnEngine::new(config).unwrap());
+    let r = vpn_core::TunnelSession::connect(engine, opts).await;
+    assert!(r.is_err());
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    let slept = timer.await.unwrap();
+    assert!(slept < Duration::from_millis(1500), "{slept:?}");
 }

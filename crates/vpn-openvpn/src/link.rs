@@ -120,6 +120,9 @@ impl TcpLink {
     /// Cancel safe: everything read or left to send stays in `self`.
     async fn recv(&mut self, buf: &mut [u8]) -> io::Result<LinkEvent> {
         loop {
+            // Neither a buffered packet nor `ready` spends tokio's budget, so a server that
+            // keeps sending would otherwise never let another task or timer run.
+            tokio::task::consume_budget().await;
             if let Some(n) = self.rx.next(buf)? {
                 return Ok(LinkEvent::Packet(n));
             }

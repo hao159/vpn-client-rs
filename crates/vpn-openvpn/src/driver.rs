@@ -67,6 +67,11 @@ pub(crate) struct DriverParams {
     pub(crate) cancel: CancellationToken,
 }
 
+/// Packets taken from the server in a row before the tunnel's own traffic gets a turn, and
+/// most packets of that turn. The driver prefers inbound packets, which would otherwise
+/// keep outbound ones waiting for as long as the server sends.
+const BURST: u32 = 32;
+
 struct State {
     control: ControlChannel,
     data: DataKeys,
@@ -109,6 +114,11 @@ impl State {
 
     /// Asks for a renegotiation when the newest data key nears one of its limits.
     async fn renegotiate_worn_key(&mut self, link: &mut Link) -> vpn_core::Result<()> {
+        if self.data.inbound_spent() {
+            return Err(VpnError::TunnelLost(
+                "data channel key reached its limit before a renegotiation replaced it".into(),
+            ));
+        }
         if self.data.wants_renegotiation() {
             let now = Instant::now();
             // A no-op while a renegotiation runs.
@@ -239,6 +249,24 @@ impl State {
         }
         self.send_data(link, p).await
     }
+
+    /// Sends what already waits, at most [`BURST`] packets.
+    async fn outbound_burst(
+        &mut self,
+        link: &mut Link,
+        from_netstack: &mut mpsc::Receiver<Bytes>,
+    ) -> vpn_core::Result<()> {
+        for _ in 0..BURST {
+            if !link.has_room() {
+                break;
+            }
+            let Ok(p) = from_netstack.try_recv() else {
+                break;
+            };
+            self.outbound(link, &p).await?;
+        }
+        Ok(())
+    }
 }
 
 /// Runs the tunnel until cancellation, the netstack closing its channel, a fatal
@@ -280,7 +308,15 @@ pub(crate) async fn run(params: DriverParams) -> vpn_core::Result<()> {
         out: Vec::with_capacity(BUF_SIZE),
     };
     let mut inb = vec![0u8; BUF_SIZE];
+    // Inbound packets since the last chance for outbound ones.
+    let mut streak = 0;
     let result = loop {
+        if streak >= BURST {
+            streak = 0;
+            if let Err(e) = st.outbound_burst(&mut link, &mut from_netstack).await {
+                break Err(e);
+            }
+        }
         if Instant::now() >= st.deadline()
             && let Err(e) = st.timers(&mut link, &events).await
         {
@@ -301,12 +337,18 @@ pub(crate) async fn run(params: DriverParams) -> vpn_core::Result<()> {
             }
             _ = tokio::time::sleep_until(deadline) => st.timers(&mut link, &events).await,
             r = link.recv(&mut inb, &mut st.transient) => match r {
-                Ok(Some(LinkEvent::Packet(n))) => st.inbound(&mut link, &inb[..n]).await,
+                Ok(Some(LinkEvent::Packet(n))) => {
+                    streak += 1;
+                    st.inbound(&mut link, &inb[..n]).await
+                }
                 Ok(Some(LinkEvent::Room) | None) => Ok(()),
                 Err(e) => Err(e),
             },
             p = from_netstack.recv(), if link.has_room() => match p {
-                Some(p) => st.outbound(&mut link, &p).await,
+                Some(p) => {
+                    streak = 0;
+                    st.outbound(&mut link, &p).await
+                }
                 None => {
                     // The session retires its netstack before cancelling the tunnel.
                     st.notify_exit(&mut link);
