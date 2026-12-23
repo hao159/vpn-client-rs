@@ -74,7 +74,17 @@ impl IkePresharedKey {
     pub(crate) fn as_bytes(&self) -> &[u8] {
         self.0.expose_secret().as_bytes()
     }
+
+    /// Whether the key is short enough that guessing it offline deserves a warning. Whoever
+    /// answers in the gateway's place gets a value to test guesses against (RFC 7296 §2.15).
+    pub(crate) fn is_short(&self) -> bool {
+        self.as_bytes().len() < 20
+    }
 }
+
+/// What a session reports about a short pre-shared key. It does not name the length.
+pub(crate) const SHORT_PSK_WARNING: &str = "the IKE pre-shared key is short: someone who \
+    answers in the gateway's place can guess it offline; use 20 random characters or more";
 
 impl fmt::Debug for IkePresharedKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

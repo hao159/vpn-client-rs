@@ -32,11 +32,16 @@ fn client_config(roots: RootCertStore) -> Result<ClientConfig> {
     let verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
         .build()
         .map_err(|_| Error::from(BAD))?;
-    Ok(ClientConfig::builder_with_provider(provider)
+    let mut config = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
         .map_err(|_| Error::from(BAD))?
         .with_webpki_verifier(verifier)
-        .with_no_client_auth())
+        .with_no_client_auth();
+    // Every connection verifies the gateway's certificate. The crypto binding takes that
+    // certificate, and TLS 1.2 without Extended Master Secret is only safe without
+    // resumed sessions.
+    config.resumption = rustls::client::Resumption::disabled();
+    Ok(config)
 }
 
 /// Whether rustls refused a record after the TLS handshake: a bad MAC, or a malformed

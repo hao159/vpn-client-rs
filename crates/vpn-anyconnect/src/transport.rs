@@ -155,11 +155,13 @@ impl Connect {
         roots
             .add(CertificateDer::from(ca_der))
             .map_err(|_| TransportError::Configuration)?;
-        let config = ClientConfig::builder_with_provider(provider())
+        let mut config = ClientConfig::builder_with_provider(provider())
             .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
             .map_err(|_| TransportError::Configuration)?
             .with_root_certificates(roots)
             .with_no_client_auth();
+        // Every connection verifies the gateway's certificate.
+        config.resumption = rustls::client::Resumption::disabled();
         let connector = TlsConnector::from(Arc::new(config));
         let mut tls = connector
             .connect(self.server, transport)

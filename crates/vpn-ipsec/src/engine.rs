@@ -39,7 +39,7 @@ use vpn_core::{
     PromptRequest, ProtocolKind, SessionEvent, TunnelConfig, VpnEngine, VpnError, packet_channel,
 };
 
-use crate::config::IpsecConfig;
+use crate::config::{IpsecConfig, SHORT_PSK_WARNING};
 use crate::driver::{self, BUF_SIZE, DriverParams, Lifetimes};
 use crate::esp::{ESP_OVERHEAD, EspSa};
 use crate::exchange::Exchanger;
@@ -268,6 +268,11 @@ pub(crate) async fn reach(
     let _ = ctx
         .events
         .try_send(SessionEvent::RemoteSelected { remote: gateway });
+    if config.psk.as_ref().is_some_and(|k| k.is_short()) {
+        let _ = ctx
+            .events
+            .try_send(SessionEvent::Warning(SHORT_PSK_WARNING.into()));
+    }
     let ex = tokio::select! {
         biased;
         _ = ctx.cancel.cancelled() => return Err(VpnError::Cancelled),

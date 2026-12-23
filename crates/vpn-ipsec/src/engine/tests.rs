@@ -835,3 +835,34 @@ async fn test_lifetimes_refuse_zero_and_survive_the_longest() {
     stop.send(()).unwrap();
     assert_eq!(gateway.await.unwrap().create_child_requests, 0);
 }
+
+/// Only a short pre-shared key is worth a warning, which tells nothing about the key.
+#[tokio::test]
+async fn a_short_pre_shared_key_is_reported_without_its_value_or_length() {
+    for (key, warned) in [
+        ("hunter2-hunter2-abc", true),
+        ("hunter2-hunter2-abcd", false),
+    ] {
+        let config = IpsecConfig {
+            gateway: "127.0.0.1:4500".into(),
+            psk: Some(crate::IkePresharedKey::new(key.into())),
+            ..IpsecConfig::default()
+        };
+        let (ctx, mut events) = context(&CancellationToken::new());
+        super::reach(&config, &ctx, ctx.deadline.clone())
+            .await
+            .expect("a UDP socket");
+        let warnings: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|e| match e {
+                SessionEvent::Warning(w) => Some(w),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(warnings.len(), usize::from(warned));
+        assert!(
+            warnings
+                .iter()
+                .all(|w| !w.contains("hunter2") && !w.contains("19"))
+        );
+    }
+}
