@@ -31,7 +31,17 @@ mod der;
 pub mod testing;
 
 /// How a PEM block starts, up to its label.
-const PEM_BEGIN: &str = "-----BEGIN ";
+/// Without its other dashes, so that a damaged marker counts as one too.
+const PEM_BEGIN: &str = "-BEGIN ";
+
+/// Whether a PEM block with this upper-case label holds no revocation list. Such blocks
+/// stand beside certificates in files that other programs share.
+fn holds_no_list(label: &str) -> bool {
+    label.ends_with("CERTIFICATE")
+        || label.ends_with("CERTIFICATE REQUEST")
+        || label.ends_with("PARAMETERS")
+        || label.contains("KEY")
+}
 
 /// Why CA certificates or CRLs cannot be used. A configuration error.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -120,7 +130,8 @@ impl fmt::Debug for TrustStore {
 
 impl TrustStore {
     /// Every `CERTIFICATE` and `X509 CRL` block of `pem`, in any order; at least one
-    /// certificate is required. Other blocks are ignored.
+    /// certificate is required. Keys, parameters and certificates of another form are
+    /// ignored; any other block is refused, because it may be a list.
     pub fn from_pem(pem: &str) -> Result<Self, TrustError> {
         let (mut certs, mut crls) = (Vec::new(), Vec::new());
         for section in <(SectionKind, Vec<u8>)>::pem_slice_iter(pem.as_bytes()) {
@@ -134,10 +145,11 @@ impl TrustStore {
         // indented one, and one with another label. A list the caller supplied must not go
         // missing that way.
         let supplied = pem
+            .to_ascii_uppercase()
             .split(PEM_BEGIN)
             .skip(1)
-            .filter_map(|block| block.split("-----").next())
-            .filter(|label| label.contains("CRL"))
+            .filter_map(|block| block.split(['-', '\r', '\n']).next())
+            .filter(|label| !holds_no_list(label.trim()))
             .count();
         if supplied != crls.len() {
             return Err(TrustError::Pem);

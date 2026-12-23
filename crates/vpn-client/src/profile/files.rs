@@ -281,12 +281,16 @@ pub(crate) fn read_private_file(
 }
 
 /// The number of PEM blocks `bytes` begins, whatever their type. A marker counts wherever
-/// it stands: the PEM reader skips one that does not start a line, as after a file without
-/// a final newline, and the comparison with this count then refuses the file.
+/// it stands, in either case and with any number of dashes: the PEM reader skips one that
+/// is damaged or does not start a line, as after a file without a final newline, and the
+/// comparison with this count then refuses the file.
 #[cfg(any(feature = "sstp", feature = "ipsec"))]
 fn pem_blocks(bytes: &[u8]) -> usize {
-    const BEGIN: &[u8] = b"-----BEGIN ";
-    bytes.windows(BEGIN.len()).filter(|w| *w == BEGIN).count()
+    const BEGIN: &[u8] = b"-BEGIN ";
+    bytes
+        .windows(BEGIN.len())
+        .filter(|w| w.eq_ignore_ascii_case(BEGIN))
+        .count()
 }
 
 // Typed PEM iterators skip other sections. Account for every BEGIN line so

@@ -213,6 +213,25 @@ fn a_newer_partition_does_not_hide_a_revocation() {
     }
 }
 
+/// The same for a certificate between the CA and the server's.
+#[test]
+fn a_newer_partition_does_not_hide_a_revoked_intermediate() {
+    let root = Ca::new("root");
+    let sub = root.intermediate("sub");
+    let sent = [sub.cert.der().clone()];
+    let leaf = sub.leaf();
+    let partition = testing::partitioned_crl(&root.issuer, &[], 7, "http://crl.test/1")
+        .pem()
+        .unwrap();
+    let bundle = |revoked: &[&[u8]]| {
+        let (list, sub_list) = (root.crl(revoked, 5), sub.crl(&[], 5));
+        format!("{}{partition}{list}{sub_list}", root.cert.pem())
+    };
+    check(&bundle(&[]), &leaf, &sent).unwrap();
+    let revoked = bundle(&[sub.cert.der()]);
+    assert_eq!(refusal(&revoked, &leaf, &sent), Error::CertRevoked);
+}
+
 /// As a trust anchor, an intermediate CA ends the chain before webpki looks at its status.
 #[test]
 fn a_bundle_with_a_revoked_ca_is_refused() {
@@ -290,12 +309,27 @@ fn an_unusable_crl_is_never_ignored() {
     let indented = good.replace("-----BEGIN", " -----BEGIN");
     let unterminated = good.replace("-----END X509 CRL-----", "");
     let swallowed = format!("{unterminated}{pem}");
-    let relabelled = good.replace("X509 CRL", "CRL");
-    for bad in [&indented, &unterminated, &swallowed, &relabelled] {
+    let relabelled = [
+        "CRL",
+        "CERTIFICATE REVOCATION LIST",
+        "PKCS7",
+        "x509 crl",
+        "X509 CRL ",
+    ]
+    .map(|label| good.replace("X509 CRL", label));
+    let short_marker = good.replace("-----BEGIN", "----BEGIN");
+    let bad = [&indented, &unterminated, &swallowed, &short_marker];
+    for bad in bad.into_iter().chain(&relabelled) {
         assert_eq!(
             TrustStore::from_pem(&format!("{pem}{bad}")).unwrap_err(),
-            TrustError::Pem
+            TrustError::Pem,
+            "{bad}"
         );
+    }
+    // Files shared with other programs also hold these.
+    for label in ["PRIVATE KEY", "DH PARAMETERS", "TRUSTED CERTIFICATE"] {
+        let other = pem.replace("CERTIFICATE", label);
+        TrustStore::from_pem(&format!("{other}{pem}{good}")).unwrap();
     }
     let mislabelled = pem.replace("CERTIFICATE", "X509 CRL");
     let empty = "-----BEGIN X509 CRL-----\n-----END X509 CRL-----\n";
