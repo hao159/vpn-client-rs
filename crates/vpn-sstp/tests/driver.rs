@@ -32,6 +32,7 @@ async fn connect() -> (
         mut inner,
         tls,
         digest,
+        ..
     } = fixture(true);
     let config = SstpConfig::new(
         endpoint,

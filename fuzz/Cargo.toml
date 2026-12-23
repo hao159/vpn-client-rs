@@ -24,6 +24,7 @@ vpn-sstp = { path = "../crates/vpn-sstp", features = ["testing"] }
 vpn-anyconnect = { path = "../crates/vpn-anyconnect", features = ["testing"] }
 vpn-l2tp = { path = "../crates/vpn-l2tp", features = ["testing", "eap-tls"] }
 vpn-ppp-eap = { path = "../crates/vpn-ppp-eap", features = ["testing"] }
+vpn-trust = { path = "../crates/vpn-trust", features = ["testing"] }
 
 [[example]]
 name = "extract_seeds"
@@ -289,6 +290,13 @@ bench = false
 [[bin]]
 name = "esp_transport_open"
 path = "fuzz_targets/esp_transport_open.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "trust_bundle"
+path = "fuzz_targets/trust_bundle.rs"
 test = false
 doc = false
 bench = false

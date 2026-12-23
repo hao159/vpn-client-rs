@@ -17,6 +17,7 @@ async fn authenticated_client_and_server_agree_on_binding_ipcp_echo_and_teardown
         tls,
         mut inner,
         digest,
+        ..
     } = fixture(true);
     // Empty UDP datagram, addresses swapped to form the server's reply.
     let mut packet = [
@@ -103,6 +104,54 @@ async fn neither_unprotected_success_nor_server_only_tls_can_open_ipcp() {
     }
 }
 
+/// The lists of one server's CA do not stand in for those of the other's.
+#[tokio::test]
+async fn a_revoked_https_or_eap_server_is_refused() {
+    for (https, eap) in [(false, false), (true, false), (false, true)] {
+        let (client, server) = duplex(8192);
+        let Fixture {
+            gateway,
+            mut auth,
+            tls,
+            mut inner,
+            digest,
+            issuers,
+            servers,
+        } = fixture(true);
+        let list = |n: usize, revoked: bool| {
+            let server: &[u8] = &servers[n];
+            let listed = if revoked { &[server][..] } else { &[] };
+            [vpn_trust::testing::crl(&issuers[n], listed, 5).into()]
+        };
+        let gateway = gateway.with_crls(list(0, https)).unwrap();
+        auth.server = auth.server.with_crls(list(1, eap)).unwrap();
+        let peer = async {
+            if let Ok(mut io) = tls.accept(server).await {
+                assert!(!https, "the HTTPS handshake completed");
+                establish(&mut io, &mut inner, digest, 443).await;
+                // Keep the link open until the client's side of the test is over.
+                std::future::pending::<()>().await;
+            }
+            std::future::pending::<()>().await;
+        };
+        // The fixture gives up loudly when a refused client hangs up, so look at the
+        // client first.
+        let result = timeout(Duration::from_secs(8), async {
+            tokio::select! {
+                biased;
+                result = connect(client, gateway, auth) => result,
+                () = peer => unreachable!(),
+            }
+        })
+        .await
+        .unwrap();
+        match result {
+            Ok(_) => assert!(!https && !eap),
+            Err(e) => assert!((https || eap) && e.to_string().contains("Revoked"), "{e}"),
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn silent_transport_cannot_hold_a_session_forever() {
     let (client, _server) = duplex(8192);
@@ -139,6 +188,7 @@ async fn identical_final_request_is_replayed_but_success_must_still_match() {
             tls,
             mut inner,
             digest,
+            ..
         } = fixture(true);
         let peer = async {
             let mut io = tls.accept(server).await.unwrap();

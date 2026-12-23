@@ -6,7 +6,7 @@ pub mod fuzz;
 use std::sync::{Arc, OnceLock};
 
 use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{RootCertStore, ServerConfig, ServerConnection, SupportedProtocolVersion};
 
@@ -95,6 +95,15 @@ pub fn credentials() -> EapTls {
         chain: vec![pki.client.0.clone()],
         private_key: pki.client.1.clone_key(),
     }
+}
+
+/// A certificate revocation list of the CA the client trusts, with its nextUpdate in
+/// `days` days. `revoked` lists the certificate of [`server`].
+pub fn server_crl(revoked: bool, days: i64) -> CertificateRevocationListDer<'static> {
+    let pki = pki();
+    let server: &[u8] = &pki.server.0;
+    let listed = if revoked { &[server][..] } else { &[] };
+    vpn_trust::testing::crl(&pki.issuer, listed, days).into()
 }
 
 /// A TLS 1.3 authentication server that requires the [`credentials`] client certificate

@@ -3,20 +3,18 @@
 //! authenticator quirk; the default policy allows neither.
 //! [`ChapPeer`] is the separate MS-CHAPv2 opt-in for PPP peers without EAP.
 //! Internal to the workspace. The parent link owns timeouts and retransmissions.
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer};
 use rustls::{
-    CipherSuite, ClientConfig, ClientConnection, ProtocolVersion, RootCertStore, SignatureScheme,
-    SupportedCipherSuite,
-    client::{ResolvesClientCert, WebPkiServerVerifier},
-    crypto::CryptoProvider,
-    pki_types::ServerName,
-    sign::CertifiedKey,
+    CipherSuite, ClientConfig, ClientConnection, ProtocolVersion, SignatureScheme,
+    SupportedCipherSuite, client::ResolvesClientCert, crypto::CryptoProvider,
+    pki_types::ServerName, sign::CertifiedKey,
 };
 use std::io::{Error, ErrorKind, Read, Result};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+use vpn_trust::{TrustStore, append_crls, server_verifier};
 use zeroize::Zeroizing;
 
 #[cfg(any(test, feature = "testing"))]
@@ -36,8 +34,27 @@ pub use chap::{ChapAction, ChapCredentials, ChapError, ChapPeer, PppAuth};
 pub struct Gateway {
     /// DNS name or IP used for certificate verification.
     pub name: String,
-    /// Issuing CA in DER form.
+    /// Issuing CA in DER form. The revocation lists of [`Self::with_crls`] follow it in
+    /// the same bytes, so replacing the CA also drops them.
     pub ca: CertificateDer<'static>,
+}
+
+impl Gateway {
+    /// Adds certificate revocation lists. With at least one, every certificate of the
+    /// server's chain needs a list of its issuer that is not past its nextUpdate and does
+    /// not name it; an unknown status refuses the server. The lists are never refreshed:
+    /// build a new configuration with new ones.
+    ///
+    /// Fails with [`ErrorKind::InvalidData`] if the CA or a list is unusable.
+    pub fn with_crls(
+        mut self,
+        crls: impl IntoIterator<Item = CertificateRevocationListDer<'static>>,
+    ) -> Result<Self> {
+        self.ca = append_crls(&self.ca, crls)
+            .map_err(|e| Error::new(BAD, e))?
+            .into();
+        Ok(self)
+    }
 }
 
 /// Client and server identities for the inner, mutually authenticated EAP-TLS
@@ -205,13 +222,9 @@ impl PeerFactory {
             return Err(Error::from(ErrorKind::InvalidInput));
         }
         let name = ServerName::try_from(auth.server.name).map_err(|_| Error::from(BAD))?;
-        let mut roots = RootCertStore::empty();
-        roots.add(auth.server.ca).map_err(|_| Error::from(BAD))?;
+        let trust = TrustStore::from_der(&auth.server.ca).map_err(|e| Error::new(BAD, e))?;
         let provider = provider();
-        let verifier =
-            WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
-                .build()
-                .map_err(|_| Error::from(BAD))?;
+        let verifier = server_verifier(Arc::new(trust), provider.clone());
         let versions: &[&rustls::SupportedProtocolVersion] = if policy.allow_tls12 {
             &[&rustls::version::TLS13, &rustls::version::TLS12]
         } else {
@@ -220,7 +233,8 @@ impl PeerFactory {
         let mut cfg = ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(versions)
             .map_err(|_| Error::from(BAD))?
-            .with_webpki_verifier(verifier)
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
             .with_client_auth_cert(auth.chain, auth.private_key)
             .map_err(|_| Error::from(ErrorKind::InvalidInput))?;
         cfg.resumption = rustls::client::Resumption::disabled();

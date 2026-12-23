@@ -1,0 +1,27 @@
+[package]
+name = "vpn-trust"
+description = "Internal trust anchors and certificate revocation lists for peer certificate verification"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Signed revocation lists and fuzz entry points, for tests and the fuzz crate.
+testing = ["dep:rcgen", "dep:time"]
+
+[dependencies]
+rcgen = { workspace = true, optional = true }
+rustls.workspace = true
+rustls-webpki.workspace = true
+thiserror.workspace = true
+time = { workspace = true, optional = true }
+
+[dev-dependencies]
+rcgen.workspace = true
+time.workspace = true

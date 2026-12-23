@@ -131,7 +131,9 @@ impl L2tpConfig {
         match self.ppp.clone() {
             PppAuth::EapTls(auth) => PeerFactory::with_policy(auth, L2TP_EAP_POLICY)
                 .map(drop)
-                .map_err(|_| VpnError::Config("invalid L2TP PPP EAP-TLS configuration".into())),
+                .map_err(|e| {
+                    VpnError::Config(format!("invalid L2TP PPP EAP-TLS configuration: {e}"))
+                }),
             PppAuth::Mschapv2(_) => self
                 .ipsec
                 .security

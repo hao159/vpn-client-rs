@@ -12,6 +12,11 @@ resulting `Session` exposes `tcp_connect`, `udp_bind`, `resolve`, events and
 `disconnect`. Supply the unquoted cookie value,
 not a cookie header, and obtain a new one for each connection.
 
+`config.with_crls(crls)?` adds DER certificate revocation lists. With at least
+one, every certificate of the gateway's chain needs a current list that does not
+name it. The error of a refused gateway does not say why; an expired CA
+certificate is named.
+
 A new `AnyConnectConfig` requires a fresh authorized cookie, TLS identity,
 DER CA and 1–64 explicit non-default local IPv4 routes. The engine intersects
 these routes with the peer's split includes, subtracts split exclusions and

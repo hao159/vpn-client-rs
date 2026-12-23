@@ -17,6 +17,10 @@ fn ca_pem() -> &'static str {
     &vpn_client::testing::pki::profile_pki().ca_pem
 }
 
+fn crl_pem() -> &'static str {
+    &vpn_client::testing::pki::profile_pki().crl_pem
+}
+
 fn client_pem() -> &'static str {
     &vpn_client::testing::pki::profile_pki().client_cert_pem
 }
@@ -534,6 +538,28 @@ mtu = 1380
         assert_eq!(tls.identity, "alice@example.com");
         assert_eq!(tls.server.name, "radius.example.com");
         assert!(config.eap_password.is_none() && !config.needs_prompter());
+
+        // Revocation lists in the CA files reach both checks.
+        let f = load(&text);
+        let bundle = format!("{}{}", ca_pem(), crl_pem());
+        f.write("gw-ca.pem", bundle.as_bytes(), 0o644);
+        let with_crl = ipsec(f.convert().expect("convert"));
+        assert_eq!(with_crl.ca_pem, bundle);
+        let server = &with_crl.eap_tls.as_ref().expect("EAP-TLS").server;
+        assert!(server.ca.len() > tls.server.ca.len());
+        assert!(server.ca.starts_with(&tls.server.ca));
+        let bad = format!(
+            "{}{}",
+            ca_pem(),
+            ca_pem().replace("CERTIFICATE", "X509 CRL")
+        );
+        f.write("gw-ca.pem", bad.as_bytes(), 0o644);
+        let error = f.error();
+        assert!(
+            error.contains("eap_ca_file: certificate revocation list"),
+            "{error}"
+        );
+
         for (from, to, needle) in [
             ("key_file = \"client.key\"", "", "together"),
             (

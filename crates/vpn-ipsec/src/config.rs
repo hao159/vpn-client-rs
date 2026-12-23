@@ -99,7 +99,10 @@ pub struct IpsecConfig {
     /// address is used, or its first address when it has no IPv4 one.
     pub gateway: String,
     /// PEM certificate(s) of the CA that signed the gateway certificate. Only this CA is
-    /// trusted; the system trust store is never used.
+    /// trusted; the system trust store is never used. With `X509 CRL` blocks beside it,
+    /// every certificate of the gateway's chain needs a current revocation list of its
+    /// issuer that does not name it. They do not apply to the server of
+    /// [`eap_tls`](Self::eap_tls); see [`vpn_ppp_eap::Gateway::with_crls`].
     pub ca_pem: String,
     /// The gateway's identity: a DNS name or an IP address. It must match the gateway's
     /// IDr and, unless `psk` is set, a subjectAltName of its certificate.
@@ -262,8 +265,9 @@ impl IpsecConfig {
         }
         validate_rfc822(&self.eap_identity)?;
         if let Some(auth) = &self.eap_tls {
-            PeerFactory::with_policy(auth.clone(), EAP_TLS_POLICY)
-                .map_err(|_| VpnError::Config("invalid IKEv2 EAP-TLS configuration".into()))?;
+            PeerFactory::with_policy(auth.clone(), EAP_TLS_POLICY).map_err(|e| {
+                VpnError::Config(format!("invalid IKEv2 EAP-TLS configuration: {e}"))
+            })?;
         }
         Ok(())
     }

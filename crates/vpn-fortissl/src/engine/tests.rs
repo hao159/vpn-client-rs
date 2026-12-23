@@ -747,3 +747,44 @@ async fn no_secret_reaches_debug_output_or_errors() {
         "{text}"
     );
 }
+
+#[tokio::test]
+async fn revocation_and_ca_validity_are_checked_before_any_login() {
+    let gw = Gateway::start(Script::default()).await;
+    let with = |crl: String| format!("{}{crl}", gw.ca_pem);
+    let other = Gateway::start(Script::default()).await;
+    for (ca_pem, refusal) in [
+        (with(gw.crl(false, 5)), None),
+        (with(gw.crl(true, 5)), Some("Revoked")),
+        (with(gw.crl(false, -1)), Some("revocation list expired")),
+        // Both fixture CAs have the same name, so this list fails on its signature.
+        (with(other.crl(false, 5)), Some("BadSignature")),
+        (
+            vpn_trust::testing::expired_ca().pem(),
+            Some("CA certificate has expired"),
+        ),
+    ] {
+        let logins = gw.counters().login_posts;
+        let mut config = gw.config(gw.password_auth(OtpMode::None));
+        config.ca_pem = ca_pem;
+        let engine = FortiSslEngine::new(config).unwrap();
+        let (ctx, _events, cancel) = context(None);
+        match (engine.connect(ctx).await, refusal) {
+            (Ok(tunnel), None) => {
+                cancel.cancel();
+                tunnel.driver.await.unwrap().unwrap();
+            }
+            (Err(VpnError::Rejected(why)), Some(expected)) => {
+                assert!(why.contains(expected), "{why}");
+                assert_eq!(gw.counters().login_posts, logins);
+            }
+            (outcome, _) => panic!("{:?}, expected {refusal:?}", outcome.err()),
+        }
+    }
+    let mut config = gw.config(gw.password_auth(OtpMode::None));
+    config.ca_pem = with(gw.ca_pem.replace("CERTIFICATE", "X509 CRL"));
+    assert!(matches!(
+        FortiSslEngine::new(config),
+        Err(VpnError::Config(why)) if why.contains("revocation list")
+    ));
+}

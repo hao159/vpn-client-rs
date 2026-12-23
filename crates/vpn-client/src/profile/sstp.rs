@@ -3,10 +3,10 @@ use std::{fmt, net::SocketAddr, path::PathBuf};
 
 use ipnet::Ipv4Net;
 use serde::{Deserialize, Serialize};
-use vpn_sstp::{Gateway, SstpConfig};
+use vpn_sstp::SstpConfig;
 
 use super::ppp::{PppFields, ppp_auth};
-use super::{FileKind, NamedFiles, one};
+use super::{NamedFiles, gateway};
 use crate::{ConnectConfig, Error};
 
 /// `[sstp]` table. Only paths, never inline key material.
@@ -18,7 +18,7 @@ pub struct SstpSection {
     pub endpoint: SocketAddr,
     /// HTTPS certificate name.
     pub gateway_name: String,
-    /// Exactly one PEM trust anchor for HTTPS.
+    /// Exactly one PEM trust anchor for HTTPS, and any PEM revocation lists.
     pub gateway_ca_file: PathBuf,
     /// EAP outer identity, e.g. a pseudonym.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -26,7 +26,7 @@ pub struct SstpSection {
     /// Name on the EAP server certificate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eap_server_name: Option<String>,
-    /// Exactly one PEM trust anchor for EAP.
+    /// Exactly one PEM trust anchor for EAP, and any PEM revocation lists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eap_ca_file: Option<PathBuf>,
     /// Client PEM certificate chain, leaf first.
@@ -58,15 +58,12 @@ pub(super) fn connect_config(
     mut files: NamedFiles<'_, '_>,
     section: SstpSection,
 ) -> Result<ConnectConfig, Error> {
-    let gateway = Gateway {
-        name: section.gateway_name,
-        ca: one(
-            &mut files,
-            &section.gateway_ca_file,
-            "gateway_ca_file",
-            FileKind::Certificate,
-        )?,
-    };
+    let gateway = gateway(
+        &mut files,
+        section.gateway_name,
+        &section.gateway_ca_file,
+        "gateway_ca_file",
+    )?;
     let auth = ppp_auth(
         &mut files,
         PppFields {

@@ -2282,6 +2282,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "vpn-core",
+ "vpn-trust",
  "zeroize",
 ]
 
@@ -2344,6 +2345,7 @@ dependencies = [
  "vpn-openvpn",
  "vpn-ppp-eap",
  "vpn-sstp",
+ "vpn-trust",
  "vpn-wireguard",
  "windows-sys 0.101.0",
  "zeroize",
@@ -2384,6 +2386,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "vpn-core",
+ "vpn-trust",
  "zeroize",
 ]
 
@@ -2419,6 +2422,7 @@ dependencies = [
  "vpn-l2tp",
  "vpn-netstack",
  "vpn-ppp-eap",
+ "vpn-trust",
  "zeroize",
 ]
 
@@ -2475,6 +2479,7 @@ dependencies = [
  "tracing-subscriber",
  "vpn-core",
  "vpn-netstack",
+ "vpn-trust",
  "zeroize",
 ]
 
@@ -2490,6 +2495,7 @@ dependencies = [
  "rustls",
  "secrecy",
  "thiserror",
+ "vpn-trust",
  "zeroize",
 ]
 
@@ -2511,7 +2517,19 @@ dependencies = [
  "tokio-rustls",
  "vpn-core",
  "vpn-ppp-eap",
+ "vpn-trust",
  "zeroize",
+]
+
+[[package]]
+name = "vpn-trust"
+version = "0.1.0"
+dependencies = [
+ "rcgen",
+ "rustls",
+ "rustls-webpki",
+ "thiserror",
+ "time",
 ]
 
 [[package]]

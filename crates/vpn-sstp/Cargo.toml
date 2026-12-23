@@ -18,6 +18,7 @@ testing = []
 [dependencies]
 vpn-ppp-eap = { path = "../vpn-ppp-eap", version = "0.1.0" }
 vpn-core.workspace = true
+vpn-trust.workspace = true
 async-trait.workspace = true
 ipnet.workspace = true
 getrandom.workspace = true
@@ -32,6 +33,7 @@ tokio.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+vpn-trust = { workspace = true, features = ["testing"] }
 vpn-ppp-eap = { path = "../vpn-ppp-eap", version = "0.1.0", features = ["testing"] }
 rcgen.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

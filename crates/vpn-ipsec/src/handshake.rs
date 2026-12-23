@@ -644,7 +644,9 @@ impl ClientAuth {
             return PeerFactory::with_policy(auth.clone(), EAP_TLS_POLICY)
                 .and_then(|factory| factory.start())
                 .map(|peer| Self::EapTls(Box::new(peer)))
-                .map_err(|_| VpnError::Config("invalid IKEv2 EAP-TLS configuration".into()));
+                .map_err(|e| {
+                    VpnError::Config(format!("invalid IKEv2 EAP-TLS configuration: {e}"))
+                });
         }
         let configured = config.eap_password.as_ref().map(|p| p.secret());
         let password = interactive.password.as_ref().or(configured.as_ref());

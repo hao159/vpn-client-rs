@@ -40,7 +40,7 @@ anyconnect = ["dep:vpn-anyconnect"]
 sstp = ["dep:vpn-sstp", "dep:rustls", "dep:vpn-ppp-eap"]
 mock = ["vpn-core/mock"]
 # Fuzz entry points, for the fuzz crate and benchmarks.
-testing = ["vpn-wireguard?/testing", "vpn-ipsec?/testing", "dep:rcgen"]
+testing = ["vpn-wireguard?/testing", "vpn-ipsec?/testing", "dep:rcgen", "dep:vpn-trust"]
 
 [dependencies]
 vpn-core.workspace = true
@@ -54,6 +54,7 @@ vpn-ppp-eap = { path = "../vpn-ppp-eap", version = "0.1.0", optional = true }
 vpn-sstp = { path = "../vpn-sstp", version = "0.1.0", optional = true }
 # Throwaway certificates for the `testing` fixtures.
 rcgen = { workspace = true, optional = true }
+vpn-trust = { workspace = true, optional = true, features = ["testing"] }
 async-trait.workspace = true
 getrandom.workspace = true
 hickory-proto.workspace = true
@@ -87,6 +88,7 @@ tokio.workspace = true
 tracing-subscriber.workspace = true
 vpn-core = { workspace = true, features = ["mock"] }
 vpn-fortissl = { workspace = true, features = ["testing"] }
+vpn-trust = { workspace = true, features = ["testing"] }
 
 [[test]]
 name = "profile"

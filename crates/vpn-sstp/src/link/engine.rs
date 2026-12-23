@@ -4,7 +4,7 @@ use super::{
     negotiate, read_frame,
 };
 use ipnet::Ipv4Net;
-use rustls::{RootCertStore, pki_types::ServerName};
+use rustls::pki_types::ServerName;
 use std::{
     net::{IpAddr, SocketAddr},
     sync::Mutex,
@@ -22,6 +22,7 @@ use vpn_core::{
     VpnEngine, VpnError, inbound_allowed, outbound_allowed, packet_channel,
 };
 use vpn_ppp_eap::{ChapPeer, PeerFactory};
+use vpn_trust::TrustStore;
 
 /// Validated credentials, reusable for any number of links.
 enum Credentials {
@@ -93,13 +94,12 @@ impl SstpConfig {
         }
         ServerName::try_from(gateway.name.as_str())
             .map_err(|_| VpnError::Config("invalid SSTP gateway name".into()))?;
-        RootCertStore::empty()
-            .add(gateway.ca.clone())
-            .map_err(|_| VpnError::Config("invalid SSTP gateway CA".into()))?;
+        TrustStore::from_der(&gateway.ca)
+            .map_err(|e| VpnError::Config(format!("invalid SSTP gateway CA: {e}")))?;
         let credentials = match auth.into() {
             PppAuth::EapTls(auth) => {
-                Credentials::EapTls(Box::new(PeerFactory::new(auth).map_err(|_| {
-                    VpnError::Config("invalid SSTP EAP-TLS configuration".into())
+                Credentials::EapTls(Box::new(PeerFactory::new(auth).map_err(|e| {
+                    VpnError::Config(format!("invalid SSTP EAP-TLS configuration: {e}"))
                 })?))
             }
             PppAuth::Mschapv2(credentials) => {

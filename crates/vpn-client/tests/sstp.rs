@@ -46,6 +46,7 @@ async fn with_session(
         mut inner,
         tls,
         digest,
+        ..
     } = fixture(true);
     let cfg = ConnectConfig::Sstp(
         SstpConfig::new(endpoint, gateway, auth, vec![route.parse().unwrap()]).unwrap(),

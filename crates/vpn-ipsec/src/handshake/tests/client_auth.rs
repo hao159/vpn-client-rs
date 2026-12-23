@@ -245,6 +245,32 @@ fn client_authentication_is_one_method_with_its_opt_in() {
     assert!(format!("{cfg:?}").contains("private_key: \"<redacted>\""));
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_revoked_gateway_gets_no_eap_response() {
+    for revoked in [false, true] {
+        let ca = TestCa::new("test ca");
+        let gateway = Gateway::new(Behaviour::default(), &ca);
+        let certs = [gateway.leaf.der.as_slice()];
+        let crl = ca.crl(if revoked { &certs } else { &[] }, 5);
+        let (addr, task, stop) = serve(gateway).await;
+        let mut cfg = config(addr, format!("{}{crl}", ca.pem));
+        cfg.gateway_id = GATEWAY.into();
+        cfg.eap_identity = IDENTITY.into();
+        cfg.validate().unwrap();
+        let deadline = vpn_core::ConnectDeadline::new(Duration::from_secs(14), Duration::ZERO);
+        let ex = Exchanger::connect(addr, deadline).await.unwrap();
+        let result = establish(&cfg, &ex, addr, UnixTime::now).await;
+        stop.send(()).unwrap();
+        let gateway = task.await.unwrap();
+        assert_eq!(gateway.established, !revoked);
+        assert_eq!(gateway.eap_seen_unauthenticated, 0);
+        match result {
+            Ok(_) => assert!(!revoked),
+            Err(e) => assert!(revoked && e.to_string().contains("is revoked"), "{e}"),
+        }
+    }
+}
+
 /// Connects an engine; returns whether that worked, the legacy mechanisms announced, in
 /// order, and whether the client claimed to be the identity's only connection.
 async fn announced(
