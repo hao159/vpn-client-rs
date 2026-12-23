@@ -775,6 +775,14 @@ impl State {
             self.outbound_on_previous = false;
             tracing::debug!("previous child SA expired; outbound switched");
         }
+        // The gateway may never delete them.
+        for replaced in [&mut self.previous_child, &mut self.redundant_child] {
+            if let Some(child) = replaced
+                && now >= child.schedule.expire_at
+            {
+                child.retire_at.get_or_insert(now + RETIRED_SA_LINGER);
+            }
+        }
         if let Some(p) = &mut self.pending {
             if now >= p.resend_at {
                 p.attempt += 1;

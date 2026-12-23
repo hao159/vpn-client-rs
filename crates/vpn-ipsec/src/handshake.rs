@@ -1562,6 +1562,15 @@ pub(crate) async fn establish_child(
                     // The connect deadline has passed, but the gateway holds an
                     // authenticated SA and lease for us: DELETE gets its own short wait.
                     delete_until(ex, &mut session, Instant::now() + DELETE_WAIT).await;
+                    // Another try would push again or spend another code. A password alone
+                    // costs nothing, and the network may just have failed.
+                    if config.push_wait.is_none() && config.otp == vpn_core::OtpMode::None {
+                        return Err(VpnError::Handshake(
+                            "gateway did not answer the password in time (if it waits for a \
+                             push approval, set push_wait)"
+                                .into(),
+                        ));
+                    }
                     return Err(rejected(
                         "gateway did not answer the password in time (a push approval or \
                          one-time code may have been refused or ignored); not retrying",

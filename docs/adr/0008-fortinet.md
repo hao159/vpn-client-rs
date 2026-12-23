@@ -130,3 +130,7 @@ Decided by the user on 2026-12-16: M4 closes with its live steps recorded as blo
 ## Amendment, 2026-12-21: `fortigate_compat` covers RSA-SHA1 only
 
 AES-CBC with HMAC-SHA2 is now in the default IKEv2 offer, so `fortigate_compat` no longer changes the offer. It is shorthand for allowing `ike-rsa-sha1-auth` ([ADR 0013](0013-secure-by-default-compatibility-by-opt-in.md)). Pre-shared keys, out of scope above, exist as a separate opt-in; MODP groups remain unsupported in IKEv2.
+
+## Amendment, 2026-12-23: a password without an answer is retried unless a person was asked
+
+The rule above for the round after the MSCHAPv2 response also applied without a push: a network that failed in that moment ended the session for good. By user decision on 2026-12-23, a timeout there is `Rejected` only with `push_wait` or a one-time code. Otherwise it is a `Handshake` error, which the reconnect policies retry. A gateway that pushes while `push_wait` is not set may therefore push once for each attempt of the policy: up to 3 by default, 10 with the default `RecoveryPolicy`.

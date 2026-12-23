@@ -376,3 +376,17 @@ async fn forged_messages_change_nothing() {
     t.echo(b"unmoved").await;
     t.stop().await;
 }
+
+/// The clock cannot hold the time it names.
+#[tokio::test(start_paused = true)]
+async fn the_longest_lifetime_a_gateway_can_name_changes_nothing() {
+    let mut t = start(Behaviour::default()).await;
+    t.order(Order::Inform(|sa, _| {
+        let mut life = vec![0x80, 11, 0, 1, 0, 12, 0, 8];
+        life.extend_from_slice(&u64::MAX.to_be_bytes());
+        sa.notify(notify::RESPONDER_LIFETIME, &life)
+    }));
+    t.settle().await;
+    t.echo(b"still up").await;
+    t.stop().await;
+}

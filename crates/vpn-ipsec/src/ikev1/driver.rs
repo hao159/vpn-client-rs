@@ -37,6 +37,8 @@ use crate::handshake::random;
 /// No SA is replaced sooner than this, whatever lifetime a gateway announces, so a tiny one
 /// cannot make the client negotiate in a tight loop.
 const MIN_LIFETIME: Duration = Duration::from_secs(60);
+/// A gateway may name any number of seconds, more than the clock can hold.
+const MAX_LIFETIME: Duration = Duration::from_secs(365 * 86_400);
 /// SAs kept at most, of each kind; the oldest goes first.
 const MAX_SAS: usize = 4;
 /// Message ids remembered per ISAKMP SA. A gateway that probes every few seconds uses fewer
@@ -64,7 +66,7 @@ struct Schedule {
 impl Schedule {
     /// Replacement at 85 to 90 % of `lifetime`, which began at `since`.
     fn new(since: Instant, lifetime: Duration, rng: &SystemRandom) -> Self {
-        let lifetime = lifetime.max(MIN_LIFETIME);
+        let lifetime = lifetime.clamp(MIN_LIFETIME, MAX_LIFETIME);
         let jitter = random::<1>(rng).map_or(0, |[b]| u32::from(b));
         Self {
             renew_at: since + lifetime / 100 * 85 + lifetime / 20 * jitter / 255,

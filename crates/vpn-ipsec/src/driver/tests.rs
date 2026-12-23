@@ -1648,6 +1648,24 @@ async fn outbound_leaves_the_old_child_sa_when_it_expires() {
     assert!(!r.driver.is_finished());
 }
 
+/// Nor may it keep the client receiving on the old SA for good.
+#[tokio::test(start_paused = true)]
+async fn an_expired_child_sa_stops_receiving_though_the_gateway_never_deletes_it() {
+    let mut r = rig_with(IDLE, child_lifetime(LIFETIME)).await;
+    let start = Instant::now();
+    tokio::time::sleep(LIFETIME / 2).await;
+    r.peer.rekey_child(None).await;
+    let inner = ipv4(GATEWAY_INNER, LOCAL, 40);
+    r.peer.send_esp_old(&inner).await;
+    assert_eq!(r.rx.recv().await.unwrap()[..], inner[..]);
+    let expired = start + LIFETIME + LIFETIME / 10;
+    tokio::time::sleep_until(expired + RETIRED_SA_LINGER + Duration::from_secs(1)).await;
+    r.peer.send_esp_old(&inner).await;
+    let late = tokio::time::timeout(Duration::from_secs(1), r.rx.recv()).await;
+    assert!(late.is_err(), "{late:?}");
+    assert!(!r.driver.is_finished());
+}
+
 /// The same for the packet limit: the old SA stops sealing there instead of running into
 /// the end of its sequence space.
 #[tokio::test(start_paused = true)]
