@@ -23,7 +23,7 @@ and [other protocol families](research/protocol-landscape.md).
 | Library feature | Profile and CLI | `connect_rebinding` | Boundary |
 | --- | --- | --- | --- |
 | `wireguard` (default) | TOML, always in CLI | yes | One peer per session |
-| `openvpn` | TOML, `.ovpn` importer, default CLI | yes | UDP, supported split-route subset |
+| `openvpn` | TOML, `.ovpn` importer, default CLI | yes | UDP or TCP, supported split-route subset |
 | `ipsec` | TOML, default CLI | yes | IKEv2 tunnel mode; Fortinet options share this engine |
 | `fortissl` | none | no | Fortinet SSL, not a generic PPP profile |
 | `sstp` | [TOML](guide/profiles.md#sstp), no CLI | yes, opt-in | Verified HTTPS and mutual EAP-TLS with separate trust decisions; always a full new handshake. |
