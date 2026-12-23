@@ -36,16 +36,16 @@ repeatable benchmarks, and scripts for what cannot be tested here.
 
 | # | Part | Depends on | State |
 | --- | --- | --- | --- |
-| 1 | Shared trust store: CRL, CA validity, all TLS and IKE verifiers | | open |
-| 2 | OpenVPN TCP, AES-GCM limit, error classes | | open |
-| 3 | Reconnect policy, events, SSTP option, profile keys | | open |
-| 4 | Lab: TCP servers, Libreswan certificates, stock L2TP client, RouterOS 6 EAP, reprovision of all seven | | open |
-| 5 | Live tests for 1 to 4 | 1 to 4 | open |
-| 6 | Independent review, fixes, review of the fixes | 1 to 3 | open |
-| 7 | Benchmarks and the cause of the slower OpenVPN and WireGuard | 2 | open |
-| 8 | Full validation run and CI | 5, 6 | open |
-| 9 | 24 hour soak in steps 11, 16, 32, 64 with faults and cleanup check | 8 | open |
-| 10 | Desktop scripts, AnyConnect proposal, reports, checklist, readiness | | open |
+| 1 | Shared trust store: CRL, CA validity, all TLS and IKE verifiers | | done; reviewed three times |
+| 2 | OpenVPN TCP, AES-GCM limit, error classes | | done |
+| 3 | Reconnect policy, events, SSTP option, profile keys | | done |
+| 4 | Lab: TCP servers, Libreswan certificates, stock L2TP client, RouterOS 6 EAP, reprovision of all seven | | done; Libreswan certificates blocked |
+| 5 | Live tests for 1 to 4 | 1 to 4 | done |
+| 6 | Independent review, fixes, review of the fixes | 1 to 3 | done by AI; a human review is open |
+| 7 | Benchmarks and the cause of the slower OpenVPN and WireGuard | 2 | done |
+| 8 | Full validation run and CI | 5, 6 | done on `ed31f9a` |
+| 9 | 24 hour soak in steps 11, 16, 32, 64 with faults and cleanup check | 8 | running since 2026-12-23 00:07, ends about 24 hours later |
+| 10 | Desktop scripts, AnyConnect proposal, reports, checklist, readiness | | desktop runs blocked; stability report and final readiness wait for 9 |
 
 Benchmarks run before the soak: both load the same one-CPU servers.
 
