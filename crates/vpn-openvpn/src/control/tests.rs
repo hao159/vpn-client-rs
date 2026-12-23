@@ -174,6 +174,32 @@ fn repeated_push_reply_is_acked_and_ignored() {
 }
 
 #[test]
+fn only_the_first_malformed_push_reply_is_a_warning() {
+    let (mut c, mut s, now) = established();
+    for _ in 0..3 {
+        s.send_text("PUSH_REPLY,auth-token");
+        deliver(&mut c, &mut s, now).unwrap();
+    }
+    assert_eq!(c.drops().push_malformed, 3);
+    assert!(c.is_established());
+}
+
+/// On a thread of its own, because the failure is a loop that never ends.
+#[test]
+fn data_after_close_notify_loses_the_tunnel() {
+    let (done, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (mut c, mut s, now) = established();
+        s.send_after_close_notify();
+        done.send(deliver(&mut c, &mut s, now)).unwrap();
+    });
+    let result = wait
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the client takes the message and returns");
+    assert!(matches!(result, Err(VpnError::TunnelLost(_))), "{result:?}");
+}
+
+#[test]
 fn restart_after_establishment_is_tunnel_lost_and_halt_rejected() {
     let (mut c, mut s, now) = established();
     s.send_text("RESTART");

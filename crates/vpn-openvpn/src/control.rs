@@ -135,6 +135,8 @@ pub(crate) struct ControlDrops {
     pub(crate) replayed: u64,
     /// Options other than the session token in `PUSH_REPLY`s after setup, ignored.
     pub(crate) push_options_ignored: u64,
+    /// Malformed `PUSH_REPLY`s after setup, ignored.
+    pub(crate) push_malformed: u64,
 }
 
 /// Why processing a key slot failed.
@@ -449,9 +451,16 @@ impl KeySlot {
             self.ems.feed(&payload);
             let mut rd = &payload[..];
             while !rd.is_empty() {
-                self.tls
+                let taken = self
+                    .tls
                     .read_tls(&mut rd)
                     .map_err(|e| VpnError::Handshake(format!("tls read: {e}")))?;
+                if taken == 0 {
+                    // rustls takes nothing more after a close_notify.
+                    return Err(
+                        VpnError::Handshake("server sent data after closing TLS".into()).into(),
+                    );
+                }
                 let stage = TlsStage::of(&self.tls);
                 let state = self
                     .tls
@@ -649,7 +658,16 @@ impl KeySlot {
                     }
                     self.auth_token = Some(update.auth_token);
                 }
-                Err(e) => tracing::warn!(error = %e, "ignoring a malformed PUSH_REPLY after setup"),
+                Err(e) => {
+                    // Once per session, or a server could fill the log.
+                    drops.push_malformed += 1;
+                    const MSG: &str = "ignoring a malformed PUSH_REPLY after setup";
+                    if drops.push_malformed == 1 {
+                        tracing::warn!(error = %e, "{MSG}");
+                    } else {
+                        tracing::debug!(error = %e, total = drops.push_malformed, "{MSG}");
+                    }
+                }
             },
             "AUTH_FAILED" => {
                 let reason = text.strip_prefix("AUTH_FAILED").unwrap_or_default();

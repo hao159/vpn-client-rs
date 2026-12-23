@@ -421,6 +421,19 @@ impl TestServer {
         slot.flush(strip_ems);
     }
 
+    /// Ends TLS on the newest established key, then queues one more control message on it.
+    pub(crate) fn send_after_close_notify(&mut self) {
+        let slot = self
+            .slots
+            .iter_mut()
+            .rev()
+            .find(|s| s.km2_done)
+            .expect("an established key");
+        slot.tls.send_close_notify();
+        slot.flush(&mut self.strip_ems);
+        slot.reliable.queue(CONTROL_V1, vec![0]);
+    }
+
     /// Processes one datagram from the client. Errors are test failures.
     pub(crate) fn handle(&mut self, datagram: &[u8]) -> Result<(), String> {
         let unwrapped;
