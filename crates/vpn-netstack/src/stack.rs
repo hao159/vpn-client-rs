@@ -22,8 +22,10 @@ use crate::device::{ChannelDevice, DropCounters};
 use crate::error::NetStackError;
 use crate::ports::{PortAllocator, UdpPortTable};
 
-/// Inbound packets moved from the channel into the device per loop iteration.
-pub(crate) const INBOUND_BATCH: usize = 256;
+/// Inbound packets moved from the channel into the device per loop iteration. Tokio lets a
+/// reader take about 128 datagrams in one turn, so a batch stays below that: a reader that
+/// keeps up then finds room in its socket however long a burst is.
+const INBOUND_BATCH: usize = 64;
 /// Wake-up interval when smoltcp has no timer pending.
 const IDLE_POLL: Duration = Duration::from_millis(250);
 /// Lower bound of the wake-up interval.
@@ -389,6 +391,7 @@ async fn run(
         if cancel.is_cancelled() || rx.is_closed() || tx.is_closed() {
             break;
         }
+        let mut more = true;
         let (delay, tx_blocked) = {
             let mut guard = shared.lock();
             if guard.closed {
@@ -398,6 +401,7 @@ async fn run(
             let inner = &mut *guard;
             for _ in 0..INBOUND_BATCH {
                 let Ok(packet) = rx.try_recv() else {
+                    more = false;
                     break;
                 };
                 inner.device.push_inbound(packet, now());
@@ -409,6 +413,10 @@ async fn run(
             let delay = poll_step(inner, now());
             (delay, inner.device.tx_blocked)
         };
+        if more {
+            // Lets the readers empty their sockets before the next batch fills them.
+            tokio::task::yield_now().await;
+        }
         let delay = delay
             .map(|d| Duration::from_micros(d.total_micros()))
             .unwrap_or(IDLE_POLL)

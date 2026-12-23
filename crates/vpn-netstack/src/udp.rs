@@ -12,7 +12,7 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use crate::config::NetStackConfig;
 use crate::error::NetStackError;
-use crate::stack::{INBOUND_BATCH, NetStack, Shared};
+use crate::stack::{NetStack, Shared};
 
 /// Datagrams that wait on one UDP socket to be sent. A sender waits for a free place.
 ///
@@ -22,9 +22,13 @@ use crate::stack::{INBOUND_BATCH, NetStack, Shared};
 pub(crate) const UDP_TX_DATAGRAMS: usize = 8;
 
 /// Datagrams that wait on one UDP socket to be read; a new one is lost when all places are
-/// taken. The stack hands over a batch before a reader can run, and a tunnel over TCP
-/// delivers in bursts, so a whole batch must fit. The memory is only used once filled.
-pub(crate) const UDP_RX_DATAGRAMS: usize = INBOUND_BATCH;
+/// taken. It holds several batches of the stack, because a tunnel over TCP delivers in
+/// bursts.
+pub(crate) const UDP_RX_DATAGRAMS: usize = 256;
+
+/// Bytes for received datagrams on one UDP socket, for a tunnel with a large MTU, which a
+/// server can choose. The memory is used once filled, and kept until the socket closes.
+pub(crate) const UDP_RX_BYTES: usize = 512 * 1024;
 
 /// IPv4 (20 B) + UDP (8 B) header overhead.
 const IPV4_UDP_OVERHEAD: usize = 28;
@@ -117,13 +121,15 @@ impl NetStack {
                 return Err(NetStackError::AddressInUse(resolved));
             };
             let bound = SocketAddr::new(resolved.ip(), port);
-            let buffer = |datagrams: usize| {
+            let buffer = |datagrams: usize, bytes: usize| {
                 udp::PacketBuffer::new(
                     vec![udp::PacketMetadata::EMPTY; datagrams],
-                    vec![0u8; datagrams * max_payload],
+                    vec![0u8; bytes],
                 )
             };
-            let (rx_buf, tx_buf) = (buffer(UDP_RX_DATAGRAMS), buffer(UDP_TX_DATAGRAMS));
+            let rx_bytes = (UDP_RX_DATAGRAMS * max_payload).min(UDP_RX_BYTES);
+            let rx_buf = buffer(UDP_RX_DATAGRAMS, rx_bytes);
+            let tx_buf = buffer(UDP_TX_DATAGRAMS, UDP_TX_DATAGRAMS * max_payload);
             let mut socket = udp::Socket::new(rx_buf, tx_buf);
             socket
                 .bind(IpListenEndpoint {

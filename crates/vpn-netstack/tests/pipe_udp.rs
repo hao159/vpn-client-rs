@@ -212,8 +212,8 @@ async fn a_burst_fits_and_an_overflow_drops_the_new_datagram() {
         let a_sock = a.udp_bind(SocketAddr::from((A_V4, 0))).expect("bind A");
         let b_sock = b.udp_bind(SocketAddr::from((B_V4, 7009))).expect("bind B");
 
-        // A burst of full datagrams before the receiver reads: one inbound batch of the
-        // stack fits, and the memory stays bounded, so the next one is dropped.
+        // A burst of full datagrams before the receiver reads: 256 fit, and
+        // the memory stays bounded, so the next one is dropped.
         const PLACES: u16 = 256;
         let payload = |i: u16| {
             let mut data = vec![0x5a; 1420 - 28];
@@ -242,6 +242,33 @@ async fn a_burst_fits_and_an_overflow_drops_the_new_datagram() {
     })
     .await
     .expect("test timed out");
+}
+
+/// On one thread the reader runs only when the stack lets it, so the stack must do so
+/// between two batches.
+#[tokio::test]
+async fn a_burst_of_several_batches_reaches_a_waiting_reader() {
+    timeout(LIMIT, async {
+        let (a_pkts, raw) = pipe(DEFAULT_PACKET_CAPACITY);
+        let a = NetStack::spawn(v4_config("10.0.0.2/24", 1420), a_pkts).expect("spawn A");
+        let sock = a.udp_bind(SocketAddr::from((A_V4, 7010))).expect("bind A");
+        let reader = tokio::spawn(async move {
+            let mut buf = [0u8; 1500];
+            for i in 0..1000u16 {
+                sock.recv_from(&mut buf).await.expect("recv");
+                assert_eq!(buf[..2], i.to_be_bytes());
+            }
+        });
+        tokio::task::yield_now().await;
+        for i in 0..1000u16 {
+            raw.tx
+                .try_send(raw_udp_v4(B_V4, A_V4, 9, 7010, &i.to_be_bytes()))
+                .expect("room in the channel");
+        }
+        reader.await.expect("reader");
+    })
+    .await
+    .expect("datagrams were lost");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
