@@ -345,6 +345,17 @@ async fn userspace_tcp_udp_dns_and_route_filter_over_verified_tls() {
                 }
             }
         }
+        // A burst is one count, not one event for each packet.
+        for _ in 0..200 {
+            udp.send_to(b"no", (EXCLUDED, 7).into()).await.unwrap();
+        }
+        let (mut reports, mut total) = (0, 0);
+        while total < 200 {
+            if let SessionEvent::PacketsDropped { count, .. } = events.recv().await.unwrap() {
+                (reports, total) = (reports + 1, total + count);
+            }
+        }
+        assert!(reports <= 3, "{reports} events for {total} packets");
         session.disconnect().await.unwrap();
         assert!(client.sessions().is_empty());
     };

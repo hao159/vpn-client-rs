@@ -168,9 +168,14 @@ async fn an_ipv6_packet_in_an_ipv4_tunnel_is_dropped_and_the_session_goes_on() {
     assert_eq!(&reply, b"STF\x01\0\0\x04\0");
     assert!(!tunnel.driver.is_finished());
     assert!(tunnel.packets.rx.try_recv().is_err());
-    let mut dropped = false;
-    while let Ok(event) = events.try_recv() {
-        dropped |= matches!(event, SessionEvent::PacketsDropped { .. });
-    }
-    assert!(dropped);
+    let dropped = async {
+        loop {
+            if let SessionEvent::PacketsDropped { direction, count } = events.recv().await.unwrap()
+            {
+                return (direction, count);
+            }
+        }
+    };
+    let dropped = timeout(LIMIT, dropped).await.unwrap();
+    assert_eq!(dropped, (vpn_core::Direction::Inbound, 1));
 }

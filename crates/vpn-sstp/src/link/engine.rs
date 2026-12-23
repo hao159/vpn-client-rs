@@ -17,9 +17,9 @@ use tokio::{
     time::{Instant, sleep_until, timeout},
 };
 use vpn_core::{
-    Capabilities, Direction, EngineContext, EnginePackets, EstablishedTunnel, LegacyMechanism,
-    LegacyReporter, OperatingMode, ProtocolKind, SecurityPolicy, SessionEvent, TunnelConfig,
-    VpnEngine, VpnError, inbound_allowed, outbound_allowed, packet_channel,
+    Capabilities, Direction, DropReport, EngineContext, EnginePackets, EstablishedTunnel,
+    LegacyMechanism, LegacyReporter, OperatingMode, ProtocolKind, SecurityPolicy, SessionEvent,
+    TunnelConfig, VpnEngine, VpnError, inbound_allowed, outbound_allowed, packet_channel,
 };
 use vpn_ppp_eap::{ChapPeer, PeerFactory};
 use vpn_trust::TrustStore;
@@ -316,12 +316,7 @@ async fn run(
         mut rejects,
     } = channel;
     let (mut reader, mut writer) = split(io);
-    let dropped = |direction| {
-        let _ = ctx.events.try_send(SessionEvent::PacketsDropped {
-            direction,
-            count: 1,
-        });
-    };
+    let mut drops = DropReport::default();
     'active: loop {
         // read_exact is not cancel safe. Keep this future pinned and alive
         // across outbound traffic and probes, including a split SSTP header.
@@ -333,6 +328,7 @@ async fn run(
             tokio::select! {
                 _ = ctx.cancel.cancelled() => break 'active,
                 result = &mut frame => break result.map_err(transport)?,
+                () = drops.due() => drops.send(&ctx.events),
                 _ = sleep_until(next) => {
                     if waiting {
                         let _ = ctx.events.try_send(SessionEvent::ConnectionExpired);
@@ -345,7 +341,7 @@ async fn run(
                 packet = packets.from_netstack.recv() => {
                     let Some(packet) = packet else { break 'active };
                     if check_ip(&packet, mtu, local, 12).is_err() || !outbound_allowed(&packet, mtu, &config.routes) {
-                        dropped(Direction::Outbound);
+                        drops.add(Direction::Outbound);
                         continue;
                     }
                     let wire = encapsulate(&call, IP, &packet).map_err(|_| invalid())?;
@@ -367,12 +363,12 @@ async fn run(
                 if check_ip(ip, mtu, local, 16).is_err()
                     || !inbound_allowed(ip, mtu, &config.routes, local.into())
                 {
-                    dropped(Direction::Inbound);
+                    drops.add(Direction::Inbound);
                     continue;
                 }
                 match packets.to_netstack.try_send(ip.to_vec().into()) {
                     Ok(()) => (),
-                    Err(TrySendError::Full(_)) => dropped(Direction::Inbound),
+                    Err(TrySendError::Full(_)) => drops.add(Direction::Inbound),
                     Err(TrySendError::Closed(_)) => break,
                 }
             }

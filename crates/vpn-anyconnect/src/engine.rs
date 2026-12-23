@@ -16,9 +16,9 @@ use tokio::{
     time::{Instant, sleep_until, timeout},
 };
 use vpn_core::{
-    Capabilities, Direction, EngineContext, EnginePackets, EstablishedTunnel, OperatingMode,
-    ProtocolKind, SessionEvent, TunnelConfig, VpnEngine, VpnError, inbound_allowed, ipv4_source,
-    outbound_allowed, packet_channel,
+    Capabilities, Direction, DropReport, EngineContext, EnginePackets, EstablishedTunnel,
+    OperatingMode, ProtocolKind, SessionEvent, TunnelConfig, VpnEngine, VpnError, inbound_allowed,
+    ipv4_source, outbound_allowed, packet_channel,
 };
 use vpn_trust::{TrustStore, append_crls};
 use zeroize::Zeroizing;
@@ -358,14 +358,13 @@ async fn pump(
     let mut next_probe = Instant::now() + probe;
     let mut next_keep = keepalive.map(|d| Instant::now() + d);
     let mut waiting = false;
-    let dropped = |direction| {
-        let _ = ctx.events.try_send(SessionEvent::PacketsDropped {
-            direction,
-            count: 1,
-        });
-    };
+    let mut drops = DropReport::default();
     loop {
         tokio::select! {
+            () = drops.due() => {
+                drops.send(&ctx.events);
+                continue;
+            }
             _ = sleep_until(next_probe) => {
                 if waiting {
                     let _ = ctx.events.try_send(SessionEvent::ConnectionExpired);
@@ -391,12 +390,12 @@ async fn pump(
                             inbound_allowed(&ip, mtu, &config.routes, local)
                         };
                         if !allowed {
-                            dropped(Direction::Inbound);
+                            drops.add(Direction::Inbound);
                             continue;
                         }
                         match packets.to_netstack.try_send(ip.into()) {
                             Ok(()) => {}
-                            Err(TrySendError::Full(_)) => dropped(Direction::Inbound),
+                            Err(TrySendError::Full(_)) => drops.add(Direction::Inbound),
                             Err(TrySendError::Closed(_)) => return Ok(()),
                         }
                         continue;
@@ -413,7 +412,7 @@ async fn pump(
                 } else if policy::allowed6(&packet, config, Direction::Outbound) {
                     Outbound::Ipv6(&packet)
                 } else {
-                    dropped(Direction::Outbound);
+                    drops.add(Direction::Outbound);
                     continue;
                 };
                 channel.send(record).await.map_err(lost)?;

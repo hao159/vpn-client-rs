@@ -6,6 +6,7 @@
 
 pub mod capabilities;
 pub mod deadline;
+mod drops;
 pub mod engine;
 pub mod error;
 #[cfg(feature = "mock")]
@@ -20,6 +21,8 @@ pub mod tunnel;
 
 pub use capabilities::{Capabilities, OperatingMode, ProtocolKind};
 pub use deadline::ConnectDeadline;
+#[doc(hidden)]
+pub use drops::DropReport;
 pub use engine::{EngineContext, EstablishedTunnel, VpnEngine};
 pub use error::{Result, VpnError};
 #[cfg(feature = "mock")]
