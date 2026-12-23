@@ -255,14 +255,10 @@ fn parse(packet: Bytes) -> Parsed {
     }
 }
 
-/// The first `len` bytes. Bytes behind the packet are copied away from rather than cut
-/// off, because a cut keeps the whole buffer in memory and [`MAX_BYTES`] would not count it.
-fn trimmed(packet: Bytes, len: usize) -> Bytes {
-    if len < packet.len() {
-        Bytes::copy_from_slice(&packet[..len])
-    } else {
-        packet
-    }
+/// A copy of the first `len` bytes. A fragment may be a slice of a much larger buffer, which
+/// it would keep in memory without [`MAX_BYTES`] counting it.
+fn copied(packet: &Bytes, len: usize) -> Bytes {
+    Bytes::copy_from_slice(&packet[..len.min(packet.len())])
 }
 
 fn parse_v4(packet: Bytes) -> Parsed {
@@ -279,7 +275,7 @@ fn parse_v4(packet: Bytes) -> Parsed {
     let key = Key::V4(ip.src_addr(), ip.dst_addr(), ip.next_header(), ip.ident());
     let (data, offset) = (usize::from(ip.header_len()), usize::from(ip.frag_offset()));
     let (more, total) = (ip.more_frags(), usize::from(ip.total_len()));
-    let packet = trimmed(packet, total);
+    let packet = copied(&packet, total);
     checked(key, data, packet, offset, more, MAX_LEN - data)
 }
 
@@ -294,7 +290,7 @@ fn parse_v6(packet: Bytes) -> Parsed {
     }
     let (src, dst) = (ip.src_addr(), ip.dst_addr());
     let total = ip.total_len();
-    let packet = trimmed(packet, total);
+    let packet = copied(&packet, total);
     let data = IPV6_HEADER + FRAGMENT_HEADER;
     if packet.len() < data {
         return Parsed::Malformed;
@@ -391,6 +387,23 @@ mod tests {
 
     fn payload(len: usize) -> Vec<u8> {
         (0..len).map(|i| (i % 251) as u8).collect()
+    }
+
+    /// A fragment cut out of a large read buffer must not keep that buffer in memory.
+    #[test]
+    fn a_held_fragment_lets_go_of_the_buffer_it_came_in() {
+        for fragment in [
+            v4(7, &payload(64), 32).remove(0),
+            v6(7, &payload(64), 32).remove(0),
+        ] {
+            let mut read = fragment.to_vec();
+            read.resize(16 * 1024, 0);
+            let buffer = Bytes::from(read);
+            let packet = buffer.slice(..fragment.len());
+            let mut r = Reassembler::default();
+            assert!(matches!(r.push(packet, NOW), Inbound::Held { .. }));
+            assert!(buffer.is_unique());
+        }
     }
 
     fn joined(r: &mut Reassembler, fragments: impl IntoIterator<Item = Bytes>) -> Vec<Bytes> {

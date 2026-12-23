@@ -71,11 +71,6 @@ fn resolve_bind_addr(
         .find(|ip| ip.is_ipv4() == requested.is_ipv4())
         .ok_or(NetStackError::AddressFamily(requested))?;
 
-    if configured.is_unspecified() {
-        return Err(NetStackError::InvalidAddress(format!(
-            "stack has no concrete local address for {requested}"
-        )));
-    }
     let requested_ip = requested.ip();
     if !requested_ip.is_unspecified() && requested_ip != configured {
         return Err(NetStackError::InvalidAddress(format!(

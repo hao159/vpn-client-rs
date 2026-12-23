@@ -14,7 +14,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::config::NetStackConfig;
 use crate::error::NetStackError;
-use crate::stack::{Inner, NetStack, Shared};
+use crate::stack::{Inner, NetStack, Shared, now};
 
 /// Listening sockets pooled per [`TcpListener`]; smoltcp has no listen backlog, so
 /// each pending handshake occupies one pooled socket.
@@ -121,9 +121,13 @@ impl NetStack {
             if inner.sockets.iter().count() >= config.max_sockets {
                 return Err(NetStackError::TooManySockets(config.max_sockets));
             }
-            let local_port = inner.ports.allocate().ok_or(NetStackError::NoFreePorts)?;
+            let local_port = inner
+                .ports
+                .allocate_ephemeral()
+                .ok_or(NetStackError::NoFreePorts)?;
             let mut socket = new_socket(config, STREAM_TIMEOUT);
             socket.set_congestion_control(CongestionControl::Cubic);
+            inner.reseed(now());
             if socket
                 .connect(inner.iface.context(), remote, local_port)
                 .is_err()

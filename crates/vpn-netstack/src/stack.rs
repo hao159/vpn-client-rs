@@ -1,17 +1,19 @@
 //! Stack task: owns the smoltcp interface and drives it from the packet channel.
 
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::task::Waker;
 use std::time::Duration;
 
 use bytes::Bytes;
-use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet, SocketStorage};
+use smoltcp::iface::{
+    Config, Interface, PollIngressSingleResult, SocketHandle, SocketSet, SocketStorage,
+};
 use smoltcp::socket::{AnySocket, Socket, tcp, udp};
 use smoltcp::time::Instant;
-use smoltcp::wire::{HardwareAddress, IpCidr};
+use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr};
 use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -20,7 +22,7 @@ use vpn_core::NetstackPackets;
 use crate::config::NetStackConfig;
 use crate::device::{ChannelDevice, DropCounters};
 use crate::error::NetStackError;
-use crate::ports::{PortAllocator, UdpPortTable};
+use crate::ports::PortTable;
 
 /// Inbound packets moved from the channel into the device per loop iteration. Tokio lets a
 /// reader take about 128 datagrams in one turn, so a batch stays below that: a reader that
@@ -36,7 +38,7 @@ static EPOCH: LazyLock<std::time::Instant> = LazyLock::new(std::time::Instant::n
 
 /// Monotonic smoltcp timestamp. `smoltcp::time::Instant::now()` reads the wall clock,
 /// which would fire TCP timers early or late when the system clock is adjusted.
-fn now() -> Instant {
+pub(crate) fn now() -> Instant {
     Instant::from_micros(i64::try_from(EPOCH.elapsed().as_micros()).unwrap_or(i64::MAX))
 }
 
@@ -78,12 +80,21 @@ impl Drop for CloseOnUnwind<'_> {
     }
 }
 
+/// A seed for smoltcp's generator from the OS RNG.
+fn os_seed() -> u64 {
+    let mut b = [0u8; 8];
+    getrandom::fill(&mut b).expect("OS RNG unavailable");
+    u64::from_le_bytes(b)
+}
+
 /// Stack state guarded by [`Shared::inner`].
 pub(crate) struct Inner {
     pub(crate) iface: Interface,
+    /// Where [`Self::reseed`] takes its seeds from; fixed when an input must replay.
+    seed: fn() -> u64,
     pub(crate) sockets: SocketSet<'static>,
     pub(crate) device: ChannelDevice,
-    pub(crate) ports: PortAllocator,
+    pub(crate) ports: PortTable,
     /// Sockets released by their owner; removed once `Closed` or `TimeWait`.
     pub(crate) closing: Vec<SocketHandle>,
     /// Sockets whose owner closed the transmit half.
@@ -96,8 +107,8 @@ pub(crate) struct Inner {
     /// Listening socket pools by port, re-armed when a pooled socket closes.
     pub(crate) listeners: HashMap<u16, Vec<SocketHandle>>,
     /// Family-scoped UDP port reservations, separate from TCP.
-    pub(crate) udp_ports_v4: UdpPortTable,
-    pub(crate) udp_ports_v6: UdpPortTable,
+    pub(crate) udp_ports_v4: PortTable,
+    pub(crate) udp_ports_v6: PortTable,
     /// Active UDP sockets and their concrete bound addresses.
     pub(crate) udp_sockets: HashMap<SocketHandle, SocketAddr>,
     /// Monotonic identifier generator for `TcpListener` instances.
@@ -113,6 +124,17 @@ pub(crate) struct Inner {
 }
 
 impl Inner {
+    /// Replaces the interface by an equal one with a new random seed.
+    ///
+    /// smoltcp draws initial sequence numbers from a generator that is not cryptographic:
+    /// a peer that sees three of them can compute all later ones, and forge the answer of
+    /// another host. So no seed serves two connections. The interface keeps nothing else:
+    /// for IP packets it has no neighbors, and fragments are joined before it.
+    pub(crate) fn reseed(&mut self, now: Instant) {
+        let addresses: Vec<IpCidr> = self.iface.ip_addrs().to_vec();
+        self.iface = interface(&addresses, &mut self.device, (self.seed)(), now);
+    }
+
     /// Marks the stack closed, closes UDP sockets and aborts TCP sockets, waking every
     /// task that waits on one of them.
     fn close_sockets(&mut self) {
@@ -232,15 +254,7 @@ impl NetStack {
     ) -> Result<NetStack, NetStackError> {
         config.validate()?;
         let run_tx = packets.tx.clone();
-        let mut b = [0u8; 8];
-        getrandom::fill(&mut b).expect("OS RNG unavailable");
-        let shared = new_shared(
-            config,
-            packets.tx,
-            admission_cancel,
-            u64::from_le_bytes(b),
-            now(),
-        );
+        let shared = new_shared(config, packets.tx, admission_cancel, os_seed, now());
         let cancel = CancellationToken::new();
         let task = tokio::spawn(run(Arc::clone(&shared), packets.rx, run_tx, cancel.clone()));
         Ok(NetStack {
@@ -310,60 +324,67 @@ impl Drop for NetStack {
     }
 }
 
+/// An interface with `addresses`, which [`NetStackConfig::validate`] accepted, and a default
+/// route for each family.
+fn interface(
+    addresses: &[IpCidr],
+    device: &mut ChannelDevice,
+    random_seed: u64,
+    now: Instant,
+) -> Interface {
+    let mut config = Config::new(HardwareAddress::Ip);
+    config.random_seed = random_seed;
+    let mut iface = Interface::new(config, device, now);
+    iface.update_ip_addrs(|addrs| {
+        addrs
+            .extend_from_slice(addresses)
+            .expect("validate limits the address count");
+    });
+    for net in addresses {
+        // The own address as gateway is valid for Medium::Ip: every packet leaves
+        // through the single channel.
+        match net.address() {
+            IpAddress::Ipv4(own_v4) => iface.routes_mut().add_default_ipv4_route(own_v4),
+            IpAddress::Ipv6(own_v6) => iface.routes_mut().add_default_ipv6_route(own_v6),
+        }
+        .expect("route table has capacity");
+    }
+    iface
+}
+
 /// Builds the interface, routes and empty socket state of a stack whose outbound packets
 /// go to `tx`. `config` must already be validated.
 pub(crate) fn new_shared(
     config: NetStackConfig,
     tx: mpsc::Sender<Bytes>,
     admission_cancel: Option<CancellationToken>,
-    random_seed: u64,
+    seed: fn() -> u64,
     now: Instant,
 ) -> Arc<Shared> {
     let counters = Arc::new(DropCounters::default());
     let mut device = ChannelDevice::new(tx, usize::from(config.mtu), Arc::clone(&counters));
 
-    let mut iface_config = Config::new(HardwareAddress::Ip);
-    iface_config.random_seed = random_seed;
-    let mut iface = Interface::new(iface_config, &mut device, now);
-    iface.update_ip_addrs(|addrs| {
-        for net in &config.addresses {
-            addrs
-                .push(IpCidr::new(net.addr().into(), net.prefix_len()))
-                .expect("validate limits the address count");
-        }
-    });
-    for net in &config.addresses {
-        // The own address as gateway is valid for Medium::Ip: every packet leaves
-        // through the single channel.
-        match net.addr() {
-            IpAddr::V4(own_v4) => {
-                iface
-                    .routes_mut()
-                    .add_default_ipv4_route(own_v4)
-                    .expect("route table has capacity");
-            }
-            IpAddr::V6(own_v6) => {
-                iface
-                    .routes_mut()
-                    .add_default_ipv6_route(own_v6)
-                    .expect("route table has capacity");
-            }
-        }
-    }
+    let addresses: Vec<IpCidr> = config
+        .addresses
+        .iter()
+        .map(|net| IpCidr::new(net.addr().into(), net.prefix_len()))
+        .collect();
+    let iface = interface(&addresses, &mut device, seed(), now);
 
     Arc::new(Shared {
         inner: Mutex::new(Inner {
             iface,
+            seed,
             sockets: SocketSet::new(Vec::new()),
             device,
-            ports: PortAllocator::new(),
+            ports: PortTable::default(),
             closing: Vec::new(),
             shutdown_called: HashSet::new(),
             peer_fin: HashSet::new(),
             local_ports: HashMap::new(),
             listeners: HashMap::new(),
-            udp_ports_v4: UdpPortTable::default(),
-            udp_ports_v6: UdpPortTable::default(),
+            udp_ports_v4: PortTable::default(),
+            udp_ports_v6: PortTable::default(),
             udp_sockets: HashMap::new(),
             next_listener_id: 1,
             listener_waiters: HashMap::new(),
@@ -468,6 +489,19 @@ async fn run(
 /// until its next timer, if any.
 pub(crate) fn poll_step(inner: &mut Inner, now: Instant) -> Option<smoltcp::time::Duration> {
     inner.device.tx_blocked = false;
+    // Any packet may open a connection to a listening socket.
+    while !inner.listeners.is_empty() {
+        inner.reseed(now);
+        let Inner {
+            iface,
+            device,
+            sockets,
+            ..
+        } = &mut *inner;
+        if let PollIngressSingleResult::None = iface.poll_ingress_single(now, device, sockets) {
+            break;
+        }
+    }
     {
         let Inner {
             iface,
@@ -553,11 +587,82 @@ fn refill_listeners(inner: &mut Inner) {
 
 #[cfg(test)]
 mod tests {
+    use std::future::Future;
     use std::time::Duration;
 
     use vpn_core::{TunnelConfig, packet_channel};
 
     use super::*;
+
+    /// smoltcp's generator tells its later numbers to whoever sees three of them. With one
+    /// fixed seed for all, equal numbers show that every connection starts from a seed of
+    /// its own, those that arrive in one batch too.
+    #[test]
+    fn no_two_connections_share_a_seed() {
+        use smoltcp::wire::{IpProtocol, Ipv4Packet, TcpPacket, TcpSeqNumber};
+
+        let own = std::net::Ipv4Addr::new(10, 0, 0, 2);
+        let peer = std::net::Ipv4Addr::new(10, 0, 0, 1);
+        let syn = |port: u16| {
+            let mut out = vec![0u8; 40];
+            let mut ip = Ipv4Packet::new_unchecked(&mut out[..]);
+            ip.set_version(4);
+            ip.set_header_len(20);
+            ip.set_total_len(40);
+            ip.set_hop_limit(64);
+            ip.set_next_header(IpProtocol::Tcp);
+            ip.set_src_addr(peer);
+            ip.set_dst_addr(own);
+            ip.fill_checksum();
+            let mut tcp = TcpPacket::new_unchecked(ip.payload_mut());
+            tcp.set_src_port(port);
+            tcp.set_dst_port(80);
+            tcp.set_seq_number(TcpSeqNumber(1));
+            tcp.set_header_len(20);
+            tcp.set_syn(true);
+            tcp.set_window_len(1000);
+            tcp.fill_checksum(&peer.into(), &own.into());
+            Bytes::from(out)
+        };
+        let numbers = |seed: fn() -> u64| {
+            let config = NetStackConfig::from_tunnel(&TunnelConfig {
+                addresses: vec!["10.0.0.2/24".parse().unwrap()],
+                dns: Vec::new(),
+                mtu: 1400,
+                routes: Vec::new(),
+            });
+            let (packets, mut engine) = packet_channel(64);
+            let stack = NetStack::without_task(new_shared(config, packets.tx, None, seed, now()));
+            let listen = std::pin::pin!(stack.tcp_listen(80));
+            let mut context = std::task::Context::from_waker(Waker::noop());
+            let std::task::Poll::Ready(Ok(_listener)) = listen.poll(&mut context) else {
+                panic!("a fresh stack can listen");
+            };
+            let _streams = [1, 2, 3].map(|port| {
+                let remote = SocketAddr::from((peer, port));
+                stack.start_connect(remote, false).unwrap()
+            });
+            let mut inner = stack.shared.lock();
+            for port in [4, 5, 6] {
+                inner.device.push_inbound(syn(port), now());
+            }
+            poll_step(&mut inner, now());
+            let sent: Vec<i32> = std::iter::from_fn(|| engine.from_netstack.try_recv().ok())
+                .map(|packet| {
+                    let ip = Ipv4Packet::new_checked(&packet[..]).unwrap();
+                    let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+                    assert!(tcp.syn());
+                    tcp.seq_number().0
+                })
+                .collect();
+            assert_eq!(sent.len(), 6);
+            sent
+        };
+        let fixed = numbers(|| 7);
+        assert!(fixed.iter().all(|n| *n == fixed[0]), "{fixed:?}");
+        let random: HashSet<i32> = numbers(os_seed).into_iter().collect();
+        assert_eq!(random.len(), 6);
+    }
 
     #[tokio::test]
     async fn a_panic_under_the_stack_lock_closes_sockets_instead_of_spreading() {

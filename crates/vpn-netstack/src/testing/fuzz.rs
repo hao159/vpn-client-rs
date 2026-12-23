@@ -23,7 +23,7 @@ use smoltcp::wire::{
 use tokio::sync::mpsc;
 
 use crate::config::NetStackConfig;
-use crate::ports::PortAllocator;
+use crate::ports::PortTable;
 use crate::stack::{MIN_POLL, NetStack, new_shared, poll_step};
 use crate::tcp::{TcpListener, TcpStream};
 use crate::udp::UdpSocket;
@@ -122,8 +122,8 @@ impl Harness {
         };
         config.validate().expect("fixed config is valid");
         let (packets, engine) = vpn_core::packet_channel(vpn_core::DEFAULT_PACKET_CAPACITY);
-        let shared = new_shared(config, packets.tx, None, RANDOM_SEED, START);
-        shared.lock().ports = PortAllocator::with_start(CONNECT_PORT);
+        let shared = new_shared(config, packets.tx, None, || RANDOM_SEED, START);
+        shared.lock().ports = PortTable::drawing(|| CONNECT_PORT);
         let stack = NetStack::without_task(shared);
 
         let listener =

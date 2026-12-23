@@ -309,6 +309,10 @@ pub(crate) fn parse(message: &str) -> Result<PushOptions, PushError> {
         return Err(refused("only `topology subnet` is supported"));
     }
     let (local, mask) = ifconfig.ok_or_else(|| invalid("missing ifconfig"))?;
+    if local.is_unspecified() || local.is_multicast() || local.is_broadcast() || local.is_loopback()
+    {
+        return Err(invalid("ifconfig: not a host address"));
+    }
     let len = prefix(mask, "ifconfig")?;
     let address = Ipv4Net::new(local, len).map_err(|_| invalid("ifconfig: bad prefix"))?;
     if let (Some(p), Some(r)) = (ping, ping_restart)
@@ -470,6 +474,10 @@ mod tests {
             with("peer-id 4"),
             without("ifconfig"),
             without("ifconfig") + ",ifconfig 10.208.0.2 255.0.255.0",
+            without("ifconfig") + ",ifconfig 224.0.0.1 255.255.255.0",
+            without("ifconfig") + ",ifconfig 255.255.255.255 255.255.255.255",
+            without("ifconfig") + ",ifconfig 127.0.0.1 255.0.0.0",
+            without("ifconfig") + ",ifconfig 0.0.0.0 255.255.255.0",
             without("peer-id") + ",peer-id 16777216",
             without("ping") + ",ping 0",
             without("ping") + ",ping 3601",

@@ -419,21 +419,6 @@ async fn invalid_duplicate_binds_and_port_release() {
 }
 
 #[tokio::test]
-async fn wildcard_bind_requires_a_concrete_configured_address() {
-    let (packets, _raw) = pipe(1);
-    let stack = NetStack::spawn(dual_config("0.0.0.0/0", "::/0", 1280), packets).expect("spawn");
-    for addr in [
-        SocketAddr::from((Ipv4Addr::UNSPECIFIED, 53)),
-        SocketAddr::from((Ipv6Addr::UNSPECIFIED, 53)),
-    ] {
-        assert!(matches!(
-            stack.udp_bind(addr),
-            Err(NetStackError::InvalidAddress(_))
-        ));
-    }
-}
-
-#[tokio::test]
 async fn parent_cancellation_fences_new_admissions_without_stopping_existing_sockets() {
     timeout(LIMIT, async {
         let (packets, mut raw) = pipe(1);
@@ -903,4 +888,22 @@ async fn pending_send_and_recv_wake_on_outbound_only_closure() {
     })
     .await
     .expect("test timed out");
+}
+
+#[tokio::test]
+async fn an_address_no_host_can_have_is_refused() {
+    for address in [
+        "224.0.0.1/24",
+        "255.255.255.255/32",
+        "0.0.0.0/0",
+        "ff02::1/64",
+        "::/0",
+    ] {
+        let (packets, _peer) = bridged_pipe(DEFAULT_PACKET_CAPACITY);
+        let refused = NetStack::spawn(v4_config(address, 1400), packets).err();
+        assert!(
+            matches!(refused, Some(NetStackError::Config(_))),
+            "{address}: {refused:?}"
+        );
+    }
 }
