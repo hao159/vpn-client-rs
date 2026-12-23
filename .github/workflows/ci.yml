@@ -74,6 +74,17 @@ jobs:
       - *checkout
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
 
+      # GitHub also serves commits of forks under the upstream address, so the pinned
+      # revision must be one that upstream's own branch contains.
+      - name: the pinned smoltcp revision belongs to upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          rev=$(sed -n 's/^smoltcp = { git = .*rev = "\([0-9a-f]\{40\}\)".*/\1/p' Cargo.toml)
+          [ -n "$rev" ] || { echo "no pinned smoltcp revision found"; exit 1; }
+          behind=$(gh api "repos/smoltcp-rs/smoltcp/compare/$rev...main" --jq .behind_by)
+          [ "$behind" = 0 ] || { echo "$rev is not on smoltcp's main (behind_by: $behind)"; exit 1; }
+
   leak-audit:
     runs-on: ubuntu-latest
     steps:
