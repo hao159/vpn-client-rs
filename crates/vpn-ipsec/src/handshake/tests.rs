@@ -138,6 +138,8 @@ pub(crate) struct Behaviour {
     first_auth_notify: Option<u16>,
     /// Never answer IKE_AUTH on the first IKE SA, as after a forged IKE_SA_INIT reply.
     silent_first_sa: bool,
+    /// Answer only this many IKE_SA_INIT requests, as a gateway that limits half-open SAs.
+    init_answers: Option<usize>,
     /// Offer only an IPv6 TSr, which the engine cannot route.
     pub(crate) tsr_ipv6_only: bool,
     /// Replace the gateway's n-th EAP request (0-based) with `f(id)`, where `id` is the
@@ -349,6 +351,9 @@ impl Gateway {
             Err(_) => return Vec::new(),
         };
         if h.exchange == exchange::IKE_SA_INIT {
+            if self.b.init_answers == Some(self.init_count) {
+                return Vec::new();
+            }
             self.init(&h, &payloads, msg)
         } else {
             let mut out: Vec<Vec<u8>> = self.auth(&h, msg).into_iter().collect();
@@ -1296,6 +1301,30 @@ async fn no_eap_leaves_before_the_gateway_authenticates() {
             "{needle}: DELETE sent to an unauthenticated gateway"
         );
     }
+}
+
+/// strongSwan answers no more than five half-open IKE SAs of a client, and each refused try
+/// leaves one. A timeout must neither hide the refusal nor make a proven one retryable.
+#[tokio::test(start_paused = true)]
+async fn a_gateway_that_stops_answering_does_not_hide_why_it_was_refused() {
+    let answering = |answers| {
+        run(Behaviour {
+            first_auth: FirstAuth::BadSignature,
+            init_answers: Some(answers),
+            ..Default::default()
+        })
+    };
+    unproven_in_every_try(&answering(2).await, "gateway AUTH");
+    // A single refusal may be forged, so the session may still retry.
+    match answering(1).await.result {
+        Err(VpnError::Handshake(why)) => assert!(why.contains("gateway AUTH"), "{why}"),
+        Err(e) => panic!("expected a handshake error, got {e:?}"),
+        Ok(_) => panic!("connected"),
+    }
+    assert!(matches!(
+        answering(0).await.result,
+        Err(VpnError::Timeout { .. })
+    ));
 }
 
 #[tokio::test(start_paused = true)]

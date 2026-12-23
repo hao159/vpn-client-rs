@@ -1432,6 +1432,11 @@ pub(crate) async fn establish_child(
                 Err(ExchangeError::Timeout) if note.as_deref() == Some(MODP_NOTE) => {
                     return Err(VpnError::Handshake(MODP_NOTE.into()));
                 }
+                // A gateway may answer no more tries, as strongSwan with five half-open IKE
+                // SAs. The reason of the earlier ones must not get lost in a timeout.
+                Err(ExchangeError::Timeout) if matches!(last, Some(VpnError::Rejected(_))) => {
+                    return Err(unproven(last, refused > 1 && refused == attempt - 1));
+                }
                 Err(e) => {
                     return Err(exchange_failure(
                         e,
@@ -1569,13 +1574,18 @@ pub(crate) async fn establish_child(
             }
         }
     }
-    // Every recorded failure came before the gateway authenticated, so an on-path
-    // attacker could have forged it: the session may still retry, keeping the reason. If
-    // every try ended that way, the session's rules decide whether it does.
-    Err(match last {
+    Err(unproven(last, refused == MAX_ATTEMPTS))
+}
+
+/// The error of a handshake whose tries all failed before the gateway authenticated, so an
+/// on-path attacker could have forged each failure: the session may still retry, keeping
+/// the reason. If every answered try ended with a refusal, the session's rules decide
+/// whether it does.
+fn unproven(last: Option<VpnError>, always_refused: bool) -> VpnError {
+    match last {
         Some(VpnError::Rejected(why)) => {
             let why = format!("{why} (before the gateway authenticated)");
-            if refused == MAX_ATTEMPTS {
+            if always_refused {
                 VpnError::AuthenticationFailed(why)
             } else {
                 VpnError::Handshake(why)
@@ -1583,7 +1593,7 @@ pub(crate) async fn establish_child(
         }
         Some(e) => e,
         None => VpnError::Handshake("IKEv2 handshake failed".into()),
-    })
+    }
 }
 
 /// After the gateway authenticated, a failure leaves an IKE SA on the gateway (RFC 7296
