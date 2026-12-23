@@ -1342,16 +1342,14 @@ async fn refusal_before_the_gateway_authenticates_restarts_and_is_never_a_final_
 /// The gateway may be busy or out of addresses for a moment, and one try without an answer
 /// leaves open whether it would have proven itself.
 #[tokio::test(start_paused = true)]
-async fn a_passing_refusal_or_a_silent_try_is_no_failed_authentication() {
-    for (kind, silent_first_sa) in [
-        (notify::TEMPORARY_FAILURE, false),
-        (notify::INTERNAL_ADDRESS_FAILURE, false),
-        (notify::NO_ADDITIONAL_SAS, false),
-        (notify::AUTHENTICATION_FAILED, true),
+async fn a_passing_refusal_is_no_failed_authentication() {
+    for kind in [
+        notify::TEMPORARY_FAILURE,
+        notify::INTERNAL_ADDRESS_FAILURE,
+        notify::NO_ADDITIONAL_SAS,
     ] {
         let o = run(Behaviour {
             first_auth_notify: Some(kind),
-            silent_first_sa,
             ..Default::default()
         })
         .await;
@@ -1361,6 +1359,18 @@ async fn a_passing_refusal_or_a_silent_try_is_no_failed_authentication() {
             o.result.err()
         );
     }
+}
+
+/// Two refused tries are a failed authentication, also if the third got no answer.
+#[tokio::test(start_paused = true)]
+async fn a_silent_try_does_not_hide_a_failed_authentication() {
+    let o = run(Behaviour {
+        first_auth_notify: Some(notify::AUTHENTICATION_FAILED),
+        silent_first_sa: true,
+        ..Default::default()
+    })
+    .await;
+    unproven_in_every_try(&o, "IKE_AUTH refused: AUTHENTICATION_FAILED");
 }
 
 #[tokio::test(start_paused = true)]

@@ -414,3 +414,61 @@ fn a_version_1_ca_has_a_validity_too() {
     }
     assert_eq!(der::validity(&v1), der::validity(ca.cert.der()));
 }
+
+/// A list whose marker an editor or mail program changed, or that stands under a label
+/// that is ignored, is refused and never dropped: without it a revoked server is accepted.
+#[test]
+fn a_damaged_or_mislabelled_list_is_refused() {
+    let ca = Ca::new("ca");
+    let leaf = ca.leaf();
+    let list = ca.crl(&[&leaf], 5);
+    let ca_pem = ca.cert.pem();
+    let intact = format!("{ca_pem}{list}");
+    assert_eq!(refusal(&intact, &leaf, &[]), Error::CertRevoked);
+    let begin = "-----BEGIN X509 CRL-----";
+    let end = "-----END X509 CRL-----";
+    let (_, headless) = list.split_once('\n').unwrap();
+    let mut damaged: Vec<String> = [
+        "----- BEGIN X509 CRL-----",
+        "-----BEGINX509 CRL-----",
+        "-----BEGIN\tX509 CRL-----",
+        "-----BEGIN\u{a0}X509 CRL-----",
+        "\u{2014}\u{2014}BEGIN X509 CRL\u{2014}\u{2014}",
+        "BEGIN X509 CRL",
+        "-----BEGN X509 CRL-----",
+        "",
+    ]
+    .iter()
+    .map(|marker| list.replace(begin, marker))
+    .collect();
+    damaged.push(headless.to_owned());
+    // Neither marker is left, only the Base64 lines.
+    damaged.push(headless.replace(end, ""));
+    for label in ["TRUSTED CERTIFICATE", "PUBLIC KEY", "DH PARAMETERS"] {
+        damaged.push(list.replace("X509 CRL", label));
+    }
+    for block in &damaged {
+        for pem in [format!("{ca_pem}{block}"), format!("{block}{ca_pem}")] {
+            assert!(
+                matches!(TrustStore::from_pem(&pem), Err(TrustError::Pem)),
+                "{pem}"
+            );
+        }
+    }
+}
+
+/// What other programs write around their blocks does not make a bundle unusable.
+#[test]
+fn comments_and_other_blocks_beside_a_list_are_fine() {
+    let ca = Ca::new("ca");
+    let pem = format!(
+        "# Lab CA, SHA-256 fingerprint 00:11:22\nsubject=CN = ca\n\n{}\nBag Attributes\n    \
+         localKeyID: 01 02 03\n{}",
+        ca.cert.pem(),
+        ca.crl(&[], 5)
+    );
+    let store = TrustStore::from_pem(&pem).unwrap();
+    assert_eq!((store.anchors.len(), store.crls.len()), (1, 1));
+    let windows = pem.replace('\n', "\r\n");
+    assert_eq!(TrustStore::from_pem(&windows).unwrap().crls.len(), 1);
+}

@@ -307,7 +307,10 @@ pub(crate) fn pem<T: rustls::pki_types::pem::PemObject>(
     let (_, bytes) = files.read(path, field, kind)?;
     let invalid = || files.invalid(format_args!("{field}: invalid or unexpected PEM material"));
     let blocks = pem_blocks(&bytes);
-    if blocks == 0 || (kind == FileKind::PrivateKey && blocks != 1) {
+    if blocks == 0
+        || (kind == FileKind::PrivateKey && blocks != 1)
+        || vpn_trust::has_stray_pem(&bytes)
+    {
         return Err(invalid());
     }
     let values = T::pem_slice_iter(&bytes)
@@ -350,7 +353,7 @@ pub(crate) fn gateway(
     let sections = <(SectionKind, Vec<u8>)>::pem_slice_iter(&bytes)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| invalid())?;
-    if sections.len() != pem_blocks(&bytes) {
+    if sections.len() != pem_blocks(&bytes) || vpn_trust::has_stray_pem(&bytes) {
         return Err(invalid());
     }
     let (mut certificates, mut crls) = (Vec::new(), Vec::new());

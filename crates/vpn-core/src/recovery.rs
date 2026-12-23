@@ -34,7 +34,9 @@ pub struct RecoveryPolicy {
     /// once.
     pub jitter_percent: u8,
     /// Time limit of one recovery, with its delays and the time a user takes to answer a
-    /// prompt, but without the time a new tunnel was up. `None` leaves only `max_attempts`.
+    /// prompt, but without the time a new tunnel was up. `None` leaves only `max_attempts`,
+    /// which also is what ends a recovery from a server that keeps accepting and dropping
+    /// the client.
     pub timeout: Option<Duration>,
     /// Also reconnect after the server ended the tunnel in order, as SSTP and CSTP
     /// gateways do when they restart, but also when an administrator disconnects the user

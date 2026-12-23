@@ -43,6 +43,53 @@ fn holds_no_list(label: &str) -> bool {
         || label.contains("KEY")
 }
 
+/// Whether `pem` has text outside complete PEM blocks that may be a part of one: a line of
+/// Base64, or the label of a revocation list. PEM readers skip a block whose marker is
+/// damaged as if it were a comment, so a list could go missing without a word.
+pub fn has_stray_pem(pem: &[u8]) -> bool {
+    const LIST: &[u8] = b"X509 CRL";
+    let base64 = |line: &[u8]| {
+        let end = line.iter().rposition(|&b| b != b'=').map_or(0, |i| i + 1);
+        line.len() >= 40
+            && line.len() - end <= 2
+            && line[..end]
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+    };
+    let mut inside = false;
+    for line in pem.split(|b| matches!(b, b'\r' | b'\n')) {
+        let line = line.trim_ascii();
+        if inside {
+            inside = !line.starts_with(b"-----END ");
+        } else if line.starts_with(b"-----BEGIN ") {
+            inside = true;
+        } else if base64(line)
+            || line
+                .windows(LIST.len())
+                .any(|w| w.eq_ignore_ascii_case(LIST))
+        {
+            return true;
+        }
+    }
+    inside
+}
+
+/// Whether a block that is ignored for its label holds a revocation list all the same.
+/// `block` starts with the label and may run into the next block.
+fn mislabelled_list(block: &str) -> bool {
+    let Some((_, body)) = block.split_once("-----") else {
+        return false;
+    };
+    let body = body.split("-----END ").next().unwrap_or_default();
+    let list = format!("-----BEGIN X509 CRL-----{body}-----END X509 CRL-----\n");
+    CertificateRevocationListDer::from_pem_slice(list.as_bytes()).is_ok_and(|der| {
+        matches!(
+            OwnedCertRevocationList::from_der(&der),
+            Ok(_) | Err(webpki::Error::UnsupportedCrlVersion)
+        )
+    })
+}
+
 /// Why CA certificates or CRLs cannot be used. A configuration error.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum TrustError {
@@ -144,14 +191,18 @@ impl TrustStore {
         // The PEM reader skips a block it does not recognize as one, for example an
         // indented one, and one with another label. A list the caller supplied must not go
         // missing that way.
-        let supplied = pem
-            .to_ascii_uppercase()
-            .split(PEM_BEGIN)
-            .skip(1)
-            .filter_map(|block| block.split(['-', '\r', '\n']).next())
-            .filter(|label| !holds_no_list(label.trim()))
-            .count();
-        if supplied != crls.len() {
+        let mut supplied = 0;
+        for (at, _) in pem.to_ascii_uppercase().match_indices(PEM_BEGIN) {
+            let block = &pem[at + PEM_BEGIN.len()..];
+            let label = block.split(['-', '\r', '\n']).next().unwrap_or_default();
+            let label = label.trim().to_ascii_uppercase();
+            if !holds_no_list(&label) {
+                supplied += 1;
+            } else if label != "CERTIFICATE" && mislabelled_list(block) {
+                return Err(TrustError::Pem);
+            }
+        }
+        if supplied != crls.len() || has_stray_pem(pem.as_bytes()) {
             return Err(TrustError::Pem);
         }
         Self::new(certs.iter().map(Vec::as_slice), crls)

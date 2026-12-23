@@ -17,7 +17,7 @@ Every engine that authenticates a peer by certificate trusts only the CA the cal
 
 - PEM text that holds a CA may also hold `-----BEGIN X509 CRL-----` blocks. This applies to `ca_pem` of OpenVPN, IPsec and Fortinet SSL VPN and to every CA file of a TOML profile.
 - Where the API takes one DER certificate, a new method adds DER lists: `Gateway::with_crls` in `vpn-ppp-eap` (also `SstpGateway`, `IpsecEapTlsServer` and `L2tpGateway`) and `AnyConnectConfig::with_crls`.
-- A list that cannot be parsed is a configuration error. It is never ignored. That includes a PEM block that the reader would skip because its marker is damaged or does not start a line, or its label is not `X509 CRL`. Beside certificates and lists, a bundle may hold only keys, parameters and certificates in another form, which are ignored; any other block is refused.
+- A list that cannot be parsed is a configuration error. It is never ignored. That includes a PEM block that the reader would skip because its marker is damaged or does not start a line, or its label is not `X509 CRL`. Base64 lines and the label of a list outside a complete block are refused, and so is a list under a label that is otherwise ignored. Beside certificates and lists, a bundle may hold only keys, parameters and certificates in another form, which are ignored; any other block is refused.
 - With a list, everything the server sends is held against it, also what the chain does not use. A certificate that cannot be read is then refused, and so is one whose serial number stands in the list of another CA with the same name.
 - There is no option to weaken any of this.
 

@@ -230,6 +230,10 @@ fn checks_pem_types_counts_key_pair_and_size_before_connect() {
         format!("{}{list}", ca_text.trim_end()),
         format!("{ca_text} {list}"),
         format!("{ca_text}\u{feff}{list}"),
+        // Markers that an editor or mail program changed, and none at all.
+        format!("{ca_text}{}", list.replace("-----BEGIN", "----- BEGIN")),
+        format!("{ca_text}{}", list.replace("-----", "\u{2014}")),
+        format!("{ca_text}{}", list.split_once('\n').unwrap().1),
     ] {
         fs::write(&https, joined).unwrap();
         let refusal = refusal(&dir);

@@ -1404,7 +1404,8 @@ pub(crate) async fn establish_child(
         .map_err(|e| VpnError::Config(format!("gateway_id: {e}")))?;
     let budget = ex.deadline().saturating_duration_since(Instant::now());
     let mut last: Option<VpnError> = None;
-    let mut refused = 0;
+    // What refused a try for good, and how many tries ended that way.
+    let (mut refusal, mut refused) = (None, 0);
     for attempt in 1..=MAX_ATTEMPTS {
         let mut init = InitExchange::new(gateway, &rng)?;
         let mut note: Option<String> = None;
@@ -1434,8 +1435,8 @@ pub(crate) async fn establish_child(
                 }
                 // A gateway may answer no more tries, as strongSwan with five half-open IKE
                 // SAs. The reason of the earlier ones must not get lost in a timeout.
-                Err(ExchangeError::Timeout) if matches!(last, Some(VpnError::Rejected(_))) => {
-                    return Err(unproven(last, refused > 1 && refused == attempt - 1));
+                Err(ExchangeError::Timeout) if refusal.is_some() => {
+                    return Err(unproven(None, refusal, refused));
                 }
                 Err(e) => {
                     return Err(exchange_failure(
@@ -1540,8 +1541,14 @@ pub(crate) async fn establish_child(
                 }
                 Ok(AuthStep::Failed(Failure::Unauthenticated(e))) => {
                     tracing::debug!(error = %e, "IKE_AUTH failed before the gateway authenticated; restarting");
-                    refused += usize::from(matches!(e, VpnError::Rejected(_)));
-                    last = Some(e);
+                    match e {
+                        VpnError::Rejected(why) => {
+                            refused += 1;
+                            last = None;
+                            refusal = Some(why);
+                        }
+                        e => last = Some(e),
+                    }
                     break;
                 }
                 Ok(AuthStep::Failed(Failure::Final(e))) => {
@@ -1574,25 +1581,20 @@ pub(crate) async fn establish_child(
             }
         }
     }
-    Err(unproven(last, refused == MAX_ATTEMPTS))
+    Err(unproven(last, refusal, refused))
 }
 
 /// The error of a handshake whose tries all failed before the gateway authenticated, so an
-/// on-path attacker could have forged each failure: the session may still retry, keeping
-/// the reason. If every answered try ended with a refusal, the session's rules decide
-/// whether it does.
-fn unproven(last: Option<VpnError>, always_refused: bool) -> VpnError {
-    match last {
-        Some(VpnError::Rejected(why)) => {
-            let why = format!("{why} (before the gateway authenticated)");
-            if always_refused {
-                VpnError::AuthenticationFailed(why)
-            } else {
-                VpnError::Handshake(why)
-            }
-        }
-        Some(e) => e,
-        None => VpnError::Handshake("IKEv2 handshake failed".into()),
+/// on-path attacker could have forged each failure. Two refused tries are a failed
+/// authentication, whatever happened to the third, and the session's rules decide whether
+/// it retries. After a single one it may. `last` is the end of the last try, if no refusal.
+fn unproven(last: Option<VpnError>, refusal: Option<String>, refused: usize) -> VpnError {
+    let why = refusal.map(|why| format!("{why} (before the gateway authenticated)"));
+    match (why, last) {
+        (Some(why), _) if refused > 1 => VpnError::AuthenticationFailed(why),
+        (_, Some(e)) => e,
+        (Some(why), None) => VpnError::Handshake(why),
+        (None, None) => VpnError::Handshake("IKEv2 handshake failed".into()),
     }
 }
 
