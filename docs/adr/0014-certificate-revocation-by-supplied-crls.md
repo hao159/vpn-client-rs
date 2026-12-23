@@ -17,7 +17,7 @@ Every engine that authenticates a peer by certificate trusts only the CA the cal
 
 - PEM text that holds a CA may also hold `-----BEGIN X509 CRL-----` blocks. This applies to `ca_pem` of OpenVPN, IPsec and Fortinet SSL VPN and to every CA file of a TOML profile.
 - Where the API takes one DER certificate, a new method adds DER lists: `Gateway::with_crls` in `vpn-ppp-eap` (also `SstpGateway`, `IpsecEapTlsServer` and `L2tpGateway`) and `AnyConnectConfig::with_crls`.
-- A list that cannot be parsed is a configuration error. It is never ignored.
+- A list that cannot be parsed is a configuration error. It is never ignored. That includes a PEM block that the reader would skip because its marker does not start a line or its label is not `X509 CRL`.
 - There is no option to weaken any of this.
 
 `Gateway` is a public struct that applications build with a literal, so a new field would break them. `with_crls` therefore stores the lists behind the CA certificate in the same `ca` bytes. DER values carry their length, so the parts stay unambiguous, and code that expects one certificate refuses the longer value instead of overlooking the lists.
@@ -29,10 +29,11 @@ Every engine that authenticates a peer by certificate trusts only the CA the cal
 | The server certificate or an intermediate CA is listed as revoked | Not noticed | Refused |
 | No list covers a certificate of the chain | Not noticed | Refused: unknown status |
 | The list is past its `nextUpdate` | Not applicable | Refused |
-| The signature of the list is wrong, or its issuer may not sign lists | Not applicable | Refused |
+| The signature of the list is wrong, or its issuer is an intermediate CA that may not sign lists | Not applicable | Refused |
+| Any list of the issuer names the certificate, even if another list is newer | Not noticed | Refused |
 | No configured CA certificate is valid now | Refused | Refused |
 
-The whole chain below the trust anchor is checked. A chain with an intermediate CA thus needs a list of the root and one of the intermediate. The trust anchor itself cannot be revoked by a list: remove it from the configuration.
+The whole chain below the trust anchor is checked. A chain with an intermediate CA thus needs a list of the root and one of the intermediate. The trust anchor itself is not checked by `webpki`. A bundle in which a list revokes one of the CA certificates beside it is therefore a configuration error; this also covers an intermediate CA that the bundle holds next to its root.
 
 Lists are verified with the algorithms that are accepted for certificates, never with MD5 or SHA-1. Chain, host name, common name and key usage checks are unchanged.
 
@@ -47,10 +48,10 @@ The internal crate `vpn-trust` parses the CA and its lists and passes both to `w
 ## Behaviour when lists are stale or unusual
 
 - Lists are read when the engine is created and are not refreshed. A long session and its reconnects keep using them until `nextUpdate`; after that, a new handshake is refused. The application then disconnects and connects with a new file. A certificate revoked while a tunnel is up does not end that tunnel. The next handshake that verifies the certificate against a newer list refuses it.
-- `webpki` consults only the first list that covers a certificate, so `vpn-trust` offers the newest list first (by `thisUpdate`). An old list beside a new one does no harm.
+- `webpki` consults only the first list that covers a certificate, so `vpn-trust` offers the newest list first (by `thisUpdate`). That list alone may be one partition of several that says nothing about the certificate, so `vpn-trust` then refuses a certificate that any list of its issuer names, among the server's certificate and all it sent with it. An old list beside a new one can therefore only refuse more, for example a certificate whose suspension was lifted since: remove old lists.
 - Lists are matched to a CA by its name. Two CAs with the same name and different keys in one bundle can make a good certificate be refused, because the newest list may carry the other key's signature. It is never the other way round.
 - `webpki` accepts only version 2 lists with a `nextUpdate`, and no delta lists. `openssl ca -gencrl` writes version 1 if its configuration sets neither `crlnumber` nor `crl_extensions`. Such a list is a configuration error.
-- A CA certificate with a key usage extension must have the `cRLSign` bit.
+- An intermediate CA certificate with a key usage extension must have the `cRLSign` bit to sign a list. The configured CA is not checked for it: only its key can sign such a list.
 
 ## Why nothing is fetched
 

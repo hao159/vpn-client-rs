@@ -16,6 +16,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - MikroTik RouterOS 7.24.8 lab: WireGuard, OpenVPN, IKEv2, SSTP and L2TP/IPsec carry traffic ([report](docs/reports/interop-routeros-2026-12.md)).
 
 - `SessionOptions::accept_new_tunnel_config` (`accept_new_address` in a profile), off by default: a reconnecting session takes the new address, routes, DNS servers and MTU of a server with an address pool, and announces the old and the new configuration with `SessionEvent::TunnelConfigChanged` ([ADR 0004 amendment](docs/adr/0004-engine-contract.md#amendment-2026-12-22-a-reconnect-may-take-a-new-configuration)).
+- OpenVPN over TCP: a remote written `tcp://host:port`, also imported from an `.ovpn` file. UDP stays the default, and the client never changes the transport by itself ([ADR 0006 amendment](docs/adr/0006-openvpn-rust-native.md#amendment-2026-12-22-tcp-transport)).
+- `VpnClient::connect_with_recovery` and `RecoveryPolicy`, or a `[reconnect]` table in a profile: reconnecting with limits on attempts and time, backoff with jitter, and events that name each loss, failed attempt and reason for stopping. It is opt-in and never retries refused credentials, failed certificate checks or policy refusals. New errors: `VpnError::ServerClosed` and `VpnError::AuthenticationFailed` ([ADR 0004 amendment](docs/adr/0004-engine-contract.md#amendment-2026-12-22-a-policy-for-recoveries)).
 - Certificate revocation from supplied CRLs, for every verified peer certificate. `X509 CRL` blocks in a `ca_pem` or in a profile's CA file are enforced; `Gateway::with_crls` (SSTP, and EAP-TLS in SSTP, L2TP and IKEv2) and `AnyConnectConfig::with_crls` take DER lists. With a list, a certificate that is revoked, of unknown status or covered only by an expired list is refused. Nothing is fetched ([ADR 0014](docs/adr/0014-certificate-revocation-by-supplied-crls.md)).
 
 ### Changed
@@ -38,6 +40,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Fortinet SSL VPN: every connection verifies the gateway's certificate again; TLS sessions are not resumed. Names from a certificate are shortened and stripped of control characters in errors.
+- SSTP: an HTTP 502, 503 or 504, which a front end sends while the service behind it starts, is a failed attempt and not a refusal.
 - OpenVPN: a server that sends its reset before it acknowledges the client's, as RouterOS does, no longer waits for a retransmission.
 - Fragmented packets inside a tunnel now arrive. A sender fragments there once a gateway has told it that the path is narrower than the tunnel MTU, and the userspace stack dropped every such IPv4 and IPv6 fragment without a sign. With IPsec this lost all large UDP datagrams from the network behind the gateway.
 - SSTP: a TLS error of the authentication server inside EAP-TLS is reported as such and is final. It was blamed on the gateway, and a malformed record was retried as if the connection had been damaged. Names from a certificate are shortened and stripped of control characters in errors.
