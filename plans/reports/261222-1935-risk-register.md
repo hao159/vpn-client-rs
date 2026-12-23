@@ -1,6 +1,6 @@
 # Security risk register
 
-State of 2026-12-22, commit `1da527f`. No open risk is known that must block a release candidate. A stable release still needs a review by a person who does this work professionally. All reviews so far were done by AI and are not a professional audit.
+State of 2026-12-22, commit `974d49d`. No open risk is known that must block a release candidate. A stable release still needs a review by a person who does this work professionally. All reviews so far were done by AI and are not a professional audit.
 
 **Severity** is the damage if it happens. **Exploitability** is what an attacker needs. "On path" means able to read and change the packets between client and server.
 
@@ -25,9 +25,11 @@ State of 2026-12-22, commit `1da527f`. No open risk is known that must block a r
 | A profile dropped a revocation list without a word when files were joined without a line break | High | `bcda5c1` |
 | A server that floods an OpenVPN TCP connection could starve the whole client | High | `202d3ca` |
 | A revoked intermediate CA in the bundle, or a newer partial list, hid a revocation | Medium | `bcda5c1` |
-| A revocation list under another label or with a damaged marker was skipped | Medium | `e77d217` |
+| A revocation list under another label or with a damaged marker was skipped, so a revoked server was accepted | Medium | `e77d217` closed part of it, `53a4efd` the rest |
 | A recovery repeated logins that the server had refused, or had no working limit | Medium | `d3d71fb`, `33b2027` |
 | One forged alert ended an OpenVPN connect | Medium | `202d3ca`, `33b2027`; see A3 for the rest |
+| A failed IKE certificate check became a retryable timeout when the gateway stopped answering, or when one try of three ended otherwise | Medium | `020d665`, `53a4efd` |
+| Slow UDP readers could hold up to 560 MiB if a server pushed a large MTU | Low | `935a4a9` and later: 600 KiB per socket |
 | Fortinet SSL VPN resumed TLS sessions without checking the certificate again | Low | `edeec8d`, `bcda5c1` |
 
 ### Accepted
@@ -43,8 +45,10 @@ State of 2026-12-22, commit `1da527f`. No open risk is known that must block a r
 | A7 | `ReconnectStopped` is lost if the event queue is full | Info | None | The state `Failed` is never lost |
 | A8 | MS-CHAPv2 can be broken offline | High | The tunnel around it must be broken first | Only inside a verified tunnel; an opt-in in SSTP and L2TP |
 | A9 | Everyone who knows an IKE pre-shared key can pose as the gateway | High | Knowledge of the key | Explicit opt-in with a warning. Certificates are the default |
-
 | A10 | The userspace TCP stack (smoltcp) has three open defects at the pinned revision, [#1234](https://github.com/smoltcp-rs/smoltcp/issues/1234), [#1275](https://github.com/smoltcp-rs/smoltcp/issues/1275), [#1276](https://github.com/smoltcp-rs/smoltcp/issues/1276) | Low, availability | A peer inside the tunnel, or plain packet loss | None damages or leaks data. A connection whose FIN was lost ends after 130 s. Uploads are slower after a loss. [ADR 0003](../../docs/adr/0003-smoltcp-userspace-stack.md) says why there is no fork |
+
+| A11 | A recovery ends if an IKE gateway refuses the client after it authenticated, also for a full address pool | Low, availability | None | Another try would send the password again |
+| A12 | The time limit of a recovery does not bound a server that keeps accepting and dropping the client | Low | A server the client trusts | The number of attempts does, about 10 minutes with the defaults |
 
 ### Open, not security
 
@@ -63,3 +67,4 @@ State of 2026-12-22, commit `1da527f`. No open risk is known that must block a r
 
 1. Is A4 acceptable, or should such a close stop the recovery unless the application asks otherwise?
 2. Is it acceptable that a connection without a CRL says nothing about the missing check (risk 2)? A warning event would be possible without breaking the API.
+3. An OpenVPN restart notice during the setup is now a failed attempt for `connect_rebinding` too, where it used to end the session. Is this change accepted?

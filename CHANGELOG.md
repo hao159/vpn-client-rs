@@ -42,7 +42,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 
 - Fortinet SSL VPN: every connection verifies the gateway's certificate again; TLS sessions are not resumed. Names from a certificate are shortened and stripped of control characters in errors.
-- A CA bundle with a PEM block that is no certificate, list, key or parameter set is refused, and so is one with Base64 lines outside a complete block. A revocation list with a damaged marker or under another label was ignored without a word.
+- A CA bundle with a PEM block that is no certificate, list, key or parameter set is refused, and so is one with Base64 lines outside a complete block. A revocation list with a damaged marker or under another label was ignored without a word. The same holds for DER or UTF-16 data beside PEM blocks, and for a list beside the client certificate of OpenVPN and Fortinet SSL VPN.
 - OpenVPN: a restart notice during the setup is a failed attempt and not a refusal.
 - IKEv2: a certificate check that failed, or a refusal, in two of the three tries of a connect is a failed authentication, also when the third try ends otherwise or the gateway answers no more, as strongSwan does with five half-open handshakes. A recovery would have retried it.
 - SSTP: an HTTP 502, 503 or 504, which a front end sends while the service behind it starts, is a failed attempt and not a refusal.

@@ -27,8 +27,9 @@ pub(crate) const UDP_TX_DATAGRAMS: usize = 8;
 pub(crate) const UDP_RX_DATAGRAMS: usize = 256;
 
 /// Bytes for received datagrams on one UDP socket, for a tunnel with a large MTU, which a
-/// server can choose. The memory is used once filled, and kept until the socket closes.
-pub(crate) const UDP_RX_BYTES: usize = 512 * 1024;
+/// server can choose. A batch of the stack fits at an MTU of 9000. The memory is used once
+/// filled, and kept until the socket closes.
+pub(crate) const UDP_RX_BYTES: usize = 600 * 1024;
 
 /// IPv4 (20 B) + UDP (8 B) header overhead.
 const IPV4_UDP_OVERHEAD: usize = 28;

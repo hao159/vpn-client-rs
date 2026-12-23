@@ -444,11 +444,22 @@ fn a_damaged_or_mislabelled_list_is_refused() {
     damaged.push(headless.to_owned());
     // Neither marker is left, only the Base64 lines.
     damaged.push(headless.replace(end, ""));
-    for label in ["TRUSTED CERTIFICATE", "PUBLIC KEY", "DH PARAMETERS"] {
+    // Quoted by a mail program, or encoded by a web form.
+    damaged.push(headless.replace(end, "").replace('\n', "\n> "));
+    damaged.push(list.replace(' ', "%20").replace('\n', "%0A") + "\n");
+    // Appended by a program that writes UTF-16.
+    damaged.push(list.chars().flat_map(|c| [c, '\0']).collect::<String>() + "\n");
+    for label in [
+        "TRUSTED CERTIFICATE",
+        "PUBLIC KEY",
+        "DH PARAMETERS",
+        "certificate",
+        "CERTIFICATE ",
+    ] {
         damaged.push(list.replace("X509 CRL", label));
     }
     for block in &damaged {
-        for pem in [format!("{ca_pem}{block}"), format!("{block}{ca_pem}")] {
+        for pem in [format!("{ca_pem}{block}"), format!("{block}\n{ca_pem}")] {
             assert!(
                 matches!(TrustStore::from_pem(&pem), Err(TrustError::Pem)),
                 "{pem}"
@@ -457,12 +468,41 @@ fn a_damaged_or_mislabelled_list_is_refused() {
     }
 }
 
+/// A DER list appended to a PEM file.
+#[test]
+fn binary_data_between_blocks_counts_as_stray() {
+    let ca = Ca::new("ca");
+    let list = CertificateRevocationListDer::from_pem_slice(ca.crl(&[], 5).as_bytes()).unwrap();
+    let ca_pem = ca.cert.pem();
+    assert!(!has_stray_pem(ca_pem.as_bytes()));
+    assert!(has_stray_pem(&[ca_pem.as_bytes(), &list].concat()));
+}
+
+/// A certificate request starts with a version, like a list, and is none.
+#[test]
+fn a_certificate_request_beside_a_ca_is_ignored() {
+    let ca = Ca::new("ca");
+    let key = rcgen::KeyPair::generate().unwrap();
+    let request = rcgen::CertificateParams::new(vec![NAME.to_owned()])
+        .unwrap()
+        .serialize_request(&key)
+        .unwrap()
+        .pem()
+        .unwrap();
+    assert!(request.contains("CERTIFICATE REQUEST"));
+    let pem = format!("{}{request}{}", ca.cert.pem(), ca.crl(&[], 5));
+    assert_eq!(TrustStore::from_pem(&pem).unwrap().crls.len(), 1);
+}
+
 /// What other programs write around their blocks does not make a bundle unusable.
 #[test]
 fn comments_and_other_blocks_beside_a_list_are_fine() {
     let ca = Ca::new("ca");
     let pem = format!(
-        "# Lab CA, SHA-256 fingerprint 00:11:22\nsubject=CN = ca\n\n{}\nBag Attributes\n    \
+        "# Lab CA, CRLs appended below\n\
+         SHA-256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n\
+         X509v3 CRL Distribution Points: URI:http://crl.example.test/a/long/path/of/a/list.crl\n\
+         subject=CN = ca\n\n{}\nBag Attributes\n    \
          localKeyID: 01 02 03\n{}",
         ca.cert.pem(),
         ca.crl(&[], 5)

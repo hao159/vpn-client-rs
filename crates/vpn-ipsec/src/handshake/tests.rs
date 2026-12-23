@@ -161,6 +161,8 @@ pub(crate) struct Behaviour {
     pub(crate) hold_verdict: Option<Duration>,
     /// Answer every IKE_SA_INIT with INVALID_KE_PAYLOAD naming this raw group number.
     invalid_ke_raw: Option<u16>,
+    /// ... but the first so many as usual.
+    invalid_ke_after: usize,
     /// Accept only AES-256-CBC with this integrity (proposal 2 of our offer), as a
     /// FortiGate whose policy has no AES-GCM; refuse other offers with
     /// NO_PROPOSAL_CHOSEN.
@@ -428,7 +430,9 @@ impl Gateway {
                 ))],
             )];
         }
-        if let Some(raw) = self.b.invalid_ke_raw {
+        if let Some(raw) = self.b.invalid_ke_raw
+            && self.init_count >= self.b.invalid_ke_after
+        {
             return vec![Self::plain(
                 h,
                 [0; 8],
@@ -1359,6 +1363,20 @@ async fn a_passing_refusal_is_no_failed_authentication() {
             o.result.err()
         );
     }
+}
+
+/// A gateway that then insists on another group, or someone who forges that, does not make
+/// two refused tries retryable.
+#[tokio::test(start_paused = true)]
+async fn an_unusable_group_does_not_hide_a_failed_authentication() {
+    let o = run(Behaviour {
+        first_auth: FirstAuth::BadSignature,
+        invalid_ke_raw: Some(14),
+        invalid_ke_after: 2,
+        ..Default::default()
+    })
+    .await;
+    unproven_in_every_try(&o, "gateway AUTH");
 }
 
 /// Two refused tries are a failed authentication, also if the third got no answer.

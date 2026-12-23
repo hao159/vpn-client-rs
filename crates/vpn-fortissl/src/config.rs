@@ -296,6 +296,12 @@ pub(crate) fn parse_certs(pem: &str, what: &str) -> Result<Vec<CertificateDer<'s
     if certs.is_empty() {
         return Err(VpnError::Config(format!("{what}: no certificate")));
     }
+    // Here a list would have no effect, which its owner must learn.
+    if vpn_trust::supplied_lists(pem) != Some(0) {
+        return Err(VpnError::Config(format!(
+            "{what}: unexpected PEM text; revocation lists belong beside the CA certificates"
+        )));
+    }
     Ok(certs)
 }
 

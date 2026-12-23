@@ -43,19 +43,10 @@ fn holds_no_list(label: &str) -> bool {
         || label.contains("KEY")
 }
 
-/// Whether `pem` has text outside complete PEM blocks that may be a part of one: a line of
-/// Base64, or the label of a revocation list. PEM readers skip a block whose marker is
-/// damaged as if it were a comment, so a list could go missing without a word.
+/// Whether `pem` has text outside complete PEM blocks that may be a part of one: Base64, the
+/// label of a revocation list, or data in another encoding. PEM readers skip a block whose
+/// marker is damaged as if it were a comment, so a list could go missing without a word.
 pub fn has_stray_pem(pem: &[u8]) -> bool {
-    const LIST: &[u8] = b"X509 CRL";
-    let base64 = |line: &[u8]| {
-        let end = line.iter().rposition(|&b| b != b'=').map_or(0, |i| i + 1);
-        line.len() >= 40
-            && line.len() - end <= 2
-            && line[..end]
-                .iter()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
-    };
     let mut inside = false;
     for line in pem.split(|b| matches!(b, b'\r' | b'\n')) {
         let line = line.trim_ascii();
@@ -63,15 +54,33 @@ pub fn has_stray_pem(pem: &[u8]) -> bool {
             inside = !line.starts_with(b"-----END ");
         } else if line.starts_with(b"-----BEGIN ") {
             inside = true;
-        } else if base64(line)
-            || line
-                .windows(LIST.len())
-                .any(|w| w.eq_ignore_ascii_case(LIST))
-        {
+        } else if is_stray(line) {
             return true;
         }
     }
     inside
+}
+
+/// Whether a comment line of a PEM file looks like a part of a block.
+fn is_stray(line: &[u8]) -> bool {
+    let line = line.to_ascii_uppercase();
+    let has = |text: &[u8]| line.windows(text.len()).any(|w| w == text);
+    // DER and UTF-16 hold bytes that no text does.
+    line.iter().any(|&b| b < b' ' && !matches!(b, b'\t' | 0x0c))
+        || has(b"X509 CRL")
+        || (has(b"BEGIN") && has(b"X509") && has(b"CRL"))
+        || line.split(u8::is_ascii_whitespace).any(|word| {
+            let data = word.iter().position(|&b| b == b'=').unwrap_or(word.len());
+            let (data, padding) = word.split_at(data);
+            // Fingerprints are hexadecimal, and may be as long.
+            data.len() >= 32
+                && padding.len() <= 2
+                && padding.iter().all(|&b| b == b'=')
+                && data
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+                && !data.iter().all(u8::is_ascii_hexdigit)
+        })
 }
 
 /// Whether a block that is ignored for its label holds a revocation list all the same.
@@ -83,11 +92,29 @@ fn mislabelled_list(block: &str) -> bool {
     let body = body.split("-----END ").next().unwrap_or_default();
     let list = format!("-----BEGIN X509 CRL-----{body}-----END X509 CRL-----\n");
     CertificateRevocationListDer::from_pem_slice(list.as_bytes()).is_ok_and(|der| {
-        matches!(
-            OwnedCertRevocationList::from_der(&der),
-            Ok(_) | Err(webpki::Error::UnsupportedCrlVersion)
-        )
+        match OwnedCertRevocationList::from_der(&der) {
+            Ok(_) => true,
+            // A certificate request has a version number of its own.
+            Err(webpki::Error::UnsupportedCrlVersion) => !der::is_request(&der),
+            Err(_) => false,
+        }
     })
+}
+
+/// How many blocks of `pem` are, or may be, revocation lists, by their labels. `None` if
+/// there may be one that a PEM reader does not see.
+pub fn supplied_lists(pem: &str) -> Option<usize> {
+    let mut supplied = 0;
+    for (at, _) in pem.to_ascii_uppercase().match_indices(PEM_BEGIN) {
+        let block = &pem[at + PEM_BEGIN.len()..];
+        let label = block.split(['-', '\r', '\n']).next().unwrap_or_default();
+        if !holds_no_list(label.to_ascii_uppercase().trim()) {
+            supplied += 1;
+        } else if label != "CERTIFICATE" && mislabelled_list(block) {
+            return None;
+        }
+    }
+    (!has_stray_pem(pem.as_bytes())).then_some(supplied)
 }
 
 /// Why CA certificates or CRLs cannot be used. A configuration error.
@@ -191,18 +218,7 @@ impl TrustStore {
         // The PEM reader skips a block it does not recognize as one, for example an
         // indented one, and one with another label. A list the caller supplied must not go
         // missing that way.
-        let mut supplied = 0;
-        for (at, _) in pem.to_ascii_uppercase().match_indices(PEM_BEGIN) {
-            let block = &pem[at + PEM_BEGIN.len()..];
-            let label = block.split(['-', '\r', '\n']).next().unwrap_or_default();
-            let label = label.trim().to_ascii_uppercase();
-            if !holds_no_list(&label) {
-                supplied += 1;
-            } else if label != "CERTIFICATE" && mislabelled_list(block) {
-                return Err(TrustError::Pem);
-            }
-        }
-        if supplied != crls.len() || has_stray_pem(pem.as_bytes()) {
+        if supplied_lists(pem) != Some(crls.len()) {
             return Err(TrustError::Pem);
         }
         Self::new(certs.iter().map(Vec::as_slice), crls)

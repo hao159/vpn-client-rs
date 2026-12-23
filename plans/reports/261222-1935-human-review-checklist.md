@@ -8,7 +8,8 @@ Range: `git log main..test/routeros-interop-lab -- crates`. IPsec is by far the 
 
 | Where | Question | Commits |
 | --- | --- | --- |
-| `crates/vpn-trust/src/lib.rs`, `der.rs` | Can any certificate pass that a normal web client would refuse? Can a supplied revocation list go unused? Is the hand-written DER walk safe on any input? | `6bfe13f`, `bcda5c1`, `e77d217` |
+| `crates/vpn-trust/src/lib.rs`, `der.rs` | Can any certificate pass that a normal web client would refuse? Can a supplied revocation list go unused? Is the hand-written DER walk safe on any input? | `6bfe13f`, `bcda5c1`, `e77d217`, `53a4efd` |
+| `gateway` and `pem` in `crates/vpn-client/src/profile/files.rs` | Can a damaged list in a CA file of a profile go unnoticed? | `53a4efd` |
 | `crates/vpn-ipsec/src/verifier.rs` | Does the certificate have to name the configured gateway on every path? Is any signature checked over data the attacker chose? | `8b77811`, `6bfe13f` |
 | `crates/vpn-openvpn/src/tls.rs` | Can a password be sent before the server's name is checked? | `c2b382e` |
 | `crates/vpn-ppp-eap/src` | Is the EAP-TLS server checked before the client answers? | `59a9e85`, `79c237f`, `835185c` |
@@ -35,6 +36,7 @@ Range: `git log main..test/routeros-interop-lab -- crates`. IPsec is by far the 
 | Where | Question | Commits |
 | --- | --- | --- |
 | `crates/vpn-core/src/session.rs`, `recovery.rs` | Is a refused login ever repeated under a `RecoveryPolicy`? Do limits hold against a server that accepts and drops? | `3a3c8b4`, `d3d71fb`, `33b2027` |
+| `establish_child` and `unproven` in `crates/vpn-ipsec/src/handshake.rs` | Which refusals are final, and can a forged one end a recovery more easily than intended? | `33b2027`, `020d665`, `53a4efd` |
 | The same | Can a packet leave outside the tunnel between two tunnels? | `dad124b`, `a5e5cb8` |
 | Error mapping in every engine | Is each `Rejected`, `AuthenticationFailed` and `TunnelLost` right? | `d3d71fb`, `33b2027` |
 
@@ -44,13 +46,14 @@ Range: `git log main..test/routeros-interop-lab -- crates`. IPsec is by far the 
 | --- | --- | --- |
 | `crates/vpn-openvpn/src/link.rs` | TCP framing, memory bounds, fairness against a flood | `c2b382e`, `202d3ca` |
 | `crates/vpn-netstack/src/reassembly.rs` | Overlapping fragments, memory bound | `3e15d89` |
+| `crates/vpn-netstack/src/udp.rs`, `stack.rs` | Memory per UDP socket, fairness of the stack task | `e422ad9`, `935a4a9` |
 | `crates/vpn-l2tp/src` | Parsers for L2TP, LCP and IPCP | `24727c3`, `3b60a4d`, `8720fdc`, `20464fb`, `22f2aeb` |
 
 ## What helps the reviewer
 
 - [Security model](../../docs/SECURITY_MODEL.md): each threat, the defence and the tests that show it.
 - [Risk register](261222-1935-risk-register.md): what was accepted, and why.
-- The AI reports: [trust store](261222-1850-security-review-trust-store.md), [reconnecting](261222-1850-security-review-reconnect.md), [OpenVPN over TCP](261222-1850-security-review-openvpn-tcp.md), [review of the fixes](261222-1915-security-rereview-fixes.md). `e77d217` and `33b2027` came after the last of them.
+- The AI reports: [trust store](261222-1850-security-review-trust-store.md), [reconnecting](261222-1850-security-review-reconnect.md), [OpenVPN over TCP](261222-1850-security-review-openvpn-tcp.md), [review of the fixes](261222-1915-security-rereview-fixes.md). [review of the late fixes](261222-2100-security-review-late-fixes.md). `53a4efd` and `935a4a9` answer that last report and were not reviewed again.
 - Fuzz targets in `fuzz/`.
 
 ## Sign-off

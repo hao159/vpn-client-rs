@@ -1428,15 +1428,15 @@ pub(crate) async fn establish_child(
                 Ok(Ok(Some(reply))) => break reply,
                 Ok(Ok(None)) => continue,
                 Ok(Err(e)) => return Err(e),
-                // Unauthenticated, so only reported once the genuine reply did not come;
-                // retryable, since the gateway's proposal may change.
-                Err(ExchangeError::Timeout) if note.as_deref() == Some(MODP_NOTE) => {
-                    return Err(VpnError::Handshake(MODP_NOTE.into()));
-                }
                 // A gateway may answer no more tries, as strongSwan with five half-open IKE
                 // SAs. The reason of the earlier ones must not get lost in a timeout.
                 Err(ExchangeError::Timeout) if refusal.is_some() => {
                     return Err(unproven(None, refusal, refused));
+                }
+                // Unauthenticated, so only reported once the genuine reply did not come;
+                // retryable, since the gateway's proposal may change.
+                Err(ExchangeError::Timeout) if note.as_deref() == Some(MODP_NOTE) => {
+                    return Err(VpnError::Handshake(MODP_NOTE.into()));
                 }
                 Err(e) => {
                     return Err(exchange_failure(
@@ -1592,6 +1592,9 @@ fn unproven(last: Option<VpnError>, refusal: Option<String>, refused: usize) -> 
     let why = refusal.map(|why| format!("{why} (before the gateway authenticated)"));
     match (why, last) {
         (Some(why), _) if refused > 1 => VpnError::AuthenticationFailed(why),
+        (Some(why), Some(VpnError::Handshake(last))) => {
+            VpnError::Handshake(format!("{last}; an earlier try: {why}"))
+        }
         (_, Some(e)) => e,
         (Some(why), None) => VpnError::Handshake(why),
         (None, None) => VpnError::Handshake("IKEv2 handshake failed".into()),

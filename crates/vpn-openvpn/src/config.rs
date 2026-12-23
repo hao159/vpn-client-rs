@@ -344,12 +344,27 @@ pub(crate) fn parse_certs(pem: &str, what: &str) -> Result<Vec<CertificateDer<'s
     if certs.is_empty() {
         return Err(VpnError::Config(format!("{what}: no certificate")));
     }
+    // Here a list would have no effect, which its owner must learn.
+    if vpn_trust::supplied_lists(pem) != Some(0) {
+        return Err(VpnError::Config(format!(
+            "{what}: unexpected PEM text; revocation lists belong beside the CA certificates"
+        )));
+    }
     Ok(certs)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_revocation_list_beside_the_client_certificate_is_refused() {
+        let certificate = vpn_trust::testing::expired_ca().pem();
+        assert_eq!(parse_certs(&certificate, "cert").unwrap().len(), 1);
+        let list = "-----BEGIN X509 CRL-----\nAAAA\n-----END X509 CRL-----\n";
+        let e = parse_certs(&format!("{certificate}{list}"), "cert").unwrap_err();
+        assert!(e.to_string().contains("beside the CA"), "{e}");
+    }
 
     #[test]
     fn key_debug_is_redacted() {
