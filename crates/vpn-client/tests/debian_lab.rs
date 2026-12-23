@@ -965,8 +965,15 @@ mod ocserv {
     async fn survives_a_server_restart_with_fresh_cookies() {
         let config = anyconnect("ca.pem", "vpn.vpnrs.test", cookie())
             .with_cookie_refresh(|| async { tokio::task::spawn_blocking(cookie).await.ok() });
+        // A stopping server says goodbye to some clients and just closes on others.
+        let mut policy = RecoveryPolicy::default();
+        policy.after_server_close = true;
         let mut session = VpnClient::new()
-            .connect_rebinding(ConnectConfig::AnyConnect(config), ConnectOptions::default())
+            .connect_with_recovery(
+                ConnectConfig::AnyConnect(config),
+                ConnectOptions::default(),
+                policy,
+            )
             .await
             .expect("connect");
         assert_lan_traffic(&session, "ocserv").await;

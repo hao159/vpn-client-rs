@@ -108,3 +108,8 @@ set enabled=yes use-ipsec=no authentication=mschap2 default-profile=vpnrs-l2tp k
 set enabled=yes port=443 certificate=vpnrs-server-rsa authentication=mschap2 default-profile=vpnrs-sstp tls-version=only-1.2 verify-client-certificate=no pfs=yes force-aes=yes
 /interface ovpn-server server
 set enabled=yes port=1194 mode=ip netmask=24 certificate=vpnrs-server-rsa require-client-certificate=no auth=sha1 cipher=aes256 default-profile=vpnrs-ovpn
+# After its certificate was replaced the SSTP server says it is enabled but does not listen.
+:delay 2s
+/interface sstp-server server set enabled=no
+:delay 3s
+/interface sstp-server server set enabled=yes

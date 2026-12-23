@@ -795,14 +795,19 @@ mod together {
         );
     }
 
-    /// The gateway forgets every session at once, as after a reboot; each reconnects.
+    /// The gateway forgets every session at once, as after a reboot; each reconnects. The
+    /// router frees the address of an OpenVPN or PPP session only a second later, so a
+    /// client that is back sooner gets another one.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs the RouterOS lab; ends all its sessions"]
     async fn sessions_the_gateway_dropped_reconnect() {
         tracing();
         let mut sessions = Vec::new();
         for name in PROFILES.into_iter().filter(|name| *name != "wg-split") {
-            sessions.push((name, patient(name).await));
+            let mut options = one_attempt(Duration::from_secs(15));
+            options.session.reconnect.max_attempts = 40;
+            options.session.accept_new_tunnel_config = true;
+            sessions.push((name, patient_with(name, config(name), options).await));
         }
         drop_every_session();
         sleep(Duration::from_secs(1)).await;
