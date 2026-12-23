@@ -12,9 +12,11 @@ use crate::session::ReconnectPolicy;
 ///
 /// Every reconnect authenticates both sides anew. The session never retries what another
 /// attempt cannot change: refused credentials, a certificate that fails validation, or a
-/// refusal by a security policy ([`VpnError::Rejected`]).
+/// refusal by a security policy ([`VpnError::Rejected`],
+/// [`VpnError::AuthenticationFailed`]).
 ///
-/// One recovery lasts from the loss until a tunnel has been up for `max_backoff`. A
+/// One recovery lasts from the loss until a tunnel has been up for `max_backoff`, and for
+/// at least 30 seconds. A
 /// tunnel lost sooner counts as a failed attempt of the same recovery, so a server that
 /// accepts a client and drops it at once uses up the attempts too.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +40,12 @@ pub struct RecoveryPolicy {
     /// gateways do when they restart, but also when an administrator disconnects the user
     /// ([`VpnError::ServerClosed`]). Off by default. A user who lost access is refused by
     /// the next authentication, which ends the session.
+    ///
+    /// It has no effect on the other protocols. IKE gateways also delete an SA whose
+    /// lifetime ended, L2TP servers close calls and OpenVPN servers announce a restart, and
+    /// none of them says whether the client may return: those are lost tunnels, and the
+    /// session authenticates in full again. An OpenVPN server that wants the client to stay
+    /// away sends `HALT`, which is final.
     pub after_server_close: bool,
 }
 
@@ -72,6 +80,11 @@ impl RecoveryPolicy {
                 "recovery: timeout must not be zero; leave it out for no limit".into(),
             ));
         }
+        if self.timeout.is_some_and(|t| t <= self.initial_backoff) {
+            return Err(VpnError::Config(
+                "recovery: timeout must exceed initial_backoff".into(),
+            ));
+        }
         Ok(())
     }
 }
@@ -102,17 +115,18 @@ pub enum RecoveryStop {
 #[derive(Debug, Clone)]
 pub(crate) struct Recovery {
     pub(crate) policy: RecoveryPolicy,
-    /// False for sessions that take their rules from [`ReconnectPolicy`]: tunnels lost soon
-    /// after they came up then delay the next attempt but use up none, and each loss has
-    /// all the attempts.
-    pub(crate) count_short_lived: bool,
+    /// False for sessions that take their rules from [`ReconnectPolicy`]. Tunnels lost soon
+    /// after they came up then delay the next attempt but use up none, each loss has all
+    /// the attempts, a failed authentication that may be forged is retried, and a socket
+    /// error ends the session.
+    pub(crate) bounded: bool,
 }
 
 impl From<RecoveryPolicy> for Recovery {
     fn from(policy: RecoveryPolicy) -> Self {
         Self {
             policy,
-            count_short_lived: true,
+            bounded: true,
         }
     }
 }
@@ -128,12 +142,29 @@ impl From<&ReconnectPolicy> for Recovery {
                 timeout: None,
                 after_server_close: false,
             },
-            count_short_lived: false,
+            bounded: false,
         }
     }
 }
 
+/// Under a [`RecoveryPolicy`], how long a tunnel must last at least to end a recovery.
+/// Without it, small backoffs would start the limits anew at every loss.
+const MIN_LIFETIME: Duration = Duration::from_secs(30);
+
+/// No delay is longer, whatever the policy says.
+const MAX_DELAY: Duration = Duration::from_secs(24 * 3600);
+
 impl Recovery {
+    /// How long a tunnel must have been up for its loss to start a new recovery.
+    pub(crate) fn lasting(&self) -> Duration {
+        let min = if self.bounded {
+            MIN_LIFETIME
+        } else {
+            Duration::ZERO
+        };
+        self.policy.max_backoff.max(min)
+    }
+
     /// Delay after `failed` failed attempts in a row.
     pub(crate) fn delay(&self, failed: u32) -> Duration {
         self.delay_with(failed, random_fraction())
@@ -146,7 +177,7 @@ impl Recovery {
             return if p.jitter_percent == 0 {
                 Duration::ZERO
             } else {
-                p.initial_backoff.mul_f64(random)
+                p.initial_backoff.min(MAX_DELAY).mul_f64(random)
             };
         }
         let full = ReconnectPolicy {
@@ -154,7 +185,8 @@ impl Recovery {
             initial_backoff: p.initial_backoff,
             max_backoff: p.max_backoff,
         }
-        .backoff(failed);
+        .backoff(failed)
+        .min(MAX_DELAY);
         full.mul_f64(1.0 - random * f64::from(p.jitter_percent.min(100)) / 100.0)
     }
 }
@@ -191,6 +223,26 @@ mod tests {
     }
 
     #[test]
+    fn extreme_values_neither_overflow_nor_end_a_recovery_early() {
+        let r = Recovery::from(RecoveryPolicy {
+            initial_backoff: Duration::MAX,
+            max_backoff: Duration::MAX,
+            ..RecoveryPolicy::default()
+        });
+        assert_eq!(r.delay_with(0, 1.0), MAX_DELAY);
+        assert_eq!(r.delay_with(u32::MAX, 0.0), MAX_DELAY);
+        let r = Recovery::from(RecoveryPolicy {
+            initial_backoff: Duration::ZERO,
+            max_backoff: Duration::ZERO,
+            ..RecoveryPolicy::default()
+        });
+        assert_eq!(r.lasting(), MIN_LIFETIME);
+        // A `ReconnectPolicy` keeps its own measure.
+        let old = ReconnectPolicy::default();
+        assert_eq!(Recovery::from(&old).lasting(), old.max_backoff);
+    }
+
+    #[test]
     fn meaningless_values_are_refused() {
         let ok = RecoveryPolicy::default();
         ok.validate().unwrap();
@@ -205,6 +257,10 @@ mod tests {
             },
             RecoveryPolicy {
                 timeout: Some(Duration::ZERO),
+                ..ok.clone()
+            },
+            RecoveryPolicy {
+                timeout: Some(ok.initial_backoff),
                 ..ok
             },
         ] {

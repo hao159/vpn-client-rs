@@ -229,7 +229,7 @@ impl Failure {
 
     fn cause_of(error: &VpnError) -> RecoveryStop {
         match error {
-            VpnError::Rejected(_) => RecoveryStop::Refused,
+            VpnError::Rejected(_) | VpnError::AuthenticationFailed(_) => RecoveryStop::Refused,
             // Without a shutdown request it comes from the engine: a dismissed prompt.
             VpnError::Cancelled => RecoveryStop::PromptDismissed,
             _ => RecoveryStop::Internal,
@@ -411,7 +411,7 @@ async fn run_one_attempt(
     legacy: &LegacyReporter,
     shutdown_intent: &CancellationToken,
     rebind: Option<&Rebind<'_>>,
-    until: Option<Instant>,
+    budget: Option<&Budget<'_>>,
 ) -> OneAttemptOutcome {
     if shutdown_intent.is_cancelled() {
         return OneAttemptOutcome::Terminal(Failure::terminal(VpnError::Cancelled));
@@ -434,11 +434,13 @@ async fn run_one_attempt(
         }
         r = engine.connect(ctx) => r,
         // The caller sees that the time is up; what the attempt reached is dropped.
-        () = sleep_until_some(until) => {
+        () = sleep_until_some(budget.and_then(|b| b.until)) => {
             attempt_cancel.cancel();
             Err(VpnError::Timeout {
-                operation: "reconnect",
-                after: opts.connect_timeout,
+                operation: "recovery",
+                after: budget
+                    .and_then(|b| b.rules.policy.timeout)
+                    .unwrap_or(opts.connect_timeout),
             })
         }
         _ = deadline.sleep_until() => {
@@ -478,6 +480,9 @@ async fn run_one_attempt(
             OneAttemptOutcome::Established(tunnel, attempt_cancel)
         }
         Err(e @ (VpnError::Cancelled | VpnError::Rejected(_))) => {
+            OneAttemptOutcome::Terminal(Failure::terminal(e))
+        }
+        Err(e @ VpnError::AuthenticationFailed(_)) if budget.is_some_and(|b| b.rules.bounded) => {
             OneAttemptOutcome::Terminal(Failure::terminal(e))
         }
         Err(e) => OneAttemptOutcome::Retryable(e),
@@ -546,7 +551,7 @@ async fn connect_attempts_managed(
             legacy,
             shutdown_intent,
             rebind,
-            budget.until,
+            Some(&*budget),
         )
         .await;
         let attempt = budget.failed.saturating_add(1);
@@ -983,7 +988,7 @@ async fn supervise_managed(
     };
     let mut connected_at = Instant::now();
     // The recovery in progress: attempts that failed, counting tunnels lost before
-    // `max_backoff` had passed since they came up, and its end.
+    // `rules.lasting()` had passed since they came up, and its end.
     let mut failed: u32 = 0;
     let mut until = None;
     // Whether the current tunnel replaced a lost one.
@@ -1013,6 +1018,10 @@ async fn supervise_managed(
         let lost_at = Instant::now();
         let loss = match outcome {
             Ok(Err(VpnError::TunnelLost(reason))) => Ok(reason),
+            Ok(Err(VpnError::AuthenticationFailed(reason))) if !rules.bounded => Ok(reason),
+            // The network of an established tunnel, as when a firewall refuses its packets
+            // for a moment. The limits of the recovery apply.
+            Ok(Err(VpnError::Io(e))) if rules.bounded => Ok(e.to_string()),
             Ok(Err(e @ VpnError::ServerClosed(_))) if rules.policy.after_server_close => {
                 Ok(e.to_string())
             }
@@ -1041,18 +1050,18 @@ async fn supervise_managed(
             reason: reason.clone(),
         });
 
-        if connected_at.elapsed() < rules.policy.max_backoff {
+        if connected_at.elapsed() < rules.lasting() {
             // The very first tunnel is no attempt of a recovery.
-            if recovered || !rules.count_short_lived {
+            if recovered || !rules.bounded {
                 failed = failed.saturating_add(1);
             }
         } else {
             failed = 0;
             until = None;
         }
-        until = until.or_else(|| Some(lost_at + rules.policy.timeout?));
+        until = until.or_else(|| lost_at.checked_add(rules.policy.timeout?));
         let delay = rules.delay(failed);
-        let exhausted = if !rules.count_short_lived {
+        let exhausted = if !rules.bounded {
             None
         } else if until.is_some_and(|t| Instant::now() + delay >= t) {
             Some(RecoveryStop::TimedOut)
@@ -1093,7 +1102,7 @@ async fn supervise_managed(
 
         let mut budget = Budget {
             rules: &rules,
-            failed: if rules.count_short_lived { failed } else { 0 },
+            failed: if rules.bounded { failed } else { 0 },
             until,
         };
         let connected = connect_attempts_managed(
@@ -1114,7 +1123,7 @@ async fn supervise_managed(
         .await;
         match connected {
             Ok((_config, new_driver, new_cancel)) => {
-                if rules.count_short_lived {
+                if rules.bounded {
                     failed = budget.failed;
                 }
                 current_driver = new_driver;

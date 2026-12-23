@@ -171,7 +171,10 @@ impl Connect {
                 | std::io::ErrorKind::ConnectionReset
                 | std::io::ErrorKind::TimedOut
                 | std::io::ErrorKind::ConnectionAborted
-                | std::io::ErrorKind::BrokenPipe => TransportError::Interrupted,
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::HostUnreachable
+                | std::io::ErrorKind::NetworkUnreachable
+                | std::io::ErrorKind::NetworkDown => TransportError::Interrupted,
                 _ => TransportError::Tls,
             })?;
         {

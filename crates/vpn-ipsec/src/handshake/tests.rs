@@ -1080,14 +1080,14 @@ fn rejected_with(o: &Outcome, needle: &str) {
 
 /// After every attempt failed before the gateway authenticated, the error is retryable
 /// for the session, so a forged refusal cannot end it, and it keeps the last reason.
-fn retryable_before_auth(o: &Outcome, needle: &str) {
+fn unproven_in_every_try(o: &Outcome, needle: &str) {
     match &o.result {
-        Err(VpnError::Handshake(why)) => assert!(
+        Err(VpnError::AuthenticationFailed(why)) => assert!(
             why.contains(needle) && why.contains("before the gateway authenticated"),
             "failed for {why:?}, expected {needle:?}"
         ),
-        Err(e) => panic!("expected a retryable Handshake({needle}), got {e:?}"),
-        Ok(_) => panic!("expected a retryable Handshake({needle}), connected"),
+        Err(e) => panic!("expected AuthenticationFailed({needle}), got {e:?}"),
+        Ok(_) => panic!("expected AuthenticationFailed({needle}), connected"),
     }
 }
 
@@ -1285,7 +1285,7 @@ async fn no_eap_leaves_before_the_gateway_authenticates() {
             ..Default::default()
         })
         .await;
-        retryable_before_auth(&o, needle);
+        unproven_in_every_try(&o, needle);
         assert_eq!(
             o.gateway.eap_seen_unauthenticated, 0,
             "{needle}: an EAP response was sent to an unauthenticated gateway"
@@ -1299,13 +1299,13 @@ async fn no_eap_leaves_before_the_gateway_authenticates() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn refusal_before_the_gateway_authenticates_restarts_and_stays_retryable() {
+async fn refusal_before_the_gateway_authenticates_restarts_and_is_never_a_final_rejection() {
     let o = run(Behaviour {
         first_auth_notify: Some(notify::AUTHENTICATION_FAILED),
         ..Default::default()
     })
     .await;
-    retryable_before_auth(&o, "IKE_AUTH refused: AUTHENTICATION_FAILED");
+    unproven_in_every_try(&o, "IKE_AUTH refused: AUTHENTICATION_FAILED");
     assert_eq!(o.gateway.init_count, MAX_ATTEMPTS);
     assert_eq!(o.gateway.deletes, 0);
 }

@@ -197,42 +197,60 @@ struct KeySlot {
     auth_token: Option<AuthTokenPush>,
 }
 
+/// How far the TLS session of a key is when it fails.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TlsStage {
+    /// The server's first TLS message has not arrived.
+    Opening,
+    Handshaking,
+    Done,
+}
+
+impl TlsStage {
+    fn of(tls: &ClientConnection) -> Self {
+        if !tls.is_handshaking() {
+            Self::Done
+        } else if tls.protocol_version().is_none() {
+            Self::Opening
+        } else {
+            Self::Handshaking
+        }
+    }
+}
+
 /// Maps a rustls failure.
 ///
-/// A certificate this client refuses, a connection its policy refuses, and an alert with
-/// which the server refuses our certificate are terminal: another attempt would offer the
-/// same credentials to the same server. During the first handshake none of these is
-/// proven to come from the real server, so an attacker on the path can end a connect this
-/// way; it could as well drop every packet. Any other failure while the handshake runs,
-/// such as a damaged record or a general alert, is retried.
-fn tls_error(e: rustls::Error, handshaking: bool) -> VpnError {
+/// A certificate this client refuses and a connection its policy refuses are terminal:
+/// another attempt would meet the same server. During the first handshake neither is proven
+/// to come from the real server, so an attacker on the path can end a connect this way.
+///
+/// An alert that refuses our certificate is authenticated only once the handshake is done.
+/// Before, it is an authentication failure that the session's rules may retry, and other
+/// remotes are still tried; and before the server's first message it says nothing, because
+/// the server has not seen our certificate. Any other failure while the handshake runs, such
+/// as a damaged record or a general alert, is retried.
+fn tls_error(e: rustls::Error, stage: TlsStage) -> VpnError {
     use rustls::AlertDescription as Alert;
-    let refused = match &e {
+    let unproven = format!("tls: {e} (before the server was authenticated)");
+    match e {
         rustls::Error::InvalidCertificate(_)
         | rustls::Error::PeerIncompatible(_)
-        | rustls::Error::NoCertificatesPresented => true,
-        rustls::Error::AlertReceived(alert) => {
-            !handshaking
-                || matches!(
-                    alert,
-                    Alert::BadCertificate
-                        | Alert::UnsupportedCertificate
-                        | Alert::CertificateRevoked
-                        | Alert::CertificateExpired
-                        | Alert::CertificateUnknown
-                        | Alert::UnknownCA
-                        | Alert::AccessDenied
-                        | Alert::CertificateRequired
-                )
+        | rustls::Error::NoCertificatesPresented => VpnError::Rejected(format!("tls: {e}")),
+        rustls::Error::AlertReceived(_) if stage == TlsStage::Done => {
+            VpnError::Rejected(format!("tls: {e}"))
         }
-        _ => false,
-    };
-    match (refused, handshaking) {
-        (true, _) => VpnError::Rejected(format!("tls: {e}")),
-        (false, true) => {
-            VpnError::Handshake(format!("tls: {e} (before the server was authenticated)"))
-        }
-        (false, false) => VpnError::Handshake(format!("tls: {e}")),
+        rustls::Error::AlertReceived(
+            Alert::BadCertificate
+            | Alert::UnsupportedCertificate
+            | Alert::CertificateRevoked
+            | Alert::CertificateExpired
+            | Alert::CertificateUnknown
+            | Alert::UnknownCA
+            | Alert::AccessDenied
+            | Alert::CertificateRequired,
+        ) if stage == TlsStage::Handshaking => VpnError::AuthenticationFailed(unproven),
+        _ if stage == TlsStage::Done => VpnError::Handshake(format!("tls: {e}")),
+        _ => VpnError::Handshake(unproven),
     }
 }
 
@@ -356,7 +374,7 @@ impl KeySlot {
         now: Instant,
     ) -> Result<Self, VpnError> {
         let tls = ClientConnection::new(config, ServerName::IpAddress(server.into()))
-            .map_err(|e| tls_error(e, false))?;
+            .map_err(|e| tls_error(e, TlsStage::Done))?;
         let mut reliable = Reliable::for_key(local_sid, key_id);
         let reset = match remote_sid {
             Some(sid) => {
@@ -432,11 +450,11 @@ impl KeySlot {
                 self.tls
                     .read_tls(&mut rd)
                     .map_err(|e| VpnError::Handshake(format!("tls read: {e}")))?;
-                let handshaking = self.tls.is_handshaking();
+                let stage = TlsStage::of(&self.tls);
                 let state = self
                     .tls
                     .process_new_packets()
-                    .map_err(|e| tls_error(e, handshaking))?;
+                    .map_err(|e| tls_error(e, stage))?;
                 if state.plaintext_bytes_to_read() > 0 {
                     authenticated = true;
                     self.read_plaintext(state.plaintext_bytes_to_read())?;
@@ -566,7 +584,7 @@ impl KeySlot {
     fn export_keys(&self) -> Result<KeyMaterial, VpnError> {
         self.tls
             .export_keying_material(Zeroizing::new([0u8; KEY_MATERIAL_LEN]), EKM_LABEL, None)
-            .map_err(|e| tls_error(e, false))
+            .map_err(|e| tls_error(e, TlsStage::Done))
     }
 
     fn handle_text(&mut self, text: &str, drops: &mut ControlDrops) -> Result<(), SlotError> {
@@ -1057,19 +1075,19 @@ impl ControlChannel {
     }
 
     /// Maps the server's `AUTH_FAILED`. During the first exchange it is a refusal.
-    /// Later, on a renegotiation, the token or the password stopped being accepted:
-    /// the tunnel is lost, and a fresh connect attempt starts over with the configured
-    /// password or a new prompt.
+    /// Later, on a renegotiation, a refused token loses the tunnel: a fresh connect attempt
+    /// starts over with the configured password or a new prompt. A refused password is an
+    /// authentication failure, which the session's rules may retry or not.
     fn auth_failed(&self, was_established: bool, reason: &str) -> VpnError {
         if !was_established {
             return VpnError::Rejected(format!("server: AUTH_FAILED{reason}"));
         }
         let newest = self.pending.as_ref().unwrap_or(&self.current);
-        VpnError::TunnelLost(if newest.sent_token {
-            "auth-token rejected".into()
+        if newest.sent_token {
+            VpnError::TunnelLost("auth-token rejected".into())
         } else {
-            "credentials rejected on renegotiation".into()
-        })
+            VpnError::AuthenticationFailed("credentials rejected on renegotiation".into())
+        }
     }
 
     /// Next datagram to send at `now`; call until `None`. Also retries `PUSH_REQUEST`.

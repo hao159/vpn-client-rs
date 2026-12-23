@@ -81,13 +81,13 @@ fn a_refused_token_on_renegotiation_loses_the_tunnel() {
 }
 
 #[test]
-fn refused_credentials_on_renegotiation_lose_the_tunnel() {
+fn refused_credentials_on_renegotiation_are_an_authentication_failure() {
     let (mut c, mut s, t0) = established_with_auth(|_| {});
     s.auth.as_mut().unwrap().password = "changed".into();
     s.start_renegotiation();
     let err = exchange(&mut c, &mut s, t0).unwrap_err();
     assert!(
-        matches!(&err, VpnError::TunnelLost(m) if m == "credentials rejected on renegotiation"),
+        matches!(&err, VpnError::AuthenticationFailed(m) if m == "credentials rejected on renegotiation"),
         "{err:?}"
     );
     // Without a token, the renegotiation resent the password.

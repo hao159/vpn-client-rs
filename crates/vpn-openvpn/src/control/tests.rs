@@ -412,18 +412,36 @@ fn a_general_alert_during_the_handshake_is_retryable() {
 }
 
 /// bad_certificate, unsupported, revoked, expired, unknown, unknown_ca, access_denied and
-/// certificate_required: the server refused our certificate.
+/// certificate_required would refuse our certificate. In answer to the ClientHello, which
+/// carries none, anyone on the path can have sent them.
 #[test]
-fn an_alert_about_our_certificate_is_final() {
+fn an_alert_before_the_server_hello_is_retryable() {
     for alert in [42, 43, 44, 45, 46, 48, 49, 116] {
-        expect_rejected(error_after_alert(alert), "alert");
+        let err = error_after_alert(alert);
+        assert!(matches!(err, VpnError::Handshake(_)), "{alert}: {err:?}");
     }
+}
+
+#[test]
+fn an_alert_about_our_certificate_is_an_authentication_failure_until_it_is_authenticated() {
+    let refused = || rustls::Error::AlertReceived(rustls::AlertDescription::CertificateRevoked);
+    let during = tls_error(refused(), TlsStage::Handshaking);
+    assert!(matches!(during, VpnError::AuthenticationFailed(_)));
+    let after = tls_error(refused(), TlsStage::Done);
+    assert!(matches!(after, VpnError::Rejected(_)));
+    // A certificate of the server that we refuse stays final.
+    let server = rustls::Error::InvalidCertificate(rustls::CertificateError::Revoked);
+    let ours = tls_error(server, TlsStage::Handshaking);
+    assert!(matches!(ours, VpnError::Rejected(_)));
 }
 
 #[test]
 fn alert_after_the_handshake_stays_terminal() {
     let alert = rustls::Error::AlertReceived(rustls::AlertDescription::HandshakeFailure);
-    assert!(matches!(tls_error(alert, false), VpnError::Rejected(_)));
+    assert!(matches!(
+        tls_error(alert, TlsStage::Done),
+        VpnError::Rejected(_)
+    ));
 }
 
 const SEC: Duration = Duration::from_secs(1);

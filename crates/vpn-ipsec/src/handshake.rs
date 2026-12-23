@@ -1392,6 +1392,7 @@ pub(crate) async fn establish_child(
         .map_err(|e| VpnError::Config(format!("gateway_id: {e}")))?;
     let budget = ex.deadline().saturating_duration_since(Instant::now());
     let mut last: Option<VpnError> = None;
+    let mut refused = 0;
     for attempt in 1..=MAX_ATTEMPTS {
         let mut init = InitExchange::new(gateway, &rng)?;
         let mut note: Option<String> = None;
@@ -1522,6 +1523,7 @@ pub(crate) async fn establish_child(
                 }
                 Ok(AuthStep::Failed(Failure::Unauthenticated(e))) => {
                     tracing::debug!(error = %e, "IKE_AUTH failed before the gateway authenticated; restarting");
+                    refused += usize::from(matches!(e, VpnError::Rejected(_)));
                     last = Some(e);
                     break;
                 }
@@ -1556,10 +1558,16 @@ pub(crate) async fn establish_child(
         }
     }
     // Every recorded failure came before the gateway authenticated, so an on-path
-    // attacker could have forged it: the session may still retry, keeping the reason.
+    // attacker could have forged it: the session may still retry, keeping the reason. If
+    // every try ended that way, the session's rules decide whether it does.
     Err(match last {
         Some(VpnError::Rejected(why)) => {
-            VpnError::Handshake(format!("{why} (before the gateway authenticated)"))
+            let why = format!("{why} (before the gateway authenticated)");
+            if refused == MAX_ATTEMPTS {
+                VpnError::AuthenticationFailed(why)
+            } else {
+                VpnError::Handshake(why)
+            }
         }
         Some(e) => e,
         None => VpnError::Handshake("IKEv2 handshake failed".into()),

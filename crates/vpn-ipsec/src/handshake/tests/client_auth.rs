@@ -118,7 +118,7 @@ async fn eap_tls_still_needs_the_gateway_certificate_first() {
             eap_tls,
         )
         .await;
-        assert!(matches!(o.result, Err(VpnError::Handshake(_))));
+        assert!(matches!(o.result, Err(VpnError::AuthenticationFailed(_))));
         assert_eq!(o.gateway.eap_seen_unauthenticated, 0);
     }
 }
@@ -184,7 +184,7 @@ async fn a_gateway_that_does_not_prove_the_pre_shared_key_is_refused() {
     ] {
         let o = run_as(b, psk).await;
         assert!(
-            matches!(o.result, Err(VpnError::Handshake(_))),
+            matches!(o.result, Err(VpnError::AuthenticationFailed(_))),
             "{:?}",
             o.result.err()
         );

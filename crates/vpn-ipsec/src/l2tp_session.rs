@@ -643,7 +643,9 @@ impl Data {
     ) -> Result<Option<Stop>, VpnError> {
         let incoming = match self.call.receive(payload) {
             Ok(incoming) => incoming,
-            Err(e) if self.call.phase() == Phase::Closed => return Err(call_error(e)),
+            Err(e) if self.call.phase() == Phase::Closed => {
+                return Err(VpnError::TunnelLost(call_error(e).to_string()));
+            }
             Err(e) => {
                 // A malformed or misaddressed payload does not end an open call.
                 tracing::debug!(error = ?e, "L2TP payload dropped");

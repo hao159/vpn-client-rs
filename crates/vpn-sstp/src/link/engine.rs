@@ -210,7 +210,10 @@ impl VpnEngine for SstpEngine {
                         | std::io::ErrorKind::ConnectionReset
                         | std::io::ErrorKind::ConnectionAborted
                         | std::io::ErrorKind::BrokenPipe
-                        | std::io::ErrorKind::TimedOut => VpnError::Handshake("SSTP negotiation interrupted".into()),
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::HostUnreachable
+                        | std::io::ErrorKind::NetworkUnreachable
+                        | std::io::ErrorKind::NetworkDown => VpnError::Handshake("SSTP negotiation interrupted".into()),
                         std::io::ErrorKind::Unsupported => VpnError::Rejected(unsupported.into()),
                         std::io::ErrorKind::PermissionDenied => VpnError::Rejected(format!("SSTP: {err}")),
                         _ => VpnError::Rejected(match crate::https::tls_refusal(&err) {

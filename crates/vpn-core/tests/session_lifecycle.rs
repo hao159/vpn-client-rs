@@ -963,6 +963,8 @@ enum Step {
     Up(Duration, Loss),
     Fail,
     Refuse,
+    /// Neither side could prove itself, which someone on the path can also cause.
+    Unproven,
     /// The attempt never completes.
     Hang,
 }
@@ -972,6 +974,8 @@ enum Loss {
     Network,
     ServerClosed,
     Refused,
+    Password,
+    Socket,
 }
 
 /// Runs one [`Step`] per attempt; attempts after the last one get a tunnel that stays up.
@@ -1010,6 +1014,9 @@ impl VpnEngine for ScriptedMock {
             Some(Step::Up(lived, loss)) => (lived, loss),
             Some(Step::Fail) => return Err(VpnError::Handshake("no answer".into())),
             Some(Step::Refuse) => return Err(VpnError::Rejected("bad password".into())),
+            Some(Step::Unproven) => {
+                return Err(VpnError::AuthenticationFailed("no proof".into()));
+            }
             Some(Step::Hang) => std::future::pending().await,
         };
         let mut tunnel = self.inner.connect(ctx).await?;
@@ -1023,6 +1030,11 @@ impl VpnEngine for ScriptedMock {
                         Loss::Network => VpnError::TunnelLost("link down".into()),
                         Loss::ServerClosed => VpnError::ServerClosed("bye".into()),
                         Loss::Refused => VpnError::Rejected("access revoked".into()),
+                        Loss::Password => VpnError::AuthenticationFailed("changed".into()),
+                        Loss::Socket => std::io::Error::from(
+                            std::io::ErrorKind::PermissionDenied,
+                        )
+                        .into(),
                     })
                 }
             }
@@ -1139,6 +1151,12 @@ async fn a_recovery_stops_for_each_reason_and_names_it() {
             RecoveryStop::ServerClosed,
             0,
         ),
+        (vec![lost, Step::Unproven], RecoveryStop::Refused, 0),
+        (
+            vec![Step::Up(LONG, Loss::Password)],
+            RecoveryStop::Refused,
+            0,
+        ),
         (
             vec![lost, Step::Fail, Step::Fail, Step::Fail],
             RecoveryStop::AttemptsExhausted,
@@ -1176,6 +1194,54 @@ async fn tunnels_lost_at_once_use_up_the_attempts() {
     let lasting = Step::Up(LONG, Loss::Network);
     let (events, _, end) = recover([lasting; 6], exact_policy()).await;
     assert_eq!((end, stop_cause(&events)), (SessionState::Connected, None));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_policy_without_delays_still_gives_up() {
+    let mut policy = exact_policy();
+    policy.initial_backoff = Duration::ZERO;
+    policy.max_backoff = Duration::ZERO;
+    let flap = Step::Up(Duration::from_millis(10), Loss::Network);
+    let (events, _, end) = recover([flap; 50], policy).await;
+    assert_eq!(end, SessionState::Failed);
+    assert_eq!(stop_cause(&events), Some(RecoveryStop::AttemptsExhausted));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_endless_time_limit_is_no_limit() {
+    let mut policy = exact_policy();
+    policy.timeout = Some(Duration::MAX);
+    let (events, _, end) = recover([Step::Up(LONG, Loss::Network), Step::Fail], policy).await;
+    assert_eq!((end, stop_cause(&events)), (SessionState::Connected, None));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_socket_error_of_an_established_tunnel_is_a_loss() {
+    let (events, _, end) = recover([Step::Up(LONG, Loss::Socket)], exact_policy()).await;
+    assert_eq!((end, stop_cause(&events)), (SessionState::Connected, None));
+}
+
+/// Sessions with only a `ReconnectPolicy` keep retrying what may be forged.
+#[tokio::test(start_paused = true)]
+async fn an_unproven_peer_is_retried_without_a_recovery_policy() {
+    let steps = [
+        Step::Unproven,
+        Step::Up(LONG, Loss::Password),
+        Step::Unproven,
+    ];
+    let engine = ScriptedMock::new(steps);
+    let mut opts = SessionOptions::default();
+    opts.reconnect.max_attempts = 3;
+    let session = TunnelSession::connect_managed(
+        Arc::clone(&engine) as Arc<dyn VpnEngine>,
+        opts,
+        Arc::new(KeepPackets::default()),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(LONG * 2).await;
+    assert_eq!(session.state(), SessionState::Connected);
+    session.disconnect().await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]

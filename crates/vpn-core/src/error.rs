@@ -29,6 +29,14 @@ pub enum VpnError {
     /// `AUTH_FAILED`, a rejected certificate or a refused pushed option). Never retried.
     #[error("connection rejected: {0}")]
     Rejected(String),
+    /// Authentication failed in a way that another attempt could still change: an IKE
+    /// gateway did not prove its identity, or refused ours, in every try of a connect, which
+    /// someone on the path can also cause; or an OpenVPN server refused the password when an
+    /// established session renewed its keys. A session with a
+    /// [`RecoveryPolicy`](crate::RecoveryPolicy) does not retry it; the other sessions treat
+    /// it as they do [`Self::Handshake`] and [`Self::TunnelLost`].
+    #[error("authentication failed: {0}")]
+    AuthenticationFailed(String),
     /// The engine failed.
     #[error("engine failure: {0}")]
     Engine(String),
