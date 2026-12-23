@@ -44,6 +44,8 @@ State of 2026-12-22, commit `1da527f`. No open risk is known that must block a r
 | A8 | MS-CHAPv2 can be broken offline | High | The tunnel around it must be broken first | Only inside a verified tunnel; an opt-in in SSTP and L2TP |
 | A9 | Everyone who knows an IKE pre-shared key can pose as the gateway | High | Knowledge of the key | Explicit opt-in with a warning. Certificates are the default |
 
+| A10 | The userspace TCP stack (smoltcp) has three open defects at the pinned revision, [#1234](https://github.com/smoltcp-rs/smoltcp/issues/1234), [#1275](https://github.com/smoltcp-rs/smoltcp/issues/1275), [#1276](https://github.com/smoltcp-rs/smoltcp/issues/1276) | Low, availability | A peer inside the tunnel, or plain packet loss | None damages or leaks data. A connection whose FIN was lost ends after 130 s. Uploads are slower after a loss. [ADR 0003](../../docs/adr/0003-smoltcp-userspace-stack.md) says why there is no fork |
+
 ### Open, not security
 
 - WireGuard and IPsec serve incoming packets first and have no guaranteed turn for outgoing ones. Over UDP the receive buffer limits the effect. It is part of the performance work.
