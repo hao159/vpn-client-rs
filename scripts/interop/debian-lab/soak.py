@@ -11,7 +11,7 @@ of this host. The other faults restart one VPN server at a time. DIR gets the ra
 - no tunnel was lost outside the time of a fault that explains it,
 - every lost tunnel came back, and no TCP transfer failed on a tunnel that was up,
 - the sessions of each stage left no file, socket or task behind,
-- memory did not keep growing in the longest stage, and
+- the memory in use did not keep growing in the longest stage, and
 - no server still holds a session afterwards.
 """
 
@@ -58,7 +58,8 @@ WRITABLE = "mount -o remount,rw /proc/sys"
 LEFT = {
     "openvpn": "cat /run/openvpn-server/status-vpnrs-*.log | grep -c '^CLIENT_LIST' || true",
     "strongswan": "swanctl --list-sas | grep -c ESTABLISHED || true",
-    "libreswan": "ipsec status | grep -c 'ESTABLISHED_IKE_SA' || true",
+    # The times its SAs were made, one a line; see `held`.
+    "libreswan": "ipsec trafficstatus | grep -o 'add_time=[0-9]*' | cut -d= -f2",
     "l2tp": "ls /sys/class/net | grep -c '^ppp' || true",
     "softether": "export LD_LIBRARY_PATH=/opt/vpnrs-softether; /opt/vpnrs-softether/vpncmd 127.0.0.1:5555 /SERVER "
                  "/ADMINHUB:VPNRS /CMD SessionList < /etc/vpnrs/softether-admin | grep -cE 'SID-VPNRS-(SSTP|OPENVPN)' || true",
@@ -176,8 +177,9 @@ class Run:
             event = json.loads(line[5:])
             self.add(event)
             if event["kind"] == "baseline":
-                self.inside("nft flush chain ip path out; "
-                            "nft add rule ip path out oifname eth0 masquerade random")
+                # In one step: a flow that starts between the two would stay untranslated.
+                self.inside("nft 'flush chain ip path out; "
+                            "add rule ip path out oifname eth0 masquerade random'")
                 faults.start()
             if event["kind"] == "stage_begin":
                 self.no_faults_from = event["t"] + event["seconds"] - min(GRACE + 130, event["seconds"] / 3)
@@ -189,11 +191,25 @@ class Run:
             faults.join(180)
         return self.judge(code, list(other))
 
+    def held(self, server, made):
+        """Splits SAs made at the times `made` into those of a session that ended in peace and
+        those the client could not delete, because it lost them while the server was out of
+        reach. Libreswan does not probe an SA that the same client has replaced, and a client
+        with a shared key must not claim to be the only one, so those stay until they expire."""
+        lost = [e["t"] for e in self.events if e["kind"] == "lost"
+                and e["session"].split("-", 1)[1].startswith(server)]
+        abandoned = sum(any(t < at for at in lost) for t in made)
+        return len(made) - abandoned, abandoned
+
     def judge(self, code, other):
         time.sleep(self.args.settle)
-        left = {}
+        left, abandoned = {}, 0
         for server, command in LEFT.items():
-            left[server] = int((on(server, command, check=False).strip() or "0").splitlines()[-1])
+            answer = on(server, command, check=False).split()
+            if server == "libreswan":
+                left[server], abandoned = self.held(server, [int(made) for made in answer])
+            else:
+                left[server] = int(answer[-1]) if answer else 0
         of = lambda kind: [e for e in self.events if e["kind"] == kind]
         lost, planned, unexpected = of("lost"), collections.Counter(), []
         for event in lost:
@@ -213,7 +229,7 @@ class Run:
         growth = None
         if spans:
             length, begin, _ = max(spans)
-            memory = lambda a, b: [e["rss_kib"] for e in of("sample")
+            memory = lambda a, b: [e["heap_kib"] for e in of("sample")
                                    if begin + a * length <= e["t"] <= begin + b * length]
             early, late = memory(0.1, 0.3), memory(0.8, 1.0)
             if early and late:
@@ -226,7 +242,8 @@ class Run:
             "no TCP failure without a fault": not failed,
             "every fault was caused": self.faults != [] and not any("error" in f for f in self.faults),
             "each stage left nothing behind": bool(ends) and all(e["clean"] for e in ends),
-            "memory is stable": growth is not None and growth < 8192,
+            # With 64 sessions the median moves by about 1 MiB between two spans on its own.
+            "memory is stable": growth is not None and growth < 2048,
             "servers hold no session": not any(left.values()),
         }
         summary = {
@@ -241,7 +258,8 @@ class Run:
             "stopped": stopped[:20], "tcp_failed_without_fault": failed[:20],
             "connect_failed": collections.Counter(e["reason"] for e in of("connect_failed")).most_common(20),
             "downtime_s": {"median": statistics.median(downtime), "max": downtime[-1]} if downtime else None,
-            "memory_growth_kib": growth, "faults": len(self.faults), "sessions_left_on_servers": left,
+            "heap_growth_kib": growth, "faults": len(self.faults), "sessions_left_on_servers": left,
+            "abandoned_on_libreswan": abandoned,
             "output_tail": other[-20:] if code else [],
         }
         (self.out / "summary.json").write_text(json.dumps(summary, indent=1, default=str))

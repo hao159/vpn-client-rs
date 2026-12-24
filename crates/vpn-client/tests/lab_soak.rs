@@ -4,10 +4,12 @@
 //!
 //! It runs stages of rising size (`VPNRS_SOAK_STAGES`, e.g. `11:7200,16:14400`), each with
 //! new sessions. After each one it closes them and reports what is left.
+#![allow(unsafe_code, reason = "a counting allocator cannot do without")]
 
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use tokio::time::{sleep, timeout};
@@ -19,6 +21,31 @@ use vpn_client::{
 #[allow(dead_code, reason = "each lab uses its own part")]
 mod lab_traffic;
 use lab_traffic::{nonce, tcp_echo, udp_echo_once};
+
+/// Counts the bytes in use. The resident size cannot tell a leak from memory that the
+/// system's allocator keeps for later.
+struct Counting;
+
+static IN_USE: AtomicUsize = AtomicUsize::new(0);
+
+// SAFETY: every call goes to the system's allocator unchanged.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let p = unsafe { System.alloc(layout) };
+        if !p.is_null() {
+            IN_USE.fetch_add(layout.size(), Relaxed);
+        }
+        p
+    }
+
+    unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(p, layout) };
+        IN_USE.fetch_sub(layout.size(), Relaxed);
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
 
 const PROFILES_ENV: &str = "VPNRS_DEBIAN_PROFILES";
 const SSH_CONFIG_ENV: &str = "VPNRS_DEBIAN_SSH_CONFIG";
@@ -108,8 +135,9 @@ fn resources() -> (usize, usize, u64, String) {
         .num_alive_tasks();
     let rss = field("VmRSS:");
     let text = format!(
-        "\"rss_kib\":{rss},\"cpu_s\":{:.2},\"threads\":{},\"fds\":{},\"sockets\":{sockets},\
+        "\"rss_kib\":{rss},\"heap_kib\":{},\"cpu_s\":{:.2},\"threads\":{},\"fds\":{},\"sockets\":{sockets},\
          \"tasks\":{tasks},\"interfaces\":{interfaces},\"routes\":{routes}",
+        IN_USE.load(Relaxed) / 1024,
         ticks as f64 / 100.0,
         field("Threads:"),
         links.len(),
