@@ -420,7 +420,7 @@ impl Peer {
             exchange::MAIN if header.cookie_r == [0; 8] => self.on_offer(&header, first, body),
             exchange::MAIN if !header.encrypted => self.on_key_exchange(first, body),
             exchange::MAIN => self.on_identity(&header, first, body),
-            exchange::QUICK => self.on_quick(header.message_id, first, body),
+            exchange::QUICK => self.on_quick(&header, first, body),
             exchange::INFORMATIONAL => self.on_informational(&header, first, body),
             other => panic!("exchange {other}"),
         }
@@ -609,8 +609,14 @@ impl Peer {
         Some(message)
     }
 
-    fn on_quick(&mut self, id: u32, first: u8, body: &[u8]) -> Option<Vec<u8>> {
-        let sa = self.sa.as_ref().unwrap();
+    fn on_quick(&mut self, header: &Header, first: u8, body: &[u8]) -> Option<Vec<u8>> {
+        let id = header.message_id;
+        // The client may repeat a message of the SA that it has just replaced.
+        let sa = [&self.sa, &self.previous]
+            .into_iter()
+            .flatten()
+            .find(|sa| (sa.cookie_i, sa.cookie_r) == (header.cookie_i, header.cookie_r))
+            .expect("a quick mode under an ISAKMP SA of ours");
         if let Some(offer) = self.offer.take_if(|o| o.message_id == id) {
             let Answer::Done(agreement, last) = offer.on_message(sa, first, body) else {
                 panic!("the client's answer is unusable");
