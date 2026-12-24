@@ -1,10 +1,10 @@
-//! An isolated first-child policy for L2TP/IPsec. Not an IKE engine. The
-//! socket driver, its virtual-address profile and its rekeys never use this.
+//! The child policy for L2TP/IPsec: the first child, and the selectors its rekeys must
+//! keep. Not an IKE engine; virtual-address profiles never use this.
 //! The caller must first verify the gateway certificate and signature, run
 //! EAP, and retain the authenticated transcript. Addresses may differ from ours only on
 //! a side NAT detection found translated; no port migration.
 
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
 use std::num::NonZeroU16;
 
 use crate::auth;
@@ -16,10 +16,12 @@ use crate::wire::{Header, Notify, Payload, TrafficSelector, exchange, flags};
 
 // RFC 7296 §§1.3.1, 3.10.1. This status has no protocol, SPI or data.
 pub(crate) const USE_TRANSPORT_MODE: u16 = 16391;
+/// The IP protocol number of UDP.
+const UDP: u8 = 17;
 
 pub(crate) fn selector(endpoint: SocketAddrV4) -> TrafficSelector {
     TrafficSelector {
-        ip_protocol: 17,
+        ip_protocol: UDP,
         start_port: endpoint.port(),
         end_port: endpoint.port(),
         start: (*endpoint.ip()).into(),
@@ -56,6 +58,39 @@ pub(crate) fn names(found: &[TrafficSelector], ours: SocketAddrV4, translated: b
                     end: ts.start,
                     ..selector(ours)
                 })
+}
+
+/// The selector of the UDP endpoint `ours` as the gateway names it, when one of `offered`
+/// covers it; what else it offers is left out (RFC 7296 §2.9). strongSwan rekeys with the
+/// selectors of its configuration, such as every UDP port of the client, rather than the
+/// negotiated ones. With `translated` the gateway may name that host by another address,
+/// as in [`names`]. Then only a single host counts, and only one: neither a range nor a
+/// choice of hosts says which address the gateway means.
+pub(crate) fn narrow(
+    offered: &[TrafficSelector],
+    ours: SocketAddrV4,
+    translated: bool,
+) -> Option<TrafficSelector> {
+    let udp = |ts: &&TrafficSelector| {
+        matches!(ts.ip_protocol, 0 | UDP) && (ts.start_port..=ts.end_port).contains(&ours.port())
+    };
+    let ip = IpAddr::V4(*ours.ip());
+    let mut offered = offered
+        .iter()
+        .filter(udp)
+        .filter(|ts| ts.start.is_ipv4() && ts.end.is_ipv4());
+    if !translated {
+        return offered
+            .any(|ts| ts.start <= ip && ip <= ts.end)
+            .then(|| selector(ours));
+    }
+    let mut hosts = offered.filter(|ts| ts.start == ts.end).map(|ts| ts.start);
+    let host = hosts.next()?;
+    hosts.all(|h| h == host).then(|| TrafficSelector {
+        start: host,
+        end: host,
+        ..selector(ours)
+    })
 }
 
 /// One fixed pair of IPv4 hosts, with the responder on UDP/1701 (RFC 3193).

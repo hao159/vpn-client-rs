@@ -52,6 +52,8 @@ child='children {
                 local_ts = dynamic[udp/1701]
                 remote_ts = dynamic[udp]
                 esp_proposals = default
+                # Often, so that a run of minutes crosses it; after 110 % the SA is gone.
+                rekey_time = 5m
             }
         }'
 (umask 077; cat > /etc/swanctl/conf.d/vpnrs.conf <<CONF

@@ -199,17 +199,34 @@ impl ChildKind {
         let _ = reply;
     }
 
-    /// Whether a CREATE_CHILD_SA message for this child keeps its mode and selectors:
-    /// always for a tunnel, whose selectors a rekey may narrow; for a transport child,
-    /// one `USE_TRANSPORT_MODE` and exactly its UDP flow. `ours` says we started the
-    /// exchange, so its TSi is our side.
-    fn kept(self, payloads: &[Payload], ours: bool) -> bool {
+    /// Narrows the selectors of the gateway's CHILD SA rekey `req`, whose TSi is its own
+    /// side, to the ones this child keeps; the answer repeats them. A tunnel takes them as
+    /// offered. A transport child takes only its UDP flow: false when `payloads` do not
+    /// ask for transport mode or do not cover that flow.
+    fn narrow(self, payloads: &[Payload], req: &mut rekey::ChildRekey) -> bool {
         #[cfg(feature = "l2tp")]
         if let ChildKind::Transport { local, remote, nat } = self {
-            let mode = payloads
-                .iter()
-                .filter(|p| matches!(p, Payload::Notify(n) if n.kind == crate::l2tp_policy::USE_TRANSPORT_MODE))
-                .collect::<Vec<_>>();
+            use crate::l2tp_policy::narrow;
+            let (Some(tsi), Some(tsr)) = (
+                narrow(&req.tsi, remote, nat.peer),
+                narrow(&req.tsr, local, nat.local),
+            ) else {
+                return false;
+            };
+            req.tsi = vec![tsi];
+            req.tsr = vec![tsr];
+            return asks_transport_once(payloads);
+        }
+        let _ = (payloads, req);
+        true
+    }
+
+    /// Whether the answer to our CHILD SA rekey keeps the child's mode and selectors:
+    /// always for a tunnel, whose selectors a rekey may narrow; for a transport child,
+    /// one `USE_TRANSPORT_MODE` and exactly its UDP flow, with our side as TSi.
+    fn kept(self, payloads: &[Payload]) -> bool {
+        #[cfg(feature = "l2tp")]
+        if let ChildKind::Transport { local, remote, nat } = self {
             let selectors = |endpoint, translated, tsi: bool| {
                 let found = payloads
                     .iter()
@@ -220,11 +237,11 @@ impl ChildKind {
                     .collect::<Vec<_>>();
                 matches!(found[..], [ts] if crate::l2tp_policy::names(ts, endpoint, translated))
             };
-            return mode == [&transport_mode()]
-                && selectors(local, nat.local, ours)
-                && selectors(remote, nat.peer, !ours);
+            return asks_transport_once(payloads)
+                && selectors(local, nat.local, true)
+                && selectors(remote, nat.peer, false);
         }
-        let _ = (payloads, ours);
+        let _ = payloads;
         true
     }
 }
@@ -236,6 +253,18 @@ fn transport_mode() -> Payload {
         crate::l2tp_policy::USE_TRANSPORT_MODE,
         Vec::new(),
     ))
+}
+
+/// Exactly one `USE_TRANSPORT_MODE`, and an empty one.
+#[cfg(feature = "l2tp")]
+fn asks_transport_once(payloads: &[Payload]) -> bool {
+    let modes: Vec<_> = payloads
+        .iter()
+        .filter(
+            |p| matches!(p, Payload::Notify(n) if n.kind == crate::l2tp_policy::USE_TRANSPORT_MODE),
+        )
+        .collect();
+    modes == [&transport_mode()]
 }
 
 /// Everything [`run`] needs.
@@ -1178,7 +1207,7 @@ impl State {
         }
         match request {
             Request::NewChild => Err(Refusal::NoAdditionalSas),
-            Request::Child(req) => {
+            Request::Child(mut req) => {
                 if req.spi != self.child.esp.outbound_spi() {
                     let replaced = [&self.previous_child, &self.redundant_child]
                         .into_iter()
@@ -1190,8 +1219,7 @@ impl State {
                         Refusal::ChildNotFound(req.spi)
                     });
                 }
-                // The gateway's TSi is its own side.
-                if !self.kind.kept(payloads, false) {
+                if !self.kind.narrow(payloads, &mut req) {
                     tracing::debug!("gateway CHILD SA rekey changes the transport child; refused");
                     return Err(Refusal::NoProposal);
                 }
@@ -1342,7 +1370,7 @@ impl State {
         let target = offer.rekeyed;
         let result =
             rekey::complete_child(&mut offer, self.context(slot), payloads).and_then(|done| {
-                if self.kind.kept(payloads, true) {
+                if self.kind.kept(payloads) {
                     Ok(done)
                 } else {
                     Err(Declined::Malformed("transport mode or selectors not kept"))

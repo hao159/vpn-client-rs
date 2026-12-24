@@ -51,7 +51,8 @@ pub(crate) struct ChildRekey {
     pub(crate) ni: Vec<u8>,
     /// The gateway's key exchange, for PFS.
     pub(crate) ke: Option<KePayload>,
-    /// The traffic selectors, echoed in the response. TSi is the gateway's side.
+    /// The traffic selectors, echoed in the response once the caller narrowed them. TSi is
+    /// the gateway's side.
     pub(crate) tsi: Vec<TrafficSelector>,
     /// The traffic selectors of our side.
     pub(crate) tsr: Vec<TrafficSelector>,

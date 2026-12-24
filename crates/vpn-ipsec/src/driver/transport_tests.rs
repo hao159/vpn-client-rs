@@ -1508,16 +1508,26 @@ async fn a_gateway_rekey_changing_selectors_is_refused() {
     let mut r = rig(IDLE, Lifetimes::default()).await;
     let other_gateway = SocketAddrV4::new(*GATEWAY.ip(), GATEWAY.port() + 1);
     let other_client = SocketAddrV4::new(*CLIENT.ip(), CLIENT.port() + 1);
+    let tcp = TrafficSelector {
+        ip_protocol: 6,
+        ..any_ipv4()
+    };
+    let other_ports = TrafficSelector {
+        start_port: CLIENT.port() + 1,
+        ..any_ipv4()
+    };
+    let other_hosts = TrafficSelector {
+        start: Ipv4Addr::from_bits(GATEWAY.ip().to_bits() + 1).into(),
+        ..any_ipv4()
+    };
     // TSi is the gateway's side of its own request.
     let cases = [
         (vec![selector(other_gateway)], vec![selector(CLIENT)]),
         (vec![selector(GATEWAY)], vec![selector(other_client)]),
         (vec![selector(CLIENT)], vec![selector(GATEWAY)]),
-        (
-            vec![selector(GATEWAY), selector(other_gateway)],
-            vec![selector(CLIENT)],
-        ),
-        (vec![any_ipv4()], vec![any_ipv4()]),
+        (vec![any_ipv4()], vec![tcp]),
+        (vec![any_ipv4()], vec![other_ports]),
+        (vec![other_hosts], vec![any_ipv4()]),
     ];
     for (n, (tsi, tsr)) in (1u8..).zip(cases) {
         let mut request = transport_rekey_request(GATEWAY_SPI, [0xd1, 0, 0, n], &[0x55; 32], None);
@@ -1526,6 +1536,71 @@ async fn a_gateway_rekey_changing_selectors_is_refused() {
         assert_eq!(answer.payloads, vec![no_proposal()], "{tsi:?} {tsr:?}");
     }
     first_child_carries(&mut r, 0x61).await;
+}
+
+/// strongSwan rekeys with the selectors of its configuration, here every UDP port of the
+/// client. The answer narrows them to the one flow and never widens it.
+#[tokio::test(start_paused = true)]
+async fn a_gateway_rekey_with_wider_selectors_is_narrowed_to_the_flow() {
+    let other_gateway = SocketAddrV4::new(*GATEWAY.ip(), GATEWAY.port() + 1);
+    let every_port = |endpoint| TrafficSelector {
+        start_port: 0,
+        end_port: u16::MAX,
+        ..selector(endpoint)
+    };
+    let cases = [
+        (vec![selector(GATEWAY)], vec![every_port(CLIENT)]),
+        (
+            vec![selector(other_gateway), selector(GATEWAY)],
+            vec![selector(CLIENT)],
+        ),
+        (vec![any_ipv4()], vec![any_ipv4()]),
+    ];
+    for (tsi, tsr) in cases {
+        let mut r = rig(IDLE, Lifetimes::default()).await;
+        let mut request = transport_rekey_request(GATEWAY_SPI, [0xd1, 0, 0, 1], &[0x55; 32], None);
+        set_selectors(&mut request, &tsi, &tsr);
+        let p = r
+            .peer
+            .ask(exchange::CREATE_CHILD_SA, &request)
+            .await
+            .payloads;
+        assert!(p.contains(&mode_notify()), "{p:?}");
+        assert!(p.contains(&Payload::TsI(vec![selector(GATEWAY)])), "{p:?}");
+        assert!(p.contains(&Payload::TsR(vec![selector(CLIENT)])), "{p:?}");
+    }
+
+    // The same over a translated path, where the gateway knows the client by another
+    // address. A range of addresses would not say which one.
+    let seen = SocketAddrV4::new([203, 0, 113, 9].into(), CLIENT.port());
+    let nat = Nat {
+        local: true,
+        peer: false,
+    };
+    let mut r = rig_over(nat, IDLE, Lifetimes::default()).await;
+    r.peer.seen = [GATEWAY, seen];
+    let mut request = transport_rekey_request(GATEWAY_SPI, [0xd1, 0, 0, 1], &[0x55; 32], None);
+    let range = TrafficSelector {
+        end: Ipv4Addr::new(203, 0, 113, 10).into(),
+        ..every_port(seen)
+    };
+    let another = SocketAddrV4::new([198, 51, 100, 1].into(), CLIENT.port());
+    for unclear in [
+        vec![range],
+        vec![any_ipv4()],
+        vec![selector(another), selector(seen)],
+    ] {
+        set_selectors(&mut request, &[selector(GATEWAY)], &unclear);
+        let refused = r.peer.ask(exchange::CREATE_CHILD_SA, &request).await;
+        assert_eq!(refused.payloads, vec![no_proposal()], "{unclear:?}");
+    }
+    set_selectors(&mut request, &[selector(GATEWAY)], &[every_port(seen)]);
+    let answer = r.peer.ask(exchange::CREATE_CHILD_SA, &request).await;
+    assert!(
+        answer
+            .payloads
+            .contains(&Payload::TsR(vec![selector(seen)]))
+    );
 }
 
 /// Over a translated path the gateway names each side by the address it sees, and its UDP
