@@ -26,8 +26,9 @@
 //! session inside the old tunnel; this one reconnects. Anyone can forge that reset, so it
 //! only makes the client ask whether the server still has this session: it repeats message
 //! 0, without content. A receiver acknowledges every message it already has again, or a lost
-//! acknowledgement would stall the channel. Only when none comes within `hand-window` is
-//! the tunnel lost. A renegotiation would answer the same question, but it sends the
+//! acknowledgement would stall the channel. openvpn does so only on the key id it holds for
+//! current: after a renegotiation that only the server finished, a forged offer can cost the
+//! tunnel. Only when no acknowledgement comes within `hand-window` is the tunnel lost. A renegotiation would answer the same question, but it sends the
 //! password again, and a one-time password would end the session.
 
 use std::collections::VecDeque;
