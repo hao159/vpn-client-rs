@@ -45,6 +45,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- L2TP over IKEv2: a gateway may rekey the ESP SA with wider traffic selectors, as strongSwan does with those of its configuration. The client narrows them to its one UDP flow. It refused before, so the tunnel was lost and reconnected about every 66 minutes.
+- OpenVPN: when the server gives a session up because its renegotiation got no answer, the client notices and reconnects. It used the old key for up to an hour before, then passed no traffic for a minute. A forged packet cannot end the tunnel this way, and does not make the client send its password again.
+- OpenVPN over UDP: the client tells the server when it gives up a tunnel, so the server can assign the same address again.
 - OpenVPN: a server that sends data after it closed TLS no longer keeps the client in an endless loop.
 - TCP inside a tunnel: every connection has its own random source port and a sequence number from its own random seed. A host in the tunnel could compute those of later connections from three earlier ones.
 - A multicast, broadcast or unspecified tunnel address from a server is refused. It panicked the client.

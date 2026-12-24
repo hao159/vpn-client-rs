@@ -1007,9 +1007,12 @@ impl ControlChannel {
             }
             Some(sid) if sid != p.session_id => {
                 self.drops.foreign_session += 1;
+                if p.opcode == HARD_RESET_SERVER_V2 && p.key_id == 0 && p.message_id == Some(0) {
+                    self.on_new_server_session(now);
+                }
                 return Ok(false);
             }
-            Some(_) => {}
+            Some(_) => self.on_session_acks(&p.acks, now),
         }
         let known = self.slots().any(|s| s.key_id == p.key_id);
         if !known && !self.accepts_soft_reset(&p) {
@@ -1122,6 +1125,11 @@ impl ControlChannel {
                 p.encode(&mut out);
                 return self.auth.wrap(out).map(Some);
             }
+        }
+        if let Some(p) = self.poll_server_check(now) {
+            let mut out = Vec::with_capacity(128);
+            p.encode(&mut out);
+            return self.auth.wrap(out).map(Some);
         }
         Ok(None)
     }

@@ -19,6 +19,16 @@
 //! within `hand-window`, or whose exchange fails, is dropped and retried later while the
 //! current key stays in use; when that key's end of life passes without a successor the
 //! tunnel ends with `TunnelLost`, and a rebinding session reconnects.
+//!
+//! A server whose own renegotiation got no answer within its `hand-window` gives the whole
+//! session up: it keeps the old key for `tran-window`, ignores every control packet of that
+//! session and offers a new one with `HARD_RESET_SERVER_V2`. openvpn's client runs the new
+//! session inside the old tunnel; this one reconnects. Anyone can forge that reset, so it
+//! only makes the client ask whether the server still has this session: it repeats message
+//! 0, without content. A receiver acknowledges every message it already has again, or a lost
+//! acknowledgement would stall the channel. Only when none comes within `hand-window` is
+//! the tunnel lost. A renegotiation would answer the same question, but it sends the
+//! password again, and a one-time password would end the session.
 
 use std::collections::VecDeque;
 use std::fmt::Display;
@@ -28,13 +38,29 @@ use vpn_core::VpnError;
 
 use super::{ControlChannel, KeyMaterial, KeySlot, Phase};
 use crate::config::DEFAULT_RENEG_SEC;
-use crate::wire::{ControlPacket, SOFT_RESET_V1};
+use crate::wire::{CONTROL_V1, ControlPacket, SOFT_RESET_V1};
 
 /// openvpn `hand-window` default: a renegotiation must finish this long after it starts.
 pub(crate) const HAND_WINDOW: Duration = Duration::from_secs(60);
 /// openvpn `tran-window` default: a replaced key stays usable this long after the
 /// renegotiation that replaces it starts.
 pub(crate) const TRAN_WINDOW: Duration = Duration::from_secs(3600);
+
+/// Interval between two questions whether the server still has the session.
+const CHECK_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Whether the server still has this session, after it offered another one.
+#[derive(Debug, Clone, Copy)]
+enum ServerCheck {
+    Asking {
+        since: Instant,
+        next: Instant,
+    },
+    /// It has; offers before this time are ignored.
+    Answered {
+        until: Option<Instant>,
+    },
+}
 
 /// Renegotiation timers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,6 +130,7 @@ pub(super) struct Rekey {
     /// Key id and end of life of a lame duck whose control state was dropped after an
     /// exchange failure; its data keys stay until then.
     lame_duck_data: Option<(u8, Instant)>,
+    server_check: Option<ServerCheck>,
     events: VecDeque<KeyEvent>,
 }
 
@@ -116,6 +143,7 @@ impl Rekey {
             switch_at: None,
             not_before: None,
             lame_duck_data: None,
+            server_check: None,
             events: VecDeque::new(),
         }
     }
@@ -142,9 +170,58 @@ impl ControlChannel {
         self.open_slot(now)
     }
 
+    /// The server sent the first packet of another session: asks whether it still has this
+    /// one, at most once per `hand-window`.
+    pub(super) fn on_new_server_session(&mut self, now: Instant) {
+        let busy = match self.rekey.server_check {
+            None => false,
+            Some(ServerCheck::Asking { .. }) => true,
+            Some(ServerCheck::Answered { until }) => until.is_none_or(|t| now < t),
+        };
+        if busy || !self.is_established() {
+            return;
+        }
+        tracing::debug!("openvpn server offers another session; asking about this one");
+        self.rekey.server_check = Some(ServerCheck::Asking {
+            since: now,
+            next: now,
+        });
+    }
+
+    /// The server acknowledged `acks` in this session.
+    pub(super) fn on_session_acks(&mut self, acks: &[u32], now: Instant) {
+        if acks.contains(&0) && matches!(self.rekey.server_check, Some(ServerCheck::Asking { .. }))
+        {
+            self.rekey.server_check = Some(ServerCheck::Answered {
+                until: after(now, self.rekey.timers.hand_window),
+            });
+        }
+    }
+
+    /// The question whether the server still has this session, when it is due.
+    pub(super) fn poll_server_check(&mut self, now: Instant) -> Option<ControlPacket> {
+        let Some(ServerCheck::Asking { next, .. }) = &mut self.rekey.server_check else {
+            return None;
+        };
+        if *next > now {
+            return None;
+        }
+        *next = now + CHECK_INTERVAL;
+        Some(ControlPacket {
+            opcode: CONTROL_V1,
+            key_id: self.current.key_id,
+            session_id: self.local_sid,
+            acks: Vec::new(),
+            ack_session_id: None,
+            message_id: Some(0),
+            payload: Vec::new(),
+        })
+    }
+
     /// Runs the renegotiation timers: the send-key switch, lame-duck retirement, the
     /// `hand-window` deadline and the client's `reneg-sec` trigger. Fails with
-    /// `TunnelLost` when the current key's end of life passed without a successor.
+    /// `TunnelLost` when the current key's end of life passed without a successor, or when
+    /// the server no longer has this session.
     pub(crate) fn handle_timeout(&mut self, now: Instant) -> Result<(), VpnError> {
         if let Some((key_id, at)) = self.rekey.switch_at
             && at <= now
@@ -189,6 +266,13 @@ impl ControlChannel {
                     .into(),
             ));
         }
+        if let Some(ServerCheck::Asking { since, .. }) = self.rekey.server_check
+            && after(since, hand_window).is_some_and(|t| t <= now)
+        {
+            return Err(VpnError::TunnelLost(
+                "the server started another session and no longer answers this one".into(),
+            ));
+        }
         if self.rekey.reneg_at.is_some_and(|t| t <= now) {
             self.open_slot(now)?;
         }
@@ -207,6 +291,12 @@ impl ControlChannel {
                 .and_then(|s| after(s.opened, hand_window)),
             self.current.must_die,
             self.rekey.reneg_at,
+            match self.rekey.server_check {
+                Some(ServerCheck::Asking { since, next }) => {
+                    Some(after(since, hand_window).map_or(next, |t| t.min(next)))
+                }
+                _ => None,
+            },
         ]
         .into_iter()
         .flatten()

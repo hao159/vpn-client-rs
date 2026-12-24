@@ -1046,6 +1046,68 @@ fn retry_before_expiry_can_replace_the_key() {
     assert!(c.is_established());
 }
 
+/// The first packet of another session of the server, which anyone can forge.
+fn new_session() -> Vec<u8> {
+    raw(HARD_RESET_SERVER_V2, [0x11; 8], &[], None, Some(0))
+}
+
+/// A server that gave this session up after a renegotiation of its own got no answer keeps
+/// the data keys for an hour but answers nothing. The tunnel is lost after one hand-window,
+/// also when a renegotiation of ours was already waiting for an answer.
+#[test]
+fn a_server_that_moved_on_to_another_session_loses_the_tunnel() {
+    for waiting in [false, true] {
+        let (mut c, _, t0) = established_with(no_client_timer());
+        let start = t0 + HAND_WINDOW - SEC;
+        if waiting {
+            c.request_renegotiation(t0).unwrap();
+        }
+        c.handle_datagram(&new_session(), start).unwrap();
+        let mut asked = 0;
+        for i in 0..60 {
+            let now = start + i * SEC;
+            // The server repeats its offer; the first question still counts.
+            c.handle_datagram(&new_session(), now).unwrap();
+            c.handle_timeout(now).unwrap();
+            while let Some(d) = c.poll_transmit(now).unwrap() {
+                let p = ControlPacket::decode(&d).unwrap();
+                asked += u32::from(p.opcode == CONTROL_V1 && p.message_id == Some(0));
+            }
+        }
+        assert_eq!(asked, 30, "every other second");
+        let err = c.handle_timeout(start + HAND_WINDOW).unwrap_err();
+        assert!(
+            matches!(&err, VpnError::TunnelLost(m) if m.contains("another session")),
+            "{err:?}"
+        );
+    }
+}
+
+/// A forged reset costs one small packet per hand-window. It never ends the tunnel, not
+/// even with a server that answers no renegotiation, and never makes the client start one,
+/// which would send the password again.
+#[test]
+fn a_forged_server_reset_does_not_end_the_tunnel() {
+    let (mut c, mut s, t0) = established_with(no_client_timer());
+    s.ignore_renegotiation = true;
+    let mut sent = 0;
+    for i in 0..180 {
+        let now = t0 + i * SEC;
+        c.handle_datagram(&new_session(), now).unwrap();
+        assert_eq!(c.pending_key_id(), None);
+        c.handle_timeout(now).unwrap();
+        while let Some(d) = c.poll_transmit(now).unwrap() {
+            sent += 1;
+            s.handle(&d).unwrap();
+        }
+        while let Some(d) = s.poll_transmit(now) {
+            c.handle_datagram(&d, now).unwrap();
+        }
+    }
+    assert_eq!(sent, 3);
+    assert!(c.is_established());
+}
+
 /// After a failed attempt the packet-id trigger waits one hand-window too.
 #[test]
 fn packet_id_trigger_respects_the_retry_backoff() {

@@ -360,6 +360,11 @@ pub(crate) async fn run(params: DriverParams) -> vpn_core::Result<()> {
             break Err(e);
         }
     };
+    if matches!(result, Err(VpnError::TunnelLost(_))) {
+        // A server that still reads our data keys frees the address for the next connection;
+        // otherwise it may hand out another one, which ends a session that must keep its own.
+        st.notify_exit(&mut link);
+    }
     link.close().await;
     let drops = st.control.drops();
     tracing::debug!(
