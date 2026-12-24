@@ -44,8 +44,8 @@ repeatable benchmarks, and scripts for what cannot be tested here.
 | 6 | Independent review, fixes, review of the fixes | 1 to 3 | done by AI; a human review is open |
 | 7 | Benchmarks and the cause of the slower OpenVPN and WireGuard | 2 | done |
 | 8 | Full validation run and CI | 5, 6 | done on `ed31f9a` |
-| 9 | 24 hour soak in steps 11, 16, 32, 64 with faults and cleanup check | 8 | running since 2026-12-23 00:07, ends about 24 hours later |
-| 10 | Desktop scripts, AnyConnect proposal, reports, checklist, readiness | | desktop runs blocked; stability report and final readiness wait for 9 |
+| 9 | 24 hour soak in steps 11, 16, 32, 64 with faults and cleanup check | 8 | the run of 2026-12-23 failed 3 of 9 checks and found two library errors, both fixed; running again since 2026-12-24 05:16 PST |
+| 10 | Desktop scripts, AnyConnect proposal, reports, checklist, readiness | | desktop runs blocked; stability report of the failed run is written; final readiness waits for 9 |
 
 Benchmarks run before the soak: both load the same one-CPU servers.
 
