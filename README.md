@@ -4,7 +4,9 @@ vpn-client-rs is a Rust library for opening isolated VPN sessions inside an appl
 
 ## Status
 
-Experimental. The first release is [0.1.0](https://github.com/hao159/vpn-client-rs/releases/tag/v0.1.0), distributed as a git tag and a GitHub Release only (`publish = false`; nothing is on crates.io). Changes are listed in the [CHANGELOG](CHANGELOG.md).
+**Beta, not independently audited.** The security reviews so far were done by AI and do not replace a review by a professional person. Do not protect anything with it that you cannot afford to expose. Report a vulnerability [privately](SECURITY.md).
+
+The current release is the beta [0.2.0-beta.1](https://github.com/hao159/vpn-client-rs/releases/tag/v0.2.0-beta.1), distributed as a git tag and a GitHub Release only (`publish = false`; nothing is on crates.io). Changes are listed in the [CHANGELOG](CHANGELOG.md).
 
 `wireguard` is the default library feature. `openvpn`, `ipsec`, `l2tp`, `fortissl`, `sstp` and `anyconnect` are experimental non-default library features; the Fortinet IPsec options are experimental options of `ipsec`. Of the library features, only `wireguard` carries the 0.x API promise ([ADR 0009](docs/adr/0009-versioning-and-releases.md)).
 

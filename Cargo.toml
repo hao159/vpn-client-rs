@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0-beta.1"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT OR Apache-2.0"
@@ -11,14 +11,14 @@ repository = "https://github.com/hao159/vpn-client-rs"
 publish = false
 
 [workspace.dependencies]
-vpn-core = { path = "crates/vpn-core", version = "0.1.0" }
-vpn-netstack = { path = "crates/vpn-netstack", version = "0.1.0" }
-vpn-wireguard = { path = "crates/vpn-wireguard", version = "0.1.0" }
-vpn-openvpn = { path = "crates/vpn-openvpn", version = "0.1.0" }
-vpn-ipsec = { path = "crates/vpn-ipsec", version = "0.1.0" }
-vpn-fortissl = { path = "crates/vpn-fortissl", version = "0.1.0" }
-vpn-trust = { path = "crates/vpn-trust", version = "0.1.0" }
-vpn-client-rs = { path = "crates/vpn-client", version = "0.1.0" }
+vpn-core = { path = "crates/vpn-core", version = "0.2.0-beta.1" }
+vpn-netstack = { path = "crates/vpn-netstack", version = "0.2.0-beta.1" }
+vpn-wireguard = { path = "crates/vpn-wireguard", version = "0.2.0-beta.1" }
+vpn-openvpn = { path = "crates/vpn-openvpn", version = "0.2.0-beta.1" }
+vpn-ipsec = { path = "crates/vpn-ipsec", version = "0.2.0-beta.1" }
+vpn-fortissl = { path = "crates/vpn-fortissl", version = "0.2.0-beta.1" }
+vpn-trust = { path = "crates/vpn-trust", version = "0.2.0-beta.1" }
+vpn-client-rs = { path = "crates/vpn-client", version = "0.2.0-beta.1" }
 aes = { version = "0.9", features = ["zeroize"] }
 async-trait = "0.1.92"
 base64 = "0.22"

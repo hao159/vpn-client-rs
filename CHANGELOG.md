@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.0-beta.1] - 2026-12-25
+
+**This beta has not been independently audited.** Its security reviews were done by AI and do not replace a review by a professional person. Do not protect anything with it that you cannot afford to expose, and report vulnerabilities [privately](https://github.com/hao159/vpn-client-rs/security/policy).
+
+New are L2TP/IPsec, OpenVPN over TCP, a reconnect policy, certificate revocation lists and named opt-ins for old mechanisms. Read "Changed" before you update: it names a breaking change to profiles, and trust and defaults became stricter. On Linux, 11 to 64 sessions at once ran for [24 hours](https://github.com/hao159/vpn-client-rs/blob/v0.2.0-beta.1/plans/reports/261225-0524-stability-24h.md) against stock Debian servers with 70 planned faults, and every lost tunnel came back.
+
+Known limits:
+
+- macOS and Windows are tested in CI only, not on real machines.
+- A beta carries no API promise. Every protocol except WireGuard is experimental. Fortinet SSL VPN was never tested against a gateway, and AnyConnect needs a cookie from another client and has no DTLS.
+- Uploads over WireGuard, OpenVPN over UDP and IPsec reach 30 to 60 % of the stock clients' rate on a path that loses packets.
+- Without a revocation list from the application, no certificate is checked for revocation, and nothing says so.
+- IPsec, L2TP, SSTP and OpenVPN carry only IPv4 inside the tunnel.
+
+Distributed as a git tag and a GitHub pre-release only; nothing is published to crates.io.
+
 ### Added
 
 - `vpn-core`: `SecurityPolicy`, `LegacyMechanism` and `SessionEvent::SecurityWarning`. A connection refuses mechanisms with a known weakness unless its own policy (`allow_legacy` in a profile) names them; nothing falls back, and the session reports each one when it is used, also when the attempt then fails; `legacy_mechanisms()` and `vpn-client status` list them ([ADR 0013](docs/adr/0013-secure-by-default-compatibility-by-opt-in.md)).
@@ -160,5 +176,6 @@ First release. WireGuard is the default feature of `vpn-client-rs` and carries t
 - `vpn-cli`: an import refusal never quotes an unrecognized directive made only of hex digits, which could be a line of a static key pasted without its header.
 - `vpn-cli`: `profiles import` checks an existing profiles directory's owner and mode with the rule and message the profile loader uses, and refuses before writing, instead of reporting success for a profile that `connect` then refuses.
 
-[Unreleased]: https://github.com/hao159/vpn-client-rs/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/hao159/vpn-client-rs/compare/v0.2.0-beta.1...HEAD
+[0.2.0-beta.1]: https://github.com/hao159/vpn-client-rs/compare/v0.1.0...v0.2.0-beta.1
 [0.1.0]: https://github.com/hao159/vpn-client-rs/releases/tag/v0.1.0

@@ -39,6 +39,8 @@ Milestones are ordered; each starts only after the previous one meets its exit c
    [`v0.1.0`](../plans/261209-0421-m5-hardening-and-release/phase-07-release-0-1-0.md).
    Independent human review ([scope](security-review-scope.md)) remains open and
    does not replace those checks.
+   The beta [`v0.2.0-beta.1`](https://github.com/hao159/vpn-client-rs/releases/tag/v0.2.0-beta.1) is labelled as
+   not independently audited for that reason.
 4. **MikroTik RouterOS interop.** All five protocols carry traffic against RouterOS
    7.24.8 ([report](reports/interop-routeros-2026-12.md)). The maintainer's decisions
    on legacy mechanisms are in [ADR 0013](adr/0013-secure-by-default-compatibility-by-opt-in.md).

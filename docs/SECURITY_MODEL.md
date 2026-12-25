@@ -1,6 +1,6 @@
 # Security model
 
-Scope: the code in this repository at version 0.1.0 (unreleased). Every mitigation names the test that verifies it, or says `unverified`. Test names are functions in `crates/*/src` (unit tests) or `crates/*/tests`. This document lists what has been checked; it does not certify the library for production use.
+Scope: the code in this repository at version 0.2.0-beta.1. Every mitigation names the test that verifies it, or says `unverified`. Test names are functions in `crates/*/src` (unit tests) or `crates/*/tests`. This document lists what has been checked; it does not certify the library for production use.
 
 ## Assets
 

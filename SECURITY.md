@@ -4,10 +4,11 @@
 
 | Version | Supported |
 | --- | --- |
-| 0.1.x | Yes, the latest 0.1 release only. The code is experimental. |
+| 0.2.0-beta.1 | Yes, as a beta. It has not been independently audited. |
+| 0.1.x | Only by an update to the beta. It does not have the security fixes made since, which the [changelog](CHANGELOG.md) lists. |
 | Earlier commits | No |
 
-Only the latest 0.1 release receives security fixes. Which cargo features carry an API promise is set out in [ADR 0009](docs/adr/0009-versioning-and-releases.md).
+Security fixes go into the latest release, betas included. Which cargo features carry an API promise is set out in [ADR 0009](docs/adr/0009-versioning-and-releases.md).
 
 ## Reporting a vulnerability
 

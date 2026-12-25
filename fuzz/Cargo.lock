@@ -1743,7 +1743,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vpn-anyconnect"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "async-trait",
  "httparse",
@@ -1760,7 +1760,7 @@ dependencies = [
 
 [[package]]
 name = "vpn-client-rs"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "async-trait",
  "getrandom 0.4.4",
@@ -1809,7 +1809,7 @@ dependencies = [
 
 [[package]]
 name = "vpn-core"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1824,7 +1824,7 @@ dependencies = [
 
 [[package]]
 name = "vpn-fortissl"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1847,7 +1847,7 @@ dependencies = [
 
 [[package]]
 name = "vpn-ipsec"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "aes",
  "async-trait",
@@ -1876,7 +1876,7 @@ dependencies = [
 
 [[package]]
 name = "vpn-l2tp"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "vpn-ppp-eap",
  "zeroize",
@@ -1884,7 +1884,7 @@ dependencies = [
 
 [[package]]
 name = "vpn-netstack"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "bytes",
  "getrandom 0.4.4",
@@ -1899,7 +1899,7 @@ dependencies = [
 
 [[package]]
 name = "vpn-openvpn"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "aes",
  "async-trait",
@@ -1925,7 +1925,7 @@ dependencies = [
 
 [[package]]
 name = "vpn-ppp-eap"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "des",
  "getrandom 0.4.4",
@@ -1941,7 +1941,7 @@ dependencies = [
 
 [[package]]
 name = "vpn-sstp"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "async-trait",
  "getrandom 0.4.4",
@@ -1962,7 +1962,7 @@ dependencies = [
 
 [[package]]
 name = "vpn-trust"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "rcgen",
  "rustls",
@@ -1973,7 +1973,7 @@ dependencies = [
 
 [[package]]
 name = "vpn-wireguard"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
