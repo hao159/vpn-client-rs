@@ -1,15 +1,17 @@
 # Release readiness
 
-**Not yet a release candidate.** An audit of the whole library found five problems that had to be fixed. They are fixed. The 24 hour run on that code then [failed](261224-0327-stability-24h.md) and found two more errors, which are fixed as well. The live suites and the bad path tests pass on the present code, and the 24 hour run was started again on it. A stable release additionally needs a security review by a professional person and a test on real macOS and Windows machines.
+**Every gate that can be tested here has passed, so the branch can be offered as a release candidate for Linux. It is not ready for a stable release.** A stable release still needs a security review by a professional person and a test on real macOS and Windows machines. Until then it should be labelled as not independently audited.
 
-State of 2026-12-24. Library code: `2765af3`; the commits after it change no behaviour. **The benchmark results below are from the code before the audit fixes.** Nothing was merged, released or published.
+An audit of the whole library found five problems, and the first full 24 hour run [found two more errors](261224-0327-stability-24h.md). All are fixed, and the [24 hour run on the fixed code](261225-0524-stability-24h.md) passed all nine checks.
+
+State of 2026-12-25. Library code: `2765af3`; the commits after it change no behaviour. **The benchmark results below are from the code before the audit fixes.** Nothing was merged, released or published.
 
 ## Evidence
 
 | Gate | Result |
 | --- | --- |
 | Workspace tests, all features | 1427 pass, 0 fail, 162 need a lab |
-| CI on Linux, macOS, Windows; licences and advisories; documentation; leak audit | pass, [run 51589124076](https://github.com/hao159/vpn-client-rs/actions/runs/51589124076) on `8b07281` |
+| CI on Linux, macOS, Windows; licences and advisories; documentation; leak audit | pass, [run 51596622878](https://github.com/hao159/vpn-client-rs/actions/runs/51596622878) on `3712bf9` |
 | Live, seven Debian servers | 49 pass. Two of them, the restarts of an OpenVPN server, failed at first because the soak before them had used up the first addresses of the pool, and passed once it was free. Two more only run inside `path.sh`, next row. One needs an IPv6 route that this host does not have: **not run** |
 | Live, bad paths | 42 of 42 |
 | Live, RouterOS 6 and 7 | 6 of 6 and 44 of 44. Two IPsec tests on RouterOS 7 failed while other tests used the same target; alone they passed 30 of 30 and 2 of 2 times |
@@ -18,7 +20,7 @@ State of 2026-12-24. Library code: `2765af3`; the commits after it change no beh
 | Teardown and provision, all seven servers | pass, [lab report](../../docs/reports/interop-debian-lab-2026-12.md) |
 | Benchmark | done, [report](../../docs/reports/benchmark-stock-clients-2026-12.md) |
 | Trial of the long run, 64 sessions, 45 minutes | all nine checks pass: 234 of 234 lost tunnels came back, none was lost without a fault, nothing left behind |
-| 24 hours, 11 to 64 sessions | **running** since 2026-12-24 05:16 PST. The run before it, on `40759b3`, [failed 3 of 9 checks](261224-0327-stability-24h.md) |
+| 24 hours, 11 to 64 sessions | [all nine checks pass](261225-0524-stability-24h.md): 713 of 713 lost tunnels came back, none was lost without a fault, nothing left behind. The run before it, on `40759b3`, [failed 3 of 9 checks](261224-0327-stability-24h.md) |
 
 ## Blocked
 

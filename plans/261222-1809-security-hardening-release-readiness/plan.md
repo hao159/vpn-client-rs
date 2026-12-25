@@ -1,6 +1,6 @@
 # Security hardening and release readiness
 
-Status: in progress. Branch `test/routeros-interop-lab`. No merge to `main`, no release, no publish.
+Status: done, except for what is blocked here: a human security review, real macOS and Windows machines, FortiGate, Libreswan with certificates. Branch `test/routeros-interop-lab`. No merge to `main`, no release, no publish.
 
 ## Outcome
 
@@ -43,9 +43,9 @@ repeatable benchmarks, and scripts for what cannot be tested here.
 | 5 | Live tests for 1 to 4 | 1 to 4 | done |
 | 6 | Independent review, fixes, review of the fixes | 1 to 3 | done by AI; a human review is open |
 | 7 | Benchmarks and the cause of the slower OpenVPN and WireGuard | 2 | done |
-| 8 | Full validation run and CI | 5, 6 | done on `ed31f9a` |
-| 9 | 24 hour soak in steps 11, 16, 32, 64 with faults and cleanup check | 8 | the run of 2026-12-23 failed 3 of 9 checks and found two library errors, both fixed; running again since 2026-12-24 05:16 PST |
-| 10 | Desktop scripts, AnyConnect proposal, reports, checklist, readiness | | desktop runs blocked; stability report of the failed run is written; final readiness waits for 9 |
+| 8 | Full validation run and CI | 5, 6 | done; last CI run on `3712bf9` |
+| 9 | 24 hour soak in steps 11, 16, 32, 64 with faults and cleanup check | 8 | the run of 2026-12-23 failed 3 of 9 checks and found two library errors, both fixed; the [run on the fixed code](../reports/261225-0524-stability-24h.md) passed all 9 |
+| 10 | Desktop scripts, AnyConnect proposal, reports, checklist, readiness | | done; desktop runs blocked |
 
 Benchmarks run before the soak: both load the same one-CPU servers.
 
