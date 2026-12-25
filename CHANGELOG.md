@@ -10,13 +10,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 **This beta has not been independently audited.** Its security reviews were done by AI and do not replace a review by a professional person. Do not protect anything with it that you cannot afford to expose, and report vulnerabilities [privately](https://github.com/hao159/vpn-client-rs/security/policy).
 
-New are L2TP/IPsec, OpenVPN over TCP, a reconnect policy, certificate revocation lists and named opt-ins for old mechanisms. Read "Changed" before you update: it names a breaking change to profiles, and trust and defaults became stricter. On Linux, 11 to 64 sessions at once ran for [24 hours](https://github.com/hao159/vpn-client-rs/blob/v0.2.0-beta.1/plans/reports/261225-0524-stability-24h.md) against stock Debian servers with 70 planned faults, and every lost tunnel came back.
+New are L2TP/IPsec, OpenVPN over TCP, a reconnect policy, certificate revocation lists and named opt-ins for old mechanisms. Read "Changed" before you update: it names a breaking change to profiles, and trust and defaults became stricter. On Linux, 11 to 64 sessions at once ran for [24 hours](https://github.com/hao159/vpn-client-rs/blob/v0.2.0-beta.1/plans/reports/261225-0524-stability-24h.md) against stock Debian servers with 70 planned faults, and every lost tunnel came back. The first entry under "Fixed" was made after that run.
 
 Known limits:
 
 - macOS and Windows are tested in CI only, not on real machines.
 - A beta carries no API promise. Every protocol except WireGuard is experimental. Fortinet SSL VPN was never tested against a gateway, and AnyConnect needs a cookie from another client and has no DTLS.
 - Uploads over WireGuard, OpenVPN over UDP and IPsec reach 30 to 60 % of the stock clients' rate on a path that loses packets.
+- A TCP stream whose application resumes reading after minutes can wait up to two more minutes before all data flows again, because the peer has slowed its retransmissions.
 - Without a revocation list from the application, no certificate is checked for revocation, and nothing says so.
 - IPsec, L2TP, SSTP and OpenVPN carry only IPv4 inside the tunnel.
 
@@ -61,6 +62,7 @@ Distributed as a git tag and a GitHub pre-release only; nothing is published to 
 
 ### Fixed
 
+- TCP inside a tunnel: a stream that the application did not read from for more than two minutes could be reset although the peer answered every probe. The answers can lie outside the receive window, where smoltcp's timeout does not count them. In a test with 40 paused streams at a time, about one in seven was lost. A silent peer is still given up after 130 s ([ADR 0003](docs/adr/0003-smoltcp-userspace-stack.md#consequences)).
 - L2TP over IKEv2: a gateway may rekey the ESP SA with wider traffic selectors, as strongSwan does with those of its configuration. The client narrows them to its one UDP flow; behind an address translation it still refuses a range of addresses. It refused before, so the tunnel was lost and reconnected about every 66 minutes.
 - OpenVPN: when the server gives a session up because its renegotiation got no answer, the client notices and reconnects. It used the old key for up to an hour before, then passed no traffic for a minute. A forged packet cannot end the tunnel this way, and does not make the client send its password again.
 - OpenVPN over UDP: the client tells the server when it gives up a tunnel, so the server can assign the same address again.

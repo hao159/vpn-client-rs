@@ -9,6 +9,7 @@ use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::time::Instant;
 use tokio::sync::mpsc;
 
+use crate::liveness::Liveness;
 use crate::reassembly::{Inbound, Reassembler};
 
 /// Packets dropped inside the netstack; shared by the device and the stack handle.
@@ -26,6 +27,8 @@ pub(crate) struct DropCounters {
 pub(crate) struct ChannelDevice {
     rx_queue: VecDeque<Bytes>,
     fragments: Reassembler,
+    /// Told of every packet that reaches smoltcp.
+    pub(crate) liveness: Liveness,
     tx: Option<mpsc::Sender<Bytes>>,
     mtu: usize,
     counters: Arc<DropCounters>,
@@ -38,6 +41,7 @@ impl ChannelDevice {
         Self {
             rx_queue: VecDeque::new(),
             fragments: Reassembler::default(),
+            liveness: Liveness::default(),
             tx: Some(tx),
             mtu,
             counters,
@@ -51,6 +55,7 @@ impl ChannelDevice {
         self.tx = None;
         self.rx_queue.clear();
         self.fragments.clear();
+        self.liveness.clear();
     }
 
     /// Queues an inbound packet for the next poll once all its fragments are in, or counts
@@ -115,8 +120,9 @@ impl Device for ChannelDevice {
     where
         Self: 'a;
 
-    fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+    fn receive(&mut self, timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
         let packet = self.rx_queue.pop_front()?;
+        self.liveness.heard(&packet, timestamp);
         Some((
             RxTok(packet),
             TxTok(self.tx.as_ref(), &self.counters.dropped_out),

@@ -23,6 +23,7 @@ use crate::config::NetStackConfig;
 use crate::device::{ChannelDevice, DropCounters};
 use crate::error::NetStackError;
 use crate::ports::PortTable;
+use crate::tcp::STREAM_TIMEOUT;
 
 /// Inbound packets moved from the channel into the device per loop iteration. Tokio lets a
 /// reader take about 128 datagrams in one turn, so a batch stays below that: a reader that
@@ -192,6 +193,7 @@ impl Inner {
 
     /// Removes one TCP socket and gives its reset a best-effort egress pass in isolation.
     pub(crate) fn abort_tcp_and_remove(&mut self, handle: SocketHandle) {
+        self.device.liveness.forget(handle);
         let Socket::Tcp(mut socket) = self.sockets.remove(handle) else {
             unreachable!("stream handle belongs to a TCP socket");
         };
@@ -485,8 +487,8 @@ async fn run(
 }
 
 /// One stack iteration over the packets already queued in the device: polls smoltcp at
-/// `now`, then reaps released sockets and re-arms listeners. Returns smoltcp's delay
-/// until its next timer, if any.
+/// `now`, aborts streams whose peer has gone silent, then reaps released sockets and
+/// re-arms listeners. Returns the delay until the next timer, if any.
 pub(crate) fn poll_step(inner: &mut Inner, now: Instant) -> Option<smoltcp::time::Duration> {
     inner.device.tx_blocked = false;
     // Any packet may open a connection to a listening socket.
@@ -510,11 +512,17 @@ pub(crate) fn poll_step(inner: &mut Inner, now: Instant) -> Option<smoltcp::time
             ..
         } = &mut *inner;
         iface.poll(now, device, sockets);
+        // The next poll, which an aborted socket asks for at once, sends its reset.
+        for handle in device.liveness.overdue(now, STREAM_TIMEOUT) {
+            sockets.get_mut::<tcp::Socket>(handle).abort();
+        }
     }
     record_peer_fin(inner);
     reap_closing(inner);
     refill_listeners(inner);
-    inner.iface.poll_delay(now, &inner.sockets)
+    let timers = inner.iface.poll_delay(now, &inner.sockets);
+    let liveness = inner.device.liveness.delay(now);
+    timers.into_iter().chain(liveness).min()
 }
 
 /// Removes released sockets that reached `Closed` or `TimeWait` and frees their ports.
@@ -528,6 +536,7 @@ fn reap_closing(inner: &mut Inner) {
             shutdown_called,
             local_ports,
             peer_fin,
+            device,
             ..
         } = inner;
         closing.retain(|&handle| {
@@ -538,6 +547,7 @@ fn reap_closing(inner: &mut Inner) {
             sockets.remove(handle);
             shutdown_called.remove(&handle);
             peer_fin.remove(&handle);
+            device.liveness.forget(handle);
             if let Some(port) = local_ports.remove(&handle) {
                 ports.release(port);
             }

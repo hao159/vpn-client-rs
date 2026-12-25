@@ -14,6 +14,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::config::NetStackConfig;
 use crate::error::NetStackError;
+use crate::liveness::Flow;
 use crate::stack::{Inner, NetStack, Shared, now};
 
 /// Listening sockets pooled per [`TcpListener`]; smoltcp has no listen backlog, so
@@ -22,10 +23,11 @@ pub const LISTEN_BACKLOG: usize = 16;
 
 /// Keep-alive interval for every socket.
 const KEEP_ALIVE: SmolDuration = SmolDuration::from_secs(25);
-/// Inactivity timeout of a connected stream. It must exceed smoltcp's 60 s maximum
+/// How long the peer of a stream may stay silent. It must exceed smoltcp's 60 s maximum
 /// retransmit/zero-window-probe back-off by a full interval, or a stream whose peer
 /// stops reading for a long time is aborted although the peer still answers probes.
-const STREAM_TIMEOUT: SmolDuration = SmolDuration::from_secs(130);
+/// While the application holds the stream, [`crate::liveness`] applies it, not smoltcp.
+pub(crate) const STREAM_TIMEOUT: SmolDuration = SmolDuration::from_secs(130);
 /// Timeout of a pooled listening socket, so a half-open handshake frees its slot.
 const HANDSHAKE_TIMEOUT: SmolDuration = SmolDuration::from_secs(10);
 /// Lower bound of the retransmission timeout. smoltcp defaults to 1 s, so on a path
@@ -35,7 +37,7 @@ const HANDSHAKE_TIMEOUT: SmolDuration = SmolDuration::from_secs(10);
 const MIN_RTO: SmolDuration = SmolDuration::from_millis(200);
 
 /// Creates a socket with the configured buffers, Nagle disabled and keep-alive on.
-fn new_socket(config: &NetStackConfig, timeout: SmolDuration) -> tcp::Socket<'static> {
+fn new_socket(config: &NetStackConfig, timeout: Option<SmolDuration>) -> tcp::Socket<'static> {
     let mut socket = tcp::Socket::new(
         tcp::SocketBuffer::new(vec![0; config.tcp_rx_buffer]),
         tcp::SocketBuffer::new(vec![0; config.tcp_tx_buffer]),
@@ -43,13 +45,25 @@ fn new_socket(config: &NetStackConfig, timeout: SmolDuration) -> tcp::Socket<'st
     socket.set_nagle_enabled(false);
     socket.set_min_rto(MIN_RTO);
     socket.set_keep_alive(Some(KEEP_ALIVE));
-    socket.set_timeout(Some(timeout));
+    socket.set_timeout(timeout);
     socket
+}
+
+/// The two ends of `socket`, which is connected or connecting to `remote`.
+fn flow(socket: &tcp::Socket<'_>, remote: SocketAddr) -> Flow {
+    let local = socket
+        .local_endpoint()
+        .expect("socket with a peer has a local endpoint");
+    Flow {
+        local: local.into(),
+        // Without the scope and flow label of an IPv6 address: packets carry none.
+        remote: SocketAddr::new(remote.ip(), remote.port()),
+    }
 }
 
 /// Creates a pooled listening socket on `port`.
 fn new_listen_socket(config: &NetStackConfig, port: u16) -> tcp::Socket<'static> {
-    let mut socket = new_socket(config, HANDSHAKE_TIMEOUT);
+    let mut socket = new_socket(config, Some(HANDSHAKE_TIMEOUT));
     socket
         .listen(port)
         .expect("fresh socket can listen on a non-zero port");
@@ -125,7 +139,7 @@ impl NetStack {
                 .ports
                 .allocate_ephemeral()
                 .ok_or(NetStackError::NoFreePorts)?;
-            let mut socket = new_socket(config, STREAM_TIMEOUT);
+            let mut socket = new_socket(config, None);
             socket.set_congestion_control(CongestionControl::Cubic);
             inner.reseed(now());
             if socket
@@ -136,7 +150,9 @@ impl NetStack {
                 inner.ports.release(local_port);
                 return Err(NetStackError::ConnectionReset);
             }
+            let flow = flow(&socket, remote);
             let handle = inner.sockets.add(socket);
+            inner.device.liveness.track(handle, flow, now());
             inner.local_ports.insert(handle, local_port);
             TcpStream {
                 shared: Arc::clone(shared),
@@ -327,9 +343,11 @@ impl Drop for TcpStream {
         }
         let socket = inner.sockets.get_mut::<tcp::Socket>(self.handle);
         if socket.state() != State::Closed {
-            // An orphan must not be kept alive by keep-alives; the stream timeout then
-            // aborts it once the peer has been silent.
+            // An orphan must not be kept alive by keep-alives, nor by a peer that probes a
+            // receive window which nobody will open again: smoltcp's own timeout aborts it.
             socket.set_keep_alive(None);
+            socket.set_timeout(Some(STREAM_TIMEOUT));
+            inner.device.liveness.forget(self.handle);
             close_stream(inner, self.handle);
         }
         inner.closing.push(self.handle);
@@ -428,12 +446,14 @@ impl TcpListener {
         }
         let socket = inner.sockets.get_mut::<tcp::Socket>(handle);
         // The handshake timeout only covers half-open connections.
-        socket.set_timeout(Some(STREAM_TIMEOUT));
+        socket.set_timeout(None);
         let peer = SocketAddr::from(
             socket
                 .remote_endpoint()
                 .expect("synchronized socket has a remote endpoint"),
         );
+        let flow = flow(socket, peer);
+        inner.device.liveness.track(handle, flow, now());
         replenish_listener_pool(inner, &self.shared.config, self.port, &mut self.pool);
         if self.pool.len() == LISTEN_BACKLOG {
             inner.listener_waiters.remove(&self.id);

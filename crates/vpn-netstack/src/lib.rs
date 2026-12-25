@@ -6,6 +6,7 @@
 mod config;
 mod device;
 mod error;
+mod liveness;
 mod ports;
 mod reassembly;
 mod stack;
