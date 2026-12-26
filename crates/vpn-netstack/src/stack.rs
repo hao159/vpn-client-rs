@@ -193,7 +193,6 @@ impl Inner {
 
     /// Removes one TCP socket and gives its reset a best-effort egress pass in isolation.
     pub(crate) fn abort_tcp_and_remove(&mut self, handle: SocketHandle) {
-        self.device.liveness.forget(handle);
         let Socket::Tcp(mut socket) = self.sockets.remove(handle) else {
             unreachable!("stream handle belongs to a TCP socket");
         };
@@ -203,6 +202,7 @@ impl Inner {
         isolated.add(socket);
         self.iface
             .poll_egress(now(), &mut self.device, &mut isolated);
+        self.device.flows.forget(handle);
     }
 
     /// Wakes every `TcpListener` waiting for a socket slot or stack shutdown.
@@ -513,7 +513,7 @@ pub(crate) fn poll_step(inner: &mut Inner, now: Instant) -> Option<smoltcp::time
         } = &mut *inner;
         iface.poll(now, device, sockets);
         // The next poll, which an aborted socket asks for at once, sends its reset.
-        for handle in device.liveness.overdue(now, STREAM_TIMEOUT) {
+        for handle in device.flows.overdue(now, STREAM_TIMEOUT) {
             sockets.get_mut::<tcp::Socket>(handle).abort();
         }
     }
@@ -521,8 +521,8 @@ pub(crate) fn poll_step(inner: &mut Inner, now: Instant) -> Option<smoltcp::time
     reap_closing(inner);
     refill_listeners(inner);
     let timers = inner.iface.poll_delay(now, &inner.sockets);
-    let liveness = inner.device.liveness.delay(now);
-    timers.into_iter().chain(liveness).min()
+    let silence = inner.device.flows.delay(now);
+    timers.into_iter().chain(silence).min()
 }
 
 /// Removes released sockets that reached `Closed` or `TimeWait` and frees their ports.
@@ -547,7 +547,7 @@ fn reap_closing(inner: &mut Inner) {
             sockets.remove(handle);
             shutdown_called.remove(&handle);
             peer_fin.remove(&handle);
-            device.liveness.forget(handle);
+            device.flows.forget(handle);
             if let Some(port) = local_ports.remove(&handle) {
                 ports.release(port);
             }

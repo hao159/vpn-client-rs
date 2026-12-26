@@ -14,7 +14,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::config::NetStackConfig;
 use crate::error::NetStackError;
-use crate::liveness::Flow;
+use crate::flows::Flow;
 use crate::stack::{Inner, NetStack, Shared, now};
 
 /// Listening sockets pooled per [`TcpListener`]; smoltcp has no listen backlog, so
@@ -26,7 +26,7 @@ const KEEP_ALIVE: SmolDuration = SmolDuration::from_secs(25);
 /// How long the peer of a stream may stay silent. It must exceed smoltcp's 60 s maximum
 /// retransmit/zero-window-probe back-off by a full interval, or a stream whose peer
 /// stops reading for a long time is aborted although the peer still answers probes.
-/// While the application holds the stream, [`crate::liveness`] applies it, not smoltcp.
+/// While the application holds the stream, [`crate::flows`] applies it, not smoltcp.
 pub(crate) const STREAM_TIMEOUT: SmolDuration = SmolDuration::from_secs(130);
 /// Timeout of a pooled listening socket, so a half-open handshake frees its slot.
 const HANDSHAKE_TIMEOUT: SmolDuration = SmolDuration::from_secs(10);
@@ -152,7 +152,7 @@ impl NetStack {
             }
             let flow = flow(&socket, remote);
             let handle = inner.sockets.add(socket);
-            inner.device.liveness.track(handle, flow, now());
+            inner.device.flows.track(handle, flow, now());
             inner.local_ports.insert(handle, local_port);
             TcpStream {
                 shared: Arc::clone(shared),
@@ -347,7 +347,7 @@ impl Drop for TcpStream {
             // receive window which nobody will open again: smoltcp's own timeout aborts it.
             socket.set_keep_alive(None);
             socket.set_timeout(Some(STREAM_TIMEOUT));
-            inner.device.liveness.forget(self.handle);
+            inner.device.flows.release(self.handle);
             close_stream(inner, self.handle);
         }
         inner.closing.push(self.handle);
@@ -453,7 +453,7 @@ impl TcpListener {
                 .expect("synchronized socket has a remote endpoint"),
         );
         let flow = flow(socket, peer);
-        inner.device.liveness.track(handle, flow, now());
+        inner.device.flows.track(handle, flow, now());
         replenish_listener_pool(inner, &self.shared.config, self.port, &mut self.pool);
         if self.pool.len() == LISTEN_BACKLOG {
             inner.listener_waiters.remove(&self.id);

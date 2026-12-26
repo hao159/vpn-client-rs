@@ -9,7 +9,7 @@ use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::time::Instant;
 use tokio::sync::mpsc;
 
-use crate::liveness::Liveness;
+use crate::flows::{DUPLICATE_ACKS, Flows};
 use crate::reassembly::{Inbound, Reassembler};
 
 /// Packets dropped inside the netstack; shared by the device and the stack handle.
@@ -27,8 +27,8 @@ pub(crate) struct DropCounters {
 pub(crate) struct ChannelDevice {
     rx_queue: VecDeque<Bytes>,
     fragments: Reassembler,
-    /// Told of every packet that reaches smoltcp.
-    pub(crate) liveness: Liveness,
+    /// Sees every packet to and from smoltcp.
+    pub(crate) flows: Flows,
     tx: Option<mpsc::Sender<Bytes>>,
     mtu: usize,
     counters: Arc<DropCounters>,
@@ -41,7 +41,7 @@ impl ChannelDevice {
         Self {
             rx_queue: VecDeque::new(),
             fragments: Reassembler::default(),
-            liveness: Liveness::default(),
+            flows: Flows::default(),
             tx: Some(tx),
             mtu,
             counters,
@@ -55,7 +55,7 @@ impl ChannelDevice {
         self.tx = None;
         self.rx_queue.clear();
         self.fragments.clear();
-        self.liveness.clear();
+        self.flows.clear();
     }
 
     /// Queues an inbound packet for the next poll once all its fragments are in, or counts
@@ -82,7 +82,11 @@ impl ChannelDevice {
 pub(crate) struct RxTok(Bytes);
 
 /// Transmit token writing one packet into the outbound channel.
-pub(crate) struct TxTok<'a>(Option<&'a mpsc::Sender<Bytes>>, &'a AtomicU64);
+pub(crate) struct TxTok<'a> {
+    tx: Option<&'a mpsc::Sender<Bytes>>,
+    flows: &'a mut Flows,
+    dropped: &'a AtomicU64,
+}
 
 impl RxToken for RxTok {
     fn consume<R, F>(self, f: F) -> R
@@ -100,10 +104,11 @@ impl TxToken for TxTok<'_> {
     {
         let mut buf = BytesMut::zeroed(len);
         let r = f(&mut buf);
-        match self.0 {
+        self.flows.outbound(&mut buf);
+        match self.tx {
             Some(tx) if tx.try_send(buf.freeze()).is_ok() => {}
             _ => {
-                self.1.fetch_add(1, Ordering::Relaxed);
+                self.dropped.fetch_add(1, Ordering::Relaxed);
             }
         }
         r
@@ -122,10 +127,18 @@ impl Device for ChannelDevice {
 
     fn receive(&mut self, timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
         let packet = self.rx_queue.pop_front()?;
-        self.liveness.heard(&packet, timestamp);
+        if let Some(ack) = self.flows.inbound(&packet, self.mtu, timestamp) {
+            for _ in 0..DUPLICATE_ACKS {
+                self.rx_queue.push_front(ack.clone());
+            }
+        }
         Some((
             RxTok(packet),
-            TxTok(self.tx.as_ref(), &self.counters.dropped_out),
+            TxTok {
+                tx: self.tx.as_ref(),
+                flows: &mut self.flows,
+                dropped: &self.counters.dropped_out,
+            },
         ))
     }
 
@@ -135,7 +148,11 @@ impl Device for ChannelDevice {
             self.tx_blocked = true;
             return None;
         }
-        Some(TxTok(Some(tx), &self.counters.dropped_out))
+        Some(TxTok {
+            tx: Some(tx),
+            flows: &mut self.flows,
+            dropped: &self.counters.dropped_out,
+        })
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
