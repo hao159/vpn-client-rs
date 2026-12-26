@@ -24,6 +24,7 @@ vpn-client disconnect --all --stop
 - **Trust.** Only your OS user can use the daemon: the runtime directory must be private (below), the control channel admits only your user (a peer-uid check on unix, the pipe's DACL on Windows), and before every request the client checks that the daemon knows the secret in `daemon.secret` (an HMAC challenge). No key material crosses the control channel; the daemon reads key files itself with the checks in [profiles.md](profiles.md#file-permission-rules). The only secret on the channel is the answer to a password or one-time-code prompt ([Prompts](#prompts)).
 - **One session per profile.** A session is keyed by (profiles directory, profile name). Connecting a profile that is up returns the same session. The same name from another profiles directory is refused (`profile corp is already connected from <dir>`). A lock on the profile name means a profile never runs in the daemon and in a `proxy --foreground` at once, whichever directory each loads it from (`` profile corp is already in use by the daemon or another `proxy --foreground` ``; `one_profile_never_runs_in_the_daemon_and_a_foreground_proxy_at_once`). The lock is per profile, not per key: two profiles that point at the same key file can run at once, and WireGuard peers then see one key from two endpoints, so give each profile its own key.
 
+- **Files elsewhere.** `--allow-outside-secrets`, on `connect` and `proxy`, lets this profile read password files [outside the profiles directory](profiles.md#paths-and-password-files). It counts for the connect it is given with; a session that is already up is shared as it is.
 - **Upgrades.** The control protocol has a version, now 2; a daemon and a client of different versions refuse each other's requests. After an upgrade, a command that finds the old daemon running says so (`` error: the running daemon speaks control protocol 1 and this vpn-client speaks 2: stop it with `vpn-client disconnect --all --stop`, then retry ``). That command still stops a daemon of the previous version, and its sessions end with it (`a_daemon_of_the_older_protocol_is_reported_and_can_still_be_stopped`).
 
 ### Prompts
@@ -143,10 +144,11 @@ Connect a profile in the per-user daemon (started on demand)
 Usage: vpn-client connect [OPTIONS] --profile <NAME>
 
 Options:
-      --profile <NAME>       Profile name
-      --profiles-dir <PATH>  Directory of `<name>.toml` profiles [default: <config dir>/vpn-client/profiles]
-  -v, --verbose...           Log more on stderr (-v info, -vv debug)
-  -h, --help                 Print help
+      --profile <NAME>         Profile name
+      --profiles-dir <PATH>    Directory of `<name>.toml` profiles [default: <config dir>/vpn-client/profiles]
+      --allow-outside-secrets  Read password files outside the profiles directory (only for a profile you trust)
+  -v, --verbose...             Log more on stderr (-v info, -vv debug)
+  -h, --help                   Print help
 ```
 
 It returns once the tunnel is up and prints the profile and session id. Running it again for a connected profile prints the same session:
@@ -179,10 +181,10 @@ With no daemon running it prints `no sessions` (or an empty `sessions` list) and
 $ vpn-client status
 corp	connected	session-1	/home/me/.config/vpn-client/profiles	up 11s	drops in 0 out 0	wireguard
 $ vpn-client status --json
-{"schema_version":1,"sessions":[{"profile":"corp","profiles_dir":"/home/me/.config/vpn-client/profiles","session_id":"session-1","state":"connected","uptime_s":11,"netstack_drops":{"inbound":0,"outbound":0},"protocol":"wireguard","last_error":null}]}
+{"schema_version":1,"sessions":[{"profile":"corp","profiles_dir":"/home/me/.config/vpn-client/profiles","session_id":"session-1","state":"connected","uptime_s":11,"netstack_drops":{"inbound":0,"outbound":0},"protocol":"wireguard","last_error":null,"legacy_mechanisms":[]}]}
 ```
 
-A session that fails on its own (a reconnect that is refused, gets another address, or needs a new one-time code) stays listed as `failed`, with its uptime frozen and its `last_error`, until the profile is connected or disconnected again or the daemon exits. It does not keep the daemon from its idle exit.
+A session that fails on its own (a reconnect that is refused, gets another address without `accept_new_address`, or needs a new one-time code) stays listed as `failed`, with its uptime frozen and its `last_error`, until the profile is connected or disconnected again or the daemon exits. It does not keep the daemon from its idle exit.
 
 The JSON document, `schema_version` 1 ([`session_cmds.rs`](../../crates/vpn-cli/src/session_cmds.rs), [`protocol.rs`](../../crates/vpn-cli/src/daemon/protocol.rs)):
 
@@ -198,6 +200,7 @@ The JSON document, `schema_version` 1 ([`session_cmds.rs`](../../crates/vpn-cli/
 | `sessions[].netstack_drops.inbound`, `.outbound` | integer | Packets the userspace network stack dropped in each direction. |
 | `sessions[].protocol` | string | `wireguard`, `openvpn` or `ipsec`. |
 | `sessions[].last_error` | string or null | Why a `failed` session failed, such as `reauthentication needed: run vpn-client connect --profile corp`; `null` otherwise. |
+| `sessions[].legacy_mechanisms` | array | Names of the [legacy mechanisms](profiles.md#legacy-compatibility) the session has used, empty for most. `connect` prints a warning for each on stderr, and the text form of `status` adds `legacy: <names>`. |
 
 Ignore fields you do not know; new ones may appear without a version change. `connect_twice_then_status_json_reports_one_session_in_the_schema` checks the document.
 
@@ -229,14 +232,15 @@ Relay local loopback TCP connections to one remote address through a session
 Usage: vpn-client proxy [OPTIONS] --profile <NAME> --listen <SOCKETADDR> --remote <SOCKETADDR>
 
 Options:
-      --profile <NAME>       Profile name
-      --profiles-dir <PATH>  Directory of `<name>.toml` profiles [default: <config dir>/vpn-client/profiles]
-      --listen <SOCKETADDR>  Local loopback address to listen on
-  -v, --verbose...           Log more on stderr (-v info, -vv debug)
-      --remote <SOCKETADDR>  Address inside the tunnel to relay connections to
-      --max-connections <N>  Maximum number of concurrent relayed connections [default: 64]
-      --foreground           Hold the session in this process instead of the daemon
-  -h, --help                 Print help
+      --profile <NAME>         Profile name
+      --profiles-dir <PATH>    Directory of `<name>.toml` profiles [default: <config dir>/vpn-client/profiles]
+      --listen <SOCKETADDR>    Local loopback address to listen on
+  -v, --verbose...             Log more on stderr (-v info, -vv debug)
+      --remote <SOCKETADDR>    Address inside the tunnel to relay connections to
+      --max-connections <N>    Maximum number of concurrent relayed connections [default: 64]
+      --allow-outside-secrets  Read password files outside the profiles directory (only for a profile you trust)
+      --foreground             Hold the session in this process instead of the daemon
+  -h, --help                   Print help
 ```
 
 Every TCP connection accepted on `--listen` is relayed to `--remote` through the profile's tunnel until you press Ctrl-C. `--remote` is an IP address and port; host names are not resolved. Port 0 in `--listen` picks a free port; the chosen address is printed:

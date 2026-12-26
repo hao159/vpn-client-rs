@@ -77,7 +77,7 @@ impl Exchanger {
     }
 
     /// The address to which the protected transport is bound.
-    #[cfg(feature = "l2tp-transport")]
+    #[cfg(any(feature = "l2tp", feature = "l2tp-transport"))]
     pub(crate) fn peer_addr(&self) -> io::Result<SocketAddr> {
         self.socket.peer_addr()
     }
@@ -240,6 +240,7 @@ pub(crate) async fn informational(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::in_flight::Link;
 
     async fn peer() -> (UdpSocket, SocketAddr) {
         let s = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -249,6 +250,9 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn retransmits_identically_and_doubles_the_wait() {
+        // Holds the clock while a datagram is on its way: it could run past the deadline.
+        let link = Link::install();
+        let gateway = link.clone();
         let (gw, addr) = peer().await;
         let start = Instant::now();
         let ex = Exchanger::connect(
@@ -262,9 +266,11 @@ mod tests {
             let mut buf = [0u8; 64];
             for _ in 0..3 {
                 let (n, from) = gw.recv_from(&mut buf).await.unwrap();
+                gateway.gateway_read();
                 seen.push(buf[..n].to_vec());
                 if seen.len() == 3 {
                     gw.send_to(&[0, 0, 0, 0, b'o', b'k'], from).await.unwrap();
+                    gateway.gateway_sent();
                 }
             }
             seen
@@ -278,10 +284,8 @@ mod tests {
                 }
             })
             .await;
-        // Measured on the sender: paused time auto-advances while real socket I/O is in
-        // flight, which can only add time here, whereas receive timestamps taken by the
-        // gateway can bunch two retransmits together on a slow runner.
         let elapsed = Instant::now() - start;
+        link.close();
         assert!(got.is_ok());
         let seen = task.await.unwrap();
         assert!(
@@ -294,6 +298,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn ignores_unmatched_and_unmarked_datagrams() {
+        let link = Link::install();
+        let gateway = link.clone();
         let (gw, addr) = peer().await;
         let ex = Exchanger::connect(
             addr,
@@ -304,10 +310,17 @@ mod tests {
         let task = tokio::spawn(async move {
             let mut buf = [0u8; 64];
             let (_, from) = gw.recv_from(&mut buf).await.unwrap();
-            gw.send_to(&[0xff], from).await.unwrap(); // NAT keepalive
-            gw.send_to(&[1, 2, 3, 4, 5, 6], from).await.unwrap(); // ESP-shaped
-            gw.send_to(&[0, 0, 0, 0, b'n', b'o'], from).await.unwrap();
-            gw.send_to(&[0, 0, 0, 0, b'o', b'k'], from).await.unwrap();
+            gateway.gateway_read();
+            let answers: [&[u8]; 4] = [
+                &[0xff],             // NAT keepalive
+                &[1, 2, 3, 4, 5, 6], // ESP-shaped
+                b"\0\0\0\0no",
+                b"\0\0\0\0ok",
+            ];
+            for answer in answers {
+                gw.send_to(answer, from).await.unwrap();
+                gateway.gateway_sent();
+            }
         });
         let mut offered = Vec::new();
         let got = ex
@@ -321,6 +334,7 @@ mod tests {
             })
             .await
             .unwrap();
+        link.close();
         task.await.unwrap();
         assert_eq!(got, 7);
         assert_eq!(offered, vec![b"no".to_vec(), b"ok".to_vec()]);

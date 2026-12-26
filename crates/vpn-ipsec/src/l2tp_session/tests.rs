@@ -22,7 +22,7 @@ use crate::driver::transport_tests::{Answered, IDLE, Peer, Rig, Sent, ike_lifeti
 #[path = "../../../vpn-l2tp/tests/common/eap_tls.rs"]
 mod eap_tls;
 #[path = "../handshake/tests/transport_review/lns.rs"]
-mod lns;
+pub(crate) mod lns;
 
 use crate::esp::l2tp::{ICRP, SCCRP, ack};
 use lns::{
@@ -67,12 +67,13 @@ fn start(driver: NetstackPackets, auth: EapTls) -> Session {
         engine,
         SessionConfig {
             ids: lns::CLIENT_IDS,
-            auth,
+            auth: auth.into(),
             routes: routes(),
         },
         SessionContext {
             cancel: cancel.clone(),
             established: tx,
+            legacy: LegacyReporter::new(tokio::sync::mpsc::channel(8).0),
         },
     ));
     Session {
@@ -139,7 +140,7 @@ async fn round_trip(s: &mut Session, ip: &[u8]) -> Bytes {
         .expect("netstack channel open")
 }
 
-fn netstack(config: &TunnelConfig, packets: NetstackPackets) -> NetStack {
+pub(crate) fn netstack(config: &TunnelConfig, packets: NetstackPackets) -> NetStack {
     NetStack::spawn(NetStackConfig::from_tunnel(config), packets).unwrap()
 }
 
@@ -566,6 +567,95 @@ async fn session_carries_over_1024_echoes_for_ten_minutes_across_child_and_ike_r
     assert!(driver_result.is_ok(), "{driver_result:?}");
 }
 
+/// A stock pppd requests no MRU and may send 1500 bytes; ours asks for 1400 instead.
+#[tokio::test(start_paused = true)]
+async fn session_requests_mru_1400_so_a_peer_without_one_gets_mtu_1400() {
+    let behaviour = Behaviour {
+        omit_mru: true,
+        ..Behaviour::stock_pppd(SuccessId::Next)
+    };
+    let (mut s, lns) = pair(behaviour);
+    // The script checks that our request carries MRU 1400 and acknowledges it.
+    let lns = lns.set_up().await;
+    let config = s.established().await;
+    assert_eq!(usize::from(config.mtu), MAX_MTU);
+    assert_eq!(config.mtu, 1400);
+    s.cancel.cancel();
+    assert!(torn_down(s, lns).await.is_ok());
+}
+
+/// The MRU the peer agreed to send us bounds the tunnel MTU as well as its own MRU.
+#[tokio::test(start_paused = true)]
+async fn a_nak_lowers_the_mru_and_the_tunnel_mtu_with_it() {
+    let behaviour = Behaviour {
+        omit_mru: true,
+        nak_mru: Some(1200),
+        ..Behaviour::default()
+    };
+    let (mut s, lns) = pair(behaviour);
+    let lns = lns.set_up().await;
+    assert_eq!(s.established().await.mtu, 1200);
+    s.cancel.cancel();
+    assert!(torn_down(s, lns).await.is_ok());
+}
+
+/// A full-size inner packet, both ways, over the real driver and transport child.
+#[tokio::test(start_paused = true)]
+async fn a_1400_byte_inner_packet_is_echoed_both_ways_over_the_driver() {
+    assert_eq!(DRIVER_MTU, 1400 + 4 + 6 + 28);
+    let Rig {
+        peer,
+        tx,
+        rx,
+        events: _events,
+        cancel: _driver_cancel,
+        driver,
+    } = rig(IDLE, ike_lifetime(Duration::from_secs(3600))).await;
+    let (gateway_side, lns_side) = packet_channel(256);
+    let behaviour = Behaviour {
+        omit_mru: true,
+        ..Behaviour::default()
+    };
+    let (lns, auth) = Lns::new(lns_side, behaviour);
+    let mut s = start(
+        NetstackPackets {
+            tx: tx.unwrap(),
+            rx,
+        },
+        auth,
+    );
+    let scenario = async {
+        let lns = lns.set_up().await;
+        assert_eq!(s.established().await.mtu, 1400);
+        let (remote, net) = packet_channel(64);
+        let serve = tokio::spawn(lns.serve(net));
+        tokio::spawn(reflect(remote));
+        let out = udp(LOCAL, REMOTE, &[0x5a; 1400 - 28]);
+        assert_eq!(out.len(), 1400);
+        assert_eq!(round_trip(&mut s, &out).await, swapped(&out));
+        // One byte more never leaves the session.
+        let over = udp(LOCAL, REMOTE, &[0x5a; 1401 - 28]);
+        s.netstack.tx.send(over.into()).await.unwrap();
+        let next = udp(LOCAL, REMOTE, b"after");
+        assert_eq!(round_trip(&mut s, &next).await, swapped(&next));
+        s.cancel.cancel();
+        let log = serve.await.unwrap();
+        assert_eq!(log.ipv4, 2, "the oversized packet was dropped");
+        s.finished().await
+    };
+    let (answered, result) = tokio::join!(gateway(peer, gateway_side), scenario);
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(
+        answered.last(),
+        Some(&Answered::DeleteIke { current: true })
+    );
+    let driver_result = tokio::time::timeout(Duration::from_secs(5), driver)
+        .await
+        .expect("the driver stopped")
+        .unwrap();
+    assert!(driver_result.is_ok(), "{driver_result:?}");
+}
+
 /// The next control message of the client, checked against `kind`.
 async fn expect_control(peer: &mut EnginePackets, kind: u16) -> Vec<u8> {
     let p = peer.from_netstack.recv().await.expect("a control message");
@@ -595,6 +685,38 @@ async fn torn_down(s: Session, lns: Lns) -> vpn_core::Result<()> {
     let log = lns.serve(net).await;
     assert_eq!(log.control, [message::CDN, message::STOP_CCN], "in order");
     s.finished().await
+}
+
+/// After a reconnect from the same address, the peer may still send to the tunnel of the
+/// connection before. That is no answer to this one and must not end it.
+#[tokio::test(start_paused = true)]
+async fn messages_for_an_earlier_tunnel_do_not_disturb_the_setup() {
+    // For tunnel 0x7777, session 0x0001: a Hello, a StopCCN and an LCP frame.
+    let hello: &[u8] = &[
+        0xc8, 2, 0, 20, 0x77, 0x77, 0, 0, 0, 9, 0, 9, 0x80, 8, 0, 0, 0, 0, 0, 6,
+    ];
+    let stop: &[u8] = &[
+        0xc8, 2, 0, 38, 0x77, 0x77, 0, 0, 0, 9, 0, 9, 0x80, 8, 0, 0, 0, 0, 0, 4, 0x80, 8, 0, 0, 0,
+        9, 0, 5, 0x80, 10, 0, 0, 0, 1, 0, 1, 0, 0,
+    ];
+    let lcp: &[u8] = &[
+        0, 2, 0x77, 0x77, 0, 1, 0xff, 3, 0xc0, 0x21, 9, 1, 0, 8, 0, 0, 0, 0,
+    ];
+    let (driver, mut peer) = packet_channel(16);
+    let _session = start(driver, eap_tls::identities(true).0);
+    // Before the tunnel, with the tunnel and with the call requested.
+    for (request, reply) in [
+        (message::SCCRQ, SCCRP.to_vec()),
+        (3, ack(1, 2).to_vec()),
+        (10, ICRP.to_vec()),
+    ] {
+        expect_control(&mut peer, request).await;
+        for stale in [hello, stop, lcp] {
+            answer(&peer, stale).await;
+        }
+        answer(&peer, &reply).await;
+    }
+    expect_control(&mut peer, 12).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -719,7 +841,7 @@ async fn cancel_before_the_call_is_open_sends_only_stopccn() {
 async fn ppp_failure_after_iccn_sends_cdn_and_stopccn() {
     let (s, lns) = pair(Behaviour::default());
     let mut lns = lns.set_up_until(Stage::Call).await;
-    assert_eq!(ppp_from(&mut lns).await, [255, 3, 0xc0, 0x21, 1, 1, 0, 4]);
+    assert_eq!(ppp_from(&mut lns).await, lns::CLIENT_LCP);
     // PAP instead of EAP: this profile refuses the link.
     let pap = [0xc0, 0x21, 1, 8, 0, 8, 3, 4, 0xc0, 0x23];
     lns.send(&[CLIENT_HEADER.as_slice(), &pap].concat()).await;
@@ -788,6 +910,22 @@ async fn peer_cdn_is_followed_by_our_stopccn() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_unsupported_control_message_loses_the_tunnel() {
+    let (mut s, lns) = pair(Behaviour::default());
+    let mut lns = lns.set_up().await;
+    s.established().await;
+    let message = lns.unsupported();
+    lns.send(&message).await;
+    let (_remote, net) = packet_channel(1);
+    lns.serve(net).await;
+    let result = s.finished().await;
+    assert!(
+        matches!(&result, Err(VpnError::TunnelLost(why)) if why.contains("Unsupported")),
+        "{result:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn peer_stopccn_is_reacked_through_a_bounded_drain() {
     let (mut s, lns) = pair(Behaviour::default());
     let mut lns = lns.set_up().await;
@@ -824,4 +962,22 @@ async fn teardown_is_bounded_when_the_driver_channel_is_full() {
     let start = Instant::now();
     assert!(s.finished().await.is_ok());
     assert_eq!(start.elapsed(), TEARDOWN, "the CDN never fit");
+}
+
+#[test]
+fn only_our_own_chap_response_is_reported() {
+    let used = |head: [u8; 6], ppp: &[u8]| {
+        let legacy = LegacyReporter::new(tokio::sync::mpsc::channel(1).0);
+        report_chap(&[&head[..], ppp].concat(), &legacy);
+        legacy.used()
+    };
+    let data = [0x00, 0x02, 0, 1, 0, 2];
+    let response = [255, 3, 0xc2, 0x23, 2, 7, 0, 4];
+    assert_eq!(used(data, &response), [LegacyMechanism::PppMschapv2]);
+    // A control message; EAP; IPCP; a frame cut short.
+    let control = [0xc8, 0x02, 0, 1, 0, 2];
+    assert_eq!(used(control, &response), []);
+    assert_eq!(used(data, &[255, 3, 0xc2, 0x27, 2, 7, 0, 4]), []);
+    assert_eq!(used(data, &[255, 3, 0x80, 0x21, 2, 7, 0, 4]), []);
+    assert_eq!(used(data, &response[..4]), []);
 }

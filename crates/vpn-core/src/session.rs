@@ -1,12 +1,13 @@
 //! Tunnel session lifecycle: connect with retry, monitoring, managed rebinding and shutdown.
 
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::{mpsc, watch};
 use tokio::task::{AbortHandle, JoinHandle};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::capabilities::Capabilities;
@@ -15,6 +16,8 @@ use crate::engine::{EngineContext, EstablishedTunnel, VpnEngine};
 use crate::error::{Result, VpnError};
 use crate::packet::{DEFAULT_PACKET_CAPACITY, NetstackPackets};
 use crate::prompt::Prompter;
+use crate::recovery::{Recovery, RecoveryPolicy, RecoveryStop};
+use crate::security::{LegacyMechanism, LegacyReporter};
 use crate::state::{SessionEvent, SessionState};
 use crate::tunnel::TunnelConfig;
 
@@ -89,6 +92,16 @@ pub struct SessionOptions {
     pub shutdown_timeout: Duration,
     /// Retry policy for connect attempts.
     pub reconnect: ReconnectPolicy,
+    /// Lets a managed rebinding session take another tunnel configuration (addresses,
+    /// routes, DNS servers, MTU) when it reconnects, as from a server that leases
+    /// addresses from a pool. Off by default: such a reconnect then ends the session as
+    /// [`SessionState::Failed`].
+    ///
+    /// The replacement goes through the same authentication and validation as a first
+    /// connect, and is taken as a whole. Before the session is `Connected` again it emits
+    /// [`SessionEvent::TunnelConfigChanged`]. Like every event it is dropped when nobody
+    /// reads the queue; [`TunnelSession::current_tunnel_config`] always has the current one.
+    pub accept_new_tunnel_config: bool,
     /// Capacity of each direction of the packet channel.
     pub packet_capacity: usize,
     /// Capacity of the event channel.
@@ -105,6 +118,7 @@ impl Default for SessionOptions {
             prompter: None,
             shutdown_timeout: Duration::from_secs(5),
             reconnect: ReconnectPolicy::default(),
+            accept_new_tunnel_config: false,
             packet_capacity: DEFAULT_PACKET_CAPACITY,
             event_capacity: 64,
             cancel: CancellationToken::new(),
@@ -120,6 +134,7 @@ impl fmt::Debug for SessionOptions {
             .field("prompter", &self.prompter.as_ref().map(|_| "set"))
             .field("shutdown_timeout", &self.shutdown_timeout)
             .field("reconnect", &self.reconnect)
+            .field("accept_new_tunnel_config", &self.accept_new_tunnel_config)
             .field("packet_capacity", &self.packet_capacity)
             .field("event_capacity", &self.event_capacity)
             .field("cancel", &self.cancel)
@@ -148,6 +163,8 @@ pub trait GenerationHandler: Send + Sync + 'static {
 pub struct TunnelSession {
     id: SessionId,
     config: TunnelConfig,
+    current_config: CurrentConfig,
+    legacy: LegacyReporter,
     capabilities: Capabilities,
     state_tx: watch::Sender<SessionState>,
     events_tx: mpsc::Sender<SessionEvent>,
@@ -160,22 +177,89 @@ pub struct TunnelSession {
     managed: bool,
 }
 
+/// Configuration of the tunnel generation that was published last. Replaced under the
+/// state's write lock, so whoever sees `Connected` reads the configuration it came with.
+/// The lock is internal and never held while taking another one.
+#[derive(Clone)]
+struct CurrentConfig(Arc<Mutex<Arc<TunnelConfig>>>);
+
+impl CurrentConfig {
+    fn new(config: &TunnelConfig) -> Self {
+        Self(Arc::new(Mutex::new(Arc::new(config.clone()))))
+    }
+
+    fn get(&self) -> Arc<TunnelConfig> {
+        Arc::clone(&self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    fn set(&self, config: Arc<TunnelConfig>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = config;
+    }
+}
+
+/// What a reconnect may bring up in place of the generation it replaces.
+struct Rebind<'a> {
+    current: &'a CurrentConfig,
+    accept_new: bool,
+    /// When the tunnel was lost.
+    lost_at: Instant,
+}
+
+/// The attempts one connect or recovery may still make.
+struct Budget<'a> {
+    rules: &'a Recovery,
+    /// Attempts that failed so far.
+    failed: u32,
+    /// End of the recovery.
+    until: Option<Instant>,
+}
+
+/// Why no tunnel came up.
+struct Failure {
+    error: VpnError,
+    cause: RecoveryStop,
+}
+
+impl Failure {
+    /// An error another attempt would not change.
+    fn terminal(error: VpnError) -> Self {
+        let cause = Self::cause_of(&error);
+        Self { error, cause }
+    }
+
+    fn cause_of(error: &VpnError) -> RecoveryStop {
+        match error {
+            VpnError::Rejected(_) | VpnError::AuthenticationFailed(_) => RecoveryStop::Refused,
+            // Without a shutdown request it comes from the engine: a dismissed prompt.
+            VpnError::Cancelled => RecoveryStop::PromptDismissed,
+            _ => RecoveryStop::Internal,
+        }
+    }
+}
+
+async fn sleep_until_some(until: Option<Instant>) {
+    match until {
+        Some(t) => tokio::time::sleep_until(t).await,
+        None => std::future::pending().await,
+    }
+}
+
 fn set_state(
     state_tx: &watch::Sender<SessionState>,
     events_tx: &mpsc::Sender<SessionEvent>,
     next: SessionState,
 ) {
-    set_state_unless_shutdown(state_tx, events_tx, next, None);
+    let mut illegal = false;
+    let changed = state_tx.send_if_modified(state_update(next, None, &mut illegal));
+    report_state(events_tx, next, changed, illegal);
 }
 
-fn set_state_unless_shutdown(
-    state_tx: &watch::Sender<SessionState>,
+fn report_state(
     events_tx: &mpsc::Sender<SessionEvent>,
     next: SessionState,
-    shutdown_intent: Option<&CancellationToken>,
-) -> bool {
-    let mut illegal = false;
-    let changed = state_tx.send_if_modified(state_update(next, shutdown_intent, &mut illegal));
+    changed: bool,
+    illegal: bool,
+) {
     if changed {
         if let Err(e) = events_tx.try_send(SessionEvent::StateChanged(next)) {
             tracing::debug!(?next, error = %e, "state event not delivered");
@@ -183,6 +267,58 @@ fn set_state_unless_shutdown(
     } else if illegal {
         tracing::warn!(?next, "illegal session state transition ignored");
     }
+}
+
+/// Moves to `Connected` unless shutdown was requested first. On a rebind, the generation's
+/// configuration becomes the current one in the same step, and a changed one is announced
+/// before the state event. Nothing is published when this returns false.
+fn publish_connected(
+    state_tx: &watch::Sender<SessionState>,
+    events_tx: &mpsc::Sender<SessionEvent>,
+    shutdown_intent: &CancellationToken,
+    rebind: Option<&Rebind<'_>>,
+    attempts: u32,
+    config: &TunnelConfig,
+) -> bool {
+    let mut replaced = rebind.and_then(|rebind| {
+        let previous = rebind.current.get();
+        (*previous != *config).then(|| (rebind.current, previous, Arc::new(config.clone())))
+    });
+    let next = SessionState::Connected;
+    let mut illegal = false;
+    let update = state_update(next, Some(shutdown_intent), &mut illegal);
+    let mut announced = None;
+    let changed = state_tx.send_if_modified(|state| {
+        let changed = update(state);
+        // Both before any watcher of the state can see `Connected`.
+        if changed && let Some((slot, previous, current)) = replaced.take() {
+            slot.set(Arc::clone(&current));
+            let event = SessionEvent::TunnelConfigChanged {
+                previous: Arc::clone(&previous),
+                current: Arc::clone(&current),
+            };
+            announced = Some((previous, current, events_tx.try_send(event)));
+        }
+        if changed && let Some(rebind) = rebind {
+            let _ = events_tx.try_send(SessionEvent::Reconnected {
+                attempts,
+                downtime: rebind.lost_at.elapsed(),
+            });
+        }
+        changed
+    });
+    // Outside the closure, which holds the state's lock: a log subscriber may read the state.
+    if let Some((previous, current, sent)) = announced {
+        tracing::info!(
+            previous = ?previous.addresses,
+            current = ?current.addresses,
+            "the reconnected tunnel has another configuration"
+        );
+        if let Err(e) = sent {
+            tracing::debug!(error = %e, "tunnel configuration event not delivered");
+        }
+    }
+    report_state(events_tx, next, changed, illegal);
     changed
 }
 
@@ -259,7 +395,7 @@ impl Drop for DriverGuard {
 /// Outcome of a single engine connect attempt.
 enum OneAttemptOutcome {
     Established(EstablishedTunnel, CancellationToken),
-    Terminal(VpnError),
+    Terminal(Failure),
     Retryable(VpnError),
 }
 
@@ -272,17 +408,20 @@ async fn run_one_attempt(
     engine: &Arc<dyn VpnEngine>,
     opts: &SessionOptions,
     events_tx: &mpsc::Sender<SessionEvent>,
+    legacy: &LegacyReporter,
     shutdown_intent: &CancellationToken,
-    expected_config: Option<&TunnelConfig>,
+    rebind: Option<&Rebind<'_>>,
+    budget: Option<&Budget<'_>>,
 ) -> OneAttemptOutcome {
     if shutdown_intent.is_cancelled() {
-        return OneAttemptOutcome::Terminal(VpnError::Cancelled);
+        return OneAttemptOutcome::Terminal(Failure::terminal(VpnError::Cancelled));
     }
     let attempt_cancel = CancellationToken::new();
     let deadline = ConnectDeadline::new(opts.connect_timeout, opts.interactive_timeout);
     let ctx = EngineContext {
         cancel: attempt_cancel.clone(),
         events: events_tx.clone(),
+        legacy: legacy.next_attempt(),
         packet_capacity: opts.packet_capacity,
         deadline: deadline.clone(),
         prompter: opts.prompter.clone(),
@@ -291,9 +430,19 @@ async fn run_one_attempt(
         biased;
         _ = shutdown_intent.cancelled() => {
             attempt_cancel.cancel();
-            return OneAttemptOutcome::Terminal(VpnError::Cancelled);
+            return OneAttemptOutcome::Terminal(Failure::terminal(VpnError::Cancelled));
         }
         r = engine.connect(ctx) => r,
+        // The caller sees that the time is up; what the attempt reached is dropped.
+        () = sleep_until_some(budget.and_then(|b| b.until)) => {
+            attempt_cancel.cancel();
+            Err(VpnError::Timeout {
+                operation: "recovery",
+                after: budget
+                    .and_then(|b| b.rules.policy.timeout)
+                    .unwrap_or(opts.connect_timeout),
+            })
+        }
         _ = deadline.sleep_until() => {
             attempt_cancel.cancel();
             Err(VpnError::Timeout {
@@ -307,16 +456,22 @@ async fn run_one_attempt(
         Ok(tunnel) => {
             if shutdown_intent.is_cancelled() {
                 stop_driver(tunnel.driver, attempt_cancel, opts.shutdown_timeout).await;
-                return OneAttemptOutcome::Terminal(VpnError::Cancelled);
+                return OneAttemptOutcome::Terminal(Failure::terminal(VpnError::Cancelled));
             }
-            // A rebind must match the already validated original configuration.
-            // Even an invalid replacement is a terminal mismatch, not a retry.
-            if let Some(expected) = expected_config {
-                if &tunnel.config != expected {
+            // Without the option to take a new one, a rebind must match the configuration
+            // the session already has. Then even an invalid replacement is a terminal
+            // mismatch, not a retry.
+            if let Some(rebind) = rebind
+                && !rebind.accept_new
+            {
+                if tunnel.config != *rebind.current.get() {
                     stop_driver(tunnel.driver, attempt_cancel, opts.shutdown_timeout).await;
-                    return OneAttemptOutcome::Terminal(VpnError::Config(
-                        "rebind rejected: negotiated tunnel configuration changed".into(),
-                    ));
+                    return OneAttemptOutcome::Terminal(Failure {
+                        error: VpnError::Config(
+                            "rebind rejected: negotiated tunnel configuration changed".into(),
+                        ),
+                        cause: RecoveryStop::ConfigurationChanged,
+                    });
                 }
             } else if let Err(e) = tunnel.config.validate() {
                 stop_driver(tunnel.driver, attempt_cancel, opts.shutdown_timeout).await;
@@ -324,7 +479,12 @@ async fn run_one_attempt(
             }
             OneAttemptOutcome::Established(tunnel, attempt_cancel)
         }
-        Err(e @ (VpnError::Cancelled | VpnError::Rejected(_))) => OneAttemptOutcome::Terminal(e),
+        Err(e @ (VpnError::Cancelled | VpnError::Rejected(_))) => {
+            OneAttemptOutcome::Terminal(Failure::terminal(e))
+        }
+        Err(e @ VpnError::AuthenticationFailed(_)) if budget.is_some_and(|b| b.rules.bounded) => {
+            OneAttemptOutcome::Terminal(Failure::terminal(e))
+        }
         Err(e) => OneAttemptOutcome::Retryable(e),
     }
 }
@@ -335,17 +495,18 @@ async fn connect_attempts_raw(
     opts: &SessionOptions,
     state_tx: &watch::Sender<SessionState>,
     events_tx: &mpsc::Sender<SessionEvent>,
+    legacy: &LegacyReporter,
     session_cancel: &CancellationToken,
 ) -> Result<(EstablishedTunnel, CancellationToken)> {
     let max_attempts = opts.reconnect.max_attempts.max(1);
     let mut last_err = VpnError::Engine("no connect attempt made".into());
 
     for attempt in 1..=max_attempts {
-        match run_one_attempt(engine, opts, events_tx, session_cancel, None).await {
+        match run_one_attempt(engine, opts, events_tx, legacy, session_cancel, None, None).await {
             OneAttemptOutcome::Established(tunnel, attempt_cancel) => {
                 return Ok((tunnel, attempt_cancel));
             }
-            OneAttemptOutcome::Terminal(e) => return Err(e),
+            OneAttemptOutcome::Terminal(f) => return Err(f.error),
             OneAttemptOutcome::Retryable(e) => {
                 tracing::debug!(attempt, error = %e, "connect attempt failed");
                 last_err = e;
@@ -369,20 +530,32 @@ async fn connect_attempts_raw(
 ///
 /// Installs and publishes each generation before returning its driver and cancel token.
 /// Any rejected candidate driver is cancelled and joined (or aborted on timeout).
+#[allow(clippy::too_many_arguments)]
 async fn connect_attempts_managed(
     engine: &Arc<dyn VpnEngine>,
     opts: &SessionOptions,
     state_tx: &watch::Sender<SessionState>,
     events_tx: &mpsc::Sender<SessionEvent>,
+    legacy: &LegacyReporter,
     shutdown_intent: &CancellationToken,
-    expected_config: Option<&TunnelConfig>,
+    rebind: Option<&Rebind<'_>>,
+    budget: &mut Budget<'_>,
     handler: &Arc<dyn GenerationHandler>,
-) -> Result<(TunnelConfig, JoinHandle<Result<()>>, CancellationToken)> {
-    let max_attempts = opts.reconnect.max_attempts.max(1);
-    let mut last_err = VpnError::Engine("no connect attempt made".into());
-
-    for attempt in 1..=max_attempts {
-        match run_one_attempt(engine, opts, events_tx, shutdown_intent, expected_config).await {
+) -> Result<(TunnelConfig, JoinHandle<Result<()>>, CancellationToken), Failure> {
+    let max_attempts = budget.rules.policy.max_attempts.max(1);
+    loop {
+        let outcome = run_one_attempt(
+            engine,
+            opts,
+            events_tx,
+            legacy,
+            shutdown_intent,
+            rebind,
+            Some(&*budget),
+        )
+        .await;
+        let attempt = budget.failed.saturating_add(1);
+        let error = match outcome {
             OneAttemptOutcome::Established(tunnel, gen_cancel) => {
                 let EstablishedTunnel {
                     config,
@@ -396,11 +569,13 @@ async fn connect_attempts_managed(
                     result = handler.install(&config, packets) => result,
                 };
                 if install_result.is_ok()
-                    && set_state_unless_shutdown(
+                    && publish_connected(
                         state_tx,
                         events_tx,
-                        SessionState::Connected,
-                        Some(shutdown_intent),
+                        shutdown_intent,
+                        rebind,
+                        attempt,
+                        &config,
                     )
                 {
                     guard.disarm();
@@ -409,30 +584,48 @@ async fn connect_attempts_managed(
                 handler.retire().await;
                 guard.disarm();
                 stop_driver(driver, gen_cancel, opts.shutdown_timeout).await;
-                return Err(if shutdown_intent.is_cancelled() {
+                return Err(Failure::terminal(if shutdown_intent.is_cancelled() {
                     VpnError::Cancelled
                 } else {
                     install_result.err().unwrap_or(VpnError::Cancelled)
-                });
+                }));
             }
-            OneAttemptOutcome::Terminal(e) => return Err(e),
-            OneAttemptOutcome::Retryable(e) => {
-                tracing::debug!(attempt, error = %e, "managed connect attempt failed");
-                last_err = e;
-                if attempt < max_attempts {
-                    set_state(state_tx, events_tx, SessionState::Reconnecting { attempt });
-                    tokio::select! {
-                        biased;
-                        _ = shutdown_intent.cancelled() => return Err(VpnError::Cancelled),
-                        _ = tokio::time::sleep(opts.reconnect.backoff(attempt)) => {}
-                    }
-                    set_state(state_tx, events_tx, SessionState::Connecting);
-                }
-            }
+            OneAttemptOutcome::Terminal(failure) => return Err(failure),
+            OneAttemptOutcome::Retryable(e) => e,
+        };
+        tracing::debug!(attempt, %error, "managed connect attempt failed");
+        budget.failed = attempt;
+        let delay = budget.rules.delay(attempt);
+        let left = budget
+            .until
+            .map(|t| t.saturating_duration_since(Instant::now()));
+        let stop = if left == Some(Duration::ZERO) {
+            Some(RecoveryStop::TimedOut)
+        } else if attempt >= max_attempts {
+            Some(RecoveryStop::AttemptsExhausted)
+        } else if left.is_some_and(|left| delay >= left) {
+            Some(RecoveryStop::TimedOut)
+        } else {
+            None
+        };
+        if let Some(cause) = stop {
+            return Err(Failure { error, cause });
         }
+        if rebind.is_some() {
+            let _ = events_tx.try_send(SessionEvent::ReconnectAttemptFailed {
+                attempt,
+                reason: error.to_string(),
+                retry_in: delay,
+            });
+        }
+        set_state(state_tx, events_tx, SessionState::Reconnecting { attempt });
+        tokio::select! {
+            biased;
+            _ = shutdown_intent.cancelled() => return Err(Failure::terminal(VpnError::Cancelled)),
+            _ = tokio::time::sleep(delay) => {}
+        }
+        set_state(state_tx, events_tx, SessionState::Connecting);
     }
-
-    Err(last_err)
 }
 
 impl TunnelSession {
@@ -467,8 +660,18 @@ impl TunnelSession {
             }
         };
         let session_cancel = opts.cancel.child_token();
+        let legacy = LegacyReporter::new(events_tx.clone());
 
-        match connect_attempts_raw(&engine, &opts, &state_tx, &events_tx, &session_cancel).await {
+        match connect_attempts_raw(
+            &engine,
+            &opts,
+            &state_tx,
+            &events_tx,
+            &legacy,
+            &session_cancel,
+        )
+        .await
+        {
             Ok((tunnel, gen_cancel)) => {
                 set_state(&state_tx, &events_tx, SessionState::Connected);
                 let driver_abort = tunnel.driver.abort_handle();
@@ -481,7 +684,9 @@ impl TunnelSession {
                 ));
                 Ok(TunnelSession {
                     id: SessionId::next(),
+                    current_config: CurrentConfig::new(&tunnel.config),
                     config: tunnel.config,
+                    legacy,
                     capabilities: engine.capabilities(),
                     state_tx,
                     events_tx,
@@ -513,6 +718,28 @@ impl TunnelSession {
         opts: SessionOptions,
         handler: Arc<dyn GenerationHandler>,
     ) -> Result<TunnelSession> {
+        let rules = Recovery::from(&opts.reconnect);
+        Self::connect_supervised(engine, opts, handler, rules).await
+    }
+
+    /// As [`Self::connect_managed`], with rules of its own for tunnels lost later:
+    /// `opts.reconnect` governs only the first connect, and `recovery` every reconnect.
+    pub async fn connect_managed_with(
+        engine: Arc<dyn VpnEngine>,
+        opts: SessionOptions,
+        handler: Arc<dyn GenerationHandler>,
+        recovery: RecoveryPolicy,
+    ) -> Result<TunnelSession> {
+        recovery.validate()?;
+        Self::connect_supervised(engine, opts, handler, recovery.into()).await
+    }
+
+    async fn connect_supervised(
+        engine: Arc<dyn VpnEngine>,
+        opts: SessionOptions,
+        handler: Arc<dyn GenerationHandler>,
+        rules: Recovery,
+    ) -> Result<TunnelSession> {
         if opts.event_capacity == 0 || opts.packet_capacity == 0 {
             return Err(VpnError::Config(
                 "event_capacity and packet_capacity must be at least 1".into(),
@@ -521,24 +748,38 @@ impl TunnelSession {
         let (state_tx, _) = watch::channel(SessionState::Connecting);
         let (events_tx, events_rx) = mpsc::channel(opts.event_capacity);
         let shutdown_intent = opts.cancel.child_token();
+        let legacy = LegacyReporter::new(events_tx.clone());
+        // `opts.reconnect` limits the first connect, but the policy already decides what is
+        // worth another attempt.
+        let mut first = Recovery::from(&opts.reconnect);
+        first.bounded = rules.bounded;
 
         match connect_attempts_managed(
             &engine,
             &opts,
             &state_tx,
             &events_tx,
+            &legacy,
             &shutdown_intent,
             None,
+            &mut Budget {
+                rules: &first,
+                failed: 0,
+                until: None,
+            },
             &handler,
         )
         .await
         {
             Ok((config, driver, gen_cancel)) => {
                 let shutdown_timeout = opts.shutdown_timeout;
+                let current_config = CurrentConfig::new(&config);
                 let monitor = tokio::spawn(supervise_managed(
                     Arc::clone(&engine),
                     opts,
-                    config.clone(),
+                    rules,
+                    current_config.clone(),
+                    legacy.clone(),
                     handler,
                     shutdown_intent.clone(),
                     state_tx.clone(),
@@ -549,6 +790,8 @@ impl TunnelSession {
                 Ok(TunnelSession {
                     id: SessionId::next(),
                     config,
+                    current_config,
+                    legacy,
                     capabilities: engine.capabilities(),
                     state_tx,
                     events_tx,
@@ -561,13 +804,16 @@ impl TunnelSession {
                     managed: true,
                 })
             }
-            Err(VpnError::Cancelled) => {
+            Err(Failure {
+                error: VpnError::Cancelled,
+                ..
+            }) => {
                 set_state(&state_tx, &events_tx, SessionState::Disconnected);
                 Err(VpnError::Cancelled)
             }
-            Err(e) => {
+            Err(Failure { error, .. }) => {
                 set_state(&state_tx, &events_tx, SessionState::Failed);
-                Err(e)
+                Err(error)
             }
         }
     }
@@ -588,9 +834,25 @@ impl TunnelSession {
         self.id
     }
 
-    /// Negotiated tunnel configuration.
+    /// Tunnel configuration negotiated by the first connect. It never changes; a managed
+    /// session with [`SessionOptions::accept_new_tunnel_config`] may have replaced it
+    /// since: see [`Self::current_tunnel_config`].
     pub fn tunnel_config(&self) -> &TunnelConfig {
         &self.config
+    }
+
+    /// Configuration of the tunnel in use, or, while reconnecting and after the session
+    /// ended, of the last one. Whoever has seen [`SessionState::Connected`] after a
+    /// reconnect gets the configuration of that tunnel.
+    pub fn current_tunnel_config(&self) -> Arc<TunnelConfig> {
+        self.current_config.get()
+    }
+
+    /// The legacy mechanisms the session has used since it started, in declaration order:
+    /// those of the tunnel in use, of earlier ones, and of attempts that failed. Complete
+    /// even when [`SessionEvent::SecurityWarning`] events were dropped.
+    pub fn legacy_mechanisms(&self) -> Vec<LegacyMechanism> {
+        self.legacy.used()
     }
 
     /// Capabilities of the engine that created the session.
@@ -692,11 +954,30 @@ async fn monitor_raw(
     )));
 }
 
+/// Ends a managed session whose tunnel cannot be replaced, and waits for its owner to
+/// close it.
+async fn give_up(
+    state_tx: &watch::Sender<SessionState>,
+    events_tx: &mpsc::Sender<SessionEvent>,
+    shutdown_intent: &CancellationToken,
+    what: &str,
+    cause: RecoveryStop,
+    reason: String,
+) {
+    set_state(state_tx, events_tx, SessionState::Failed);
+    let _ = events_tx.try_send(SessionEvent::Warning(format!("{what}: {reason}")));
+    let _ = events_tx.try_send(SessionEvent::ReconnectStopped { cause, reason });
+    shutdown_intent.cancelled().await;
+    set_state(state_tx, events_tx, SessionState::Disconnected);
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn supervise_managed(
     engine: Arc<dyn VpnEngine>,
     opts: SessionOptions,
-    expected_config: TunnelConfig,
+    rules: Recovery,
+    current_config: CurrentConfig,
+    legacy: LegacyReporter,
     handler: Arc<dyn GenerationHandler>,
     shutdown_intent: CancellationToken,
     state_tx: watch::Sender<SessionState>,
@@ -704,9 +985,17 @@ async fn supervise_managed(
     mut current_driver: JoinHandle<Result<()>>,
     mut current_cancel: CancellationToken,
 ) {
-    let mut connected_at = tokio::time::Instant::now();
-    // Tunnels in a row lost before `max_backoff` had passed since they came up.
-    let mut short_lived: u32 = 0;
+    let stopped = || {
+        set_state(&state_tx, &events_tx, SessionState::Disconnecting);
+        set_state(&state_tx, &events_tx, SessionState::Disconnected);
+    };
+    let mut connected_at = Instant::now();
+    // The recovery in progress: attempts that failed, counting tunnels lost before
+    // `rules.lasting()` had passed since they came up, and its end.
+    let mut failed: u32 = 0;
+    let mut until = None;
+    // Whether the current tunnel replaced a lost one.
+    let mut recovered = false;
     loop {
         let outcome = tokio::select! {
             biased;
@@ -729,38 +1018,68 @@ async fn supervise_managed(
             return;
         }
 
-        let loss_reason = match outcome {
-            Ok(Err(VpnError::TunnelLost(reason))) => reason,
-            other => {
-                handler.retire().await;
-                if shutdown_intent.is_cancelled() {
-                    set_state(&state_tx, &events_tx, SessionState::Disconnecting);
-                    set_state(&state_tx, &events_tx, SessionState::Disconnected);
-                    return;
-                }
-                set_state(&state_tx, &events_tx, SessionState::Failed);
-                let reason = match other {
-                    Ok(Ok(())) => "driver exited".to_owned(),
-                    Ok(Err(e)) => e.to_string(),
-                    Err(_) => "driver panicked".to_owned(),
-                };
-                let _ = events_tx.try_send(SessionEvent::Warning(format!(
-                    "tunnel driver stopped: {reason}"
-                )));
-                shutdown_intent.cancelled().await;
-                set_state(&state_tx, &events_tx, SessionState::Disconnected);
+        let lost_at = Instant::now();
+        let loss = match outcome {
+            Ok(Err(VpnError::TunnelLost(reason))) => Ok(reason),
+            Ok(Err(VpnError::AuthenticationFailed(reason))) if !rules.bounded => Ok(reason),
+            // The network of an established tunnel, as when a firewall refuses its packets
+            // for a moment. The limits of the recovery apply.
+            Ok(Err(VpnError::Io(e))) if rules.bounded => Ok(e.to_string()),
+            Ok(Err(e @ VpnError::ServerClosed(_))) if rules.policy.after_server_close => {
+                Ok(e.to_string())
+            }
+            Ok(Err(e @ VpnError::ServerClosed(_))) => {
+                Err((RecoveryStop::ServerClosed, e.to_string()))
+            }
+            Ok(Err(e)) => Err((Failure::cause_of(&e), e.to_string())),
+            Ok(Ok(())) => Err((RecoveryStop::Internal, "driver exited".to_owned())),
+            Err(_) => Err((RecoveryStop::Internal, "driver panicked".to_owned())),
+        };
+        handler.retire().await;
+        if shutdown_intent.is_cancelled() {
+            stopped();
+            return;
+        }
+        let reason = match loss {
+            Ok(reason) => reason,
+            Err((cause, reason)) => {
+                let what = "tunnel driver stopped";
+                give_up(&state_tx, &events_tx, &shutdown_intent, what, cause, reason).await;
                 return;
             }
         };
+        tracing::info!(%reason, "recoverable tunnel loss; rebinding");
+        let _ = events_tx.try_send(SessionEvent::TunnelLost {
+            reason: reason.clone(),
+        });
 
-        tracing::info!(
-            reason = %loss_reason,
-            "recoverable tunnel loss; retiring old generation and rebinding"
-        );
-        handler.retire().await;
-        if shutdown_intent.is_cancelled() {
-            set_state(&state_tx, &events_tx, SessionState::Disconnecting);
-            set_state(&state_tx, &events_tx, SessionState::Disconnected);
+        let lived = lost_at.saturating_duration_since(connected_at);
+        if lived < rules.lasting() {
+            // The very first tunnel is no attempt of a recovery.
+            if recovered || !rules.bounded {
+                failed = failed.saturating_add(1);
+            }
+            // The time limit counts only the time without a tunnel.
+            until = until.and_then(|t: Instant| t.checked_add(lived));
+        } else {
+            failed = 0;
+            until = None;
+        }
+        until = until.or_else(|| lost_at.checked_add(rules.policy.timeout?));
+        let delay = rules.delay(failed);
+        let exhausted = if !rules.bounded {
+            None
+        } else if until.is_some_and(|t| Instant::now() + delay >= t) {
+            Some(RecoveryStop::TimedOut)
+        } else if failed >= rules.policy.max_attempts.max(1) {
+            Some(RecoveryStop::AttemptsExhausted)
+        } else {
+            None
+        };
+        if let Some(cause) = exhausted {
+            let what = "tunnel rebind failed";
+            let reason = format!("lost again too soon: {reason}");
+            give_up(&state_tx, &events_tx, &shutdown_intent, what, cause, reason).await;
             return;
         }
 
@@ -769,64 +1088,69 @@ async fn supervise_managed(
             &events_tx,
             SessionState::Reconnecting { attempt: 0 },
         );
-        if connected_at.elapsed() < opts.reconnect.max_backoff {
-            short_lived = short_lived.saturating_add(1);
-            let delay = opts.reconnect.backoff(short_lived);
+        if !delay.is_zero() {
             tracing::debug!(
-                short_lived,
+                failed,
                 delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
-                "tunnel lost soon after it connected; backing off"
+                "waiting before the first attempt"
             );
             tokio::select! {
                 biased;
                 _ = shutdown_intent.cancelled() => {}
                 _ = tokio::time::sleep(delay) => {}
             }
-        } else {
-            short_lived = 0;
         }
         if shutdown_intent.is_cancelled() {
-            set_state(&state_tx, &events_tx, SessionState::Disconnecting);
-            set_state(&state_tx, &events_tx, SessionState::Disconnected);
+            stopped();
             return;
         }
         set_state(&state_tx, &events_tx, SessionState::Connecting);
 
-        match connect_attempts_managed(
+        let mut budget = Budget {
+            rules: &rules,
+            failed: if rules.bounded { failed } else { 0 },
+            until,
+        };
+        let connected = connect_attempts_managed(
             &engine,
             &opts,
             &state_tx,
             &events_tx,
+            &legacy,
             &shutdown_intent,
-            Some(&expected_config),
+            Some(&Rebind {
+                current: &current_config,
+                accept_new: opts.accept_new_tunnel_config,
+                lost_at,
+            }),
+            &mut budget,
             &handler,
         )
-        .await
-        {
+        .await;
+        match connected {
             Ok((_config, new_driver, new_cancel)) => {
+                if rules.bounded {
+                    failed = budget.failed;
+                }
                 current_driver = new_driver;
                 current_cancel = new_cancel;
-                connected_at = tokio::time::Instant::now();
+                connected_at = Instant::now();
+                recovered = true;
             }
-            Err(e) => {
+            Err(Failure { error, cause }) => {
                 if shutdown_intent.is_cancelled() {
-                    set_state(&state_tx, &events_tx, SessionState::Disconnecting);
-                    set_state(&state_tx, &events_tx, SessionState::Disconnected);
+                    stopped();
                     return;
                 }
                 // Without shutdown intent, `Cancelled` comes from the engine itself: the
                 // user dismissed a prompt the reconnect needed. The application did not
                 // ask for the session to end, so it fails with that reason.
-                let reason = match e {
+                let reason = match error {
                     VpnError::Cancelled => "a prompt was dismissed".to_owned(),
                     e => e.to_string(),
                 };
-                set_state(&state_tx, &events_tx, SessionState::Failed);
-                let _ = events_tx.try_send(SessionEvent::Warning(format!(
-                    "tunnel rebind failed: {reason}"
-                )));
-                shutdown_intent.cancelled().await;
-                set_state(&state_tx, &events_tx, SessionState::Disconnected);
+                let what = "tunnel rebind failed";
+                give_up(&state_tx, &events_tx, &shutdown_intent, what, cause, reason).await;
                 return;
             }
         }

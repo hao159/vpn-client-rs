@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use rustls::ProtocolVersion;
 use rustls::version::{TLS12, TLS13};
-use vpn_core::VpnError;
+use vpn_core::{LegacyReporter, VpnError};
 
 use super::rekey::{HAND_WINDOW, TRAN_WINDOW};
 use super::*;
@@ -26,7 +26,7 @@ fn handshake(versions: &[&'static rustls::SupportedProtocolVersion], drop_every:
     run_handshake(&mut c, &mut s, drop_every, 500).unwrap();
     let est = c.take_established().unwrap();
     assert_eq!(est.push.address, "10.208.0.2/24".parse().unwrap());
-    assert_eq!(est.push.peer_id, 3);
+    assert_eq!(est.push.peer_id, Some(3));
     assert_eq!(
         *est.keys,
         *s.keys.unwrap(),
@@ -66,43 +66,31 @@ fn expect_rejected(err: VpnError, needle: &str) {
     }
 }
 
-/// A handshake failure before the server authenticated is retryable, so a forged
-/// handshake record cannot end the session; the reason is kept for the final error.
-fn expect_retryable_before_auth(err: VpnError, needle: &str) {
-    match err {
-        VpnError::Handshake(m) => {
-            assert!(m.contains(needle), "{m}");
-            assert!(m.contains("before the server was authenticated"), "{m}");
-        }
-        other => panic!("expected a retryable Handshake containing {needle}, got {other:?}"),
-    }
-}
-
 #[test]
-fn handshake_signed_by_another_key_is_refused_and_retryable() {
+fn handshake_signed_by_another_key_is_refused_for_good() {
     for versions in [&[&TLS12][..], &[&TLS13][..]] {
         let pki = Pki::new();
         let thief = pki.ca.server();
         let mut c = client(&pki);
         let mut s = TestServer::new(pki.server_config(versions, Some(&thief)));
         let err = run_handshake(&mut c, &mut s, 0, 50).err().unwrap();
-        expect_retryable_before_auth(err, "BadSignature");
+        expect_rejected(err, "BadSignature");
         assert!(s.keys.is_none());
     }
 }
 
 #[test]
-fn tls12_server_without_ems_is_refused_and_retryable() {
+fn tls12_server_without_ems_is_refused_for_good() {
     let pki = Pki::new();
     let mut c = client(&pki);
     let mut s = TestServer::new(pki.server_config(&[&TLS12], None));
     s.strip_ems = true;
     let err = run_handshake(&mut c, &mut s, 0, 50).err().unwrap();
-    expect_retryable_before_auth(err, "ExtendedMasterSecret");
+    expect_rejected(err, "ExtendedMasterSecret");
 }
 
 #[test]
-fn server_from_other_ca_is_refused_and_retryable() {
+fn server_from_other_ca_is_refused_for_good() {
     let pki = Pki::new();
     let other = Pki::new();
     let mut c = client(&pki);
@@ -110,7 +98,7 @@ fn server_from_other_ca_is_refused_and_retryable() {
     let err = run_handshake(&mut c, &mut s, 0, 50).err().unwrap();
     // Both test CAs share a subject name, so webpki finds the wrong issuer and fails
     // on its signature; a differently named CA fails with UnknownIssuer.
-    expect_retryable_before_auth(err, "invalid peer certificate");
+    expect_rejected(err, "invalid peer certificate");
 }
 
 #[test]
@@ -138,14 +126,19 @@ fn auth_failed_is_terminal_and_sanitized() {
 }
 
 #[test]
-fn halt_and_restart_during_connect_are_terminal() {
-    for msg in ["HALT", "RESTART,server shutting down"] {
+fn halt_during_connect_is_terminal_and_restart_retryable() {
+    for (msg, terminal) in [("HALT", true), ("RESTART,server shutting down", false)] {
         let pki = Pki::new();
         let mut c = client(&pki);
         let mut s = TestServer::new(pki.server_config(&[&TLS13], None));
         s.push_reply = msg.to_owned();
         let err = run_handshake(&mut c, &mut s, 0, 50).err().unwrap();
-        assert!(matches!(err, VpnError::Rejected(_)), "{msg}: {err:?}");
+        let as_expected = match err {
+            VpnError::Rejected(_) => terminal,
+            VpnError::Handshake(_) => !terminal,
+            _ => false,
+        };
+        assert!(as_expected, "{msg}: {err:?}");
     }
 }
 
@@ -178,6 +171,32 @@ fn repeated_push_reply_is_acked_and_ignored() {
     assert!(c.is_established());
     let ack = c.poll_transmit(now).unwrap().unwrap();
     assert_eq!(ControlPacket::decode(&ack).unwrap().opcode, ACK_V1);
+}
+
+#[test]
+fn only_the_first_malformed_push_reply_is_a_warning() {
+    let (mut c, mut s, now) = established();
+    for _ in 0..3 {
+        s.send_text("PUSH_REPLY,auth-token");
+        deliver(&mut c, &mut s, now).unwrap();
+    }
+    assert_eq!(c.drops().push_malformed, 3);
+    assert!(c.is_established());
+}
+
+/// On a thread of its own, because the failure is a loop that never ends.
+#[test]
+fn data_after_close_notify_loses_the_tunnel() {
+    let (done, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (mut c, mut s, now) = established();
+        s.send_after_close_notify();
+        done.send(deliver(&mut c, &mut s, now)).unwrap();
+    });
+    let result = wait
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the client takes the message and returns");
+    assert!(matches!(result, Err(VpnError::TunnelLost(_))), "{result:?}");
 }
 
 #[test]
@@ -351,9 +370,10 @@ fn push_request_is_retried_until_a_reply_arrives() {
 
 #[test]
 fn key_method_2_layout() {
-    let (m, sent_token) = key_method_2(None).unwrap();
+    let (m, sent_token) = key_method_2(None, &[9; 112], OCC_OPTIONS);
     assert!(!sent_token);
     assert_eq!(&m[..5], &[0, 0, 0, 0, 2]);
+    assert_eq!(m[5..5 + 112], [9; 112]);
     let mut r = Reader(&m[5 + 112..]);
     let opts_len = usize::from(r.u16().unwrap());
     let opts = r.take(opts_len).unwrap();
@@ -369,13 +389,20 @@ fn key_method_2_layout() {
 }
 
 #[test]
-fn server_key_method_2_needs_all_four_strings() {
+fn server_key_method_2_ends_with_the_record_after_a_whole_string() {
     let mut m = vec![0, 0, 0, 0, 2];
     m.extend_from_slice(&[0; 64]);
-    m.extend_from_slice(&[0, 2, b'x', 0, 0, 0, 0, 0]);
-    assert_eq!(server_key_method_2_len(&m).unwrap(), None);
-    m.extend_from_slice(&[0, 0]);
+    assert_eq!(server_key_method_2_len(&m).unwrap(), None, "no options");
+    m.extend_from_slice(&[0, 2, b'x']);
+    assert_eq!(server_key_method_2_len(&m).unwrap(), None, "cut options");
+    m.push(0);
     assert_eq!(server_key_method_2_len(&m).unwrap(), Some(m.len()));
+    m.push(0);
+    assert_eq!(server_key_method_2_len(&m).unwrap(), None, "cut length");
+    m.extend_from_slice(&[0, 0, 0, 0, 0]);
+    let whole = m.len();
+    m.extend_from_slice(b"PUSH");
+    assert_eq!(server_key_method_2_len(&m).unwrap(), Some(whole));
     m[4] = 1;
     assert!(server_key_method_2_len(&m).is_err());
 }
@@ -386,10 +413,8 @@ fn sanitize_keeps_printable_ascii() {
     assert_eq!(sanitize(&"z".repeat(500)).len(), 128);
 }
 
-/// Before the server has authenticated, a TLS alert may be forged by an on-path
-/// attacker, so it must not end the session without a retry.
-#[test]
-fn alert_before_server_authentication_is_retryable() {
+/// The first error of a client whose server answers its ClientHello with a fatal `alert`.
+fn error_after_alert(alert: u8) -> VpnError {
     let pki = Pki::new();
     let mut c = client(&pki);
     let now = Instant::now();
@@ -401,21 +426,79 @@ fn alert_before_server_authentication_is_retryable() {
         now,
     )
     .unwrap();
-    // Plaintext fatal handshake_failure alert record.
-    let alert = [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28];
-    let err = c
-        .handle_datagram(&raw_with(CONTROL_V1, sid, &[], None, Some(1), &alert), now)
-        .unwrap_err();
+    let alert = [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, alert];
+    c.handle_datagram(&raw_with(CONTROL_V1, sid, &[], None, Some(1), &alert), now)
+        .unwrap_err()
+}
+
+/// A general alert during the handshake says nothing about the credentials.
+#[test]
+fn a_general_alert_during_the_handshake_is_retryable() {
+    let handshake_failure = 40;
+    let err = error_after_alert(handshake_failure);
     assert!(
         matches!(&err, VpnError::Handshake(m) if m.contains("before the server was authenticated")),
         "{err:?}"
     );
 }
 
+/// bad_certificate, unsupported, revoked, expired, unknown, unknown_ca, access_denied and
+/// certificate_required would refuse our certificate. In answer to the ClientHello, which
+/// carries none, anyone on the path can have sent them.
+#[test]
+fn an_alert_before_the_server_hello_is_retryable() {
+    for alert in [42, 43, 44, 45, 46, 48, 49, 116] {
+        let err = error_after_alert(alert);
+        assert!(matches!(err, VpnError::Handshake(_)), "{alert}: {err:?}");
+    }
+}
+
+/// After the ServerHello as well, unless it chose TLS 1.2: a TLS 1.3 client sends its
+/// certificate only as its handshake ends.
+#[test]
+fn a_server_hello_shows_that_our_certificate_was_seen_only_with_tls12() {
+    for (version, stage) in [(&TLS13, TlsStage::Opening), (&TLS12, TlsStage::Handshaking)] {
+        let pki = Pki::new();
+        let name = "127.0.0.1".try_into().unwrap();
+        let mut tls = ClientConnection::new(pki.client_config(), name).unwrap();
+        assert!(TlsStage::of(&tls) == TlsStage::Opening);
+        let mut server =
+            rustls::ServerConnection::new(pki.server_config(&[version], None)).unwrap();
+        let mut wire = Vec::new();
+        tls.write_tls(&mut wire).unwrap();
+        server.read_tls(&mut wire.as_slice()).unwrap();
+        server.process_new_packets().unwrap();
+        let mut answer = Vec::new();
+        server.write_tls(&mut answer).unwrap();
+        // Only the record with the ServerHello.
+        let end = 5 + usize::from(u16::from_be_bytes([answer[3], answer[4]]));
+        tls.read_tls(&mut &answer[..end]).unwrap();
+        tls.process_new_packets().unwrap();
+        assert_eq!(tls.protocol_version(), Some(version.version));
+        assert!(TlsStage::of(&tls) == stage, "{:?}", version.version);
+    }
+}
+
+#[test]
+fn an_alert_about_our_certificate_is_an_authentication_failure_until_it_is_authenticated() {
+    let refused = || rustls::Error::AlertReceived(rustls::AlertDescription::CertificateRevoked);
+    let during = tls_error(refused(), TlsStage::Handshaking);
+    assert!(matches!(during, VpnError::AuthenticationFailed(_)));
+    let after = tls_error(refused(), TlsStage::Done);
+    assert!(matches!(after, VpnError::Rejected(_)));
+    // A certificate of the server that we refuse stays final.
+    let server = rustls::Error::InvalidCertificate(rustls::CertificateError::Revoked);
+    let ours = tls_error(server, TlsStage::Handshaking);
+    assert!(matches!(ours, VpnError::Rejected(_)));
+}
+
 #[test]
 fn alert_after_the_handshake_stays_terminal() {
     let alert = rustls::Error::AlertReceived(rustls::AlertDescription::HandshakeFailure);
-    assert!(matches!(tls_error(alert, false), VpnError::Rejected(_)));
+    assert!(matches!(
+        tls_error(alert, TlsStage::Done),
+        VpnError::Rejected(_)
+    ));
 }
 
 const SEC: Duration = Duration::from_secs(1);
@@ -580,8 +663,8 @@ fn eight_renegotiations_wrap_the_key_id_from_seven_to_one() {
 fn old_key_packets_open_until_tran_window_ends() {
     let (mut c, mut s, t0) = established_with(no_client_timer());
     let first = s.keys.as_ref().unwrap().clone();
-    let mut data = DataKeys::new(&first, 3, true);
-    let mut server_old = DataChannel::new(&first, 3, false);
+    let mut data = DataKeys::new(&first, Some(3), true);
+    let mut server_old = DataChannel::new(&first, Some(3), false);
     s.start_renegotiation();
     exchange(&mut c, &mut s, t0).unwrap();
     apply(&mut c, &mut data);
@@ -595,7 +678,7 @@ fn old_key_packets_open_until_tran_window_ends() {
         data.open(&out, t0 + TRAN_WINDOW),
         Err(crate::data::DropReason::Header)
     );
-    let mut server_new = DataChannel::for_key(1, s.keys_for(1).unwrap(), 3, false);
+    let mut server_new = DataChannel::for_key(1, s.keys_for(1).unwrap(), Some(3), false);
     server_new.seal(b"new", &mut out).unwrap();
     assert!(data.open(&out, t0 + TRAN_WINDOW).is_ok());
 }
@@ -724,7 +807,7 @@ fn server_started_renegotiation_restarts_the_client_timer() {
 #[test]
 fn packet_id_trigger_starts_one_renegotiation() {
     let (mut c, mut s, t0) = established_with(no_client_timer());
-    let mut data = DataKeys::new(s.keys.as_ref().unwrap(), 3, true);
+    let mut data = DataKeys::new(s.keys.as_ref().unwrap(), Some(3), true);
     data.set_next_packet_id(RENEGOTIATE_AT_PACKET_ID);
     let mut out = Vec::new();
     data.seal(b"x", &mut out).unwrap();
@@ -786,6 +869,134 @@ fn renegotiation_over_tls12_replaces_the_key() {
     assert_eq!(c.current_key_id(), 1);
 }
 
+/// A server older than TLS-EKM key derivation: its push does not mention it.
+fn old_server(pki: &Pki) -> TestServer {
+    let mut s = TestServer::new(pki.server_config(&[&TLS12], None));
+    s.push_reply =
+        crate::testing::PUSH_REPLY.replace(",protocol-flags cc-exit tls-ekm dyn-tls-crypt", "");
+    assert!(!s.push_reply.contains("tls-ekm"));
+    s
+}
+
+#[test]
+fn a_server_without_tls_ekm_is_refused_unless_its_own_opt_in_is_set() {
+    let pki = Pki::new();
+    // The other opt-in does not imply this one.
+    for policy in [
+        SecurityPolicy::STRICT,
+        SecurityPolicy::STRICT.allow(LegacyMechanism::OpenVpnTls12WithoutEms),
+    ] {
+        let mut c = client(&pki);
+        c.set_security_policy(policy, reporter());
+        let err = run_handshake(&mut c, &mut old_server(&pki), 0, 100)
+            .err()
+            .unwrap();
+        expect_rejected(err, "openvpn-tls1-prf-data-keys");
+    }
+}
+
+fn reporter() -> LegacyReporter {
+    LegacyReporter::new(tokio::sync::mpsc::channel(8).0)
+}
+
+#[test]
+fn allowed_prf_keys_match_the_server_through_renegotiations_and_are_reported() {
+    let pki = Pki::new();
+    let mut c = client(&pki);
+    c.set_rekey_timers(no_client_timer());
+    let legacy = reporter();
+    c.set_security_policy(
+        SecurityPolicy::STRICT.allow(LegacyMechanism::OpenVpnTls1PrfDataKeys),
+        legacy.clone(),
+    );
+    let mut s = old_server(&pki);
+    let mut now = run_handshake(&mut c, &mut s, 5, 200).unwrap();
+    let est = c.take_established().unwrap();
+    assert_eq!(legacy.used(), [LegacyMechanism::OpenVpnTls1PrfDataKeys]);
+    assert_eq!(Some(&est.keys), s.keys.as_ref());
+    let mut previous = est.keys;
+    for _ in 0..3 {
+        let key_id = s.start_renegotiation();
+        exchange(&mut c, &mut s, now).unwrap();
+        let event = c.poll_key_event();
+        let Some(KeyEvent::Install {
+            key_id: installed,
+            keys,
+        }) = event
+        else {
+            panic!("no key installed")
+        };
+        assert_eq!(installed, key_id);
+        assert_eq!(Some(&*keys), s.keys_for(key_id));
+        assert_ne!(*keys, previous, "every renegotiation has fresh keys");
+        previous = *keys;
+        now += TRAN_WINDOW;
+        exchange(&mut c, &mut s, now).unwrap();
+        while c.poll_key_event().is_some() {}
+    }
+}
+
+#[test]
+fn a_cipher_named_only_in_the_options_needs_the_prf_opt_in_and_our_cipher() {
+    const OURS: &str = "V4,dev-type tun,cipher AES-256-GCM,auth [null-digest],tls-server";
+    let pki = Pki::new();
+    let prf = SecurityPolicy::STRICT.allow(LegacyMechanism::OpenVpnTls1PrfDataKeys);
+    let connect = |policy, options, ekm: bool| {
+        let mut c = client(&pki);
+        c.set_security_policy(policy, reporter());
+        let mut s = old_server(&pki);
+        s.options = options;
+        s.short_key_method = true;
+        s.push_reply = s.push_reply.replace(",cipher AES-256-GCM", "");
+        if ekm {
+            s.push_reply.push_str(",key-derivation tls-ekm");
+        }
+        run_handshake(&mut c, &mut s, 0, 100)
+            .map(|_| c.take_established().unwrap().keys == s.keys.unwrap())
+    };
+    assert!(connect(prf, OURS, false).unwrap());
+    expect_rejected(
+        connect(SecurityPolicy::STRICT, OURS, false).unwrap_err(),
+        "openvpn-tls1-prf-data-keys",
+    );
+    // A server that takes TLS-EKM negotiates, so it must push the cipher.
+    expect_rejected(
+        connect(prf, OURS, true).unwrap_err(),
+        "pushed no data-channel cipher",
+    );
+    for other in [
+        "V4,dev-type tun,tls-server",
+        "V4,cipher BF-CBC,tls-server",
+        "V4,cipher AES-256-GCM,cipher BF-CBC",
+        "V4,cipher AES-256-GCM2",
+    ] {
+        expect_rejected(
+            connect(prf, other, false).unwrap_err(),
+            "pushed no data-channel cipher",
+        );
+    }
+}
+
+#[test]
+fn a_modern_server_keeps_tls_ekm_when_legacy_mechanisms_are_allowed() {
+    let pki = Pki::new();
+    for version in [&TLS12, &TLS13] {
+        let mut c = client(&pki);
+        let legacy = reporter();
+        c.set_security_policy(
+            SecurityPolicy::STRICT
+                .allow(LegacyMechanism::OpenVpnTls1PrfDataKeys)
+                .allow(LegacyMechanism::OpenVpnTls12WithoutEms),
+            legacy.clone(),
+        );
+        let mut s = TestServer::new(pki.server_config(&[version], None));
+        run_handshake(&mut c, &mut s, 0, 100).unwrap();
+        let est = c.take_established().unwrap();
+        assert_eq!(legacy.used(), [], "nothing legacy was used");
+        assert_eq!(Some(&est.keys), s.keys.as_ref());
+    }
+}
+
 /// A server-started renegotiation that the server then abandons: its soft reset reaches
 /// the client, nothing else on that key does.
 fn abandoned_server_renegotiation(timers: RekeyTimers) -> (ControlChannel, TestServer, Instant) {
@@ -832,6 +1043,68 @@ fn retry_before_expiry_can_replace_the_key() {
     // A hand-window later sending moves to key 2, and the first key reaches its end.
     exchange(&mut c, &mut s, start + TRAN_WINDOW).unwrap();
     assert_eq!(key_events(&mut c, &s), [("switch", 2), ("retire", 0)]);
+    assert!(c.is_established());
+}
+
+/// The first packet of another session of the server, which anyone can forge.
+fn new_session() -> Vec<u8> {
+    raw(HARD_RESET_SERVER_V2, [0x11; 8], &[], None, Some(0))
+}
+
+/// A server that gave this session up after a renegotiation of its own got no answer keeps
+/// the data keys for an hour but answers nothing. The tunnel is lost after one hand-window,
+/// also when a renegotiation of ours was already waiting for an answer.
+#[test]
+fn a_server_that_moved_on_to_another_session_loses_the_tunnel() {
+    for waiting in [false, true] {
+        let (mut c, _, t0) = established_with(no_client_timer());
+        let start = t0 + HAND_WINDOW - SEC;
+        if waiting {
+            c.request_renegotiation(t0).unwrap();
+        }
+        c.handle_datagram(&new_session(), start).unwrap();
+        let mut asked = 0;
+        for i in 0..60 {
+            let now = start + i * SEC;
+            // The server repeats its offer; the first question still counts.
+            c.handle_datagram(&new_session(), now).unwrap();
+            c.handle_timeout(now).unwrap();
+            while let Some(d) = c.poll_transmit(now).unwrap() {
+                let p = ControlPacket::decode(&d).unwrap();
+                asked += u32::from(p.opcode == CONTROL_V1 && p.message_id == Some(0));
+            }
+        }
+        assert_eq!(asked, 30, "every other second");
+        let err = c.handle_timeout(start + HAND_WINDOW).unwrap_err();
+        assert!(
+            matches!(&err, VpnError::TunnelLost(m) if m.contains("another session")),
+            "{err:?}"
+        );
+    }
+}
+
+/// A forged reset costs one small packet per hand-window. It never ends the tunnel, not
+/// even with a server that answers no renegotiation, and never makes the client start one,
+/// which would send the password again.
+#[test]
+fn a_forged_server_reset_does_not_end_the_tunnel() {
+    let (mut c, mut s, t0) = established_with(no_client_timer());
+    s.ignore_renegotiation = true;
+    let mut sent = 0;
+    for i in 0..180 {
+        let now = t0 + i * SEC;
+        c.handle_datagram(&new_session(), now).unwrap();
+        assert_eq!(c.pending_key_id(), None);
+        c.handle_timeout(now).unwrap();
+        while let Some(d) = c.poll_transmit(now).unwrap() {
+            sent += 1;
+            s.handle(&d).unwrap();
+        }
+        while let Some(d) = s.poll_transmit(now) {
+            c.handle_datagram(&d, now).unwrap();
+        }
+    }
+    assert_eq!(sent, 3);
     assert!(c.is_established());
 }
 
@@ -1005,3 +1278,87 @@ fn timers_beyond_the_clock_never_fire() {
 
 mod user_auth;
 mod wrap;
+
+/// MikroTik RouterOS answers the client reset with a `HARD_RESET_SERVER_V2` that carries
+/// no acknowledgement and a separate `ACK_V1` for our message 0, in either order. The ACK
+/// pins the session; TLS starts with the reset, also when it came first and, as over TCP,
+/// only once.
+#[test]
+fn reset_acknowledged_by_a_separate_ack_pins_the_session() {
+    let pki = Pki::new();
+    for reset_first in [true, false] {
+        let mut c = client(&pki);
+        let now = Instant::now();
+        let hello = c.poll_transmit(now).unwrap().unwrap();
+        let local = ControlPacket::decode(&hello).unwrap().session_id;
+        let sid = [0x42; 8];
+        let bare_reset = raw(HARD_RESET_SERVER_V2, sid, &[], None, Some(0));
+        let ack = raw(ACK_V1, sid, &[0], Some(local), None);
+        if reset_first {
+            // The reset alone proves nothing and does not pin.
+            assert!(!c.handle_datagram(&bare_reset, now).unwrap());
+            assert!(c.remote_sid.is_none());
+            assert!(c.poll_transmit(now).unwrap().is_none());
+            c.handle_datagram(&ack, now).unwrap();
+        } else {
+            c.handle_datagram(&ack, now).unwrap();
+            // Only a reset is message 0: a control message in its place does not start TLS.
+            let not_a_reset = raw(CONTROL_V1, sid, &[], None, Some(0));
+            assert!(!c.handle_datagram(&not_a_reset, now).unwrap());
+            assert!(c.poll_transmit(now).unwrap().is_none());
+            c.handle_datagram(&bare_reset, now).unwrap();
+        }
+        assert_eq!(c.remote_sid, Some(sid));
+        // We acknowledge the reset and start TLS on the pinned session.
+        let mut acked = false;
+        let mut client_hello = false;
+        while let Some(d) = c.poll_transmit(now).unwrap() {
+            let p = ControlPacket::decode(&d).unwrap();
+            assert_eq!(p.ack_session_id.unwrap_or(sid), sid);
+            acked |= p.acks.contains(&0);
+            client_hello |= p.opcode == CONTROL_V1;
+        }
+        assert!(
+            acked && client_hello,
+            "acked {acked}, client hello {client_hello}"
+        );
+        assert_eq!(c.drops().foreign_session, 1);
+    }
+}
+
+/// A reset of another session that came before the ACK starts nothing.
+#[test]
+fn an_early_reset_of_another_session_is_dropped() {
+    let pki = Pki::new();
+    let mut c = client(&pki);
+    let now = Instant::now();
+    let hello = c.poll_transmit(now).unwrap().unwrap();
+    let local = ControlPacket::decode(&hello).unwrap().session_id;
+    let forged = raw(HARD_RESET_SERVER_V2, [6; 8], &[], None, Some(0));
+    c.handle_datagram(&forged, now).unwrap();
+    c.handle_datagram(&raw(ACK_V1, [0x42; 8], &[0], Some(local), None), now)
+        .unwrap();
+    assert_eq!(c.remote_sid, Some([0x42; 8]));
+    assert!(c.poll_transmit(now).unwrap().is_none());
+    assert_eq!(c.drops().foreign_session, 2);
+}
+
+/// An ACK can pin only when it acknowledges our reset: not another message, not
+/// another session's, and not a packet that also claims a message id.
+#[test]
+fn ack_that_does_not_acknowledge_our_reset_does_not_pin() {
+    let pki = Pki::new();
+    let mut c = client(&pki);
+    let now = Instant::now();
+    let hello = c.poll_transmit(now).unwrap().unwrap();
+    let local = ControlPacket::decode(&hello).unwrap().session_id;
+    for p in [
+        raw(ACK_V1, [3; 8], &[0], Some([9; 8]), None),
+        raw(ACK_V1, [4; 8], &[1], Some(local), None),
+        raw(CONTROL_V1, [5; 8], &[0], Some(local), Some(0)),
+    ] {
+        assert!(!c.handle_datagram(&p, now).unwrap());
+    }
+    assert!(c.remote_sid.is_none());
+    assert_eq!(c.drops().foreign_session, 3);
+}

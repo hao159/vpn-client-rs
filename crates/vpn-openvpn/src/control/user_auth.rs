@@ -41,19 +41,27 @@ impl Credentials {
     /// password string carries the token, and the username `auth-token-user` when the
     /// server pushed one. Returns true when the token was written.
     pub(super) fn write(&self, out: &mut Vec<u8>) -> bool {
+        let (user, password) = self.strings();
+        write_string(out, user);
+        write_string(out, password);
+        self.token.is_some()
+    }
+
+    /// Bytes [`Self::write`] adds, without the length prefixes and NULs.
+    pub(super) fn text_len(&self) -> usize {
+        let (user, password) = self.strings();
+        user.len() + password.len()
+    }
+
+    /// The username and password strings of the next key method 2 message.
+    fn strings(&self) -> (&str, &str) {
         match &self.token {
-            Some(token) => {
-                let user = self.token_user.as_deref().unwrap_or(&self.username);
-                write_string(out, user);
-                write_string(out, token);
-                true
-            }
-            None => {
-                write_string(out, &self.username);
-                // `password` is `None` only once a token exists.
-                write_string(out, self.password.as_deref().map_or("", String::as_str));
-                false
-            }
+            Some(token) => (self.token_user.as_deref().unwrap_or(&self.username), token),
+            // `password` is `None` only once a token exists.
+            None => (
+                &self.username,
+                self.password.as_deref().map_or("", String::as_str),
+            ),
         }
     }
 

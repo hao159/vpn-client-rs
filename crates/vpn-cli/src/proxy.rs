@@ -16,9 +16,7 @@ use tokio::task::JoinHandle;
 use vpn_cli::control::{self, Answerer, ControlError, PromptOutcome, PromptQuestion};
 use vpn_cli::daemon::protocol::{PromptKind, Request, Response, SecretText};
 use vpn_cli::daemon::{connect_session, remote_label, transport};
-use vpn_client::{
-    ConnectOptions, PromptAnswer, PromptId, PromptRequest, Prompter, Session, VpnClient,
-};
+use vpn_client::{PromptAnswer, PromptId, PromptRequest, Prompter, Session, VpnClient};
 
 use crate::session_cmds::{
     TerminalAnswerer, control_failure, exchange_prompting, profile_ref, runtime_dir, spawn,
@@ -40,6 +38,9 @@ pub(crate) struct ProxyArgs {
     /// Maximum number of concurrent relayed connections
     #[arg(long, value_name = "N", default_value = "64")]
     max_connections: NonZeroU16,
+    /// Read password files outside the profiles directory (only for a profile you trust)
+    #[arg(long)]
+    allow_outside_secrets: bool,
     /// Hold the session in this process instead of the daemon
     #[arg(long)]
     foreground: bool,
@@ -66,7 +67,10 @@ async fn attached(dir: Option<PathBuf>, verbose: u8, args: ProxyArgs) -> ExitCod
         profile_ref(dir, &args.profile),
         spawn(verbose),
     ) {
-        (Ok(run), Ok(target), Ok(spawn)) => (run, target, spawn),
+        (Ok(run), Ok(mut target), Ok(spawn)) => {
+            target.allow_outside_secrets = args.allow_outside_secrets;
+            (run, target, spawn)
+        }
         (Err(code), ..) | (_, Err(code), _) | (.., Err(code)) => return code,
     };
     // `ctrl_c` registers its handler on first poll: poll it once now, before the listener
@@ -128,22 +132,23 @@ async fn foreground(dir: Option<PathBuf>, args: ProxyArgs) -> ExitCode {
         Ok(lock) => lock,
         Err(code) => return code,
     };
-    let config = match vpn_cli::daemon::load_connect_config(&dir, &args.profile) {
-        Ok(config) => config,
-        Err(e) => return failure(&e),
-    };
+    let (config, mut options, reconnect) =
+        match vpn_cli::daemon::load_connect_config(&dir, &args.profile, args.allow_outside_secrets)
+        {
+            Ok(loaded) => loaded,
+            Err(e) => return failure(&e),
+        };
     let prompter = Arc::new(TerminalPrompter::new(
         &args.profile,
         remote_label(&config),
         TerminalAnswerer::default(),
     ));
     let _restore = AbandonOnExit(Arc::clone(&prompter));
-    let mut options = ConnectOptions::default();
     if config.needs_prompter() {
         options.session.prompter = Some(Arc::clone(&prompter) as Arc<dyn Prompter>);
     }
     let client = VpnClient::new();
-    let session = match connect_session(&client, config, options).await {
+    let session = match connect_session(&client, config, options, reconnect).await {
         Ok(session) => session,
         Err(e) => {
             // A prompt this process could not show explains the failure better.
@@ -426,7 +431,7 @@ mod tests {
                 label: "Password".into(),
             }],
         });
-        let mut options = ConnectOptions::default();
+        let mut options = vpn_client::ConnectOptions::default();
         options.session.prompter = Some(Arc::clone(&prompter) as Arc<dyn Prompter>);
         options.session.interactive_timeout = Duration::from_millis(200);
         let Ok(session) = VpnClient::new()

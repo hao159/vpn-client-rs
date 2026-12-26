@@ -203,7 +203,7 @@ async fn short_buffer_consumes_and_reports_truncation() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn rx_overflow_drops_new_datagram() {
+async fn a_burst_fits_and_an_overflow_drops_the_new_datagram() {
     timeout(LIMIT, async {
         let (a_pkts, b_pkts) = bridged_pipe(DEFAULT_PACKET_CAPACITY);
         let a = NetStack::spawn(v4_config("10.0.0.2/24", 1420), a_pkts).expect("spawn A");
@@ -212,31 +212,63 @@ async fn rx_overflow_drops_new_datagram() {
         let a_sock = a.udp_bind(SocketAddr::from((A_V4, 0))).expect("bind A");
         let b_sock = b.udp_bind(SocketAddr::from((B_V4, 7009))).expect("bind B");
 
-        // Send 9 datagrams before receiver reads; RX ceiling is 8 so #8 (the 9th) is dropped.
-        for i in 0u8..9 {
+        // A burst of full datagrams before the receiver reads: 256 fit, and
+        // the memory stays bounded, so the next one is dropped.
+        const PLACES: u16 = 256;
+        let payload = |i: u16| {
+            let mut data = vec![0x5a; 1420 - 28];
+            data[..2].copy_from_slice(&i.to_be_bytes());
+            data
+        };
+        for i in 0..=PLACES {
             a_sock
-                .send_to(&[i; 16], b_sock.local_addr())
+                .send_to(&payload(i), b_sock.local_addr())
                 .await
                 .expect("send");
-            tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
 
-        let mut buf = [0u8; 32];
-        for i in 0u8..8 {
+        let mut buf = [0u8; 1500];
+        for i in 0..PLACES {
             let (n, _) = b_sock.recv_from(&mut buf).await.expect("recv queued");
-            assert_eq!(n, 16);
-            assert_eq!(&buf[..n], &[i; 16]);
+            assert_eq!(buf[..n], payload(i), "datagram {i}");
         }
         assert!(
             timeout(Duration::from_millis(100), b_sock.recv_from(&mut buf))
                 .await
                 .is_err(),
-            "overflowing 9th datagram should have been dropped"
+            "the datagram after a full queue should have been dropped"
         );
     })
     .await
     .expect("test timed out");
+}
+
+/// On one thread the reader runs only when the stack lets it, so the stack must do so
+/// between two batches.
+#[tokio::test]
+async fn a_burst_of_several_batches_reaches_a_waiting_reader() {
+    timeout(LIMIT, async {
+        let (a_pkts, raw) = pipe(DEFAULT_PACKET_CAPACITY);
+        let a = NetStack::spawn(v4_config("10.0.0.2/24", 1420), a_pkts).expect("spawn A");
+        let sock = a.udp_bind(SocketAddr::from((A_V4, 7010))).expect("bind A");
+        let reader = tokio::spawn(async move {
+            let mut buf = [0u8; 1500];
+            for i in 0..1000u16 {
+                sock.recv_from(&mut buf).await.expect("recv");
+                assert_eq!(buf[..2], i.to_be_bytes());
+            }
+        });
+        tokio::task::yield_now().await;
+        for i in 0..1000u16 {
+            raw.tx
+                .try_send(raw_udp_v4(B_V4, A_V4, 9, 7010, &i.to_be_bytes()))
+                .expect("room in the channel");
+        }
+        reader.await.expect("reader");
+    })
+    .await
+    .expect("datagrams were lost");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -280,6 +312,41 @@ async fn broadcast_and_multicast_filtered_by_local_address() {
         let (n, src) = sock.recv_from(&mut buf).await.expect("recv unicast");
         assert_eq!(&buf[..n], b"unicast-only");
         assert_eq!(src, SocketAddr::from((B_V4, 9003)));
+    })
+    .await
+    .expect("test timed out");
+}
+
+/// A sender that learned of a path narrower than the tunnel MTU fragments inside the
+/// tunnel; the datagram still arrives, also one larger than the tunnel MTU.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fragmented_datagrams_arrive_whole() {
+    timeout(LIMIT, async {
+        let (a_pkts, raw) = pipe(DEFAULT_PACKET_CAPACITY);
+        let a = NetStack::spawn(v4_config("10.0.0.2/24", 1400), a_pkts).expect("spawn A");
+        let sock = a.udp_bind(SocketAddr::from((A_V4, 7011))).expect("bind A");
+        let mut buf = vec![0u8; 4096];
+        for (ident, len) in [(1u16, 1372usize), (2, 4000)] {
+            let payload = pattern(u64::from(ident), len);
+            let whole = raw_udp_v4(B_V4, A_V4, 7, 7011, &payload);
+            let data = &whole[20..];
+            for (i, chunk) in data.chunks(1336).enumerate() {
+                let mut packet = [&whole[..20], chunk].concat();
+                let total = u16::try_from(packet.len()).unwrap();
+                let mut ip = Ipv4Packet::new_unchecked(&mut packet[..]);
+                ip.set_ident(ident);
+                ip.set_dont_frag(false);
+                ip.set_total_len(total);
+                ip.set_more_frags((i + 1) * 1336 < data.len());
+                ip.set_frag_offset(u16::try_from(i * 1336).unwrap());
+                ip.fill_checksum();
+                raw.tx.send(packet.into()).await.expect("send fragment");
+            }
+            let (n, from) = sock.recv_from(&mut buf).await.expect("recv");
+            assert_eq!((n, from), (len, SocketAddr::from((B_V4, 7))));
+            assert_eq!(&buf[..n], &payload[..]);
+        }
+        assert_eq!(a.dropped_inbound(), 0);
     })
     .await
     .expect("test timed out");
@@ -349,21 +416,6 @@ async fn invalid_duplicate_binds_and_port_release() {
     })
     .await
     .expect("test timed out");
-}
-
-#[tokio::test]
-async fn wildcard_bind_requires_a_concrete_configured_address() {
-    let (packets, _raw) = pipe(1);
-    let stack = NetStack::spawn(dual_config("0.0.0.0/0", "::/0", 1280), packets).expect("spawn");
-    for addr in [
-        SocketAddr::from((Ipv4Addr::UNSPECIFIED, 53)),
-        SocketAddr::from((Ipv6Addr::UNSPECIFIED, 53)),
-    ] {
-        assert!(matches!(
-            stack.udp_bind(addr),
-            Err(NetStackError::InvalidAddress(_))
-        ));
-    }
 }
 
 #[tokio::test]
@@ -836,4 +888,22 @@ async fn pending_send_and_recv_wake_on_outbound_only_closure() {
     })
     .await
     .expect("test timed out");
+}
+
+#[tokio::test]
+async fn an_address_no_host_can_have_is_refused() {
+    for address in [
+        "224.0.0.1/24",
+        "255.255.255.255/32",
+        "0.0.0.0/0",
+        "ff02::1/64",
+        "::/0",
+    ] {
+        let (packets, _peer) = bridged_pipe(DEFAULT_PACKET_CAPACITY);
+        let refused = NetStack::spawn(v4_config(address, 1400), packets).err();
+        assert!(
+            matches!(refused, Some(NetStackError::Config(_))),
+            "{address}: {refused:?}"
+        );
+    }
 }

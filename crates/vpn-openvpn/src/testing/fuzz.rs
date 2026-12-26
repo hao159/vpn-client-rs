@@ -12,7 +12,9 @@ use rustls::ClientConfig;
 use zeroize::Zeroizing;
 
 use crate::config::ControlAuthConfig;
-use crate::control::{ControlChannel, RekeyTimers, server_key_method_2_len};
+use crate::control::{
+    ControlChannel, RekeyTimers, options_name_our_cipher, server_key_method_2_len,
+};
 use crate::control_auth::ControlAuth;
 use crate::data::{DataChannel, OCC_EXIT, OCC_MAGIC, PING_MAGIC};
 use crate::push;
@@ -51,7 +53,7 @@ fn fuzz_client_config() -> Arc<ClientConfig> {
     static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
     CONFIG
         .get_or_init(|| {
-            client_config(&[], None, None)
+            client_config(&[], None, None, vpn_core::SecurityPolicy::STRICT)
                 .expect("the fixed TLS policy builds with the ring provider")
         })
         .clone()
@@ -62,6 +64,31 @@ pub fn openvpn_packet(data: &[u8]) {
     let _ = ControlPacket::decode(data);
 }
 
+/// The TCP framing: the input's first byte sets the size of the reads. Every packet must
+/// come out whole and in order, whatever the cuts.
+pub fn openvpn_stream(data: &[u8]) {
+    let Some((&chunk, stream)) = data.split_first() else {
+        return;
+    };
+    let mut deframer = crate::link::Deframer::default();
+    let mut out = vec![0u8; 4096];
+    let mut rest = stream;
+    for part in stream.chunks(usize::from(chunk).max(1)) {
+        deframer.push(part);
+        loop {
+            match deframer.next(&mut out) {
+                Ok(Some(n)) => {
+                    assert_eq!(usize::from(u16::from_be_bytes([rest[0], rest[1]])), n);
+                    assert_eq!(rest[2..2 + n], out[..n]);
+                    rest = &rest[2 + n..];
+                }
+                Ok(None) => break,
+                Err(_) => return,
+            }
+        }
+    }
+}
+
 /// Parses `data` as the text of a `PUSH_REPLY` (lossy UTF-8, as the control channel
 /// does before calling the parser), as the first push and as a push after setup.
 pub fn openvpn_push(data: &[u8]) {
@@ -70,10 +97,13 @@ pub fn openvpn_push(data: &[u8]) {
     let _ = push::parse_update(&text);
 }
 
-/// Runs the server key method 2 length parser on `data`; in production it sees TLS
-/// plaintext only after the handshake.
+/// Runs the server key method 2 length parser on `data`, and the search for the cipher in
+/// the options of a complete message; in production they see TLS plaintext only after the
+/// handshake.
 pub fn openvpn_key_method(data: &[u8]) {
-    let _ = server_key_method_2_len(data);
+    if let Ok(Some(len)) = server_key_method_2_len(data) {
+        let _ = options_name_our_cipher(&data[..len]);
+    }
 }
 
 /// The wrappings [`openvpn_control_auth`] tries, all with the key of openvpn's unit
@@ -240,7 +270,7 @@ pub fn openvpn_data_open(data: &[u8]) {
     let Some((&mode, rest)) = data.split_first() else {
         return;
     };
-    let mut handle = DataChannelHandle::new();
+    let mut handle = DataChannelHandle::with_peer_id((mode & 2 == 0).then_some(PEER_ID));
     if mode % 2 == 0 {
         handle.open(rest);
     } else {
@@ -260,10 +290,14 @@ pub struct DataChannelHandle {
 impl DataChannelHandle {
     /// Derives both directions from the fixed key block; all key setup happens here.
     pub fn new() -> Self {
+        Self::with_peer_id(Some(PEER_ID))
+    }
+
+    fn with_peer_id(peer_id: Option<u32>) -> Self {
         let keys = fixed_key_material();
         Self {
-            server: DataChannel::new(&keys, PEER_ID, false),
-            client: DataChannel::new(&keys, PEER_ID, true),
+            server: DataChannel::new(&keys, peer_id, false),
+            client: DataChannel::new(&keys, peer_id, true),
             now: base_instant(),
         }
     }
@@ -423,6 +457,16 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
         seeds.push(("openvpn_push", reply.into_bytes()));
     }
 
+    // The first byte is the size of the reads.
+    for read_size in [1, 3, 255] {
+        let mut stream = vec![read_size];
+        for packet in [&b"\x38reset"[..], &[7; 300], b"x"] {
+            stream.extend_from_slice(&u16::try_from(packet.len()).unwrap_or(0).to_be_bytes());
+            stream.extend_from_slice(packet);
+        }
+        seeds.push(("openvpn_stream", stream));
+    }
+
     let mut km = vec![0, 0, 0, 0, 2];
     km.extend_from_slice(&[0; 64]);
     km.extend_from_slice(&[0, 2, b'x', 0, 0, 0, 0, 0]);
@@ -487,6 +531,11 @@ mod tests {
     #[test]
     fn push_parse_survives_seeds_and_garbage() {
         run("openvpn_push", openvpn_push);
+    }
+
+    #[test]
+    fn stream_framing_survives_seeds_and_garbage() {
+        run("openvpn_stream", openvpn_stream);
     }
 
     #[test]

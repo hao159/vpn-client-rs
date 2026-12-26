@@ -29,12 +29,26 @@ pub enum VpnError {
     /// `AUTH_FAILED`, a rejected certificate or a refused pushed option). Never retried.
     #[error("connection rejected: {0}")]
     Rejected(String),
+    /// Authentication failed in a way that another attempt could still change: an IKE
+    /// gateway did not prove its identity, or refused ours, in every try of a connect, which
+    /// someone on the path can also cause; an alert that nobody signed refused our certificate
+    /// for OpenVPN; or an OpenVPN server refused the password when an established session
+    /// renewed its keys. A session with a
+    /// [`RecoveryPolicy`](crate::RecoveryPolicy) does not retry it; the other sessions treat
+    /// it as they do [`Self::Handshake`] and [`Self::TunnelLost`].
+    #[error("authentication failed: {0}")]
+    AuthenticationFailed(String),
     /// The engine failed.
     #[error("engine failure: {0}")]
     Engine(String),
     /// An established tunnel lost connectivity in a recoverable way (for example, key expiry).
     #[error("tunnel connection lost: {0}")]
     TunnelLost(String),
+    /// The server ended an established tunnel in order. It ends the session unless
+    /// [`RecoveryPolicy::after_server_close`](crate::RecoveryPolicy::after_server_close)
+    /// is set.
+    #[error("the server closed the tunnel: {0}")]
+    ServerClosed(String),
     /// A session state transition outside the allowed table was requested.
     #[error("invalid session state transition {from:?} -> {to:?}")]
     InvalidTransition {

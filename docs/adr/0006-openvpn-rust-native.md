@@ -26,7 +26,7 @@ The roadmap asks whether and how to support OpenVPN, comparing a Rust-native imp
   - TLS 1.3, and TLS 1.2 only with the Extended Master Secret extension. A TLS 1.2 server that does not negotiate EMS is refused, because without EMS the TLS 1.2 exporter is not bound to the full handshake (RFC 7627).
   - Data-channel keys from TLS keying material export (TLS-EKM) only. The client aborts the connect when the server does not agree to EKM.
   - AES-256-GCM as the only data-channel cipher.
-  - `DATA_V2` packets with the pushed peer-id.
+  - `DATA_V2` packets with the pushed peer-id. (Amended 2026-12: `DATA_V1` when the server pushes none; same cipher, keys and replay window.)
   - A 64-packet replay window.
   - `ping` keepalives and `ping-restart` detection.
   - Compression is refused: any pushed `comp-lzo` or `compress` option fails the connect.
@@ -78,3 +78,22 @@ Amendment recorded after the prototype ran; the sections above are unchanged.
 ## Amendment, 2026-12-11: production follow-ups
 
 [ADR 0011](0011-production-openvpn-and-ipsec.md) takes up these follow-ups in M7: renegotiation, tls-crypt and tls-auth, `auth-user-pass` with `auth-token`, an optional client certificate, several remotes, TOML profiles with an `.ovpn` importer, CLI support and session rebinding. The decisions above stay as the record of the prototype.
+
+## Amendment, 2026-12-21: two legacy opt-ins
+
+The defaults above are unchanged: TLS 1.2 only with the Extended Master Secret, and data keys only from TLS-EKM. [ADR 0013](0013-secure-by-default-compatibility-by-opt-in.md) adds two exceptions, each allowed per connection and separately, because they are different weaknesses:
+
+- `openvpn-tls12-without-ems` accepts a TLS 1.2 handshake without the Extended Master Secret (RFC 7627). Certificate verification, the ECDHE requirement and the cipher suites do not change.
+- `openvpn-tls1-prf-data-keys` accepts data keys from the TLS 1.0 PRF over the key method 2 random values when the server does not offer TLS-EKM. With a server that offers TLS-EKM, the client still uses it, also when the other opt-in let a handshake without EMS through; [ADR 0013](0013-secure-by-default-compatibility-by-opt-in.md#tls-ekm-without-the-extended-master-secret) gives the reasons.
+
+RouterOS 7.24.8 needs both. Allowing one does not allow the other, neither is tried as a fallback, and the session reports each one it used as a `SecurityWarning`.
+
+## Amendment, 2026-12-22: TCP transport
+
+- A remote written `tcp://host:port` uses openvpn's TCP framing: a 16-bit length before each packet. Plain `host:port` stays UDP. The client never changes the transport by itself; a list of remotes may hold both.
+- Only `crates/vpn-openvpn/src/link.rs` knows the transport. The control channel, TLS, key derivation, data channel and renegotiation are the same code, except that the options string names TCP and that no exit notification is sent, because the end of the connection says it.
+- Unsent bytes are bounded. Above 64 KiB the driver stops taking packets from the tunnel's stack, whose TCP then slows down; control packets still pass, up to 256 KiB. A length of zero or above the buffer ends the connection.
+- A tunnel over TCP carries TCP inside TCP. On a lossy path both retransmit, so UDP stays the recommendation.
+- RouterOS sends its reset before it acknowledges the client's. Over UDP the client waited for the retransmission; over TCP there is none. The client keeps one such reset and uses it only after an acknowledgement has proven the session.
+
+Data keys are renegotiated at 7/8 of 2^36 AES blocks and packets and never used beyond that number; a key that failed to authenticate 2^36 packets ends the tunnel. Both directions count. A server certificate that fails validation is a final refusal, no longer a retryable error. An alert that refuses the client's certificate is final once it is authenticated; before that it is an `AuthenticationFailed`, and an alert that comes before the server's first TLS message is an ordinary failed attempt, because the server cannot have seen the certificate.

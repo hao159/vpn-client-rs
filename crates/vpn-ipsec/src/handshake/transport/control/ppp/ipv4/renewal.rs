@@ -185,7 +185,6 @@ fn replacement(
     let ctx = rekey::Context {
         suite,
         sk_d: &auth.init.keys.sk_d,
-        compat: false,
     };
     let (child, _) = rekey::complete_child(offer, ctx, reply).map_err(|_| reject())?;
     EspSa::new(&child).map_err(|_| reject())

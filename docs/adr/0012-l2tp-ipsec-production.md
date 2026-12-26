@@ -95,3 +95,14 @@ IKEv1, PSK, Windows RRAS, transport mode through address translation, IPv6 inner
   - TLS 1.2 is legal EAP-TLS and is pppd's default.
 - **Add MSCHAPv2 for PPP.** Rejected by the maintainer: it would add a weak method to a path that already has EAP-TLS.
 - **Transport mode through address translation.** Deferred: it needs selector handling and the transport-mode checksum fix-up of RFC 3948 §3.1.2 under real translation, which the offline lab cannot test.
+
+## Amendment, 2026-12-21: address translation, MS-CHAPv2, pre-shared keys and IKEv1
+
+The maintainer reversed four limits above, on the evidence of the [RouterOS interop report](../reports/interop-routeros-2026-12.md). [ADR 0013](0013-secure-by-default-compatibility-by-opt-in.md) has the policy.
+
+- **Address translation is supported** on either side or both. The check that failed closed on a mismatching NAT detection hash is gone. Each side's address in the agreed selectors may differ from ours only where NAT detection found a translator, and the UDP port and protocol must still match (RFC 7296 §2.23.1). Across a translator the client sends no inner UDP checksum and ignores the received one (RFC 3948 §3.1.2); the ESP integrity check covers the datagram. A gateway that does not support NAT detection is still refused.
+- **PPP MS-CHAPv2** is the opt-in `ppp-mschapv2`.
+- **IKE pre-shared keys** are the opt-in `ike-preshared-key`.
+- **IKEv1** is the opt-in `ikev1`, chosen with `ike_version = 1`. It has its own driver, because its exchanges, SA lifetimes and message protection share nothing with IKEv2; the L2TP/PPP session above it and the ESP layer below it are the same.
+
+Two clients behind the same translator cannot both protect UDP port 1701 to one gateway: it sees two SAs for one flow. Give each its own `local_port`.

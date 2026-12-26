@@ -1,5 +1,6 @@
 //! Network stack configuration.
 
+use std::net::IpAddr;
 use std::time::Duration;
 
 use ipnet::IpNet;
@@ -72,6 +73,17 @@ impl NetStackConfig {
             return Err(NetStackError::Config(
                 "at most one IPv4 and one IPv6 address are supported".into(),
             ));
+        }
+        // smoltcp panics on an interface address that is multicast or broadcast.
+        let host = |ip: IpAddr| match ip {
+            IpAddr::V4(ip) => !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast(),
+            IpAddr::V6(ip) => !ip.is_unspecified() && !ip.is_multicast(),
+        };
+        if let Some(net) = self.addresses.iter().find(|net| !host(net.addr())) {
+            return Err(NetStackError::Config(format!(
+                "interface address {} is not a host address",
+                net.addr()
+            )));
         }
         if !(MIN_MTU..=MAX_MTU).contains(&self.mtu) {
             return Err(NetStackError::Config(format!(

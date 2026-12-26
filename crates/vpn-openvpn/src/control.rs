@@ -19,9 +19,10 @@
 //! it after encoding, so one packet id sequence and one replay window span all key ids.
 //! A datagram that fails authentication or the replay check is dropped and counted; it
 //! never reaches a reliability layer or TLS. Without a static key, control packets are
-//! not authenticated. Either way, the first valid `HARD_RESET_SERVER_V2` pins the server
-//! session id and every later packet from a different session, or acknowledging a
-//! session other than ours, is dropped and counted.
+//! not authenticated. Either way, the first server packet that acknowledges our reset (a
+//! `HARD_RESET_SERVER_V2` carrying the acknowledgement, or a separate `ACK_V1`) pins the
+//! server session id, and every later packet from a different session, or acknowledging
+//! a session other than ours, is dropped and counted.
 
 use std::io::{Read, Write};
 use std::net::IpAddr;
@@ -30,15 +31,17 @@ use std::time::{Duration, Instant};
 
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection};
-use vpn_core::VpnError;
+use vpn_core::{LegacyMechanism, LegacyReporter, SecurityPolicy, VpnError};
 use zeroize::Zeroizing;
 
 use crate::control_auth::{ControlAuth, UnwrapError};
+use crate::legacy_keys::{self, CLIENT_RANDOM_LEN, SERVER_RANDOM_LEN};
 use crate::push::{self, AuthTokenPush, CIPHER, PushOptions};
 use crate::reliable::{Received, Reliable};
+use crate::tls::EmsWatch;
 use crate::wire::{
-    CONTROL_V1, ControlPacket, HARD_RESET_CLIENT_V2, HARD_RESET_SERVER_V2, Reader, SOFT_RESET_V1,
-    SessionId,
+    ACK_V1, CONTROL_V1, ControlPacket, HARD_RESET_CLIENT_V2, HARD_RESET_SERVER_V2, Reader,
+    SOFT_RESET_V1, SessionId,
 };
 
 mod rekey;
@@ -60,11 +63,14 @@ const MAX_CONTROL_PAYLOAD: usize = 1100;
 /// Interval between `PUSH_REQUEST` retries.
 const PUSH_REQUEST_INTERVAL: Duration = Duration::from_secs(2);
 /// Key method 2 header: u32 zero, method byte, server random1 and random2.
-const KM2_SERVER_HEADER: usize = 4 + 1 + 32 + 32;
+const KM2_SERVER_HEADER: usize = 4 + 1 + SERVER_RANDOM_LEN;
 /// Longest server reason kept in an error message.
 const MAX_REASON: usize = 128;
 /// Options string sent for openvpn's consistency check; informational on 2.6 servers.
 const OCC_OPTIONS: &str = "V4,dev-type tun,link-mtu 1549,tun-mtu 1500,proto UDPv4,\
+cipher AES-256-GCM,auth [null-digest],keysize 256,key-method 2,tls-client";
+/// [`OCC_OPTIONS`] over TCP, where a packet also carries its length.
+const OCC_OPTIONS_TCP: &str = "V4,dev-type tun,link-mtu 1551,tun-mtu 1500,proto TCPv4_CLIENT,\
 cipher AES-256-GCM,auth [null-digest],keysize 256,key-method 2,tls-client";
 /// `IV_PROTO` bits: DATA_V2 / peer-id (1 << 1) and TLS key export (1 << 3).
 /// Push-without-request (1 << 2) is not advertised, so `PUSH_REQUEST` triggers replies.
@@ -98,6 +104,17 @@ enum Phase {
     Established,
 }
 
+/// Where a session's data-channel keys come from. The server settles it in the push of
+/// key id 0, for every later key too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum KeyDerivation {
+    /// The TLS exporter (RFC 5705).
+    #[default]
+    Exporter,
+    /// The TLS 1.0 PRF over the key method 2 randoms.
+    Tls1Prf,
+}
+
 /// Packets dropped by the control channel, for diagnostics.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ControlDrops {
@@ -118,6 +135,8 @@ pub(crate) struct ControlDrops {
     pub(crate) replayed: u64,
     /// Options other than the session token in `PUSH_REPLY`s after setup, ignored.
     pub(crate) push_options_ignored: u64,
+    /// Malformed `PUSH_REPLY`s after setup, ignored.
+    pub(crate) push_malformed: u64,
 }
 
 /// Why processing a key slot failed.
@@ -147,6 +166,18 @@ struct KeySlot {
     tls: ClientConnection,
     /// Largest TLS payload per `CONTROL_V1` message, after the wrapping overhead.
     max_payload: usize,
+    /// Our options string.
+    options: &'static str,
+    /// The legacy mechanisms this connection may use.
+    policy: SecurityPolicy,
+    derivation: KeyDerivation,
+    /// The randoms of our key method 2 message, once sent, kept until the keys exist.
+    client_randoms: Option<Zeroizing<[u8; CLIENT_RANDOM_LEN]>>,
+    /// The randoms of the server's, likewise.
+    server_randoms: Option<Zeroizing<[u8; SERVER_RANDOM_LEN]>>,
+    ems: EmsWatch,
+    /// The server's options string names our cipher.
+    options_cipher: bool,
     /// Plaintext received from TLS and not yet parsed.
     plaintext: Vec<u8>,
     /// In-order messages consumed so far (message 0 is the server's reset).
@@ -168,24 +199,62 @@ struct KeySlot {
     auth_token: Option<AuthTokenPush>,
 }
 
+/// How far the TLS session of a key is when it fails.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TlsStage {
+    /// The server cannot have seen our certificate.
+    Opening,
+    Handshaking,
+    Done,
+}
+
+impl TlsStage {
+    fn of(tls: &ClientConnection) -> Self {
+        if !tls.is_handshaking() {
+            Self::Done
+        } else if tls.protocol_version() == Some(rustls::ProtocolVersion::TLSv1_2) {
+            Self::Handshaking
+        } else {
+            // The server has not answered, or speaks TLS 1.3: there the client sends its
+            // certificate as its handshake ends.
+            Self::Opening
+        }
+    }
+}
+
 /// Maps a rustls failure.
 ///
-/// Every failure while the TLS handshake is still running is retryable: until the
-/// server has authenticated, an on-path attacker can forge an alert, a ServerHello
-/// rustls refuses, or a certificate chain from its own CA, and a terminal error would
-/// let that attacker stop every retry. A genuinely misconfigured server fails the same
-/// way on each attempt and ends the session when the retry budget runs out. After the
-/// handshake, certificate and policy problems are terminal refusals.
-fn tls_error(e: rustls::Error, handshaking: bool) -> VpnError {
-    if handshaking {
-        return VpnError::Handshake(format!("tls: {e} (before the server was authenticated)"));
-    }
+/// A certificate this client refuses and a connection its policy refuses are terminal:
+/// another attempt would meet the same server. During the first handshake neither is proven
+/// to come from the real server, so an attacker on the path can end a connect this way.
+///
+/// An alert that refuses our certificate is authenticated only once the handshake is done.
+/// Before, it is an authentication failure that the session's rules may retry, and other
+/// remotes are still tried; and while the server cannot have seen our certificate it says
+/// nothing. Any other failure while the handshake runs, such
+/// as a damaged record or a general alert, is retried.
+fn tls_error(e: rustls::Error, stage: TlsStage) -> VpnError {
+    use rustls::AlertDescription as Alert;
+    let unproven = format!("tls: {e} (before the server was authenticated)");
     match e {
         rustls::Error::InvalidCertificate(_)
         | rustls::Error::PeerIncompatible(_)
-        | rustls::Error::AlertReceived(_)
         | rustls::Error::NoCertificatesPresented => VpnError::Rejected(format!("tls: {e}")),
-        e => VpnError::Handshake(format!("tls: {e}")),
+        rustls::Error::AlertReceived(_) if stage == TlsStage::Done => {
+            VpnError::Rejected(format!("tls: {e}"))
+        }
+        rustls::Error::AlertReceived(
+            Alert::BadCertificate
+            | Alert::UnsupportedCertificate
+            | Alert::CertificateRevoked
+            | Alert::CertificateExpired
+            | Alert::CertificateUnknown
+            | Alert::UnknownCA
+            | Alert::AccessDenied
+            | Alert::CertificateRequired,
+        ) if stage == TlsStage::Handshaking => VpnError::AuthenticationFailed(unproven),
+        _ if stage == TlsStage::Done => VpnError::Handshake(format!("tls: {e}")),
+        _ => VpnError::Handshake(unproven),
     }
 }
 
@@ -216,17 +285,23 @@ fn write_string(out: &mut Vec<u8>, s: &str) {
 
 /// The client's key method 2 message (openvpn `key_method_2_write`): u32 zero, method
 /// 2, pre-master 48, random1 32, random2 32, options, username and password, peer info.
-/// The randoms are unused with TLS-EKM but must be present. Without credentials the
-/// username and password are absent: length 0 and no bytes. Also returns whether the
-/// password string carried the `auth-token`.
-fn key_method_2(credentials: Option<&Credentials>) -> Result<(Zeroizing<Vec<u8>>, bool), VpnError> {
-    let mut randoms = Zeroizing::new([0u8; 48 + 32 + 32]);
-    getrandom::fill(randoms.as_mut()).map_err(|e| VpnError::Engine(format!("rng: {e}")))?;
-    let mut m = Zeroizing::new(Vec::with_capacity(512));
+/// `randoms` are those three values, unused with TLS-EKM but always present. Without
+/// credentials the username and password are absent: length 0 and no bytes. Also returns
+/// whether the password string carried the `auth-token`.
+fn key_method_2(
+    credentials: Option<&Credentials>,
+    randoms: &[u8; CLIENT_RANDOM_LEN],
+    options: &str,
+) -> (Zeroizing<Vec<u8>>, bool) {
+    let peer_info = peer_info();
+    // Exact, so that no reallocation leaves a copy of the secrets behind.
+    let len = 4 + 1 + CLIENT_RANDOM_LEN + 4 * 3 + options.len() + peer_info.len();
+    let len = len + credentials.map_or(0, Credentials::text_len);
+    let mut m = Zeroizing::new(Vec::with_capacity(len));
     m.extend_from_slice(&0u32.to_be_bytes());
     m.push(2);
-    m.extend_from_slice(randoms.as_ref());
-    write_string(&mut m, OCC_OPTIONS);
+    m.extend_from_slice(randoms);
+    write_string(&mut m, options);
     let sent_token = match credentials {
         Some(c) => c.write(&mut m),
         None => {
@@ -235,12 +310,18 @@ fn key_method_2(credentials: Option<&Credentials>) -> Result<(Zeroizing<Vec<u8>>
             false
         }
     };
-    write_string(&mut m, &peer_info());
-    Ok((m, sent_token))
+    write_string(&mut m, &peer_info);
+    debug_assert!(m.len() <= len);
+    (m, sent_token)
 }
 
 /// Length of a complete server key method 2 message at the start of `buf`, `Ok(None)`
-/// when more bytes are needed.
+/// when more bytes are needed. `buf` ends where a TLS record ended.
+///
+/// The username, password and peer info after the options are optional: openvpn reads
+/// what the record holds, and MikroTik RouterOS ends its message after the options. A
+/// record that ends there therefore ends the message. Should the empty strings follow in
+/// a record of their own, they read as empty text messages, which are ignored.
 pub(crate) fn server_key_method_2_len(buf: &[u8]) -> Result<Option<usize>, VpnError> {
     let mut r = Reader(buf);
     let Ok(head) = r.take(KM2_SERVER_HEADER) else {
@@ -250,13 +331,31 @@ pub(crate) fn server_key_method_2_len(buf: &[u8]) -> Result<Option<usize>, VpnEr
         return Err(VpnError::Handshake("server key method is not 2".into()));
     }
     // options, username, password, peer info
-    for _ in 0..4 {
+    for i in 0..4 {
+        if i > 0 && r.0.is_empty() {
+            break;
+        }
         let Ok(len) = r.u16() else { return Ok(None) };
         if r.take(usize::from(len)).is_err() {
             return Ok(None);
         }
     }
     Ok(Some(buf.len() - r.0.len()))
+}
+
+/// Whether the options string of the complete server key method 2 message `m` names the
+/// one cipher this client uses. Servers without cipher negotiation push no cipher and
+/// say only here which one they use (openvpn's options consistency check).
+pub(crate) fn options_name_our_cipher(m: &[u8]) -> bool {
+    let mut r = Reader(m.get(KM2_SERVER_HEADER..).unwrap_or_default());
+    let Ok(options) = r.u16().and_then(|len| r.take(usize::from(len))) else {
+        return false;
+    };
+    let options = options.strip_suffix(&[0]).unwrap_or(options);
+    let mut ciphers = options
+        .split(|b| *b == b',')
+        .filter_map(|o| o.strip_prefix(b"cipher "));
+    ciphers.next() == Some(CIPHER.as_bytes()) && ciphers.next().is_none()
 }
 
 fn oversized() -> VpnError {
@@ -279,7 +378,7 @@ impl KeySlot {
         now: Instant,
     ) -> Result<Self, VpnError> {
         let tls = ClientConnection::new(config, ServerName::IpAddress(server.into()))
-            .map_err(|e| tls_error(e, false))?;
+            .map_err(|e| tls_error(e, TlsStage::Done))?;
         let mut reliable = Reliable::for_key(local_sid, key_id);
         let reset = match remote_sid {
             Some(sid) => {
@@ -295,6 +394,13 @@ impl KeySlot {
             reliable,
             tls,
             max_payload: MAX_CONTROL_PAYLOAD - wrap_overhead,
+            options: OCC_OPTIONS,
+            policy: SecurityPolicy::STRICT,
+            derivation: KeyDerivation::default(),
+            client_randoms: None,
+            server_randoms: None,
+            ems: EmsWatch::default(),
+            options_cipher: false,
             plaintext: Vec::new(),
             delivered: 0,
             opened: now,
@@ -342,16 +448,24 @@ impl KeySlot {
                 }
                 continue;
             }
+            self.ems.feed(&payload);
             let mut rd = &payload[..];
             while !rd.is_empty() {
-                self.tls
+                let taken = self
+                    .tls
                     .read_tls(&mut rd)
                     .map_err(|e| VpnError::Handshake(format!("tls read: {e}")))?;
-                let handshaking = self.tls.is_handshaking();
+                if taken == 0 {
+                    // rustls takes nothing more after a close_notify.
+                    return Err(
+                        VpnError::Handshake("server sent data after closing TLS".into()).into(),
+                    );
+                }
+                let stage = TlsStage::of(&self.tls);
                 let state = self
                     .tls
                     .process_new_packets()
-                    .map_err(|e| tls_error(e, handshaking))?;
+                    .map_err(|e| tls_error(e, stage))?;
                 if state.plaintext_bytes_to_read() > 0 {
                     authenticated = true;
                     self.read_plaintext(state.plaintext_bytes_to_read())?;
@@ -362,7 +476,11 @@ impl KeySlot {
             }
         }
         if self.phase == Phase::Tls && !self.tls.is_handshaking() {
-            let (km2, sent_token) = key_method_2(credentials)?;
+            let mut randoms = Zeroizing::new([0u8; CLIENT_RANDOM_LEN]);
+            getrandom::fill(randoms.as_mut_slice())
+                .map_err(|e| VpnError::Engine(format!("rng: {e}")))?;
+            let (km2, sent_token) = key_method_2(credentials, &randoms, self.options);
+            self.client_randoms = Some(randoms);
             self.tls
                 .writer()
                 .write_all(&km2)
@@ -406,6 +524,13 @@ impl KeySlot {
                         }
                         return Ok(());
                     };
+                    let mut randoms = Zeroizing::new([0u8; SERVER_RANDOM_LEN]);
+                    randoms.copy_from_slice(
+                        &self.plaintext[KM2_SERVER_HEADER - SERVER_RANDOM_LEN..KM2_SERVER_HEADER],
+                    );
+                    self.server_randoms = Some(randoms);
+                    self.options_cipher = options_name_our_cipher(&self.plaintext[..len]);
+                    self.plaintext[..len].fill(0);
                     self.plaintext.drain(..len);
                     if self.key_id == 0 {
                         self.phase = Phase::Push;
@@ -413,7 +538,7 @@ impl KeySlot {
                     } else {
                         // A renegotiation sends no PUSH_REQUEST: the options stay, and
                         // the keys come from the new TLS session.
-                        self.keys = Some(self.export_keys()?);
+                        self.keys = Some(self.derive_keys()?);
                         self.phase = Phase::Established;
                     }
                 }
@@ -435,10 +560,42 @@ impl KeySlot {
         }
     }
 
+    /// The data-channel keys of this key id, by the session's derivation. The randoms
+    /// are dropped either way.
+    fn derive_keys(&mut self) -> Result<KeyMaterial, VpnError> {
+        let randoms = (self.client_randoms.take(), self.server_randoms.take());
+        match (self.derivation, randoms) {
+            (KeyDerivation::Exporter, _) => self.export_keys(),
+            (KeyDerivation::Tls1Prf, (Some(client), Some(server))) => {
+                let (local, remote) = self
+                    .reliable
+                    .sessions()
+                    .ok_or_else(|| VpnError::Engine("keys before the server session".into()))?;
+                Ok(legacy_keys::derive(&client, &server, local, remote))
+            }
+            (KeyDerivation::Tls1Prf, _) => Err(VpnError::Engine("keys before key method 2".into())),
+        }
+    }
+
+    /// The legacy mechanisms this key's TLS session and key derivation use.
+    fn legacy(&self) -> impl Iterator<Item = LegacyMechanism> + use<> {
+        // Without the opt-in rustls already refused such a server. Before the handshake
+        // ends the ServerHello may be anyone's.
+        let without_ems = !self.tls.is_handshaking()
+            && self.policy.allows(LegacyMechanism::OpenVpnTls12WithoutEms)
+            && self.tls.protocol_version() == Some(rustls::ProtocolVersion::TLSv1_2)
+            && self.ems.acknowledged() != Some(true);
+        let prf = self.derivation == KeyDerivation::Tls1Prf;
+        without_ems
+            .then_some(LegacyMechanism::OpenVpnTls12WithoutEms)
+            .into_iter()
+            .chain(prf.then_some(LegacyMechanism::OpenVpnTls1PrfDataKeys))
+    }
+
     fn export_keys(&self) -> Result<KeyMaterial, VpnError> {
         self.tls
             .export_keying_material(Zeroizing::new([0u8; KEY_MATERIAL_LEN]), EKM_LABEL, None)
-            .map_err(|e| tls_error(e, false))
+            .map_err(|e| tls_error(e, TlsStage::Done))
     }
 
     fn handle_text(&mut self, text: &str, drops: &mut ControlDrops) -> Result<(), SlotError> {
@@ -446,8 +603,27 @@ impl KeySlot {
         match name {
             "PUSH_REPLY" if self.phase == Phase::Push => {
                 let mut push = push::parse(text).map_err(VpnError::from)?;
+                if !push.tls_ekm {
+                    if !self.policy.allows(LegacyMechanism::OpenVpnTls1PrfDataKeys) {
+                        return Err(VpnError::Rejected(format!(
+                            "server did not agree to TLS-EKM key derivation (OpenVPN 2.5 or \
+                             later required, or the {} opt-in)",
+                            LegacyMechanism::OpenVpnTls1PrfDataKeys
+                        ))
+                        .into());
+                    }
+                    self.derivation = KeyDerivation::Tls1Prf;
+                }
+                // Only a server too old for TLS-EKM may leave the cipher out of the push.
+                let named = push.cipher_pushed
+                    || (self.derivation == KeyDerivation::Tls1Prf && self.options_cipher);
+                if !named {
+                    return Err(
+                        VpnError::Rejected("server pushed no data-channel cipher".into()).into(),
+                    );
+                }
                 self.auth_token = Some(std::mem::take(&mut push.auth_token));
-                let keys = self.export_keys()?;
+                let keys = self.derive_keys()?;
                 self.established = Some(Established {
                     push,
                     keys,
@@ -482,7 +658,16 @@ impl KeySlot {
                     }
                     self.auth_token = Some(update.auth_token);
                 }
-                Err(e) => tracing::warn!(error = %e, "ignoring a malformed PUSH_REPLY after setup"),
+                Err(e) => {
+                    // Once per session, or a server could fill the log.
+                    drops.push_malformed += 1;
+                    const MSG: &str = "ignoring a malformed PUSH_REPLY after setup";
+                    if drops.push_malformed == 1 {
+                        tracing::warn!(error = %e, "{MSG}");
+                    } else {
+                        tracing::debug!(error = %e, total = drops.push_malformed, "{MSG}");
+                    }
+                }
             },
             "AUTH_FAILED" => {
                 let reason = text.strip_prefix("AUTH_FAILED").unwrap_or_default();
@@ -513,8 +698,9 @@ impl KeySlot {
                     sanitize(text)
                 ))));
             }
+            // Another attempt may find the server back.
             "RESTART" => {
-                return Err(SlotError::Server(VpnError::Rejected(format!(
+                return Err(SlotError::Server(VpnError::Handshake(format!(
                     "server: {}",
                     sanitize(text)
                 ))));
@@ -592,6 +778,8 @@ pub(crate) struct ControlChannel {
     server: IpAddr,
     local_sid: SessionId,
     remote_sid: Option<SessionId>,
+    /// A server reset that acknowledged nothing, until an ACK names its session.
+    early_reset: Option<Vec<u8>>,
     /// The key in use: key id 0 until the first renegotiation completes.
     current: KeySlot,
     /// The key the current one replaced; still opens inbound until its end of life.
@@ -604,6 +792,10 @@ pub(crate) struct ControlChannel {
     drops: ControlDrops,
     /// Username and password or token for every key method 2; `None` sends none.
     credentials: Option<Credentials>,
+    /// The legacy mechanisms every key of this session may use.
+    policy: SecurityPolicy,
+    /// Told about each one a key uses, before anything is sent under that key.
+    legacy: Option<LegacyReporter>,
 }
 
 impl ControlChannel {
@@ -672,6 +864,7 @@ impl ControlChannel {
             server,
             local_sid,
             remote_sid: None,
+            early_reset: None,
             current,
             lame_duck: None,
             pending: None,
@@ -679,12 +872,28 @@ impl ControlChannel {
             rekey: rekey::Rekey::new(),
             drops: ControlDrops::default(),
             credentials: None,
+            policy: SecurityPolicy::STRICT,
+            legacy: None,
         })
     }
 
     /// Sends `credentials` in every key method 2 from now on; call before the handshake.
     pub(crate) fn set_credentials(&mut self, credentials: Credentials) {
         self.credentials = Some(credentials);
+    }
+
+    /// Names TCP rather than UDP in the options string of every key; call before the
+    /// handshake.
+    pub(crate) fn set_stream(&mut self, stream: bool) {
+        self.current.options = if stream { OCC_OPTIONS_TCP } else { OCC_OPTIONS };
+    }
+
+    /// Allows the legacy mechanisms of `policy` and reports those used to `legacy`; call
+    /// before the handshake.
+    pub(crate) fn set_security_policy(&mut self, policy: SecurityPolicy, legacy: LegacyReporter) {
+        self.policy = policy;
+        self.current.policy = policy;
+        self.legacy = Some(legacy);
     }
 
     /// The session's credentials, for tests.
@@ -761,26 +970,49 @@ impl ControlChannel {
         }
         match self.remote_sid {
             None => {
-                // Pin only a reset that is message 0 and acknowledges our own reset
-                // (also checked above: the acknowledged session must be ours). A blind
-                // spoofer cannot know our random session id.
-                if p.opcode != HARD_RESET_SERVER_V2
-                    || p.key_id != 0
-                    || p.message_id != Some(0)
-                    || p.ack_session_id.is_none()
-                    || !p.acks.contains(&0)
-                {
+                // Pin only a packet that acknowledges our own reset (also checked above:
+                // the acknowledged session must be ours); a blind spoofer cannot know our
+                // random session id. Most servers put that acknowledgement on their reset,
+                // message 0. MikroTik RouterOS sends its reset without one and a separate
+                // ACK_V1: the ACK pins the session, and only then the reset, kept until
+                // here, counts. Over UDP a retransmitted one would do; over TCP the server
+                // sends it once.
+                let acks_our_reset =
+                    p.key_id == 0 && p.ack_session_id.is_some() && p.acks.contains(&0);
+                let pins = match p.opcode {
+                    HARD_RESET_SERVER_V2 => p.message_id == Some(0),
+                    ACK_V1 => p.message_id.is_none(),
+                    _ => false,
+                };
+                if !(acks_our_reset && pins) {
+                    if p.opcode == HARD_RESET_SERVER_V2
+                        && p.key_id == 0
+                        && p.message_id == Some(0)
+                        && p.acks.is_empty()
+                    {
+                        self.early_reset = Some(datagram.to_vec());
+                    }
                     self.drops.foreign_session += 1;
                     return Ok(false);
                 }
                 self.remote_sid = Some(p.session_id);
                 self.current.reliable.set_remote_session(p.session_id);
+                if p.opcode == ACK_V1
+                    && let Some(reset) = self.early_reset.take()
+                {
+                    self.handle_datagram(datagram, now)?;
+                    return self.handle_datagram(&reset, now);
+                }
+                self.early_reset = None;
             }
             Some(sid) if sid != p.session_id => {
                 self.drops.foreign_session += 1;
+                if p.opcode == HARD_RESET_SERVER_V2 && p.key_id == 0 && p.message_id == Some(0) {
+                    self.on_new_server_session(now);
+                }
                 return Ok(false);
             }
-            Some(_) => {}
+            Some(_) => self.on_session_acks(&p.acks, now),
         }
         let known = self.slots().any(|s| s.key_id == p.key_id);
         if !known && !self.accepts_soft_reset(&p) {
@@ -808,18 +1040,22 @@ impl ControlChannel {
             self.drops.unknown_key += 1;
             return Ok(false);
         };
-        // Only message 0 of a key is the server's reset; a retransmitted one is
-        // re-acknowledged by the reliability layer, any other is dropped.
         let reset = slot.server_reset();
-        if p.opcode == reset && p.message_id != Some(0) {
-            self.drops.foreign_session += 1;
-            return Ok(false);
-        }
         if p.message_id.is_some() && p.opcode != CONTROL_V1 && p.opcode != reset {
             self.drops.malformed += 1;
             return Ok(false);
         }
-        match slot.receive(p, now, &mut self.drops, self.credentials.as_ref()) {
+        // Message 0 of a key is the server's reset, and nothing else is; a retransmitted
+        // one is re-acknowledged by the reliability layer.
+        if (p.opcode == reset) != (p.message_id == Some(0)) {
+            self.drops.foreign_session += 1;
+            return Ok(false);
+        }
+        let received = slot.receive(p, now, &mut self.drops, self.credentials.as_ref());
+        if let Some(legacy) = &self.legacy {
+            slot.legacy().for_each(|m| legacy.report(m));
+        }
+        match received {
             Ok(authenticated) => {
                 self.take_auth_tokens();
                 if !was_established && self.is_established() {
@@ -863,19 +1099,19 @@ impl ControlChannel {
     }
 
     /// Maps the server's `AUTH_FAILED`. During the first exchange it is a refusal.
-    /// Later, on a renegotiation, the token or the password stopped being accepted:
-    /// the tunnel is lost, and a fresh connect attempt starts over with the configured
-    /// password or a new prompt.
+    /// Later, on a renegotiation, a refused token loses the tunnel: a fresh connect attempt
+    /// starts over with the configured password or a new prompt. A refused password is an
+    /// authentication failure, which the session's rules may retry or not.
     fn auth_failed(&self, was_established: bool, reason: &str) -> VpnError {
         if !was_established {
             return VpnError::Rejected(format!("server: AUTH_FAILED{reason}"));
         }
         let newest = self.pending.as_ref().unwrap_or(&self.current);
-        VpnError::TunnelLost(if newest.sent_token {
-            "auth-token rejected".into()
+        if newest.sent_token {
+            VpnError::TunnelLost("auth-token rejected".into())
         } else {
-            "credentials rejected on renegotiation".into()
-        })
+            VpnError::AuthenticationFailed("credentials rejected on renegotiation".into())
+        }
     }
 
     /// Next datagram to send at `now`; call until `None`. Also retries `PUSH_REQUEST`.
@@ -889,6 +1125,11 @@ impl ControlChannel {
                 p.encode(&mut out);
                 return self.auth.wrap(out).map(Some);
             }
+        }
+        if let Some(p) = self.poll_server_check(now) {
+            let mut out = Vec::with_capacity(128);
+            p.encode(&mut out);
+            return self.auth.wrap(out).map(Some);
         }
         Ok(None)
     }

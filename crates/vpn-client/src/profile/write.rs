@@ -230,22 +230,36 @@ fn profile_text(section: &ProfileSection) -> Result<String, Error> {
         #[cfg(feature = "wireguard")]
         ProfileSection::WireGuard(ref s) => toml::to_string(&super::WireGuardFile {
             protocol,
+            reconnect: None,
             wireguard: Some(s.clone()),
         }),
         #[cfg(feature = "openvpn")]
         ProfileSection::OpenVpn(ref s) => toml::to_string(&super::OpenVpnFile {
             protocol,
+            accept_new_address: None,
+            reconnect: None,
             openvpn: Some(s.clone()),
         }),
         #[cfg(feature = "ipsec")]
         ProfileSection::Ipsec(ref s) => toml::to_string(&super::IpsecFile {
             protocol,
+            accept_new_address: None,
+            reconnect: None,
             ipsec: Some(s.clone()),
         }),
         #[cfg(feature = "sstp")]
         ProfileSection::Sstp(ref s) => toml::to_string(&super::SstpFile {
             protocol,
+            accept_new_address: None,
+            reconnect: None,
             sstp: Some(s.clone()),
+        }),
+        #[cfg(feature = "l2tp")]
+        ProfileSection::L2tp(ref s) => toml::to_string(&super::L2tpFile {
+            protocol,
+            accept_new_address: None,
+            reconnect: None,
+            l2tp: Some(s.clone()),
         }),
     };
     text.map_err(|e| Error::Profile(format!("cannot write the profile: {e}")))

@@ -1,7 +1,7 @@
 //! In-memory peer with real ephemeral TLS identities. The opaque transport
 //! is a test double for the ESP boundary, not an ESP implementation.
 use super::*;
-use crate::{Gateway, Ids, Message, wire};
+use crate::{ChapCredentials, EapTls, Gateway, Ids, Message, wire};
 use rustls::ServerConnection;
 use std::{
     cell::RefCell,
@@ -13,6 +13,7 @@ use std::{
 #[path = "../../tests/common/eap_tls.rs"]
 mod peer;
 use peer::identities;
+use vpn_ppp_eap::testing::ChapServer;
 
 #[derive(Default)]
 struct Channel {
@@ -77,14 +78,16 @@ const ADDRESS: [u8; 12] = [0x80, 0x21, 1, 9, 0, 10, 3, 6, 192, 0, 2, 1];
 struct Client {
     setup: PppSetup<Tokens>,
     wire: Tokens,
+    /// The MRU our Configure-Request asks for.
+    mru: Option<u16>,
 }
 
 impl Client {
-    fn new(auth: EapTls) -> Self {
+    fn new(auth: impl Into<PppAuth>) -> Self {
         Self::with(auth, PppOptions::default())
     }
 
-    fn with(auth: EapTls, options: PppOptions) -> Self {
+    fn with(auth: impl Into<PppAuth>, options: PppOptions) -> Self {
         let wire = Tokens::default();
         let ids = Ids {
             tunnel: nz(10),
@@ -100,8 +103,12 @@ impl Client {
             call.receive(&wire.issue(frame)).unwrap();
         }
         let (setup, token) = PppSetup::start_with(call, auth, options).unwrap();
-        assert_eq!(wire.unwrap_ppp(token), CONFIGURE);
-        Self { setup, wire }
+        assert_eq!(wire.unwrap_ppp(token), configure_request(1, options.mru));
+        Self {
+            setup,
+            wire,
+            mru: options.mru,
+        }
     }
 
     fn send(&mut self, frame: &[u8]) -> Result<Option<Vec<u8>>, PppError<()>> {
@@ -113,14 +120,17 @@ impl Client {
     fn lcp(&mut self) {
         assert_eq!(self.setup.receive(&ADDRESS), Ok(None)); // not a transport token
         let retry = self.setup.retransmit().unwrap().unwrap();
-        assert_eq!(self.wire.unwrap_ppp(retry), CONFIGURE);
+        let ours = configure_request(1, self.mru);
+        assert_eq!(self.wire.unwrap_ppp(retry), ours);
         let mut ack = REQUEST;
         ack[2] = 2;
         for _ in 0..2 {
             assert_eq!(self.send(&REQUEST).unwrap().unwrap()[2..], ack);
         }
         assert_eq!(self.send(&IDENTITY), Ok(None)); // not both directions
-        assert_eq!(self.send(&ACK), Ok(None));
+        let mut our_ack = ours[2..].to_vec();
+        our_ack[2] = 2;
+        assert_eq!(self.send(&our_ack), Ok(None));
         assert_eq!(self.send(&ADDRESS), Ok(None)); // not authenticated
         let response = self.send(&IDENTITY).unwrap().unwrap();
         assert_eq!(&response[9..], b"anonymous");
@@ -175,6 +185,7 @@ fn mutual_tls_then_matched_success_then_two_way_ipcp() {
             local: Ipv4Addr::new(192, 0, 2, 2),
             remote: Ipv4Addr::new(192, 0, 2, 1),
             peer_mru: 1024,
+            mru: 1500,
             dns: Vec::new(),
         }
     );
@@ -231,6 +242,90 @@ fn eap_policy_option_admits_the_incremented_success_id() {
         .unwrap()
         .unwrap();
     assert_eq!(first, Ipcp::start(1).1);
+}
+
+/// The peer repeats its request when our Ack was lost, and may number it anew.
+#[test]
+fn a_repeated_lcp_request_with_a_new_identifier_is_acknowledged_again() {
+    let mut client = Client::new(identities(true).0);
+    client.lcp();
+    let mut again = REQUEST;
+    again[3] = again[3].wrapping_add(1);
+    let mut ack = again;
+    ack[2] = 2;
+    assert_eq!(client.send(&again).unwrap().unwrap()[2..], ack);
+    assert!(client.send(&IDENTITY).unwrap().is_some(), "EAP goes on");
+
+    // Other options are a renegotiation, whatever the identifier.
+    let mut other = again;
+    *other.last_mut().unwrap() ^= 1;
+    assert!(client.send(&other).is_err());
+    assert_eq!(client.setup.phase(), Phase::Closed);
+}
+
+/// pppd starts over with another magic number when its Ack to us was lost.
+#[test]
+fn the_peer_may_start_over_until_authentication_begins() {
+    let mut client = Client::new(identities(true).0);
+    let request = |id: u8, magic: u8, auth: u8| {
+        let mut out = vec![0xc0, 0x21, 1, id, 0, 14, 3, 4, 0xc2, auth];
+        out.extend([5, 6, magic, 0, 0, 1]);
+        out
+    };
+    let ack = |mut request: Vec<u8>| {
+        request[2] = 2;
+        Ok(Some([&[255, 3][..], &request].concat()))
+    };
+    let mut ours = configure_request(1, None)[2..].to_vec();
+    ours[2] = 2;
+    let first = request(1, 7, 0x27);
+    assert_eq!(client.send(&first), ack(first.clone()));
+    // It asks for compression again, which we reject; nothing else goes on meanwhile.
+    let mut compressed = request(2, 8, 0x27);
+    compressed[5] += 2;
+    compressed.extend([7, 2]);
+    let reject = vec![255, 3, 0xc0, 0x21, 4, 2, 0, 6, 7, 2];
+    assert_eq!(client.send(&compressed), Ok(Some(reject)));
+    assert_eq!(client.send(&ours), Ok(None));
+    assert_eq!(client.send(&IDENTITY), Ok(None), "no agreed request");
+    // Our request is acknowledged already when the reduced one arrives.
+    let second = request(3, 8, 0x27);
+    assert_eq!(client.send(&second), ack(second.clone()));
+    assert_eq!(
+        client.setup.setup.as_ref().unwrap().peer_magic,
+        [8, 0, 0, 1]
+    );
+    assert!(client.send(&IDENTITY).unwrap().is_some(), "EAP begins");
+    assert_eq!(client.send(&request(4, 9, 0x27)), Err(PppError::Link));
+
+    // Its first Ack and its changed request were both lost: the second Ack comes first.
+    let mut client = Client::new(identities(true).0);
+    assert_eq!(client.send(&first), ack(first.clone()));
+    assert_eq!(client.send(&ours), Ok(None));
+    assert_eq!(client.send(&second), ack(second.clone()));
+    assert_eq!(
+        client.setup.setup.as_ref().unwrap().peer_magic,
+        [8, 0, 0, 1]
+    );
+
+    // Starting over does not open the way to another authentication method.
+    let mut client = Client::new(identities(true).0);
+    let first = request(1, 7, 0x27);
+    assert_eq!(client.send(&first), ack(first.clone()));
+    assert!(client.send(&request(2, 8, 0x23)).is_err());
+    assert_eq!(client.setup.phase(), Phase::Closed);
+}
+
+/// The peer opens the link before us when its Ack to us was lost.
+#[test]
+fn an_echo_before_the_link_is_open_is_discarded() {
+    let mut client = Client::new(identities(true).0);
+    // Echo-Request, Echo-Reply and Discard-Request.
+    for code in 9..=11 {
+        let echo = [0xc0, 0x21, code, 1, 0, 8, 1, 2, 3, 4];
+        assert_eq!(client.send(&echo), Ok(None));
+    }
+    client.lcp();
 }
 
 #[test]
@@ -616,8 +711,313 @@ fn dns_option_reaches_the_link_and_a_lost_ipcp_ack_is_repeated() {
     );
     // Our Ack was lost: the repeated request gets the same Ack; a repeated
     // Ack of ours is ignored; any other IPCP is a renegotiation.
-    assert_eq!(control.receive(&address), Ok(PppFrame::Reply(ack)));
+    assert_eq!(control.receive(&address), Ok(PppFrame::Reply(ack.clone())));
+    let (mut renumbered, mut its_ack) = (address, ack);
+    renumbered[3] ^= 0x40;
+    its_ack[5] ^= 0x40;
+    assert_eq!(control.receive(&renumbered), Ok(PppFrame::Reply(its_ack)));
     assert_eq!(control.receive(&request[2..]), Ok(PppFrame::Discarded));
     let other = [0x80, 0x21, 1, 3, 0, 10, 3, 6, 192, 0, 2, 9];
     assert_eq!(control.receive(&other), Err(PppLinkError::Closed));
+}
+
+/// Our LCP request asking for MRU 1400, and the client that sent it.
+fn requesting_mru() -> Client {
+    let options = PppOptions {
+        mru: Some(1400),
+        ..PppOptions::default()
+    };
+    let client = Client::with(identities(true).0, options);
+    assert_eq!(
+        configure_request(1, options.mru),
+        [255, 3, 0xc0, 0x21, 1, 1, 0, 8, 1, 4, 0x05, 0x78]
+    );
+    client
+}
+
+fn requested_mru(client: &Client) -> (bool, Option<u16>) {
+    let setup = client.setup.setup.as_ref().unwrap();
+    (setup.local_acked, setup.mru)
+}
+
+#[test]
+fn default_request_carries_no_options() {
+    assert_eq!(configure_request(1, None), CONFIGURE);
+    let ack = [0xc0, 0x21, 2, 1, 0, 8, 1, 4, 0x05, 0x78];
+    let mut client = Client::new(identities(true).0);
+    assert_eq!(
+        client.send(&ack),
+        Err(PppError::Link),
+        "not what we asked for"
+    );
+}
+
+#[test]
+fn requested_mru_is_acked() {
+    let mut client = requesting_mru();
+    // An Ack must repeat our options exactly (RFC 1661 §5.2).
+    let short = [0xc0, 0x21, 2, 1, 0, 4];
+    assert_eq!(requesting_mru().send(&short), Err(PppError::Link));
+    let ack = [0xc0, 0x21, 2, 1, 0, 8, 1, 4, 0x05, 0x78];
+    assert_eq!(client.send(&ack), Ok(None));
+    assert_eq!(requested_mru(&client), (true, Some(1400)));
+    assert_eq!(client.send(&ack), Ok(None), "a duplicate Ack is harmless");
+    assert_eq!(client.setup.retransmit(), Ok(None), "nothing outstanding");
+    let invalid = PppOptions {
+        mru: Some(575),
+        ..PppOptions::default()
+    };
+    let call = requesting_mru().setup.into_call();
+    assert!(matches!(
+        PppSetup::try_start(call, identities(true).0, invalid),
+        Err((_, PppError::Link))
+    ));
+}
+
+#[test]
+fn nak_lowers_the_requested_mru() {
+    let mut client = requesting_mru();
+    let nak = [0xc0, 0x21, 3, 1, 0, 8, 1, 4, 4, 0];
+    let lowered = [255, 3, 0xc0, 0x21, 1, 2, 0, 8, 1, 4, 4, 0];
+    assert_eq!(client.send(&nak), Ok(Some(lowered.to_vec())));
+    assert_eq!(requested_mru(&client), (false, Some(1024)));
+    let retry = client.setup.retransmit().unwrap().unwrap();
+    assert_eq!(client.wire.unwrap_ppp(retry), lowered, "the new request");
+    assert_eq!(client.send(&nak), Ok(None), "a stale id is discarded");
+    let stale_reject = [0xc0, 0x21, 4, 1, 0, 8, 1, 4, 0x05, 0x78];
+    assert_eq!(client.send(&stale_reject), Ok(None), "so is a stale Reject");
+    assert_eq!(requested_mru(&client), (false, Some(1024)));
+
+    let mut client = requesting_mru();
+    let ack = [0xc0, 0x21, 2, 2, 0, 8, 1, 4, 4, 0];
+    assert_eq!(client.send(&nak), Ok(Some(lowered.to_vec())));
+    assert_eq!(client.send(&ack), Ok(None));
+    assert_eq!(requested_mru(&client), (true, Some(1024)));
+
+    // We never raise our MRU, nor go below 576.
+    for mru in [1401_u16, 575] {
+        let [hi, lo] = mru.to_be_bytes();
+        let nak = [0xc0, 0x21, 3, 1, 0, 8, 1, 4, hi, lo];
+        assert_eq!(requesting_mru().send(&nak), Err(PppError::Link), "{mru}");
+    }
+}
+
+#[test]
+fn reject_drops_the_mru_option() {
+    let mut client = requesting_mru();
+    let reject = [0xc0, 0x21, 4, 1, 0, 8, 1, 4, 0x05, 0x78];
+    let plain = [255, 3, 0xc0, 0x21, 1, 2, 0, 4];
+    assert_eq!(client.send(&reject), Ok(Some(plain.to_vec())));
+    assert_eq!(requested_mru(&client), (false, None));
+    assert_eq!(client.send(&[0xc0, 0x21, 2, 2, 0, 4]), Ok(None));
+    assert_eq!(requested_mru(&client), (true, None));
+
+    // A Reject must name only options we sent.
+    let other = [0xc0, 0x21, 4, 1, 0, 8, 1, 4, 0x05, 0xdc];
+    assert_eq!(requesting_mru().send(&other), Err(PppError::Link));
+}
+
+/// The open link of a client that negotiated with `options`.
+fn opened(options: PppOptions) -> PppLinkControl {
+    let (mut client, _) = authenticated(options, &[]);
+    let mut request = client
+        .send(&[0x80, 0x21, 3, 1, 0, 10, 3, 6, 192, 0, 2, 2])
+        .unwrap()
+        .unwrap();
+    request[4] = 2;
+    assert_eq!(client.send(&request), Ok(None));
+    let address = [0x80, 0x21, 1, 2, 0, 10, 3, 6, 192, 0, 2, 1];
+    assert_eq!(client.send(&address).unwrap().unwrap()[4], 2);
+    client.setup.open(Instant::now()).unwrap().2
+}
+
+#[test]
+fn late_ack_of_our_request_is_discarded_on_the_open_link() {
+    let mru = PppOptions {
+        mru: Some(1400),
+        ..PppOptions::default()
+    };
+    for (options, ack) in [
+        (PppOptions::default(), &[0xc0, 0x21, 2, 1, 0, 4][..]),
+        (mru, &[0xc0, 0x21, 2, 1, 0, 8, 1, 4, 0x05, 0x78][..]),
+    ] {
+        let mut control = opened(options);
+        assert_eq!(control.receive(ack), Ok(PppFrame::Discarded), "{ack:?}");
+        // An Ack of anything else is a renegotiation.
+        let other = [0xc0, 0x21, 2, 1, 0, 8, 1, 4, 0x05, 0xdc];
+        assert_eq!(control.receive(&other), Err(PppLinkError::Closed));
+    }
+}
+
+#[test]
+fn a_slow_nak_answered_twice_still_completes_the_negotiation() {
+    let mut client = requesting_mru();
+    // No answer in time: our request goes out again with the same id.
+    let retry = client.setup.retransmit().unwrap().unwrap();
+    assert_eq!(
+        client.wire.unwrap_ppp(retry),
+        [255, 3, 0xc0, 0x21, 1, 1, 0, 8, 1, 4, 0x05, 0x78]
+    );
+    // The peer Naks both copies; the second answers a request we replaced.
+    let nak = [0xc0, 0x21, 3, 1, 0, 8, 1, 4, 4, 0];
+    let lowered = [255, 3, 0xc0, 0x21, 1, 2, 0, 8, 1, 4, 4, 0];
+    assert_eq!(client.send(&nak), Ok(Some(lowered.to_vec())));
+    assert_eq!(client.send(&nak), Ok(None));
+    assert_eq!(client.send(&[0xc0, 0x21, 2, 2, 0, 8, 1, 4, 4, 0]), Ok(None));
+    assert_eq!(requested_mru(&client), (true, Some(1024)));
+    let mut ack = REQUEST;
+    ack[2] = 2;
+    assert_eq!(client.send(&REQUEST).unwrap().unwrap()[2..], ack);
+    assert_eq!(client.setup.phase(), Phase::Ppp);
+}
+
+#[test]
+fn replies_to_a_large_peer_mru_fit_the_link_frame() {
+    // The peer accepts 1500, but our frames carry at most LCP_REPLY_LIMIT.
+    let now = Instant::now();
+    let magic = [1, 2, 3, 4];
+    let mut control = PppLinkControl::new(magic, 1500, Ipcp::start(1).0, 0, now);
+    let mut echo = vec![0xc0, 0x21, 9, 7, 0x05, 0xdc];
+    echo.extend(magic);
+    echo.resize(2 + 1500, 0x5a);
+    let Ok(PppFrame::Reply(reply)) = control.receive(&echo) else {
+        panic!("no echo reply");
+    };
+    assert_eq!(reply.len(), 4 + LCP_REPLY_LIMIT);
+    assert_eq!(&reply[..8], &[255, 3, 0xc0, 0x21, 10, 7, 0x05, 0x78]);
+    let mut unknown = vec![0x80, 0xfd];
+    unknown.resize(1500, 0x5a);
+    let Ok(PppFrame::Reply(reject)) = control.receive(&unknown) else {
+        panic!("no protocol reject");
+    };
+    assert_eq!(reject.len(), 4 + LCP_REPLY_LIMIT);
+    let mut code = vec![0xc0, 0x21, 200, 1, 0x05, 0xdc];
+    code.resize(2 + 1500, 0x5a);
+    let Ok(PppFrame::Reply(reject)) = control.receive(&code) else {
+        panic!("no code reject");
+    };
+    assert_eq!(reject.len(), 4 + LCP_REPLY_LIMIT);
+    assert_eq!(&reject[6..8], &[0x05, 0x78]);
+}
+
+#[test]
+fn an_echo_during_setup_is_answered_within_the_link_frame() {
+    let mut client = Client::new(identities(true).0);
+    assert_eq!(client.send(&ACK), Ok(None));
+    // No MRU option: the peer accepts the default 1500.
+    let request = [0xc0, 0x21, 1, 2, 0, 14, 3, 4, 0xc2, 0x27, 5, 6, 1, 2, 3, 4];
+    let mut ack = request.to_vec();
+    ack[2] = 2;
+    assert_eq!(client.send(&request).unwrap().unwrap()[2..], ack);
+    let mut echo = vec![0xc0, 0x21, 9, 7, 0x05, 0xdc, 1, 2, 3, 4];
+    echo.resize(2 + 1500, 0x5a);
+    let reply = client.send(&echo).unwrap().unwrap();
+    assert_eq!(reply.len(), 4 + LCP_REPLY_LIMIT);
+    assert_eq!(&reply[..8], &[255, 3, 0xc0, 0x21, 10, 7, 0x05, 0x78]);
+}
+
+/// MRU 1450, MS-CHAPv2, magic.
+const CHAP_REQUEST: [u8; 21] = [
+    0xc0, 0x21, 1, 8, 0, 19, 1, 4, 5, 0xaa, 3, 5, 0xc2, 0x23, 0x81, 5, 6, 1, 2, 3, 4,
+];
+
+fn chap_client(password: &str) -> Client {
+    let credentials = ChapCredentials::new("user".into(), &password.to_owned().into()).unwrap();
+    Client::new(credentials)
+}
+
+/// Opens LCP with MS-CHAPv2 and returns the response to `server`'s challenge.
+fn chap_response(client: &mut Client, server: &ChapServer) -> Vec<u8> {
+    let challenge = [&CHAP[..], &server.challenge(5)].concat();
+    assert_eq!(client.send(&challenge), Ok(None), "LCP is not open");
+    let mut ack = CHAP_REQUEST;
+    ack[2] = 2;
+    assert_eq!(client.send(&CHAP_REQUEST).unwrap().unwrap()[2..], ack);
+    assert_eq!(client.send(&ACK), Ok(None));
+    let response = client.send(&challenge).unwrap().unwrap();
+    assert_eq!(response[..5], [255, 3, 0xc2, 0x23, 2]);
+    assert_eq!(client.send(&challenge), Ok(Some(response.clone())));
+    // A lost response is ours to repeat: the server may only wait.
+    let retry = client.setup.retransmit().unwrap().unwrap();
+    assert_eq!(client.wire.unwrap_ppp(retry), response);
+    response[4..].to_vec()
+}
+
+#[test]
+fn mschapv2_opens_ipcp_only_after_the_server_proved_the_password() {
+    let mut server = ChapServer::new("user", "secret");
+    let mut client = chap_client("secret");
+    let response = chap_response(&mut client, &server);
+    assert_eq!(client.send(&ADDRESS), Ok(None), "not authenticated");
+    let success = [&CHAP[..], &server.verdict(&response)].concat();
+    let mut request = client.send(&success).unwrap().unwrap();
+    assert_eq!(request, Ipcp::start(1).1);
+    assert_eq!(client.send(&success), Ok(None), "a repeated verdict");
+    request = client
+        .send(&[0x80, 0x21, 3, 1, 0, 10, 3, 6, 192, 0, 2, 2])
+        .unwrap()
+        .unwrap();
+    request[4] = 2;
+    assert_eq!(client.send(&request), Ok(None));
+    assert!(client.send(&ADDRESS).unwrap().is_some());
+    let (_, link, mut control) = client.setup.open(Instant::now()).unwrap();
+    assert_eq!(link.peer_mru, 1450);
+    assert_eq!(control.receive(&success), Ok(PppFrame::Discarded));
+}
+
+#[test]
+fn mschapv2_failures_end_the_setup() {
+    let mut server = ChapServer::new("user", "secret");
+    let mut client = chap_client("guess");
+    let response = chap_response(&mut client, &server);
+    let failure = [&CHAP[..], &server.verdict(&response)].concat();
+    let Err(PppError::Refused(text)) = client.send(&failure) else {
+        panic!("not refused");
+    };
+    assert!(text.starts_with("E=691"), "{text}");
+    assert_eq!(client.setup.phase(), Phase::Closed);
+
+    // A server that accepts anything cannot compute the proof.
+    let mut rogue = ChapServer::new("user", "other");
+    let mut client = chap_client("secret");
+    let response = chap_response(&mut client, &rogue);
+    let mut verdict = rogue.verdict(&response);
+    verdict[0] = 3;
+    assert!(rogue.keys.is_none());
+    let forged = [&CHAP[..], &verdict].concat();
+    assert_eq!(client.send(&forged), Err(PppError::Authentication));
+    assert_eq!(client.setup.phase(), Phase::Closed);
+}
+
+#[test]
+fn an_mschapv2_link_acks_no_other_authentication() {
+    // PAP, MS-CHAPv1, CHAP-MD5 and EAP are answered with MS-CHAPv2, a few times.
+    let others: [&[u8]; 4] = [
+        &[3, 4, 0xc0, 0x23],
+        &[3, 5, 0xc2, 0x23, 0x80],
+        &[3, 5, 0xc2, 0x23, 5],
+        &[3, 4, 0xc2, 0x27],
+    ];
+    let mut client = chap_client("secret");
+    for id in 0..=MAX_AUTH_NAKS {
+        let other = others[usize::from(id) % others.len()];
+        let len = 4 + other.len() as u8;
+        let request = [&[0xc0, 0x21, 1, id, 0, len], other].concat();
+        let answer = client.send(&request);
+        if id < MAX_AUTH_NAKS {
+            let nak = [255, 3, 0xc0, 0x21, 3, id, 0, 9, 3, 5, 0xc2, 0x23, 0x81];
+            assert_eq!(answer, Ok(Some(nak.to_vec())));
+        } else {
+            assert_eq!(answer, Err(PppError::Authentication));
+        }
+    }
+    // No authentication at all is refused at once.
+    let mut client = chap_client("secret");
+    assert_eq!(
+        client.send(&[0xc0, 0x21, 1, 8, 0, 4]),
+        Err(PppError::Authentication)
+    );
+    // An EAP-TLS link still refuses MS-CHAPv2.
+    let mut client = Client::new(identities(true).0);
+    assert!(client.send(&CHAP_REQUEST).is_err());
 }

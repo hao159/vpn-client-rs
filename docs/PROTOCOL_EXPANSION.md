@@ -82,7 +82,7 @@ substitute a native client or host routing change to get a passing test.
 | --- | --- | --- | --- |
 | WireGuard | [M6](reports/interop-wireguard-m6-2026-12.md); CLI and overlapping sessions on Linux | [Dual-stack and foreground CLI recovery passed on Linux loopback](reports/interop-behavior-2026-12.md) and [daemon recovery](reports/ci-matrix-2026-12.md#linux-daemon-recovery) passed with peer pause/resume, and [after a peer process restart](reports/ci-matrix-2026-12.md#linux-peer-process-restart). | Separate single-peer sessions from any future multi-peer configuration. Require deterministic destination and inbound source policy before adding the latter. |
 | OpenVPN | [M7](reports/interop-openvpn-ipsec-m7-2026-12.md); UDP, certificates and certificate plus password | [Stock 2.6.14 password-only login, echo and renewal passed](PROTOCOL_MATRIX.md#feature-matrix-openvpn). Test token expiry and re-prompt separately on an independent peer. | Add TCP as a separate transport with stream framing, partial writes, loss/close semantics and profile import. Test IPv6 routes and each challenge mode separately, not as generic `.ovpn` compatibility. |
-| IKEv2/IPsec | [M7](reports/interop-openvpn-ipsec-m7-2026-12.md); EAP-MSCHAPv2, ESP tunnel mode and rekeys | [Neutral strongSwan verified client-requested UDP encapsulation](reports/ci-matrix-2026-12.md#stock-linux-peers). Next test an actual translator and mapping changes without treating them as direct-path results. | Add certificate-based client authentication and EAP-TLS as distinct rows; test selector narrowing, IPv6 and rekey per suite. Do not enable vendor compatibility globally. |
+| IKEv2/IPsec | [M7](reports/interop-openvpn-ipsec-m7-2026-12.md); EAP-MSCHAPv2, ESP tunnel mode and rekeys | [Neutral strongSwan verified client-requested UDP encapsulation](reports/ci-matrix-2026-12.md#stock-linux-peers). Next test an actual translator and mapping changes without treating them as direct-path results. | EAP-TLS and pre-shared keys are done. Add certificate-based client authentication in IKE AUTH; test selector narrowing, IPv6 and rekey per suite. Do not enable vendor compatibility globally. |
 | Fortinet IPsec and SSL VPN | [M4](adr/0008-fortinet.md); distinct IPsec options and legacy SSL engine | [Offline fixtures passed](reports/interop-behavior-2026-12.md) for interactive events, cancellation, login completion and cleanup. Actual FortiGate runs are **not run** pending a licensed isolated peer; record firmware, enabled services, auth policy and test each tunnel independently. | Confirm assigned subnets, per-session DNS, token/push and SAML policies where available. A strongSwan result cannot close the FortiGate IPsec row; SSL tunnel mode must actually be available on the tested firmware. |
 
 Run the library and daemon paths on Linux, Windows and macOS separately. For OpenVPN
@@ -114,6 +114,9 @@ an isolated Rust session and an independent peer before claiming interoperabilit
    separate row for Windows RRAS with exact auth policy and server version.
 
 ### L2TP/IPsec: secure transport before network I/O
+
+Done; the [RouterOS report](reports/interop-routeros-2026-12.md) has the first complete
+sessions with a stock server. The steps below are the plan as it was.
 
 1. In memory, implement [RFC 2661](https://www.rfc-editor.org/rfc/rfc2661.html)
    L2TPv2 header/AVP framing and a single incoming-call exchange. Distinguish local

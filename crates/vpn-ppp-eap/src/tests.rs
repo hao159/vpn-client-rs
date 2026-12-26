@@ -7,7 +7,7 @@ use rustls::{ProtocolVersion, ServerConnection};
 use zeroize::Zeroizing;
 
 use crate::testing::fuzz::tls_request;
-use crate::testing::{credentials, server_with};
+use crate::testing::{Rogue, credentials, rogue_server, server, server_crl, server_with};
 use crate::{Action, EapTlsPolicy, L, M, Peer, PeerFactory, START, TLS12_SUITES, TYPE};
 
 /// The tolerances the L2TP path enables for stock pppd.
@@ -34,7 +34,11 @@ fn answer(peer: &mut Peer, request: &[u8]) -> Result<Vec<u8>> {
 
 fn success(peer: &mut Peer, id: u8) -> Result<Zeroizing<[u8; 32]>> {
     match peer.step(&[3, id, 0, 4])? {
-        Action::Authenticated(key) => Ok(key),
+        Action::Authenticated(msk) => {
+            let mut key = Zeroizing::new([0; 32]);
+            key.copy_from_slice(&msk[..32]);
+            Ok(key)
+        }
         Action::Reply(_) => Err(Error::other("EAP-Success answered with a reply")),
     }
 }
@@ -175,6 +179,76 @@ fn handshake_ending_at(
         first = first.wrapping_add(last.wrapping_sub(end));
     }
     panic!("no start id made the handshake end at id {last}");
+}
+
+/// The outcome of a handshake that checks `gateway` against `connection`.
+fn handshake_with(gateway: crate::Gateway, connection: ServerConnection) -> Result<u8> {
+    let mut auth = credentials();
+    auth.server = gateway;
+    let mut client = Peer::new(auth)?;
+    Authenticator::new(connection, 1, true).handshake(&mut client)
+}
+
+#[test]
+fn supplied_revocation_lists_are_enforced() {
+    let trusted = || credentials().server;
+    let with = |crls: Vec<_>| trusted().with_crls(crls).unwrap();
+    let refusal = |gateway, connection| {
+        let error = handshake_with(gateway, connection).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        error.to_string()
+    };
+    handshake_with(with(vec![]), server()).unwrap();
+    handshake_with(with(vec![server_crl(false, 5)]), server()).unwrap();
+    let revoked = refusal(with(vec![server_crl(true, 5)]), server());
+    assert!(revoked.contains("Revoked"), "{revoked}");
+    let stale = refusal(with(vec![server_crl(false, -1)]), server());
+    assert!(stale.contains("revocation list expired"), "{stale}");
+    // Added one by one, as with all at once.
+    let both = with(vec![server_crl(false, 3)])
+        .with_crls([server_crl(true, 5)])
+        .unwrap();
+    assert!(refusal(both, server()).contains("Revoked"));
+
+    let mut foreign = trusted();
+    let other = rcgen::KeyPair::generate().unwrap();
+    let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "another issuer");
+    let list = vpn_trust::testing::crl(&rcgen::Issuer::new(params, other), &[], 5);
+    foreign = foreign.with_crls([list.into()]).unwrap();
+    let unknown = refusal(foreign, server());
+    assert!(unknown.contains("UnknownRevocationStatus"), "{unknown}");
+
+    let name = refusal(
+        with(vec![server_crl(false, 5)]),
+        rogue_server(Rogue::OtherName),
+    );
+    assert!(name.contains("not valid for name"), "{name}");
+}
+
+#[test]
+fn an_unusable_revocation_list_or_an_expired_ca_is_refused() {
+    let good = server_crl(false, 5);
+    for bad in [&[][..], b"text", &good[..good.len() - 1]] {
+        let refused = credentials().server.with_crls([bad.to_vec().into()]);
+        let error = refused.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert!(error.to_string().contains("revocation list"), "{error}");
+    }
+    // Bytes behind the CA certificate that are no list.
+    let mut auth = credentials();
+    auth.server.ca = [&auth.server.ca[..], b"text"].concat().into();
+    assert!(PeerFactory::new(auth).is_err());
+
+    let mut expired = credentials().server;
+    expired.ca = vpn_trust::testing::expired_ca().der().clone();
+    let error = handshake_with(expired, server()).unwrap_err();
+    assert!(
+        error.to_string().contains("CA certificate has expired"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -344,5 +418,49 @@ fn l2tp_policy_rejects_success_without_a_prior_response_id() {
         assert_eq!(refused(&mut client, id), Some(ErrorKind::InvalidData));
         assert!(client.last_id.is_none());
         assert!(!client.success_id_matches(id));
+    }
+}
+
+/// Runs the scripted server against `peer`, after `change` altered each server packet.
+fn converse(
+    mut server: crate::testing::EapTlsServer,
+    peer: &mut Peer,
+    mut change: impl FnMut(&mut Vec<u8>),
+) -> Result<Zeroizing<[u8; 64]>> {
+    let mut packet = server.start();
+    loop {
+        change(&mut packet);
+        match peer.step(&packet)? {
+            Action::Reply(reply) => packet = server.handle(&reply),
+            Action::Authenticated(msk) => {
+                assert_eq!(server.msk().as_deref(), Some(&msk[..]));
+                return Ok(msk);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_length_repeated_in_every_fragment_is_accepted_but_not_a_changed_one() {
+    for version in [&TLS13, &TLS12] {
+        let start = || {
+            let mut server = crate::testing::EapTlsServer::new(server_with(version, true));
+            server.repeat_length = true;
+            server
+        };
+        converse(start(), &mut peer(L2TP), |_| {}).expect("a repeated length is accepted");
+        let mut lengths = 0;
+        let changed = converse(start(), &mut peer(L2TP), |packet| {
+            if packet.len() > 10 && packet[4] == TYPE && packet[5] & L != 0 {
+                lengths += 1;
+                if lengths == 2 {
+                    packet[9] ^= 1;
+                }
+            }
+        });
+        assert_eq!(
+            changed.err().map(|e| e.kind()),
+            Some(ErrorKind::InvalidData)
+        );
     }
 }

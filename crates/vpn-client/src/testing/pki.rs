@@ -9,6 +9,8 @@ use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, 
 pub struct ProfilePki {
     /// A self-signed CA certificate (PEM).
     pub ca_pem: String,
+    /// A revocation list of the CA that names no certificate (PEM).
+    pub crl_pem: String,
     /// A client certificate issued by the CA (PEM).
     pub client_cert_pem: String,
     /// The client certificate's PKCS#8 private key (PEM).
@@ -38,8 +40,10 @@ fn generate() -> ProfilePki {
     let client_cert = client
         .signed_by(&client_key, &issuer)
         .expect("client certificate");
+    let crl = vpn_trust::testing::crl(&issuer, &[], 5);
     ProfilePki {
         ca_pem: ca_cert.pem(),
+        crl_pem: crl.pem().expect("PEM of a CRL"),
         client_cert_pem: client_cert.pem(),
         client_key_pem: client_key.serialize_pem(),
         static_key: static_key_file(),

@@ -454,6 +454,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
+name = "cmov"
+version = "0.5.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
+
+[[package]]
 name = "colorchoice"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -545,6 +551,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
 
 [[package]]
+name = "crypto-bigint"
+version = "0.7.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c20ddcb723ddbfd26159cd407e040dcfd3b07b1021a0d9548a8a63d3bdd47ddd"
+dependencies = [
+ "cpubits",
+ "ctutils",
+ "num-traits",
+ "zeroize",
+]
+
+[[package]]
 name = "crypto-common"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -571,6 +589,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "baaca1c4b237092596f64d571e9db6ce4109c4ef9742e27590f1709594461f21"
 dependencies = [
  "cipher 0.5.2",
+]
+
+[[package]]
+name = "ctutils"
+version = "0.4.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "46e5308b8efe0682b61acf9a49226e64aadfad52dfe9d6e21566550b0bc3ae13"
+dependencies = [
+ "cmov",
 ]
 
 [[package]]
@@ -740,7 +767,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1217,6 +1244,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "md-5"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69b6441f590336821bb897fb28fc622898ccceb1d6cea3fde5ea86b090c4de98"
+dependencies = [
+ "cfg-if",
+ "digest 0.11.3",
+]
+
+[[package]]
 name = "md4"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1653,7 +1690,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1914,7 +1951,7 @@ dependencies = [
  "getrandom 0.4.4",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2233,7 +2270,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vpn-anyconnect"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "async-trait",
  "httparse",
@@ -2245,12 +2282,13 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "vpn-core",
+ "vpn-trust",
  "zeroize",
 ]
 
 [[package]]
 name = "vpn-cli"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "base64 0.22.1",
  "clap",
@@ -2276,7 +2314,7 @@ dependencies = [
 
 [[package]]
 name = "vpn-client-rs"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2305,7 +2343,9 @@ dependencies = [
  "vpn-ipsec",
  "vpn-netstack",
  "vpn-openvpn",
+ "vpn-ppp-eap",
  "vpn-sstp",
+ "vpn-trust",
  "vpn-wireguard",
  "windows-sys 0.101.0",
  "zeroize",
@@ -2313,7 +2353,7 @@ dependencies = [
 
 [[package]]
 name = "vpn-core"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2328,7 +2368,7 @@ dependencies = [
 
 [[package]]
 name = "vpn-fortissl"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2346,23 +2386,23 @@ dependencies = [
  "tokio-util",
  "tracing",
  "vpn-core",
+ "vpn-trust",
  "zeroize",
 ]
 
 [[package]]
 name = "vpn-ipsec"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "aes",
  "async-trait",
  "bytes",
  "cbc",
  "criterion",
- "des",
+ "crypto-bigint",
  "getrandom 0.4.4",
  "ipnet",
  "libc",
- "md4",
  "rcgen",
  "ring",
  "rustls",
@@ -2381,12 +2421,14 @@ dependencies = [
  "vpn-core",
  "vpn-l2tp",
  "vpn-netstack",
+ "vpn-ppp-eap",
+ "vpn-trust",
  "zeroize",
 ]
 
 [[package]]
 name = "vpn-l2tp"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "rcgen",
  "rustls",
@@ -2396,7 +2438,7 @@ dependencies = [
 
 [[package]]
 name = "vpn-netstack"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "bytes",
  "getrandom 0.4.4",
@@ -2411,7 +2453,7 @@ dependencies = [
 
 [[package]]
 name = "vpn-openvpn"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "aes",
  "async-trait",
@@ -2422,6 +2464,7 @@ dependencies = [
  "getrandom 0.4.4",
  "ipnet",
  "libc",
+ "md-5",
  "rcgen",
  "ring",
  "rustls",
@@ -2436,21 +2479,29 @@ dependencies = [
  "tracing-subscriber",
  "vpn-core",
  "vpn-netstack",
+ "vpn-trust",
  "zeroize",
 ]
 
 [[package]]
 name = "vpn-ppp-eap"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 dependencies = [
+ "des",
+ "getrandom 0.4.4",
+ "md4",
  "rcgen",
+ "ring",
  "rustls",
+ "secrecy",
+ "thiserror",
+ "vpn-trust",
  "zeroize",
 ]
 
 [[package]]
 name = "vpn-sstp"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "async-trait",
  "getrandom 0.4.4",
@@ -2466,12 +2517,24 @@ dependencies = [
  "tokio-rustls",
  "vpn-core",
  "vpn-ppp-eap",
+ "vpn-trust",
  "zeroize",
 ]
 
 [[package]]
+name = "vpn-trust"
+version = "0.2.0-beta.1"
+dependencies = [
+ "rcgen",
+ "rustls",
+ "rustls-webpki",
+ "thiserror",
+ "time",
+]
+
+[[package]]
 name = "vpn-wireguard"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2536,7 +2599,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

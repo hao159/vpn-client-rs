@@ -22,7 +22,7 @@ Milestones are ordered; each starts only after the previous one meets its exit c
    [stock OpenVPN and strongSwan](reports/ci-matrix-2026-12.md#desktop-stock-peers) in an emulated Debian
    guest on the runner. Every item this gate listed now has a run.
 2. **Finish the application paths.** Follow the [expansion gates](PROTOCOL_EXPANSION.md)
-   for L2TP/IPsec production I/O, stock PPP, lifecycle and rekey. CSTP managed
+   for L2TP/IPsec against RRAS and stock xl2tpd with pppd. CSTP managed
    recovery passed against [stock ocserv](../scripts/interop/ocserv/README.md#managed-recovery-checkpoint)
    after a reset connection and after a
    [black-holed path](../scripts/interop/ocserv/README.md#black-holed-path-checkpoint)
@@ -39,6 +39,28 @@ Milestones are ordered; each starts only after the previous one meets its exit c
    [`v0.1.0`](../plans/261209-0421-m5-hardening-and-release/phase-07-release-0-1-0.md).
    Independent human review ([scope](security-review-scope.md)) remains open and
    does not replace those checks.
+   The beta [`v0.2.0-beta.1`](https://github.com/hao159/vpn-client-rs/releases/tag/v0.2.0-beta.1) is labelled as
+   not independently audited for that reason.
+4. **MikroTik RouterOS interop.** All five protocols carry traffic against RouterOS
+   7.24.8 ([report](reports/interop-routeros-2026-12.md)). The maintainer's decisions
+   on legacy mechanisms are in [ADR 0013](adr/0013-secure-by-default-compatibility-by-opt-in.md).
+   Open: a merge to `main`, and an independent review of the new cryptographic code
+   ([scope](security-review-scope.md)).
+
+## Legacy protocols
+
+Done, each off by default and allowed per connection
+([ADR 0013](adr/0013-secure-by-default-compatibility-by-opt-in.md)): IKEv2 with a
+pre-shared key, IKEv1 main mode with a pre-shared key for L2TP/IPsec, and PPP
+MS-CHAPv2 for SSTP and L2TP.
+
+Not scheduled. Each needs its own ADR before work starts:
+
+- IKEv1 with certificates;
+- XAuth on IKEv1;
+- IKEv1 that starts on UDP port 500, for gateways that refuse a first message on port 4500.
+
+MS-CHAPv1 and PPTP are out of scope.
 
 ## M1 — Multi-session hardening (master prompt Phase 3)
 

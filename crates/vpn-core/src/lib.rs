@@ -6,18 +6,23 @@
 
 pub mod capabilities;
 pub mod deadline;
+mod drops;
 pub mod engine;
 pub mod error;
 #[cfg(feature = "mock")]
 pub mod mock;
 pub mod packet;
 pub mod prompt;
+pub mod recovery;
+pub mod security;
 pub mod session;
 pub mod state;
 pub mod tunnel;
 
 pub use capabilities::{Capabilities, OperatingMode, ProtocolKind};
 pub use deadline::ConnectDeadline;
+#[doc(hidden)]
+pub use drops::DropReport;
 pub use engine::{EngineContext, EstablishedTunnel, VpnEngine};
 pub use error::{Result, VpnError};
 #[cfg(feature = "mock")]
@@ -31,6 +36,8 @@ pub use prompt::{
     ChannelPrompter, OtpMode, PendingPrompt, PromptAnswer, PromptAnswers, PromptId, PromptRequest,
     Prompter, prompt_channel,
 };
+pub use recovery::{RecoveryPolicy, RecoveryStop};
+pub use security::{LegacyMechanism, LegacyReporter, SecurityPolicy, SecurityWarning};
 pub use session::{GenerationHandler, ReconnectPolicy, SessionId, SessionOptions, TunnelSession};
 pub use state::{Direction, SessionEvent, SessionState};
 pub use tunnel::TunnelConfig;

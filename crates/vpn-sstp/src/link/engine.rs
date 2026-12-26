@@ -1,9 +1,10 @@
 //! Mode A adapter. Each attempt consumes one fresh TLS client state.
 use super::{
-    Channel, EapTls, Gateway, IP, Inbound, check_ip, encapsulate, inbound, negotiate, read_frame,
+    Auth, Channel, ChapCredentials, Gateway, IP, Inbound, PppAuth, check_ip, encapsulate, inbound,
+    negotiate, read_frame,
 };
 use ipnet::Ipv4Net;
-use rustls::{RootCertStore, pki_types::ServerName};
+use rustls::pki_types::ServerName;
 use std::{
     net::{IpAddr, SocketAddr},
     sync::Mutex,
@@ -16,18 +17,39 @@ use tokio::{
     time::{Instant, sleep_until, timeout},
 };
 use vpn_core::{
-    Capabilities, Direction, EngineContext, EnginePackets, EstablishedTunnel, OperatingMode,
-    ProtocolKind, SessionEvent, TunnelConfig, VpnEngine, VpnError, inbound_allowed,
-    outbound_allowed, packet_channel,
+    Capabilities, Direction, DropReport, EngineContext, EnginePackets, EstablishedTunnel,
+    LegacyMechanism, LegacyReporter, OperatingMode, ProtocolKind, SecurityPolicy, SessionEvent,
+    TunnelConfig, VpnEngine, VpnError, inbound_allowed, outbound_allowed, packet_channel,
 };
-use vpn_ppp_eap::PeerFactory;
+use vpn_ppp_eap::{ChapPeer, PeerFactory};
+use vpn_trust::TrustStore;
 
-/// Certificate credentials for a full handshake, with explicit trust anchors and private routes.
-/// No host resolver, machine trust store, profile or password fallback.
+/// Validated credentials, reusable for any number of links.
+enum Credentials {
+    EapTls(Box<PeerFactory>),
+    Mschapv2(ChapCredentials),
+}
+
+impl Credentials {
+    /// Fresh authentication state for one link.
+    fn start(&self, legacy: &LegacyReporter) -> std::io::Result<Auth> {
+        match self {
+            Self::EapTls(factory) => Ok(Auth::Eap(Box::new(factory.start()?))),
+            Self::Mschapv2(credentials) => Ok(Auth::Chap(
+                ChapPeer::new(credentials.clone()),
+                legacy.clone(),
+            )),
+        }
+    }
+}
+
+/// Credentials for a full handshake, with explicit trust anchors and private routes.
+/// No host resolver, machine trust store, profile or fallback between authentication
+/// methods.
 pub struct SstpConfig {
     endpoint: SocketAddr,
     gateway: Gateway,
-    peer: Box<PeerFactory>,
+    credentials: Credentials,
     routes: Vec<Ipv4Net>,
 }
 
@@ -38,9 +60,23 @@ impl SstpConfig {
     pub fn new(
         endpoint: SocketAddr,
         gateway: Gateway,
-        auth: EapTls,
+        auth: impl Into<PppAuth>,
         routes: Vec<Ipv4Net>,
     ) -> Result<Self, VpnError> {
+        Self::with_policy(endpoint, gateway, auth, routes, SecurityPolicy::STRICT)
+    }
+
+    /// [`Self::new`] under `policy`. MS-CHAPv2 credentials need
+    /// [`LegacyMechanism::PppMschapv2`]; they are only ever used inside the TLS channel,
+    /// once the gateway certificate has been verified.
+    pub fn with_policy(
+        endpoint: SocketAddr,
+        gateway: Gateway,
+        auth: impl Into<PppAuth>,
+        routes: Vec<Ipv4Net>,
+        policy: SecurityPolicy,
+    ) -> Result<Self, VpnError> {
+        policy.only(&[LegacyMechanism::PppMschapv2], "an SSTP tunnel")?;
         if endpoint.port() == 0 || endpoint.ip().is_unspecified() || endpoint.ip().is_multicast() {
             return Err(VpnError::Config("invalid SSTP TCP endpoint".into()));
         }
@@ -58,17 +94,23 @@ impl SstpConfig {
         }
         ServerName::try_from(gateway.name.as_str())
             .map_err(|_| VpnError::Config("invalid SSTP gateway name".into()))?;
-        RootCertStore::empty()
-            .add(gateway.ca.clone())
-            .map_err(|_| VpnError::Config("invalid SSTP gateway CA".into()))?;
-        let peer = Box::new(
-            PeerFactory::new(auth)
-                .map_err(|_| VpnError::Config("invalid SSTP EAP-TLS configuration".into()))?,
-        );
+        TrustStore::from_der(&gateway.ca)
+            .map_err(|e| VpnError::Config(format!("invalid SSTP gateway CA: {e}")))?;
+        let credentials = match auth.into() {
+            PppAuth::EapTls(auth) => {
+                Credentials::EapTls(Box::new(PeerFactory::new(auth).map_err(|e| {
+                    VpnError::Config(format!("invalid SSTP EAP-TLS configuration: {e}"))
+                })?))
+            }
+            PppAuth::Mschapv2(credentials) => {
+                policy.require(LegacyMechanism::PppMschapv2, "PPP MS-CHAPv2")?;
+                Credentials::Mschapv2(credentials)
+            }
+        };
         Ok(Self {
             endpoint,
             gateway,
-            peer,
+            credentials,
             routes,
         })
     }
@@ -91,7 +133,7 @@ impl SstpEngine {
         }
     }
 
-    /// Opt into fresh certificate-based authentication for each managed attempt.
+    /// Opt into fresh authentication for each managed attempt.
     /// No PPP state, TLS resumption, crypto binding or host lookup is reused.
     pub fn new_rebinding(config: SstpConfig) -> Self {
         Self {
@@ -100,7 +142,7 @@ impl SstpEngine {
         }
     }
 
-    /// Fixed capabilities of the EAP-TLS 1.3 + IPCP profile.
+    /// Fixed capabilities of the IPCP profile.
     pub fn static_capabilities() -> Capabilities {
         Capabilities {
             protocol: ProtocolKind::Sstp,
@@ -138,10 +180,18 @@ impl VpnEngine for SstpEngine {
             ca: config.gateway.ca.clone(),
         };
         let routes = config.routes.clone();
-        let peer = config
-            .peer
-            .start()
+        let auth = config
+            .credentials
+            .start(&ctx.legacy)
             .map_err(|_| VpnError::Rejected("SSTP could not initialize EAP-TLS".into()))?;
+        let unsupported = match auth {
+            Auth::Eap(_) => {
+                "SSTP gateway offers no EAP authentication; this connection requires EAP-TLS"
+            }
+            Auth::Chap(..) => {
+                "SSTP gateway does not offer MS-CHAPv2, the only method of this connection"
+            }
+        };
         let _ = ctx
             .events
             .try_send(SessionEvent::RemoteSelected { remote: endpoint });
@@ -154,14 +204,15 @@ impl VpnEngine for SstpEngine {
             outcome = async {
                 let stream = TcpStream::connect(endpoint).await
                     .map_err(|_| VpnError::Handshake("SSTP endpoint unavailable".into()))?;
-                negotiate(stream, gateway, endpoint.port(), peer).await
+                negotiate(stream, gateway, endpoint.port(), auth).await
                     .map_err(|err| match err.kind() {
-                        std::io::ErrorKind::UnexpectedEof
-                        | std::io::ErrorKind::ConnectionReset
-                        | std::io::ErrorKind::ConnectionAborted
-                        | std::io::ErrorKind::BrokenPipe
-                        | std::io::ErrorKind::TimedOut => VpnError::Handshake("SSTP negotiation interrupted".into()),
-                        _ => VpnError::Rejected("SSTP TLS, binding or PPP negotiation failed".into()),
+                        kind if interrupted(kind) => VpnError::Handshake("SSTP negotiation interrupted".into()),
+                        std::io::ErrorKind::Unsupported => VpnError::Rejected(unsupported.into()),
+                        std::io::ErrorKind::PermissionDenied => VpnError::Rejected(format!("SSTP: {err}")),
+                        _ => VpnError::Rejected(match crate::https::tls_refusal(&err) {
+                            Some(why) => format!("SSTP TLS: {why}"),
+                            None => "SSTP binding or PPP negotiation failed".into(),
+                        }),
                     })
             } => outcome?,
         };
@@ -190,6 +241,23 @@ impl VpnEngine for SstpEngine {
             driver,
         })
     }
+}
+
+/// Whether an error during the setup came from the network and not from the gateway, so that
+/// another attempt can succeed.
+fn interrupted(kind: std::io::ErrorKind) -> bool {
+    use std::io::ErrorKind::*;
+    matches!(
+        kind,
+        UnexpectedEof
+            | ConnectionReset
+            | ConnectionAborted
+            | BrokenPipe
+            | TimedOut
+            | HostUnreachable
+            | NetworkUnreachable
+            | NetworkDown
+    )
 }
 
 fn lost() -> VpnError {
@@ -248,12 +316,7 @@ async fn run(
         mut rejects,
     } = channel;
     let (mut reader, mut writer) = split(io);
-    let dropped = |direction| {
-        let _ = ctx.events.try_send(SessionEvent::PacketsDropped {
-            direction,
-            count: 1,
-        });
-    };
+    let mut drops = DropReport::default();
     'active: loop {
         // read_exact is not cancel safe. Keep this future pinned and alive
         // across outbound traffic and probes, including a split SSTP header.
@@ -265,6 +328,7 @@ async fn run(
             tokio::select! {
                 _ = ctx.cancel.cancelled() => break 'active,
                 result = &mut frame => break result.map_err(transport)?,
+                () = drops.due() => drops.send(&ctx.events),
                 _ = sleep_until(next) => {
                     if waiting {
                         let _ = ctx.events.try_send(SessionEvent::ConnectionExpired);
@@ -277,7 +341,7 @@ async fn run(
                 packet = packets.from_netstack.recv() => {
                     let Some(packet) = packet else { break 'active };
                     if check_ip(&packet, mtu, local, 12).is_err() || !outbound_allowed(&packet, mtu, &config.routes) {
-                        dropped(Direction::Outbound);
+                        drops.add(Direction::Outbound);
                         continue;
                     }
                     let wire = encapsulate(&call, IP, &packet).map_err(|_| invalid())?;
@@ -291,7 +355,7 @@ async fn run(
                 if closing {
                     // A gateway disconnect is authoritative even if its ack fails.
                     let _ = write(&mut writer, &wire, &ctx).await;
-                    return Err(VpnError::Rejected("SSTP peer disconnected".into()));
+                    return Err(VpnError::ServerClosed("SSTP peer disconnected".into()));
                 }
                 write(&mut writer, &wire, &ctx).await?;
             }
@@ -299,12 +363,12 @@ async fn run(
                 if check_ip(ip, mtu, local, 16).is_err()
                     || !inbound_allowed(ip, mtu, &config.routes, local.into())
                 {
-                    dropped(Direction::Inbound);
+                    drops.add(Direction::Inbound);
                     continue;
                 }
                 match packets.to_netstack.try_send(ip.to_vec().into()) {
                     Ok(()) => (),
-                    Err(TrySendError::Full(_)) => dropped(Direction::Inbound),
+                    Err(TrySendError::Full(_)) => drops.add(Direction::Inbound),
                     Err(TrySendError::Closed(_)) => break,
                 }
             }
@@ -333,6 +397,17 @@ mod tests {
 
     fn tls(error: rustls::Error) -> Error {
         Error::new(ErrorKind::InvalidData, error)
+    }
+
+    #[test]
+    fn a_missing_network_is_no_refusal() {
+        use std::io::ErrorKind::*;
+        for kind in [HostUnreachable, NetworkUnreachable, NetworkDown, TimedOut] {
+            assert!(interrupted(kind), "{kind:?}");
+        }
+        for kind in [InvalidData, PermissionDenied, Unsupported] {
+            assert!(!interrupted(kind), "{kind:?}");
+        }
     }
 
     #[test]

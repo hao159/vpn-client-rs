@@ -254,7 +254,8 @@ fn both_families_share_one_codec_and_mtu_but_not_length_fields() {
     assert_eq!(&frame[..8], b"STF\x01\x05\x73\0\0");
     let mut v4 = negotiated();
     assert_eq!(v4.encode(Outbound::Ipv6(&ip)), Err(Error::Unsupported));
-    assert!(v4.receive(&mut frame.as_slice()).is_err());
+    // An IPv4-only channel hands a stray IPv6 packet to its caller, who drops it.
+    assert!(matches!(v4.receive(&mut frame.as_slice()), Ok(Some(Event::Ipv6(data))) if data == ip));
 
     for &byte in &frame[..frame.len() - 1] {
         assert!(channel.receive(&mut &[byte][..]).unwrap().is_none());

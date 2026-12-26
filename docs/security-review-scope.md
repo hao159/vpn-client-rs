@@ -29,7 +29,7 @@ This is the starting packet for a human security reviewer of version 0.1.0. Each
 
 - OpenVPN server verifier: `crates/vpn-openvpn/src/tls.rs`.
 - IKEv2 gateway verifier and the credential firewall: `crates/vpn-ipsec/src/verifier.rs`, `crates/vpn-ipsec/src/handshake.rs`.
-- FortiGate compatibility: `crates/vpn-ipsec/src/legacy_sig.rs`, `cbc_hmac.rs`, `sk.rs`, `esp.rs`, `proposal.rs` (`fortigate_compat`).
+- FortiGate compatibility: `crates/vpn-ipsec/src/legacy_sig.rs`, `cbc_hmac.rs`, `sk.rs`, `esp.rs`, `proposal.rs`.
 
 ### D. Parsers and session state
 
@@ -62,9 +62,26 @@ This is the starting packet for a human security reviewer of version 0.1.0. Each
 - L2TP/IPsec lab path: `crates/vpn-l2tp`, ESP transport mode `crates/vpn-ipsec/src/esp/transport.rs`, the child policy `l2tp_policy.rs` and the protected handshake under `crates/vpn-ipsec/src/handshake/transport/`. Lab only, `#[doc(hidden)]`.
 - The agent reviews: [TLS and PPP engines](../plans/reports/261216-2055-security-review-delta-tls-ppp-engines.md), [IPsec, L2TP and core](../plans/reports/261216-2055-security-review-delta-ipsec-l2tp-core.md); fixes in [the TLS record recovery report](../plans/reports/261216-2244-fix-tls-record-recovery.md).
 
+### H. Legacy opt-ins and L2TP/IPsec (added 2026-12-21, agent-reviewed 2026-12-22)
+
+- The policy and its warnings: `crates/vpn-core/src/security.rs`, `crates/vpn-client/src/profile/`.
+- OpenVPN: TLS 1.2 without EMS (`crates/vpn-openvpn/src/tls.rs`) and the TLS 1.0 PRF (`legacy_keys.rs`).
+- MS-CHAPv2 in PPP and the keys it gives SSTP: `crates/vpn-ppp-eap/src/chap.rs`, `crates/vpn-sstp/src/link.rs`.
+- IKEv2 EAP-TLS and pre-shared keys: `crates/vpn-ipsec/src/handshake.rs`, `config.rs`.
+- L2TP through a translator: `crates/vpn-ipsec/src/l2tp_policy.rs`, `handshake/transport/`, `l2tp_engine.rs`.
+- IKEv1 main and quick mode: `crates/vpn-ipsec/src/ikev1/`. MODP-2048 uses `crypto-bigint`; the CBC chaining of IVs across messages and the acceptance rules in `phase1.rs` and `phase2.rs` deserve the closest look.
+- Reconnecting with a new address: `crates/vpn-core/src/session.rs`, `crates/vpn-client/src/client.rs`, `session.rs`.
+- The agent reviews: [OpenVPN](../plans/reports/261222-0231-security-review-openvpn-legacy.md), [PPP and SSTP](../plans/reports/261222-0231-security-review-ppp-sstp.md), [IKEv2 and the policy](../plans/reports/261222-0231-security-review-ikev2-policy.md), [IKEv1 and L2TP](../plans/reports/261222-0231-security-review-ikev1-l2tp.md), and [the fixes and the reconnect option](../plans/reports/261222-1130-security-review-reconnect-and-fixes.md).
+
+### I. Trust store, OpenVPN over TCP and recoveries (added 2026-12-22)
+
+- CA certificates and CRLs for every verifier: `crates/vpn-trust`, with its own DER reader for validity dates; how each engine maps its refusals.
+- OpenVPN: stream framing and send limits `crates/vpn-openvpn/src/link.rs`, the reset kept before the session is known and the error classes in `control.rs`, usage limits in `data.rs` and `driver.rs`.
+- Recoveries: `crates/vpn-core/src/recovery.rs`, `session.rs` (`supervise_managed`), and which engine errors mean `TunnelLost`, `ServerClosed` or `Rejected`.
+
 ## Testing behind this review
 
-- **Fuzzing:** 35 cargo-fuzz targets, one per parser plus the netstack ingress path. The first 22 each ran for 30 minutes on 2026-12-09 with no crash, timeout or out-of-memory input. Results per target are in `plans/reports/261209-fuzz-campaign.md`. The five targets added or extended for production OpenVPN and IPsec (`openvpn_control_auth`, `openvpn_static_key`, `ike_create_child_sa`, `ovpn_import`, `profile_toml`) ran 30 minutes each on 2026-12-11, also with no finding; see `plans/reports/security-review-261211-m7.md`. Before 0.1.0, the nine targets added for SSTP, CSTP, L2TP, PPP EAP-TLS and transport-mode ESP, plus `esp_open`, `ike_auth_reply` and `profile_toml`, ran 30 minutes each on 2026-12-16/17 with no finding; see `plans/reports/261217-0116-fuzz-campaign-0-1-0.md`. CI replays the committed corpora on every pull request and fuzzes each target for 10 minutes weekly (`.github/workflows/fuzz.yml`).
+- **Fuzzing:** 38 cargo-fuzz targets, one per parser plus the netstack ingress path. The first 22 each ran for 30 minutes on 2026-12-09 with no crash, timeout or out-of-memory input. Results per target are in `plans/reports/261209-fuzz-campaign.md`. The five targets added or extended for production OpenVPN and IPsec (`openvpn_control_auth`, `openvpn_static_key`, `ike_create_child_sa`, `ovpn_import`, `profile_toml`) ran 30 minutes each on 2026-12-11, also with no finding; see `plans/reports/security-review-261211-m7.md`. Before 0.1.0, the nine targets added for SSTP, CSTP, L2TP, PPP EAP-TLS and transport-mode ESP, plus `esp_open`, `ike_auth_reply` and `profile_toml`, ran 30 minutes each on 2026-12-16/17 with no finding; see `plans/reports/261217-0116-fuzz-campaign-0-1-0.md`. CI replays the committed corpora on every pull request and fuzzes each target for 10 minutes weekly (`.github/workflows/fuzz.yml`). `ikev1_message` (2026-12-21) and `ppp_chap` (2026-12-22) have had no 30-minute run.
 - **Traffic leaks:** a syscall-level audit checks that tunnel traffic never reaches the host network directly. The offline results and the remaining live runs are in [reports/leak-audit-0.1.0.md](reports/leak-audit-0.1.0.md).
 - **Interop:** live runs against WireGuard, OpenVPN 2.6 and strongSwan are linked from the [README](../README.md).
 
@@ -92,16 +109,21 @@ This is the starting packet for a human security reviewer of version 0.1.0. Each
 | G | A TLS record injected after the handshake but before the SSTP tunnel was up ended the attempt as `Rejected` | PR #69: the HTTP exchange and PPP negotiation report it as an interruption, so the attempt is retried; FortiSSL already retried in the tunnel upgrade and PPP negotiation and now has a test; tests `managed_sstp_retries_after_an_injected_tls_record_before_the_tunnel_is_up`, `an_injected_tls_record_before_the_tunnel_is_up_retries_the_attempt` |
 | G | SSTP and EAP-TLS used the process-default rustls provider, which panics when the application also enables aws-lc-rs | PR #65: explicit ring provider and verifier; test `crypto_provider` asserts no process default is installed |
 | G | Managed CSTP recovery could replay a cached cookie, and a gateway without DPD left idle sessions undetected | PR #65: keyed-digest history refuses reused cookies (64 per session); probe after at most 60 s; tests in `vpn-anyconnect` |
+| H | A failed connect after an MS-CHAPv2 response or a pre-shared key proof gave no warning | Reported at the point of use; tests `a_pre_shared_key_is_reported_even_when_the_connect_then_fails`, `only_our_own_chap_response_is_reported` |
+| H | The client's own IKEv1 messages, sent back to it, kept a dead gateway alive and blocked rekeys; replayed messages of the gateway were accepted | Message ids of both sides count once; tests `a_dead_gateway_ends_the_tunnel_though_our_messages_come_back`, `our_messages_sent_back_do_not_stop_the_rekeys`, `replayed_gateway_messages_change_nothing` |
+| H | One lost datagram in an IKEv1 rekey started by the gateway stopped inbound traffic | The answer is repeated until confirmed; test `a_lost_confirmation_of_the_gateways_rekey_is_asked_for_again` |
+| H | One forged message ended a running IKEv1 tunnel during the replacement of its ISAKMP SA | The current SAs stay in use; tests `a_failed_isakmp_sa_replacement_keeps_the_tunnel_and_is_retried`, `forged_address_detection_in_a_replacement_changes_nothing` |
+| H | `INITIAL_CONTACT` was sent with a pre-shared key that several clients may share | Not sent with a pre-shared key |
 | G | The `l2tp-lab` re-exports had no API classification | PR #64: `#[doc(hidden)]`, ADR 0009 lab row without promise |
 
-Lower-severity findings that were not fixed are recorded as known limits in SECURITY_MODEL: gateway sessions left open after some cancelled attempts, the quadratic HTTP re-parse, unwiped response buffers, FIN-WAIT socket pinning, proxy and SAML listener denial of service by local users, and revocation not being checked.
+Lower-severity findings that were not fixed are recorded as known limits in SECURITY_MODEL: gateway sessions left open after some cancelled attempts, the quadratic HTTP re-parse, unwiped response buffers, FIN-WAIT socket pinning, proxy and SAML listener denial of service by local users, and revocation not being checked. Since then, revocation is checked against the CRLs the caller supplies ([ADR 0014](adr/0014-certificate-revocation-by-supplied-crls.md)).
 
 ## Questions for the human reviewer
 
 1. Is a smoltcp panic reachable from peer input at the pinned revision? The netstack fuzz target found none in 30 minutes; the client now contains one, but a reviewer should judge the smoltcp ingress code itself.
 2. Which errors does Windows report on a connected UDP socket after ICMP errors (for example `WSAENETRESET`), and are they all classified as transient? No Windows host was available to the agents.
-3. Is accepting wildcard DNS names on IKEv2 gateway certificates, and not checking revocation in either verifier, acceptable for the intended deployments?
-4. With `fortigate_compat`, an on-path attacker can strip the first proposal so the client runs EAP under AES-CBC/HMAC-SHA2; the gateway catches the tampering only when it checks the client's AUTH. Is that acceptable for compat profiles?
+3. Is accepting wildcard DNS names on IKEv2 gateway certificates, and checking revocation only against the CRLs the caller supplies ([ADR 0014](adr/0014-certificate-revocation-by-supplied-crls.md)), acceptable for the intended deployments? The shared trust code is `crates/vpn-trust`.
+4. An on-path attacker can strip the AES-GCM proposal so the client runs EAP under AES-CBC/HMAC-SHA2; the gateway catches the tampering only when it checks the client's AUTH. AES-CBC/HMAC-SHA2 is in the default offer since [ADR 0013](adr/0013-secure-by-default-compatibility-by-opt-in.md). Is that acceptable?
 5. Does FortiGate's SAML `auth_id` endpoint answer with a cookie-setting redirect or a direct response? This decides how often a cancelled SAML attempt leaves a gateway session open.
 6. The Windows ACL module is the only `unsafe` code. It was reviewed by reading against the Win32 contracts and is exercised on the Windows CI runner; a reviewer with Windows security experience should confirm the handle, buffer and descriptor handling.
 7. The CLI daemon's Windows checks (pipe DACL, squatting, impersonation level) were reviewed by reading the code and the tokio and interprocess sources, and run only on the Windows CI runner. Is a same-user, any-elevation boundary right for the deployments in mind, and is denial of service by another user squatting the predictable pipe or `/tmp` name acceptable?

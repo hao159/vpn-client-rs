@@ -24,24 +24,30 @@ use crate::Error;
     feature = "ipsec",
     feature = "sstp"
 ))]
-use crate::client::ConnectConfig;
+use crate::client::{ConnectConfig, ConnectOptions};
 
 #[cfg(any(windows, test))]
 pub(crate) mod acl;
 mod files;
 #[cfg(feature = "ipsec")]
 mod ipsec;
+#[cfg(feature = "l2tp")]
+mod l2tp;
 #[cfg(feature = "openvpn")]
 mod openvpn;
 #[cfg(feature = "openvpn")]
 pub mod ovpn;
+#[cfg(any(feature = "sstp", feature = "l2tp"))]
+mod ppp;
 #[cfg(feature = "sstp")]
 mod sstp;
 #[cfg(windows)]
 pub(crate) mod windows_acl;
 mod write;
 
-#[cfg(any(feature = "openvpn", feature = "ipsec"))]
+#[cfg(feature = "sstp")]
+use files::gateway;
+#[cfg(any(feature = "openvpn", feature = "ipsec", feature = "sstp"))]
 pub(crate) use files::password_text;
 #[cfg(any(
     feature = "wireguard",
@@ -50,10 +56,14 @@ pub(crate) use files::password_text;
     feature = "sstp"
 ))]
 use files::read_named_file;
+#[cfg(any(feature = "sstp", feature = "ipsec"))]
+use files::{EapTlsFields, eap_tls};
 pub(crate) use files::{FileKind, read_private_file};
 
 #[cfg(feature = "ipsec")]
 pub use ipsec::IpsecSection;
+#[cfg(feature = "l2tp")]
+pub use l2tp::L2tpSection;
 #[cfg(feature = "openvpn")]
 pub use openvpn::{OpenVpnSection, UserAuthSection};
 #[cfg(feature = "sstp")]
@@ -84,7 +94,73 @@ pub struct Profile {
         allow(dead_code)
     )]
     dir: PathBuf,
+    allow_outside_secrets: bool,
+    #[cfg_attr(
+        not(any(
+            feature = "wireguard",
+            feature = "openvpn",
+            feature = "ipsec",
+            feature = "sstp"
+        )),
+        allow(dead_code)
+    )]
+    accept_new_address: bool,
+    reconnect: Option<ReconnectSection>,
     section: ProfileSection,
+}
+
+/// `[reconnect]` table: what the session does after it lost an established tunnel.
+/// Absent keys take the defaults of [`RecoveryPolicy`](vpn_core::RecoveryPolicy).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct ReconnectSection {
+    /// `false`: a lost tunnel ends the session. The other keys then have no effect.
+    #[serde(default = "enabled")]
+    enabled: bool,
+    max_attempts: Option<u32>,
+    initial_backoff_secs: Option<u32>,
+    max_backoff_secs: Option<u32>,
+    jitter_percent: Option<u8>,
+    /// 0 for no limit.
+    timeout_secs: Option<u32>,
+    #[serde(default)]
+    after_server_close: bool,
+}
+
+fn enabled() -> bool {
+    true
+}
+
+impl ReconnectSection {
+    fn policy(&self) -> vpn_core::RecoveryPolicy {
+        let secs = |s: u32| std::time::Duration::from_secs(s.into());
+        let mut p = vpn_core::RecoveryPolicy::default();
+        p.max_attempts = self.max_attempts.unwrap_or(p.max_attempts);
+        p.initial_backoff = self.initial_backoff_secs.map_or(p.initial_backoff, secs);
+        p.max_backoff = self.max_backoff_secs.map_or(p.max_backoff, secs);
+        p.jitter_percent = self.jitter_percent.unwrap_or(p.jitter_percent);
+        p.timeout = match self.timeout_secs {
+            Some(0) => None,
+            Some(s) => Some(secs(s)),
+            None => p.timeout,
+        };
+        p.after_server_close = self.after_server_close;
+        p
+    }
+}
+
+/// What a profile says about reconnecting ([`Profile::reconnect`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ProfileReconnect {
+    /// The profile has no `[reconnect]` table: the application decides.
+    Unset,
+    /// `enabled = false`: a lost tunnel ends the session
+    /// ([`VpnClient::connect`](crate::VpnClient::connect)).
+    Off,
+    /// The policy for
+    /// [`VpnClient::connect_with_recovery`](crate::VpnClient::connect_with_recovery).
+    Policy(vpn_core::RecoveryPolicy),
 }
 
 /// The protocol table of a profile, as read from or written to its file. Paths are as
@@ -105,6 +181,9 @@ pub enum ProfileSection {
     /// `protocol = "sstp"` with a certificate-only `[sstp]` table.
     #[cfg(feature = "sstp")]
     Sstp(SstpSection),
+    /// `protocol = "l2tp"` with an `[l2tp]` table (experimental).
+    #[cfg(feature = "l2tp")]
+    L2tp(L2tpSection),
 }
 
 impl ProfileSection {
@@ -119,6 +198,8 @@ impl ProfileSection {
             ProfileSection::Ipsec(_) => "ipsec",
             #[cfg(feature = "sstp")]
             ProfileSection::Sstp(_) => "sstp",
+            #[cfg(feature = "l2tp")]
+            ProfileSection::L2tp(_) => "l2tp",
         }
     }
 }
@@ -128,26 +209,43 @@ impl ProfileSection {
 #[derive(Deserialize)]
 struct ProfileHead {
     protocol: String,
+    /// Checked by the protocol's file type, which refuses it where it has no meaning.
+    #[serde(default)]
+    accept_new_address: bool,
+    reconnect: Option<ReconnectSection>,
 }
 
-/// A whole profile file for one protocol: `protocol` and that protocol's table, nothing
-/// else.
+/// A whole profile file for one protocol: `protocol`, the options named after the table
+/// and that protocol's table, nothing else.
 macro_rules! profile_file {
-    ($file:ident, $table:ident, $section:ty, $feature:literal) => {
+    ($file:ident, $table:ident, $section:ty, $feature:literal $(, $option:ident)*) => {
         #[cfg(feature = $feature)]
         #[derive(Deserialize, serde::Serialize)]
         #[serde(deny_unknown_fields)]
         struct $file {
             protocol: String,
+            $(
+                #[serde(default, skip_serializing_if = "Option::is_none")]
+                $option: Option<bool>,
+            )*
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            reconnect: Option<ReconnectSection>,
             #[serde(skip_serializing_if = "Option::is_none")]
             $table: Option<$section>,
         }
     };
 }
 profile_file!(WireGuardFile, wireguard, WireGuardSection, "wireguard");
-profile_file!(OpenVpnFile, openvpn, OpenVpnSection, "openvpn");
-profile_file!(IpsecFile, ipsec, IpsecSection, "ipsec");
-profile_file!(SstpFile, sstp, SstpSection, "sstp");
+profile_file!(
+    OpenVpnFile,
+    openvpn,
+    OpenVpnSection,
+    "openvpn",
+    accept_new_address
+);
+profile_file!(IpsecFile, ipsec, IpsecSection, "ipsec", accept_new_address);
+profile_file!(SstpFile, sstp, SstpSection, "sstp", accept_new_address);
+profile_file!(L2tpFile, l2tp, L2tpSection, "l2tp", accept_new_address);
 
 /// `[wireguard]` table.
 #[doc(hidden)]
@@ -251,15 +349,30 @@ impl Profile {
                     .sstp
                     .ok_or_else(|| missing_table(name, "sstp"))?,
             )),
+            #[cfg(feature = "l2tp")]
+            "l2tp" => Some(ProfileSection::L2tp(
+                parse::<L2tpFile>(name, text)?
+                    .l2tp
+                    .ok_or_else(|| missing_table(name, "l2tp"))?,
+            )),
             _ => None,
         };
         let Some(section) = section else {
             return Err(unknown_protocol(&head.protocol));
         };
+        if let Some(reconnect) = &head.reconnect {
+            reconnect
+                .policy()
+                .validate()
+                .map_err(|e| Error::Profile(format!("profile {name}: {e}")))?;
+        }
         Ok(Profile {
             name: name.to_owned(),
             protocol: head.protocol,
             dir: dir.to_owned(),
+            allow_outside_secrets: false,
+            accept_new_address: head.accept_new_address,
+            reconnect: head.reconnect,
             section,
         })
     }
@@ -270,8 +383,45 @@ impl Profile {
         &self.section
     }
 
+    /// The profile's `[reconnect]` table.
+    pub fn reconnect(&self) -> ProfileReconnect {
+        match &self.reconnect {
+            None => ProfileReconnect::Unset,
+            Some(r) if !r.enabled => ProfileReconnect::Off,
+            Some(r) => ProfileReconnect::Policy(r.policy()),
+        }
+    }
+
+    /// Default options with the profile's own choice applied: `accept_new_address = true`
+    /// sets [`SessionOptions::accept_new_tunnel_config`](vpn_core::SessionOptions::accept_new_tunnel_config).
+    /// Pass them to [`VpnClient::connect_rebinding`](crate::VpnClient::connect_rebinding)
+    /// with [`Self::into_connect_config`].
+    #[cfg(any(
+        feature = "wireguard",
+        feature = "openvpn",
+        feature = "ipsec",
+        feature = "sstp"
+    ))]
+    pub fn connect_options(&self) -> ConnectOptions {
+        let mut options = ConnectOptions::default();
+        options.session.accept_new_tunnel_config = self.accept_new_address;
+        options
+    }
+
+    /// Whether a password or pre-shared key file may lie outside the profiles directory;
+    /// by default it may not.
+    ///
+    /// Allow it only for a profile you trust: its server receives the content of the file,
+    /// or an answer computed from it.
+    #[must_use]
+    pub fn allow_outside_secrets(mut self, allow: bool) -> Self {
+        self.allow_outside_secrets = allow;
+        self
+    }
+
     /// Reads the files the profile names, checking each under the rule for its kind,
-    /// and builds the connect configuration.
+    /// and builds the connect configuration. The profile's session options are separate:
+    /// see [`Self::connect_options`].
     #[cfg(any(
         feature = "wireguard",
         feature = "openvpn",
@@ -298,6 +448,7 @@ impl Profile {
         let files = NamedFiles {
             name: &self.name,
             dir: &self.dir,
+            allow_outside_secrets: self.allow_outside_secrets,
             read,
         };
         match self.section {
@@ -309,6 +460,8 @@ impl Profile {
             ProfileSection::Ipsec(section) => ipsec::connect_config(files, section),
             #[cfg(feature = "sstp")]
             ProfileSection::Sstp(section) => sstp::connect_config(files, section),
+            #[cfg(feature = "l2tp")]
+            ProfileSection::L2tp(section) => l2tp::connect_config(files, section),
         }
     }
 }
@@ -331,6 +484,7 @@ pub(crate) struct NamedFiles<'a, 'r> {
     /// Profile name, for error messages.
     pub(crate) name: &'a str,
     dir: &'a Path,
+    allow_outside_secrets: bool,
     read: &'a mut FileReader<'r>,
 }
 
@@ -351,6 +505,19 @@ impl NamedFiles<'_, '_> {
         field: &str,
         kind: FileKind,
     ) -> Result<(PathBuf, Zeroizing<Vec<u8>>), Error> {
+        // Passwords and pre-shared keys alone are used toward the server the profile names,
+        // and any line of text passes for one. Keys have a form and are never sent.
+        if matches!(kind, FileKind::Password { .. })
+            && !self.allow_outside_secrets
+            && !is_inside(self.dir, file, field)?
+        {
+            return Err(self.invalid(format!(
+                "{field} must name a file inside the profiles directory, by a path without \
+                 `..`: a profile from someone else could send any secret of yours to its \
+                 server. If you trust this profile, allow files outside \
+                 (--allow-outside-secrets)"
+            )));
+        }
         let path = key_path(self.dir, file, field)?;
         let raw = (self.read)(&path, field, kind)?;
         Ok((path, raw))
@@ -368,10 +535,60 @@ impl NamedFiles<'_, '_> {
         })
     }
 
+    /// The security policy an `allow_legacy` list spells out.
+    #[cfg(any(feature = "openvpn", feature = "ipsec", feature = "sstp"))]
+    pub(crate) fn security_policy(
+        &self,
+        names: &[String],
+    ) -> Result<vpn_core::SecurityPolicy, Error> {
+        names
+            .iter()
+            .map(|name| {
+                vpn_core::LegacyMechanism::from_name(name).ok_or_else(|| {
+                    let known = vpn_core::LegacyMechanism::ALL.map(|m| m.name()).join(", ");
+                    self.invalid(format!(
+                        "allow_legacy: unknown mechanism {name:?} (known: {known})"
+                    ))
+                })
+            })
+            .collect()
+    }
+
     /// A profile error naming this profile.
     pub(crate) fn invalid(&self, why: impl std::fmt::Display) -> Error {
         Error::Profile(format!("invalid profile {}: {why}", self.name))
     }
+}
+
+/// Whether `file`, as a profile in `dir` names it, lies inside `dir`, also when either
+/// path leads through links: a link in `dir` to another folder leads outside. Links in
+/// place of the file itself are refused when it is opened.
+#[cfg_attr(
+    not(any(
+        feature = "wireguard",
+        feature = "openvpn",
+        feature = "ipsec",
+        feature = "sstp"
+    )),
+    allow(dead_code)
+)]
+fn is_inside(dir: &Path, file: &Path, field: &str) -> Result<bool, Error> {
+    use std::path::Component;
+
+    if file.components().any(|c| c == Component::ParentDir) {
+        return Ok(false);
+    }
+    // First, because resolving a network path would already contact its server.
+    let path = key_path(dir, file, field)?;
+    let folder = path.parent().unwrap_or(&path);
+    Ok(match (dir.canonicalize(), folder.canonicalize()) {
+        (Ok(dir), Ok(folder)) => folder.starts_with(dir),
+        // Such a file cannot be read either; the text decides which error the user sees.
+        _ if file.is_absolute() => file.starts_with(dir),
+        _ => file
+            .components()
+            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir)),
+    })
 }
 
 /// Builds a WireGuard configuration from its section.
@@ -453,7 +670,7 @@ fn missing_table(name: &str, table: &str) -> Error {
 /// The error for a protocol this build cannot load.
 fn unknown_protocol(protocol: &str) -> Error {
     Error::Profile(match protocol {
-        "wireguard" | "openvpn" | "ipsec" | "sstp" => {
+        "wireguard" | "openvpn" | "ipsec" | "sstp" | "l2tp" => {
             format!("protocol `{protocol}` is not enabled in this build")
         }
         _ => format!("unsupported protocol {protocol:?}"),
@@ -793,7 +1010,7 @@ mod tests {
 
     #[test]
     fn known_protocols_compiled_out_are_named_and_others_are_unsupported() {
-        for protocol in ["wireguard", "openvpn", "ipsec", "sstp"] {
+        for protocol in ["wireguard", "openvpn", "ipsec", "sstp", "l2tp"] {
             let text = super::unknown_protocol(protocol).to_string();
             assert!(
                 text.contains(&format!(

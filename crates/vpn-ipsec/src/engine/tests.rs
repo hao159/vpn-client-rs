@@ -24,6 +24,7 @@ fn context(
     let (events, events_rx) = tokio::sync::mpsc::channel(64);
     let ctx = EngineContext {
         cancel: cancel.clone(),
+        legacy: vpn_core::LegacyReporter::new(events.clone()),
         events,
         packet_capacity: 64,
         deadline: vpn_core::ConnectDeadline::new(Duration::from_secs(15), Duration::ZERO),
@@ -449,28 +450,51 @@ async fn a_held_password_verdict_is_awaited_with_push_wait_and_reported_pending(
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_password_verdict_that_never_comes_is_rejected_without_a_restart() {
+async fn a_push_that_is_never_answered_is_rejected_without_a_restart() {
     let ca = TestCa::new("engine ca");
     let mut behaviour = Behaviour::default();
     behaviour.hold_verdict = Some(Duration::from_secs(600));
     let (addr, gateway, stop) = serve(Gateway::new(behaviour, &ca)).await;
-    let cfg = mfa_config(addr, &ca, PASSWORD);
+    let mut cfg = mfa_config(addr, &ca, PASSWORD);
+    cfg.push_wait = Some(Duration::from_secs(5));
     let cancel = CancellationToken::new();
-    let (ctx, mut events) = context(&cancel);
+    let (ctx, _events) = context(&cancel);
     let r = IpsecEngine::new(cfg).unwrap().connect(ctx).await;
     assert!(
         matches!(r, Err(VpnError::Rejected(ref why)) if why.contains("did not answer the password")),
         "{:?}",
         r.err()
     );
-    // Without push_wait, nothing is reported as a pending push.
+    stop.send(()).unwrap();
+    let gw = gateway.await.unwrap();
+    assert_eq!(gw.init_count, 1);
+    assert_eq!(gw.verdict_requests, 1);
+    assert_eq!(gw.deletes, 1, "the authenticated SA was deleted");
+}
+
+/// A network that fails while the gateway checks a password must not end a session for
+/// good: no person was asked for anything.
+#[tokio::test(start_paused = true)]
+async fn an_unanswered_password_alone_may_be_tried_again() {
+    let ca = TestCa::new("engine ca");
+    let mut behaviour = Behaviour::default();
+    behaviour.hold_verdict = Some(Duration::from_secs(600));
+    let (addr, gateway, stop) = serve(Gateway::new(behaviour, &ca)).await;
+    let cancel = CancellationToken::new();
+    let (ctx, mut events) = context(&cancel);
+    let engine = IpsecEngine::new(mfa_config(addr, &ca, PASSWORD)).unwrap();
+    let r = engine.connect(ctx).await;
+    assert!(
+        matches!(r, Err(VpnError::Handshake(ref why)) if why.contains("did not answer the password")),
+        "{:?}",
+        r.err()
+    );
     while let Ok(e) = events.try_recv() {
         assert!(!matches!(e, SessionEvent::PushPending { .. }), "{e:?}");
     }
     stop.send(()).unwrap();
     let gw = gateway.await.unwrap();
-    assert_eq!(gw.init_count, 1);
-    assert_eq!(gw.verdict_requests, 1);
+    assert_eq!((gw.init_count, gw.verdict_requests), (1, 1));
     assert_eq!(gw.deletes, 1, "the authenticated SA was deleted");
 }
 
@@ -571,8 +595,7 @@ async fn cbc_echo(integ: crate::cbc_hmac::Integ) {
     let mut behaviour = Behaviour::default();
     behaviour.cbc_only = Some(integ);
     let (addr, gateway, stop) = serve(Gateway::new(behaviour, &ca)).await;
-    let mut cfg = mfa_config(addr, &ca, PASSWORD);
-    cfg.fortigate_compat = true;
+    let cfg = mfa_config(addr, &ca, PASSWORD);
     let cancel = CancellationToken::new();
     let (ctx, _events) = context(&cancel);
     let mut tunnel = IpsecEngine::new(cfg).unwrap().connect(ctx).await.unwrap();
@@ -596,26 +619,10 @@ async fn cbc_echo(integ: crate::cbc_hmac::Integ) {
 }
 
 #[tokio::test(start_paused = true)]
-async fn compat_connects_to_a_cbc_only_gateway_with_each_integrity() {
+async fn a_cbc_only_gateway_connects_by_default_with_each_integrity() {
     for integ in crate::cbc_hmac::Integ::ALL {
         cbc_echo(integ).await;
     }
-}
-
-#[tokio::test(start_paused = true)]
-async fn without_compat_a_cbc_only_gateway_is_not_reached() {
-    let ca = TestCa::new("engine ca");
-    let mut behaviour = Behaviour::default();
-    behaviour.cbc_only = Some(crate::cbc_hmac::Integ::Sha256);
-    let (addr, gateway, stop) = serve(Gateway::new(behaviour, &ca)).await;
-    let cfg = mfa_config(addr, &ca, PASSWORD);
-    let cancel = CancellationToken::new();
-    let (ctx, _events) = context(&cancel);
-    let r = IpsecEngine::new(cfg).unwrap().connect(ctx).await;
-    assert!(r.is_err());
-    stop.send(()).unwrap();
-    let gw = gateway.await.unwrap();
-    assert_eq!(gw.init_count, 0, "the gateway never accepted an offer");
 }
 
 /// Hands each installed tunnel generation's packet channel to the test, as a session
@@ -850,4 +857,35 @@ async fn test_lifetimes_refuse_zero_and_survive_the_longest() {
     assert!(tunnel.driver.await.unwrap().is_ok());
     stop.send(()).unwrap();
     assert_eq!(gateway.await.unwrap().create_child_requests, 0);
+}
+
+/// Only a short pre-shared key is worth a warning, which tells nothing about the key.
+#[tokio::test]
+async fn a_short_pre_shared_key_is_reported_without_its_value_or_length() {
+    for (key, warned) in [
+        ("hunter2-hunter2-abc", true),
+        ("hunter2-hunter2-abcd", false),
+    ] {
+        let config = IpsecConfig {
+            gateway: "127.0.0.1:4500".into(),
+            psk: Some(crate::IkePresharedKey::new(key.into())),
+            ..IpsecConfig::default()
+        };
+        let (ctx, mut events) = context(&CancellationToken::new());
+        super::reach(&config, &ctx, ctx.deadline.clone())
+            .await
+            .expect("a UDP socket");
+        let warnings: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|e| match e {
+                SessionEvent::Warning(w) => Some(w),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(warnings.len(), usize::from(warned));
+        assert!(
+            warnings
+                .iter()
+                .all(|w| !w.contains("hunter2") && !w.contains("19"))
+        );
+    }
 }

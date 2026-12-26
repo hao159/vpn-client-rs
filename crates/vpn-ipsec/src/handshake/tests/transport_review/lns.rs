@@ -26,7 +26,8 @@ use vpn_l2tp::{EapTls, Ids};
 use super::eap_tls;
 use crate::esp::l2tp::{ICRP, IDS, SCCRP, ack};
 
-/// The ids the client must use: the fixtures are addressed to them.
+/// The ids the fixtures are addressed to. The LNS learns the ids a client actually
+/// assigns from its SCCRQ and ICRQ and readdresses every message to them.
 pub(crate) const CLIENT_IDS: Ids = IDS;
 /// The address IPCP assigns to the client.
 pub(crate) const LOCAL: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 2);
@@ -42,13 +43,15 @@ pub(crate) const MRU: usize = 1024;
 /// Data header of the client's payloads: the LNS tunnel and session ids of `SCCRP` and
 /// `ICRP`.
 pub(crate) const SERVER_HEADER: [u8; 6] = [0, 2, 0, 5, 0, 7];
-/// Data header of the LNS's payloads: the client's ids.
+/// Data header of the LNS's payloads to a client with [`CLIENT_IDS`].
 pub(crate) const CLIENT_HEADER: [u8; 6] = [0, 2, 0x12, 0x34, 0, 0x56];
 const MAGIC: [u8; 4] = [1, 2, 3, 4];
 /// Real time the setup script waits for each answer of the client.
 const SETUP_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 const FRAMED_IPV4: [u8; 4] = [255, 3, 0, 0x21];
 pub(crate) const LCP: [u8; 4] = [255, 3, 0xc0, 0x21];
+/// The client's LCP Configure-Request: MRU 1400 and nothing else.
+pub(crate) const CLIENT_LCP: [u8; 12] = [255, 3, 0xc0, 0x21, 1, 1, 0, 8, 1, 4, 0x05, 0x78];
 /// Our ZLB ACK numbers once the call is up: `ack(2, 4)` acknowledged the ICCN.
 const NS_AFTER_SETUP: u16 = 2;
 const NR_AFTER_SETUP: u16 = 4;
@@ -96,6 +99,10 @@ pub(crate) struct Behaviour {
     pub(crate) success: SuccessId,
     pub(crate) ipcp_vj: bool,
     pub(crate) ccp_and_ipv6cp: bool,
+    /// The LNS's LCP request carries no MRU, so it may receive the default 1500.
+    pub(crate) omit_mru: bool,
+    /// The LNS answers the client's MRU with a Configure-Nak for this one.
+    pub(crate) nak_mru: Option<u16>,
 }
 
 impl Behaviour {
@@ -106,6 +113,8 @@ impl Behaviour {
             success,
             ipcp_vj: true,
             ccp_and_ipv6cp: true,
+            omit_mru: false,
+            nak_mru: None,
         }
     }
 }
@@ -161,6 +170,31 @@ pub(crate) fn ipcp_nak() -> Vec<u8> {
     nak
 }
 
+/// The 16-bit value of the first AVP of `kind` in a control message (RFC 2661 §4.1).
+fn avp_u16(control: &[u8], kind: u16) -> Option<u16> {
+    let mut avps = control.get(12..)?;
+    while avps.len() >= 6 {
+        let len = usize::from(u16::from_be_bytes([avps[0], avps[1]]) & 0x3ff);
+        let avp = avps.get(..len).filter(|_| len >= 6)?;
+        if avp[2..4] == [0, 0] && u16::from_be_bytes([avp[4], avp[5]]) == kind && len == 8 {
+            return Some(u16::from_be_bytes([avp[6], avp[7]]));
+        }
+        avps = &avps[len..];
+    }
+    None
+}
+
+/// `fixture`, a control message to [`CLIENT_IDS`], readdressed to the tunnel `ids`, and
+/// to its session when the fixture names one.
+fn readdressed(fixture: &[u8], ids: Ids) -> Vec<u8> {
+    let mut frame = fixture.to_vec();
+    frame[4..6].copy_from_slice(&ids.tunnel.get().to_be_bytes());
+    if frame[6..8] != [0, 0] {
+        frame[6..8].copy_from_slice(&ids.session.get().to_be_bytes());
+    }
+    frame
+}
+
 /// The type of a control message, `None` for a ZLB or a data payload.
 pub(crate) fn control_type(l2tp: &[u8]) -> Option<u16> {
     (l2tp.first()? & 0x80 != 0 && l2tp.len() >= 20)
@@ -170,6 +204,8 @@ pub(crate) fn control_type(l2tp: &[u8]) -> Option<u16> {
 /// The LNS's two channel ends: payloads to and from the client.
 struct Pipe {
     wire: EnginePackets,
+    /// The client's ids: [`CLIENT_IDS`] until its SCCRQ and ICRQ name its own.
+    ids: Ids,
     /// The last payload read, for diagnostics.
     last: Vec<u8>,
 }
@@ -205,7 +241,7 @@ impl Pipe {
     }
 
     fn ppp(&mut self, msg: &[u8]) {
-        self.write(&[CLIENT_HEADER.as_slice(), msg].concat());
+        self.write(&[client_header(self.ids).as_slice(), msg].concat());
     }
 
     fn reply(&mut self) -> Vec<u8> {
@@ -220,6 +256,13 @@ impl Pipe {
         assert_eq!(&reply[..5], &[255, 3, 0xc0, 0x21, 8], "{reply:?}");
         assert_eq!(&reply[8..10], &protocol[..2], "{reply:?}");
     }
+}
+
+/// Data header of the LNS's payloads to a client with `ids`.
+fn client_header(ids: Ids) -> [u8; 6] {
+    let [t0, t1] = ids.tunnel.get().to_be_bytes();
+    let [s0, s1] = ids.session.get().to_be_bytes();
+    [0, 2, t0, t1, s0, s1]
 }
 
 pub(crate) struct Lns {
@@ -237,9 +280,20 @@ impl Lns {
     /// An LNS on `wire` and the EAP-TLS identities its authenticator accepts.
     pub(crate) fn new(wire: EnginePackets, behaviour: Behaviour) -> (Self, EapTls) {
         let (auth, tls) = eap_tls::identities(true);
-        let lns = Self {
+        (Self::with_tls(wire, behaviour, tls), auth)
+    }
+
+    /// An LNS on `wire` whose authenticator is `tls`, so several calls can share one
+    /// authority.
+    pub(crate) fn with_tls(
+        wire: EnginePackets,
+        behaviour: Behaviour,
+        tls: ServerConnection,
+    ) -> Self {
+        Self {
             pipe: Pipe {
                 wire,
+                ids: CLIENT_IDS,
                 last: Vec::new(),
             },
             tls,
@@ -248,8 +302,7 @@ impl Lns {
             nr: NR_AFTER_SETUP,
             answer_echo: true,
             log: Log::default(),
-        };
-        (lns, auth)
+        }
     }
 
     /// Runs `setup` on a blocking task and returns the LNS once IPCP is complete.
@@ -284,22 +337,49 @@ impl Lns {
         ] {
             let control = pipe.read();
             assert_eq!(control_type(&control), Some(sent), "{control:?}");
-            pipe.write(reply);
+            // Assigned Tunnel ID and Assigned Session ID (RFC 2661 §§4.4.3, 4.4.4).
+            let assigned = match sent {
+                message::SCCRQ => avp_u16(&control, 9),
+                10 => avp_u16(&control, 14),
+                _ => None,
+            };
+            if let Some(id) = assigned {
+                let id = std::num::NonZeroU16::new(id).expect("a nonzero assigned id");
+                if sent == message::SCCRQ {
+                    pipe.ids.tunnel = id;
+                } else {
+                    pipe.ids.session = id;
+                }
+            }
+            pipe.write(&readdressed(reply, pipe.ids));
         }
         if stage == Stage::Call {
             return;
         }
-        assert_eq!(pipe.reply(), [255, 3, 0xc0, 0x21, 1, 1, 0, 4]);
+        assert_eq!(pipe.reply(), CLIENT_LCP);
+        let mut client_lcp = CLIENT_LCP.to_vec();
+        if let Some(mru) = b.nak_mru {
+            let [hi, lo] = mru.to_be_bytes();
+            pipe.ppp(&[0xc0, 0x21, 3, 1, 0, 8, 1, 4, hi, lo]);
+            client_lcp = vec![255, 3, 0xc0, 0x21, 1, 2, 0, 8, 1, 4, hi, lo];
+            assert_eq!(pipe.reply(), client_lcp, "the request with the lowered MRU");
+        }
         if b.lcp_compression {
             pipe.ppp(&STOCK_LCP);
             assert_eq!(pipe.reply(), STOCK_LCP_REJECT);
         }
         // A nonzero magic; the client requested none.
-        pipe.ppp(&[
-            0xc0, 0x21, 1, 2, 0, 18, 1, 4, 4, 0, 3, 4, 0xc2, 0x27, 5, 6, 1, 2, 3, 4,
-        ]);
+        let mut request = vec![0xc0, 0x21, 1, 2, 0, 0];
+        if !b.omit_mru {
+            request.extend([1, 4, 4, 0]);
+        }
+        request.extend([3, 4, 0xc2, 0x27, 5, 6, 1, 2, 3, 4]);
+        request[5] = u8::try_from(request.len() - 2).expect("a short request");
+        pipe.ppp(&request);
         assert_eq!(&pipe.reply()[..6], &[255, 3, 0xc0, 0x21, 2, 2]);
-        pipe.ppp(&[0xc0, 0x21, 2, 1, 0, 4]);
+        let mut ack = client_lcp[2..].to_vec();
+        ack[2] = 2;
+        pipe.ppp(&ack);
         pipe.ppp(&[0xc2, 0x27, 1, 1, 0, 5, 1]);
         assert_eq!(&pipe.reply()[9..], b"anonymous");
         if stage == Stage::Identity {
@@ -384,7 +464,7 @@ impl Lns {
 
     /// A ZLB acknowledging everything received so far.
     pub(crate) fn zlb(&self) -> Vec<u8> {
-        let mut frame = ack(0, 0).to_vec();
+        let mut frame = readdressed(&ack(0, 0), self.pipe.ids);
         frame[8..10].copy_from_slice(&self.ns.to_be_bytes());
         frame[10..12].copy_from_slice(&self.nr.to_be_bytes());
         frame
@@ -399,7 +479,13 @@ impl Lns {
     pub(crate) fn cdn(&mut self) -> Vec<u8> {
         // Result code 3, administrative; the LNS's assigned session id, 7.
         let avps = [0x80, 8, 0, 0, 0, 1, 0, 3, 0x80, 8, 0, 0, 0, 14, 0, 7];
-        self.control(0x56, message::CDN, &avps)
+        self.control(self.pipe.ids.session.get(), message::CDN, &avps)
+    }
+
+    /// A CDN with a hidden AVP, which this client does not support.
+    pub(crate) fn unsupported(&mut self) -> Vec<u8> {
+        let avps = [0xc0, 8, 0, 0, 0, 1, 0, 3];
+        self.control(self.pipe.ids.session.get(), message::CDN, &avps)
     }
 
     /// A new StopCCN from the LNS, closing the tunnel (RFC 2661 §6.4).
@@ -410,7 +496,8 @@ impl Lns {
     }
 
     fn control(&mut self, session: u16, kind: u16, avps: &[u8]) -> Vec<u8> {
-        let mut frame = vec![0xc8, 2, 0, 0, 0x12, 0x34];
+        let mut frame = vec![0xc8, 2, 0, 0];
+        frame.extend(self.pipe.ids.tunnel.get().to_be_bytes());
         frame.extend(session.to_be_bytes());
         frame.extend(self.ns.to_be_bytes());
         frame.extend(self.nr.to_be_bytes());
@@ -489,7 +576,8 @@ impl Lns {
                         if let Some(reply) = Self::echo_reply(lcp) {
                             self.log.echo_requests += 1;
                             if self.answer_echo {
-                                self.send(&[CLIENT_HEADER.as_slice(), &reply].concat()).await;
+                                let header = client_header(self.pipe.ids);
+                                self.send(&[header.as_slice(), &reply].concat()).await;
                             }
                         } else if lcp[0] == 8 {
                             self.log.rejected.push([lcp[4], lcp[5]]);
@@ -500,7 +588,10 @@ impl Lns {
                         panic!("unexpected PPP {ppp:?}");
                     }
                 }
-                Some(ip) = net.from_netstack.recv() => self.send(&Self::ipv4(&ip)).await,
+                Some(ip) = net.from_netstack.recv() => {
+                    let header = client_header(self.pipe.ids);
+                    self.send(&[header.as_slice(), &FRAMED_IPV4, &ip].concat()).await;
+                }
             }
         }
         self.log

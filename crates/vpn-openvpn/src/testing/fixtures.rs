@@ -50,6 +50,7 @@ impl Pki {
             std::slice::from_ref(&self.ca.cert),
             Some((vec![self.client.cert.clone()], self.client.key_der())),
             Some("server".into()),
+            vpn_core::SecurityPolicy::STRICT,
         )
         .unwrap()
     }
@@ -60,6 +61,7 @@ impl Pki {
             std::slice::from_ref(&self.ca.cert),
             None,
             Some("server".into()),
+            vpn_core::SecurityPolicy::STRICT,
         )
         .unwrap()
     }
@@ -296,6 +298,8 @@ struct ServerSlot {
     km2_done: bool,
     /// The client's key method 2 passed the username/password check.
     auth_ok: bool,
+    /// The client's key method 2 randoms.
+    client_randoms: [u8; 112],
 }
 
 /// Server half of one session. Key id 0 starts with the client's hard reset; every later
@@ -314,6 +318,10 @@ pub(crate) struct TestServer {
     pub(crate) pushes_sent: u32,
     /// Strip the Extended Master Secret extension from the ServerHello.
     pub(crate) strip_ems: bool,
+    /// Options string of the server's key method 2.
+    pub(crate) options: &'static str,
+    /// End key method 2 after the options, as MikroTik RouterOS does.
+    pub(crate) short_key_method: bool,
     /// Server-side TLS-EKM output after the push.
     pub(crate) keys: Option<KeyMaterial>,
     /// Key id and TLS-EKM output of each completed renegotiation, in order.
@@ -351,6 +359,8 @@ impl TestServer {
             push_reply: PUSH_REPLY.to_owned(),
             pushes_sent: 0,
             strip_ems: false,
+            options: "V4,dev-type tun,tls-server",
+            short_key_method: false,
             keys: None,
             renegotiated: Vec::new(),
             ignore_renegotiation: false,
@@ -411,6 +421,19 @@ impl TestServer {
         slot.flush(strip_ems);
     }
 
+    /// Ends TLS on the newest established key, then queues one more control message on it.
+    pub(crate) fn send_after_close_notify(&mut self) {
+        let slot = self
+            .slots
+            .iter_mut()
+            .rev()
+            .find(|s| s.km2_done)
+            .expect("an established key");
+        slot.tls.send_close_notify();
+        slot.flush(&mut self.strip_ems);
+        slot.reliable.queue(CONTROL_V1, vec![0]);
+    }
+
     /// Processes one datagram from the client. Errors are test failures.
     pub(crate) fn handle(&mut self, datagram: &[u8]) -> Result<(), String> {
         let unwrapped;
@@ -456,6 +479,9 @@ impl TestServer {
                 .position(|s| s.key_id == p.key_id)
                 .ok_or_else(|| format!("unexpected key id {}", p.key_id))?
         };
+        // A server that pushes no TLS-EKM derives its keys the old way.
+        let prf = (!self.push_reply.contains("tls-ekm"))
+            .then(|| (self.client_sid.expect("set above"), self.sid));
         let slot = &mut self.slots[index];
         slot.reliable.on_acks(&p.acks);
         if let Some(id) = p.message_id {
@@ -468,7 +494,8 @@ impl TestServer {
         slot.receive()?;
         let slot = &mut self.slots[index];
         if !slot.km2_done
-            && let Some((username, password)) = slot.parse_key_method()?
+            && let Some((username, password)) =
+                slot.parse_key_method(self.options, self.short_key_method)?
         {
             let ok = self
                 .auth
@@ -481,7 +508,7 @@ impl TestServer {
                 if ok {
                     // A renegotiation has no push: its keys exist once key method 2 is
                     // done, and `auth-gen-token` sends the next token unsolicited.
-                    self.renegotiated.push((slot.key_id, slot.export()?));
+                    self.renegotiated.push((slot.key_id, slot.keys(prf)?));
                     if let Some(a) = self.auth.as_mut().filter(|a| a.gen_token) {
                         let text = format!("PUSH_REPLY,auth-token {}", a.issue());
                         let new_key = slot.key_id;
@@ -522,7 +549,7 @@ impl TestServer {
                 }
                 slot.write_text(&reply);
                 self.pushes_sent += 1;
-                self.keys = Some(slot.export()?);
+                self.keys = Some(slot.keys(prf)?);
             }
         }
         slot.flush(&mut self.strip_ems);
@@ -565,6 +592,7 @@ impl ServerSlot {
             delivered: 0,
             km2_done: false,
             auth_ok: false,
+            client_randoms: [0; 112],
         }
     }
 
@@ -601,11 +629,16 @@ impl ServerSlot {
 
     /// Consumes the client's key method 2 message and answers with the server's; the
     /// client's username and password when that happened now.
-    fn parse_key_method(&mut self) -> Result<Option<(String, String)>, String> {
+    fn parse_key_method(
+        &mut self,
+        options: &str,
+        short: bool,
+    ) -> Result<Option<(String, String)>, String> {
         let mut r = Reader(&self.plaintext);
-        if r.take(4 + 1 + 48 + 64).is_err() {
+        let Ok(head) = r.take(4 + 1 + 48 + 64) else {
             return Ok(None);
-        }
+        };
+        self.client_randoms.copy_from_slice(&head[5..]);
         let mut strings = Vec::new();
         for _ in 0..4 {
             let Ok(len) = r.u16() else { return Ok(None) };
@@ -624,13 +657,29 @@ impl ServerSlot {
         self.plaintext.drain(..used);
         let mut m = vec![0, 0, 0, 0, 2];
         m.extend_from_slice(&[0x77; 64]);
-        let options = b"V4,dev-type tun,tls-server\0";
-        m.extend_from_slice(&(options.len() as u16).to_be_bytes());
-        m.extend_from_slice(options);
-        m.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+        m.extend_from_slice(&(options.len() as u16 + 1).to_be_bytes());
+        m.extend_from_slice(options.as_bytes());
+        m.push(0);
+        if !short {
+            m.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+        }
         self.tls.writer().write_all(&m).unwrap();
         self.km2_done = true;
         Ok(Some(credentials))
+    }
+
+    /// The keys of this key id: from the TLS exporter, or from key method 2 when `prf`
+    /// names the client and server session ids, as an openvpn before 2.5 derives them.
+    fn keys(&self, prf: Option<([u8; 8], [u8; 8])>) -> Result<KeyMaterial, String> {
+        match prf {
+            None => self.export(),
+            Some((client, server)) => Ok(crate::legacy_keys::derive(
+                &self.client_randoms,
+                &[0x77; 64],
+                client,
+                server,
+            )),
+        }
     }
 
     fn export(&self) -> Result<KeyMaterial, String> {

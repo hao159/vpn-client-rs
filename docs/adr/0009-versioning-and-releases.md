@@ -91,3 +91,9 @@ Publishing to crates.io is deferred. These blockers must be resolved first, in a
 ## Amendment, 2026-12-16: features added before 0.1.0
 
 The table now classifies the features added after this ADR. `sstp` and `anyconnect` join the experimental row. `l2tp-lab` gets its own row: decided by the user on 2026-12-16, its re-exports (`connect_l2tp_lab`, `L2tpLabSession`, `L2tpLabAuth`, `L2tpLabGateway`) are `#[doc(hidden)]` and carry no promise, because L2TP/IPsec has no production path yet ([protocol matrix](../PROTOCOL_MATRIX.md)). The private `vpn-ipsec` `l2tp-*` features are not re-exported and carry no promise either.
+
+## Amendment, 2026-12-25: beta releases
+
+`0.2.0-beta.1` is the first pre-release. A version `X.Y.Z-beta.N` carries no API promise for any feature: anything may change before `X.Y.Z`. It follows the same release process, and its GitHub Release is marked as a pre-release. It names on its first line that no independent audit has taken place, for as long as that is so.
+
+The `l2tp` feature, added after `0.1.0`, belongs to the experimental row of the table.

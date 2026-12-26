@@ -6,7 +6,8 @@ use std::time::Duration;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use secrecy::{ExposeSecret, SecretBox, SecretString};
-use vpn_core::VpnError;
+use vpn_core::{LegacyMechanism, SecurityPolicy, VpnError};
+use vpn_trust::TrustStore;
 
 use crate::static_key::StaticKey;
 
@@ -118,7 +119,7 @@ impl fmt::Debug for UserAuth {
     }
 }
 
-/// Settings for one OpenVPN server reached over UDP.
+/// Settings for one OpenVPN server reached over UDP or TCP.
 ///
 /// Experimental: TLS-EKM data keys and AES-256-GCM only, no compression. The client
 /// authenticates with a certificate, a username and password, or both. Control packets
@@ -126,8 +127,11 @@ impl fmt::Debug for UserAuth {
 /// either side keep the tunnel up past the server's `reneg-sec`.
 #[derive(Debug)]
 pub struct OpenVpnConfig {
-    /// Server UDP endpoints as `host:port` (`[v6]:port` for an IPv6 literal); 1 to
-    /// [`MAX_REMOTES`]. Each is resolved again on every attempt, and every address it
+    /// Server endpoints as `host:port` (`[v6]:port` for an IPv6 literal); 1 to
+    /// [`MAX_REMOTES`]. `tcp://host:port` reaches the server over TCP; without a scheme,
+    /// or with `udp://`, the transport is UDP. Prefer UDP: TCP inside a TCP tunnel stalls
+    /// when the path loses packets, so list TCP remotes after the UDP ones, for networks
+    /// that block UDP. Each is resolved again on every attempt, and every address it
     /// resolves to is tried. An attempt walks the list from where the previous one left
     /// off: the remote that last connected, or the one after those that failed.
     ///
@@ -138,7 +142,9 @@ pub struct OpenVpnConfig {
     /// address pool, or pin clients to fixed addresses.
     pub remotes: Vec<String>,
     /// PEM certificate(s) of the CA that signed the server certificate. Only this CA
-    /// is trusted; the system trust store is never used.
+    /// is trusted; the system trust store is never used. With `X509 CRL` blocks beside it,
+    /// every certificate of the server's chain needs a current revocation list of its
+    /// issuer that does not name it.
     pub ca_pem: String,
     /// Client certificate and key; `None` for a server that asks for no certificate
     /// (`verify-client-cert none`), which then needs `user_auth`.
@@ -168,6 +174,11 @@ pub struct OpenVpnConfig {
     /// match the server's: with another key or mode every server packet is dropped and
     /// the connect fails with a handshake timeout.
     pub control_auth: ControlAuthConfig,
+    /// The legacy mechanisms this connection may use; none by default. OpenVPN knows
+    /// [`LegacyMechanism::OpenVpnTls12WithoutEms`] and
+    /// [`LegacyMechanism::OpenVpnTls1PrfDataKeys`], which are independent: an old server
+    /// may need either or both.
+    pub security: SecurityPolicy,
 }
 
 impl OpenVpnConfig {
@@ -183,7 +194,14 @@ impl OpenVpnConfig {
         for remote in &self.remotes {
             validate_remote(remote)?;
         }
-        parse_certs(&self.ca_pem, "ca")?;
+        self.security.only(
+            &[
+                LegacyMechanism::OpenVpnTls12WithoutEms,
+                LegacyMechanism::OpenVpnTls1PrfDataKeys,
+            ],
+            "OpenVPN",
+        )?;
+        parse_ca(&self.ca_pem)?;
         if let Some(cert) = &self.client_cert {
             parse_certs(&cert.cert_chain_pem, "client certificate")?;
             cert.key.to_der()?;
@@ -238,16 +256,36 @@ impl OpenVpnConfig {
     }
 }
 
-/// `host:port` with a non-empty host of printable ASCII and a non-zero port; an IPv6
+/// How a remote is reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Transport {
+    Udp,
+    Tcp,
+}
+
+/// The transport a remote names, and the rest: its `host:port`.
+pub(crate) fn split_transport(remote: &str) -> (Transport, &str) {
+    if let Some(rest) = remote.strip_prefix("tcp://") {
+        (Transport::Tcp, rest)
+    } else {
+        (
+            Transport::Udp,
+            remote.strip_prefix("udp://").unwrap_or(remote),
+        )
+    }
+}
+
+/// `host:port`, with or without a scheme: a non-empty host of printable ASCII and a non-zero port; an IPv6
 /// literal is bracketed. Resolution happens on each connect attempt.
 fn validate_remote(remote: &str) -> Result<(), VpnError> {
     let bad = || {
         VpnError::Config(format!(
-            "remote {:?}: expected host:port",
+            "remote {:?}: expected host:port or tcp://host:port",
             vpn_core::sanitize_text(remote.as_bytes(), 64)
         ))
     };
-    let (host, port) = remote.rsplit_once(':').ok_or_else(bad)?;
+    let (_, address) = split_transport(remote);
+    let (host, port) = address.rsplit_once(':').ok_or_else(bad)?;
     let host = match host.strip_prefix('[') {
         Some(rest) => {
             let v6 = rest.strip_suffix(']').ok_or_else(bad)?;
@@ -257,7 +295,10 @@ fn validate_remote(remote: &str) -> Result<(), VpnError> {
         None if host.contains(':') => return Err(bad()),
         None => host,
     };
-    let printable = host.bytes().all(|b| (0x21..=0x7e).contains(&b));
+    // A `/` would be another scheme, or a path.
+    let printable = host
+        .bytes()
+        .all(|b| (0x21..=0x7e).contains(&b) && b != b'/');
     if host.is_empty() || host.len() > 253 || !printable {
         return Err(bad());
     }
@@ -290,6 +331,11 @@ pub(crate) fn validate_password(password: &str) -> Result<(), VpnError> {
     Ok(())
 }
 
+/// The CA certificates and revocation lists in `pem`; at least one certificate is required.
+pub(crate) fn parse_ca(pem: &str) -> Result<TrustStore, VpnError> {
+    TrustStore::from_pem(pem).map_err(|e| VpnError::Config(format!("ca: {e}")))
+}
+
 /// Parses every certificate in `pem`; at least one is required.
 pub(crate) fn parse_certs(pem: &str, what: &str) -> Result<Vec<CertificateDer<'static>>, VpnError> {
     let certs = CertificateDer::pem_slice_iter(pem.as_bytes())
@@ -298,12 +344,27 @@ pub(crate) fn parse_certs(pem: &str, what: &str) -> Result<Vec<CertificateDer<'s
     if certs.is_empty() {
         return Err(VpnError::Config(format!("{what}: no certificate")));
     }
+    // Here a list would have no effect, which its owner must learn.
+    if vpn_trust::supplied_lists(pem) != Some(0) {
+        return Err(VpnError::Config(format!(
+            "{what}: more than certificates and keys; revocation lists belong beside the CA"
+        )));
+    }
     Ok(certs)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_revocation_list_beside_the_client_certificate_is_refused() {
+        let certificate = vpn_trust::testing::expired_ca().pem();
+        assert_eq!(parse_certs(&certificate, "cert").unwrap().len(), 1);
+        let list = "-----BEGIN X509 CRL-----\nAAAA\n-----END X509 CRL-----\n";
+        let e = parse_certs(&format!("{certificate}{list}"), "cert").unwrap_err();
+        assert!(e.to_string().contains("beside the CA"), "{e}");
+    }
 
     #[test]
     fn key_debug_is_redacted() {
@@ -326,6 +387,7 @@ mod tests {
             mtu: DEFAULT_MTU,
             reneg_sec: DEFAULT_RENEG_SEC,
             control_auth: ControlAuthConfig::None,
+            security: vpn_core::SecurityPolicy::STRICT,
         }
     }
 
@@ -344,6 +406,15 @@ mod tests {
     }
 
     #[test]
+    fn only_openvpn_mechanisms_can_be_allowed() {
+        let mut cfg = valid(&crate::testing::Pki::new());
+        cfg.security = LegacyMechanism::ALL.into_iter().take(2).collect();
+        cfg.validate().unwrap();
+        cfg.security = SecurityPolicy::STRICT.allow(LegacyMechanism::PppMschapv2);
+        assert!(config_error(&cfg).contains("does not apply to OpenVPN"));
+    }
+
+    #[test]
     fn garbage_is_rejected() {
         let cfg = OpenVpnConfig {
             remotes: vec!["127.0.0.1:1194".into()],
@@ -358,6 +429,7 @@ mod tests {
             mtu: DEFAULT_MTU,
             reneg_sec: DEFAULT_RENEG_SEC,
             control_auth: ControlAuthConfig::None,
+            security: vpn_core::SecurityPolicy::STRICT,
         };
         assert!(matches!(cfg.validate(), Err(VpnError::Config(_))));
     }
@@ -371,6 +443,9 @@ mod tests {
             "10.0.0.1:443",
             "[2001:db8::1]:1194",
             "localhost:65535",
+            "tcp://vpn.example.net:443",
+            "tcp://[2001:db8::1]:443",
+            "udp://10.0.0.1:1194",
         ] {
             cfg.remotes = vec![ok.into()];
             cfg.validate().unwrap();
@@ -386,6 +461,11 @@ mod tests {
             "[not-v6]:1194",
             "two words:1194",
             "tab\there:1194",
+            "tcp://",
+            "tcp://host",
+            "tcp6://host:443",
+            "tcp://udp://host:443",
+            "https://host:443",
         ] {
             cfg.remotes = vec![bad.into()];
             assert!(config_error(&cfg).contains("expected host:port"), "{bad:?}");

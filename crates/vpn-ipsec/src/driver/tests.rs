@@ -727,7 +727,6 @@ async fn rig_with(dpd_interval: Duration, setup: Setup) -> Rig {
         next_request_id: FIRST_DRIVER_ID,
         next_peer_request_id: 0,
         suite: SUITE,
-        compat: false,
         original_initiator: true,
         sk_d: Zeroizing::new(SK_D.to_vec()),
         child: child(CLIENT_SPI, GATEWAY_SPI, 1, 2),
@@ -739,6 +738,8 @@ async fn rig_with(dpd_interval: Duration, setup: Setup) -> Rig {
             subnets: vec![],
         },
         auth_lifetime: setup.auth_lifetime,
+        #[cfg(feature = "l2tp")]
+        nat: Default::default(),
         stats: HandshakeStats::default(),
     };
     let mut esp = EspSa::new(&ike.child).unwrap();
@@ -1362,9 +1363,15 @@ async fn unacceptable_rekey_requests_are_refused_and_the_tunnel_stays() {
         integ: crate::cbc_hmac::Integ::Sha256,
     };
     let ni = [0x55; 32];
-    // AES-CBC without the opt-in.
-    let not_offered = child_rekey_request(GATEWAY_SPI, [0xd1; 4], &ni, None, cbc);
+    // AES-CBC with an integrity algorithm this client never offers.
+    let mut not_offered = child_rekey_request(GATEWAY_SPI, [0xd1; 4], &ni, None, cbc);
     // MODP-2048, which this client never offers.
+    // HMAC-SHA1 integrity, which no offer of ours holds.
+    for p in &mut not_offered {
+        if let Payload::Sa(s) = p {
+            s[0].transforms[1].id = 2;
+        }
+    }
     let mut modp = child_rekey_request(
         GATEWAY_SPI,
         [0xd2; 4],
@@ -1638,6 +1645,24 @@ async fn outbound_leaves_the_old_child_sa_when_it_expires() {
     // and the tunnel stays up.
     tokio::time::sleep_until(start + LIFETIME + LIFETIME / 10 + Duration::from_secs(1)).await;
     assert_eq!(outbound_spi(&mut r).await, r.peer.esp.inbound_spi());
+    assert!(!r.driver.is_finished());
+}
+
+/// Nor may it keep the client receiving on the old SA for good.
+#[tokio::test(start_paused = true)]
+async fn an_expired_child_sa_stops_receiving_though_the_gateway_never_deletes_it() {
+    let mut r = rig_with(IDLE, child_lifetime(LIFETIME)).await;
+    let start = Instant::now();
+    tokio::time::sleep(LIFETIME / 2).await;
+    r.peer.rekey_child(None).await;
+    let inner = ipv4(GATEWAY_INNER, LOCAL, 40);
+    r.peer.send_esp_old(&inner).await;
+    assert_eq!(r.rx.recv().await.unwrap()[..], inner[..]);
+    let expired = start + LIFETIME + LIFETIME / 10;
+    tokio::time::sleep_until(expired + RETIRED_SA_LINGER + Duration::from_secs(1)).await;
+    r.peer.send_esp_old(&inner).await;
+    let late = tokio::time::timeout(Duration::from_secs(1), r.rx.recv()).await;
+    assert!(late.is_err(), "{late:?}");
     assert!(!r.driver.is_finished());
 }
 

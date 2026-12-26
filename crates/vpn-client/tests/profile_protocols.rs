@@ -17,6 +17,10 @@ fn ca_pem() -> &'static str {
     &vpn_client::testing::pki::profile_pki().ca_pem
 }
 
+fn crl_pem() -> &'static str {
+    &vpn_client::testing::pki::profile_pki().crl_pem
+}
+
 fn client_pem() -> &'static str {
     &vpn_client::testing::pki::profile_pki().client_cert_pem
 }
@@ -134,6 +138,40 @@ password_file = "alice.pass"
     }
 
     #[test]
+    fn legacy_mechanisms_are_allowed_by_name_and_only_where_they_apply() {
+        use vpn_client::LegacyMechanism;
+        let with = |list: &str| {
+            fixture(&PROFILE.replace("mtu = 1380", &format!("allow_legacy = {list}"))).convert()
+        };
+        let strict = openvpn(fixture(PROFILE).convert().expect("convert"));
+        assert_eq!(strict.security, vpn_client::SecurityPolicy::STRICT);
+        // Two mechanisms, each allowed on its own.
+        for (name, mechanism) in [
+            (
+                "openvpn-tls12-without-ems",
+                LegacyMechanism::OpenVpnTls12WithoutEms,
+            ),
+            (
+                "openvpn-tls1-prf-data-keys",
+                LegacyMechanism::OpenVpnTls1PrfDataKeys,
+            ),
+        ] {
+            let config = openvpn(with(&format!("[\"{name}\"]")).expect("convert"));
+            assert_eq!(config.security.allowed().collect::<Vec<_>>(), [mechanism]);
+        }
+        for (list, needle) in [
+            ("[\"all\"]", "unknown mechanism"),
+            ("[\"ppp-mschapv2\"]", "does not apply"),
+        ] {
+            let Err(error) = with(list) else {
+                panic!("{list} accepted")
+            };
+            let error = error.to_string();
+            assert!(error.contains(needle), "{list}: {error}");
+        }
+    }
+
+    #[test]
     fn an_openvpn_profile_loads_every_file() {
         let f = fixture(PROFILE);
         let profile = Profile::load(f.dir.path(), "company").expect("load");
@@ -165,6 +203,58 @@ password_file = "alice.pass"
             !shown.contains("SECRET") && !shown.contains("BEGIN"),
             "{shown}"
         );
+    }
+
+    #[test]
+    fn a_password_file_outside_the_profiles_directory_needs_the_callers_consent() {
+        let elsewhere = tempfile::tempdir().expect("tempdir");
+        let outside = elsewhere.path().join("token");
+        fs::write(&outside, "SECRET-token\n").expect("write");
+        chmod(&outside, 0o600);
+        // A missing file is refused the same way: the path is not even looked at.
+        let missing = elsewhere.path().join("missing");
+        let named = |path: &str| fixture(&PROFILE.replace("\"alice.pass\"", &format!("'{path}'")));
+        for path in [
+            outside.to_str().unwrap(),
+            missing.to_str().unwrap(),
+            "../token",
+            "sub/../../token",
+        ] {
+            let error = named(path).error();
+            assert!(error.contains("inside the profiles directory"), "{error}");
+            assert!(error.contains("user_auth.password_file"), "{error}");
+        }
+        let f = named(outside.to_str().unwrap());
+        let profile = Profile::load(f.dir.path(), "company").expect("load");
+        let config = profile.allow_outside_secrets(true).into_connect_config();
+        assert!(
+            openvpn(config.expect("allowed"))
+                .user_auth
+                .unwrap()
+                .password
+                .is_some()
+        );
+        // A linked folder inside leads outside.
+        #[cfg(unix)]
+        {
+            let f = named("sub/token");
+            std::os::unix::fs::symlink(elsewhere.path(), f.path("sub")).expect("link");
+            assert!(f.error().contains("inside the profiles directory"));
+        }
+        // Inside, an absolute path is as good as a relative one.
+        let f = fixture(PROFILE);
+        let inside = f.path("alice.pass");
+        let text = PROFILE.replace("\"alice.pass\"", &format!("'{}'", inside.display()));
+        f.write("company.toml", text.as_bytes(), 0o644);
+        assert!(f.convert().is_ok());
+        // So it is when the caller names the directory by another path.
+        #[cfg(unix)]
+        {
+            let link = elsewhere.path().join("profiles");
+            std::os::unix::fs::symlink(f.dir.path(), &link).expect("link");
+            let profile = Profile::load(&link, "company").expect("load");
+            assert!(profile.into_connect_config().is_ok());
+        }
     }
 
     #[test]
@@ -398,8 +488,19 @@ username = "alice"
             .replace("\"alice.pass\"", &format!("'{absolute}'"));
         fs::write(sub.join("company.toml"), text).expect("write profile");
         chmod(&sub.join("company.toml"), 0o644);
-        Profile::load(&sub, "company")
-            .and_then(Profile::into_connect_config)
+        // The password file alone needs the caller's consent.
+        let load = || Profile::load(&sub, "company").expect("load");
+        let refused = load()
+            .into_connect_config()
+            .expect_err("outside")
+            .to_string();
+        assert!(
+            refused.contains("password_file must name a file inside"),
+            "{refused}"
+        );
+        load()
+            .allow_outside_secrets(true)
+            .into_connect_config()
             .expect("parent-relative and absolute paths refused");
     }
 }
@@ -450,9 +551,105 @@ mtu = 1380
         assert_eq!(config.dpd_interval, std::time::Duration::from_secs(45));
         assert_eq!(config.mtu, 1380);
         assert!(!config.fortigate_compat);
+        assert_eq!(config.security, vpn_client::SecurityPolicy::STRICT);
         assert!(config.needs_prompter(), "the one-time code is prompted");
         let shown = format!("{:?}", ConnectConfig::Ipsec(config));
         assert!(!shown.contains("SECRET"), "{shown}");
+    }
+
+    #[test]
+    fn legacy_mechanisms_are_allowed_by_name_and_only_where_they_apply() {
+        use vpn_client::LegacyMechanism;
+        let with = |list: &str| {
+            fixture(&PROFILE.replace("otp = \"append\"", &format!("allow_legacy = {list}")))
+                .convert()
+        };
+        let config = ipsec(with("[\"ike-rsa-sha1-auth\"]").expect("convert"));
+        assert_eq!(
+            config.security.allowed().collect::<Vec<_>>(),
+            [LegacyMechanism::IkeRsaSha1Auth]
+        );
+        for (list, needle) in [
+            ("[\"all\"]", "unknown mechanism"),
+            ("[\"ppp-mschapv1\"]", "unknown mechanism"),
+            ("[\"ppp-mschapv2\"]", "does not apply to an IKEv2 tunnel"),
+            ("[\"openvpn-tls1-prf-data-keys\"]", "does not apply"),
+        ] {
+            let Err(error) = with(list) else {
+                panic!("{list} accepted")
+            };
+            let error = error.to_string();
+            assert!(error.contains(needle), "{list}: {error}");
+        }
+    }
+
+    #[test]
+    fn an_eap_tls_profile_loads_a_certificate_instead_of_a_password() {
+        let fields = "eap_server_name = \"radius.example.com\"\neap_ca_file = \"gw-ca.pem\"\n\
+                      cert_file = \"client.pem\"\nkey_file = \"client.key\"";
+        let text = PROFILE
+            .replace("password_file = \"alice.pass\"\n", "")
+            .replace("otp = \"append\"", fields);
+        let load = |text: &str| {
+            let f = fixture(text);
+            f.write("client.pem", client_pem().as_bytes(), 0o644);
+            f.write("client.key", client_key().as_bytes(), 0o600);
+            f
+        };
+        let config = ipsec(load(&text).convert().expect("convert"));
+        let tls = config.eap_tls.as_ref().expect("EAP-TLS");
+        assert_eq!(tls.identity, "alice@example.com");
+        assert_eq!(tls.server.name, "radius.example.com");
+        assert!(config.eap_password.is_none() && !config.needs_prompter());
+
+        // Revocation lists in the CA files reach both checks.
+        let f = load(&text);
+        let bundle = format!("{}{}", ca_pem(), crl_pem());
+        f.write("gw-ca.pem", bundle.as_bytes(), 0o644);
+        let with_crl = ipsec(f.convert().expect("convert"));
+        assert_eq!(with_crl.ca_pem, bundle);
+        let server = &with_crl.eap_tls.as_ref().expect("EAP-TLS").server;
+        assert!(server.ca.len() > tls.server.ca.len());
+        assert!(server.ca.starts_with(&tls.server.ca));
+        let bad = format!(
+            "{}{}",
+            ca_pem(),
+            ca_pem().replace("CERTIFICATE", "X509 CRL")
+        );
+        f.write("gw-ca.pem", bad.as_bytes(), 0o644);
+        let error = f.error();
+        assert!(
+            error.contains("eap_ca_file: certificate revocation list"),
+            "{error}"
+        );
+
+        for (from, to, needle) in [
+            ("key_file = \"client.key\"", "", "together"),
+            (
+                "cert_file = ",
+                "password_file = \"alice.pass\"\ncert_file = ",
+                "MSCHAPv2 only",
+            ),
+        ] {
+            let error = load(&text.replace(from, to)).error();
+            assert!(error.contains(needle), "{needle}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_pre_shared_key_profile_needs_its_opt_in_and_no_certificate_fields() {
+        let text = "protocol = \"ipsec\"\n\n[ipsec]\ngateway = \"vpn.example.com:4500\"\n\
+                    gateway_id = \"192.0.2.1\"\npsk_file = \"alice.pass\"\n";
+        let allowed = format!("{text}allow_legacy = [\"ike-preshared-key\"]\n");
+        let config = ipsec(fixture(&allowed).convert().expect("convert"));
+        assert!(config.psk.is_some() && config.ca_pem.is_empty() && !config.needs_prompter());
+        assert!(!format!("{:?}", ConnectConfig::Ipsec(config)).contains("SECRET"));
+        let error = fixture(text).error();
+        assert!(error.contains("ike-preshared-key"), "{error}");
+        let error = fixture(&format!("{allowed}ca_file = \"gw-ca.pem\"\n")).error();
+        assert!(error.contains("psk_file replaces"), "{error}");
+        let error = fixture(&text.replace("psk_file = \"alice.pass\"", "")).error();
+        assert!(error.contains("ca_file is required"), "{error}");
     }
 
     #[test]
@@ -545,8 +742,19 @@ mtu = 1380
             .replace("\"alice.pass\"", "'../alice.pass'");
         fs::write(sub.join("company.toml"), text).expect("write profile");
         chmod(&sub.join("company.toml"), 0o644);
-        Profile::load(&sub, "company")
-            .and_then(Profile::into_connect_config)
+        // The password file alone needs the caller's consent.
+        let load = || Profile::load(&sub, "company").expect("load");
+        let refused = load()
+            .into_connect_config()
+            .expect_err("outside")
+            .to_string();
+        assert!(
+            refused.contains("password_file must name a file inside"),
+            "{refused}"
+        );
+        load()
+            .allow_outside_secrets(true)
+            .into_connect_config()
             .expect("parent-relative and absolute paths refused");
     }
 }
@@ -560,6 +768,7 @@ mod writer {
 
     fn section() -> ProfileSection {
         ProfileSection::OpenVpn(OpenVpnSection {
+            allow_legacy: Vec::new(),
             remotes: vec!["vpn.example.com:1194".into()],
             ca_file: "imported-ca.pem".into(),
             cert_file: Some("imported.pem".into()),
@@ -667,12 +876,18 @@ mod writer {
         let section = ProfileSection::Ipsec(vpn_client::IpsecSection {
             gateway: "vpn.example.com:4500".into(),
             gateway_id: "vpn.example.com".into(),
-            ca_file: "gw-ca.pem".into(),
+            ca_file: Some("gw-ca.pem".into()),
             eap_identity: "alice@example.com".into(),
             password_file: Some("alice.pass".into()),
+            eap_server_name: None,
+            eap_ca_file: None,
+            cert_file: None,
+            key_file: None,
+            psk_file: None,
             otp: Some("append".into()),
             dpd_interval_secs: Some(30),
             mtu: Some(1400),
+            allow_legacy: vec!["ike-rsa-sha1-auth".into()],
             fortigate_compat: true,
             push_wait_secs: None,
         });
@@ -889,6 +1104,7 @@ password_file = "alice.pass"
 
         let dir = tempfile::tempdir().expect("tempdir");
         let section = ProfileSection::OpenVpn(OpenVpnSection {
+            allow_legacy: Vec::new(),
             remotes: vec!["vpn.example.com:1194".into()],
             ca_file: "ca.pem".into(),
             cert_file: Some("client.pem".into()),

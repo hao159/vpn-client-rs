@@ -26,6 +26,8 @@ pub enum ProtocolKind {
     AnyConnect,
     /// Experimental SSTP v1 with EAP-TLS and IPCP.
     Sstp,
+    /// Experimental L2TP/IPsec: IKEv2 transport mode, L2TP, and PPP with EAP-TLS and IPCP.
+    L2tp,
     /// In-process mock engine for tests.
     #[cfg(feature = "mock")]
     Mock,

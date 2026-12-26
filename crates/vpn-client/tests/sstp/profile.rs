@@ -31,11 +31,14 @@ fn files(endpoint: SocketAddr, fixture: &Fixture) -> TempDir {
         endpoint,
         gateway_name: fixture.gateway.name.clone(),
         gateway_ca_file: "https.pem".into(),
-        eap_server_name: fixture.auth.server.name.clone(),
-        eap_ca_file: "eap.pem".into(),
-        eap_identity: fixture.auth.identity.clone(),
-        cert_file: "client.pem".into(),
-        key_file: "client.key".into(),
+        eap_server_name: Some(fixture.auth.server.name.clone()),
+        eap_ca_file: Some("eap.pem".into()),
+        eap_identity: Some(fixture.auth.identity.clone()),
+        cert_file: Some("client.pem".into()),
+        key_file: Some("client.key".into()),
+        username: None,
+        password_file: None,
+        allow_legacy: Vec::new(),
         routes: vec!["10.0.1.0/24".parse().unwrap()],
     });
     let https = pem("CERTIFICATE", &fixture.gateway.ca);
@@ -124,6 +127,33 @@ async fn checked_profile_authenticates_on_loopback_without_password_or_rebinding
     .unwrap();
 }
 
+#[tokio::test]
+async fn a_revocation_list_in_the_ca_file_is_enforced() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fixture = fixture(true);
+    let dir = files(listener.local_addr().unwrap(), &fixture);
+    let list = vpn_trust::testing::crl(&fixture.issuers[0], &[&fixture.servers[0]], 5);
+    let https = dir.path().join("https.pem");
+    let ca = fs::read_to_string(&https).unwrap();
+    fs::write(&https, format!("{ca}{}", list.pem().unwrap())).unwrap();
+    let config = convert(&dir).unwrap();
+    let client = VpnClient::new();
+    let (accepted, session) = timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            async {
+                let (socket, _) = listener.accept().await.unwrap();
+                fixture.tls.accept(socket).await.is_ok()
+            },
+            client.connect(config, Default::default())
+        )
+    })
+    .await
+    .unwrap();
+    assert!(!accepted);
+    let error = session.err().expect("a revoked gateway").to_string();
+    assert!(error.contains("Revoked"), "{error}");
+}
+
 #[test]
 fn strict_toml_rejects_inline_secrets_host_endpoints_and_default_routes() {
     let dir = files("127.0.0.1:443".parse().unwrap(), &fixture(true));
@@ -144,12 +174,72 @@ fn strict_toml_rejects_inline_secrets_host_endpoints_and_default_routes() {
 }
 
 #[test]
+fn mschapv2_profile_needs_its_opt_in_and_excludes_eap_tls() {
+    let dir = files("127.0.0.1:443".parse().unwrap(), &fixture(true));
+    let path = dir.path().join("test.toml");
+    let eap = fs::read_to_string(&path).unwrap();
+    let secret = dir.path().join("ppp.password");
+    fs::write(&secret, "DO_NOT_PRINT\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let fields = "username = \"user\"\npassword_file = \"ppp.password\"\n";
+    let allow = "allow_legacy = [\"ppp-mschapv2\"]\n";
+    let base = "protocol = \"sstp\"\n[sstp]\nendpoint = \"127.0.0.1:443\"\n\
+                gateway_name = \"sstp.test\"\ngateway_ca_file = \"https.pem\"\n\
+                routes = [\"10.0.1.0/24\"]\n";
+    fs::write(&path, format!("{base}{fields}{allow}")).unwrap();
+    assert!(matches!(convert(&dir), Ok(ConnectConfig::Sstp(_))));
+    fs::write(&path, format!("{base}{fields}")).unwrap();
+    assert!(refusal(&dir).contains("ppp-mschapv2"));
+    fs::write(&path, format!("{base}{allow}")).unwrap();
+    assert!(refusal(&dir).contains("needs either"));
+    fs::write(&path, format!("{eap}{fields}{allow}")).unwrap();
+    assert!(refusal(&dir).contains("needs either"));
+    fs::write(&path, format!("{base}{fields}allow_legacy = [\"ikev1\"]\n")).unwrap();
+    assert!(refusal(&dir).contains("does not apply"));
+}
+
+#[test]
 fn checks_pem_types_counts_key_pair_and_size_before_connect() {
     let dir = files("127.0.0.1:443".parse().unwrap(), &fixture(true));
     let https = dir.path().join("https.pem");
     let ca = fs::read(&https).unwrap();
     fs::write(&https, ca.repeat(2)).unwrap();
     assert!(refusal(&dir).contains("gateway_ca_file"));
+    let ca_text = String::from_utf8(ca.clone()).unwrap();
+    for (extra, reason) in [
+        (
+            ca_text.replace("CERTIFICATE", "X509 CRL"),
+            "revocation list",
+        ),
+        (ca_text.replace("CERTIFICATE", "PRIVATE KEY"), "unexpected"),
+        (ca_text.replace("CERTIFICATE", "SOMETHING"), "unexpected"),
+    ] {
+        fs::write(&https, format!("{ca_text}{extra}")).unwrap();
+        let refusal = refusal(&dir);
+        assert!(refusal.contains("gateway_ca_file"), "{refusal}");
+        assert!(refusal.contains(reason), "{refusal}");
+    }
+    // The reader skips a marker that does not start a line, as when a file without a final
+    // newline comes first. The list must not go missing with it.
+    let list = ca_text.replace("CERTIFICATE", "X509 CRL");
+    for joined in [
+        format!("{}{list}", ca_text.trim_end()),
+        format!("{ca_text} {list}"),
+        format!("{ca_text}\u{feff}{list}"),
+        // Markers that an editor or mail program changed, and none at all.
+        format!("{ca_text}{}", list.replace("-----BEGIN", "----- BEGIN")),
+        format!("{ca_text}{}", list.replace("-----", "\u{2014}")),
+        format!("{ca_text}{}", list.split_once('\n').unwrap().1),
+    ] {
+        fs::write(&https, joined).unwrap();
+        let refusal = refusal(&dir);
+        assert!(refusal.contains("gateway_ca_file"), "{refusal}");
+        assert!(refusal.contains("unexpected"), "{refusal}");
+    }
     fs::write(&https, &ca).unwrap();
 
     let key = dir.path().join("client.key");

@@ -100,6 +100,11 @@ impl Reliable {
         self.remote_sid = Some(sid);
     }
 
+    /// The local and remote session ids, once the remote one is known.
+    pub(crate) fn sessions(&self) -> Option<(SessionId, SessionId)> {
+        self.remote_sid.map(|remote| (self.local_sid, remote))
+    }
+
     /// Queues `payload` as the next numbered message with `opcode`.
     pub(crate) fn queue(&mut self, opcode: u8, payload: Vec<u8>) {
         let id = self.next_send_id;

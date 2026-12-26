@@ -17,6 +17,7 @@ testing = []
 
 [dependencies]
 vpn-core.workspace = true
+vpn-trust.workspace = true
 async-trait.workspace = true
 httparse.workspace = true
 ipnet.workspace = true
@@ -28,5 +29,6 @@ tokio-rustls.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+vpn-trust = { workspace = true, features = ["testing"] }
 rcgen.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

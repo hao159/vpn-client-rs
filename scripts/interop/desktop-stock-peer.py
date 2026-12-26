@@ -13,6 +13,8 @@ CASES = {
     "openvpn-echo": ("live_openvpn", "live_openvpn_echo", "VPNRS_OVPN_REMOTE", 90),
     "openvpn-dns": ("live_openvpn", "live_openvpn_udp_dns", "VPNRS_OVPN_REMOTE", 90),
     "openvpn-rebind": ("live_openvpn", "live_openvpn_key_expiry_rebind", "VPNRS_OVPN_REMOTE", 270),
+    "openvpn-tcp-echo": ("live_openvpn", "live_openvpn_tcp_echo", "VPNRS_OVPN_REMOTE", 90),
+    "openvpn-tcp-recovery": ("live_openvpn", "live_openvpn_tcp_recovery", "VPNRS_OVPN_REMOTE", 180),
     "ikev2-echo": ("live_ipsec", "live_ipsec_echo", "VPNRS_IPSEC_GATEWAY", 90),
     "ikev2-dns": ("live_ipsec", "live_ipsec_udp_dns", "VPNRS_IPSEC_GATEWAY", 90),
     "ikev2-rebind": ("live_ipsec", "live_reauth_rebind", "VPNRS_IPSEC_GATEWAY", 180),

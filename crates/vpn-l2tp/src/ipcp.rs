@@ -163,7 +163,8 @@ impl Ipcp {
         let ack = self.peer_ack.as_deref().ok_or(Error::State)?;
         let (code, id, options) = parse(ppp)?;
         match code {
-            REQUEST if parse(ack)? == (ACK, id, options) => Ok(Some(ack.to_vec())),
+            // The identifier may be a new one (RFC 1661 §5.1).
+            REQUEST if parse(ack)?.2 == options => Ok(Some(frame(ACK, id, options))),
             ACK if self.acked && id == self.id && options == self.options() => Ok(None),
             _ => Err(Error::Unsupported),
         }

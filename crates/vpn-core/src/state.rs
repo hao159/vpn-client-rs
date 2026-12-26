@@ -1,5 +1,12 @@
 //! Session state machine and events.
 
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::recovery::RecoveryStop;
+use crate::security::SecurityWarning;
+use crate::tunnel::TunnelConfig;
+
 /// Lifecycle state of a tunnel session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionState {
@@ -75,8 +82,55 @@ pub enum SessionEvent {
         /// Number of packets dropped.
         count: u64,
     },
+    /// A reconnect negotiated another tunnel configuration, and the session took it
+    /// because [`SessionOptions::accept_new_tunnel_config`](crate::SessionOptions::accept_new_tunnel_config)
+    /// is set. Emitted just before the `StateChanged(Connected)` of the new tunnel.
+    /// Sockets of the old tunnel are already closed; open new ones, and drop anything that
+    /// remembers the old addresses, routes or DNS servers.
+    TunnelConfigChanged {
+        /// Configuration of the tunnel that was lost.
+        previous: Arc<TunnelConfig>,
+        /// Configuration now in use.
+        current: Arc<TunnelConfig>,
+    },
+    /// A managed session lost its tunnel. Sockets of that tunnel are closed.
+    TunnelLost {
+        /// What ended it.
+        reason: String,
+    },
+    /// An attempt of a managed session to replace its tunnel failed, and another one
+    /// follows.
+    ReconnectAttemptFailed {
+        /// Number of the failed attempt within this recovery, from 1.
+        attempt: u32,
+        /// Why it failed.
+        reason: String,
+        /// Delay before the next attempt.
+        retry_in: Duration,
+    },
+    /// A managed session has a tunnel again. Emitted just before the
+    /// `StateChanged(Connected)` of that tunnel.
+    Reconnected {
+        /// Attempts it took, this one included.
+        attempts: u32,
+        /// Time since the tunnel was lost.
+        downtime: Duration,
+    },
+    /// A managed session lost its tunnel for good; `StateChanged(Failed)` came just before.
+    ReconnectStopped {
+        /// What kind of reason it was.
+        cause: RecoveryStop,
+        /// The reason in words.
+        reason: String,
+    },
     /// A non-fatal warning.
     Warning(String),
+    /// The tunnel being set up uses a legacy mechanism that the connection's
+    /// [`SecurityPolicy`](crate::SecurityPolicy) allows. Emitted once per connect attempt
+    /// for each mechanism, when it is used, also when the attempt fails afterwards; show
+    /// it to the user. [`TunnelSession::legacy_mechanisms`](crate::TunnelSession::legacy_mechanisms)
+    /// has them all, whether or not the event was delivered.
+    SecurityWarning(SecurityWarning),
     /// The engine needs the user to log in through a browser at `url`. The engine waits
     /// for the result itself, with the connect deadline paused.
     OpenBrowser {

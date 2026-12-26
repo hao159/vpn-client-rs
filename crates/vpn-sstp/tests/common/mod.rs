@@ -18,7 +18,7 @@ use zeroize::Zeroizing;
 
 pub(super) trait Socket: AsyncRead + AsyncWrite + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Unpin> Socket for T {}
-const LCP: u16 = 0xc021;
+pub(super) const LCP: u16 = 0xc021;
 pub(super) const EAP: u16 = 0xc227;
 const IPCP: u16 = 0x8021;
 
@@ -43,6 +43,12 @@ pub(super) struct Fixture {
     pub(super) tls: TlsAcceptor,
     pub(super) digest: [u8; 32],
     pub(super) inner: ServerConnection,
+    /// The CAs of the HTTPS and of the EAP server, for revocation lists.
+    #[allow(dead_code)]
+    pub(super) issuers: [Issuer<'static, KeyPair>; 2],
+    /// The certificates of the HTTPS and of the EAP server.
+    #[allow(dead_code)]
+    pub(super) servers: [CertificateDer<'static>; 2],
 }
 
 fn authority() -> (CertificateDer<'static>, Issuer<'static, KeyPair>) {
@@ -70,9 +76,10 @@ pub(super) fn repeatable(mutual: bool) -> (Fixture, Arc<ServerConfig>) {
     let digest = digest(&SHA256, outer.as_ref()).as_ref().try_into().unwrap();
     let https = ServerConfig::builder()
         .with_no_client_auth()
-        .with_single_cert(vec![outer], secret)
+        .with_single_cert(vec![outer.clone()], secret)
         .unwrap();
     let (cert, secret) = certificate(&issuer, "auth.test", ExtendedKeyUsagePurpose::ServerAuth);
+    let servers = [outer, cert.clone()];
     let mut roots = RootCertStore::empty();
     roots.add(trust.clone()).unwrap();
     let server = ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13]);
@@ -106,6 +113,8 @@ pub(super) fn repeatable(mutual: bool) -> (Fixture, Arc<ServerConfig>) {
             tls: TlsAcceptor::from(Arc::new(https)),
             digest,
             inner: ServerConnection::new(cfg.clone()).unwrap(),
+            issuers: [https_issuer, issuer],
+            servers,
         },
         cfg,
     )
@@ -141,6 +150,21 @@ pub(super) async fn read(io: &mut impl Socket, proto: u16) -> Vec<u8> {
 }
 
 pub(super) async fn preface(io: &mut impl Socket, port: u16) {
+    open_call(io, port).await;
+    assert_eq!(read(io, LCP).await, [1, 1, 0, 4]);
+    send(io, LCP, &[2, 1, 0, 4]).await;
+    send(io, LCP, &[1, 9, 0, 12, 1, 4, 5, 120, 3, 4, 0xc2, 0x27]).await;
+    assert_eq!(
+        read(io, LCP).await,
+        [2, 9, 0, 12, 1, 4, 5, 120, 3, 4, 0xc2, 0x27]
+    );
+    send(io, EAP, &[1, 1, 0, 5, 1]).await;
+    assert_eq!(&read(io, EAP).await[5..], b"anonymous");
+    send(io, EAP, &[1, 2, 0, 6, 13, 32]).await;
+}
+
+/// The HTTPS request and the SSTP call connect exchange, up to LCP.
+pub(super) async fn open_call(io: &mut impl Socket, port: u16) {
     let mut request = vec![];
     while !request.ends_with(b"\r\n\r\n") {
         request.push(io.read_u8().await.unwrap());
@@ -167,16 +191,6 @@ pub(super) async fn preface(io: &mut impl Socket, port: u16) {
     ack.extend_from_slice(&[0x91; 32]);
     io.write_all(&ack).await.unwrap();
     io.flush().await.unwrap();
-    assert_eq!(read(io, LCP).await, [1, 1, 0, 4]);
-    send(io, LCP, &[2, 1, 0, 4]).await;
-    send(io, LCP, &[1, 9, 0, 12, 1, 4, 5, 120, 3, 4, 0xc2, 0x27]).await;
-    assert_eq!(
-        read(io, LCP).await,
-        [2, 9, 0, 12, 1, 4, 5, 120, 3, 4, 0xc2, 0x27]
-    );
-    send(io, EAP, &[1, 1, 0, 5, 1]).await;
-    assert_eq!(&read(io, EAP).await[5..], b"anonymous");
-    send(io, EAP, &[1, 2, 0, 6, 13, 32]).await;
 }
 
 async fn deliver(io: &mut impl Socket, id: &mut u8, flight: &[u8], retry: bool) {
@@ -250,11 +264,6 @@ pub(super) async fn eap(io: &mut impl Socket, tls: &mut ServerConnection, retry:
 }
 
 pub(super) async fn verify_binding(io: &mut impl Socket, tls: &ServerConnection, leaf: [u8; 32]) {
-    let mut pkt = frame(io).await;
-    assert_eq!(pkt.len(), 112);
-    assert_eq!(&pkt[..8], &[16, 1, 0, 112, 0, 4, 0, 1]);
-    assert_eq!(&pkt[16..48], &[0x91; 32]);
-    assert_eq!(&pkt[48..80], &leaf);
     let mut exporter = Zeroizing::new([0; 128]);
     tls.export_keying_material(
         &mut exporter[..],
@@ -262,7 +271,16 @@ pub(super) async fn verify_binding(io: &mut impl Socket, tls: &ServerConnection,
         Some(&[13]),
     )
     .unwrap();
-    let hlak = hmac::Key::new(hmac::HMAC_SHA256, &exporter[..32]);
+    assert_binding(frame(io).await, &exporter[..32], leaf);
+}
+
+/// `pkt` is the Call Connected message keyed with the higher-layer key `hlak`.
+pub(super) fn assert_binding(mut pkt: Vec<u8>, hlak: &[u8], leaf: [u8; 32]) {
+    assert_eq!(pkt.len(), 112);
+    assert_eq!(&pkt[..8], &[16, 1, 0, 112, 0, 4, 0, 1]);
+    assert_eq!(&pkt[16..48], &[0x91; 32]);
+    assert_eq!(&pkt[48..80], &leaf);
+    let hlak = hmac::Key::new(hmac::HMAC_SHA256, hlak);
     let cmk = hmac::sign(&hlak, b"SSTP inner method derived CMK\x20\x00\x01");
     let expected = hmac::Key::new(hmac::HMAC_SHA256, cmk.as_ref());
     let received = pkt[80..].to_vec();

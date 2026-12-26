@@ -1,4 +1,5 @@
-//! Narrow, client-only PPP profile: EAP-TLS and negotiated uncompressed IPv4.
+//! Narrow, client-only PPP profile: EAP-TLS, or MS-CHAPv2 as an explicit opt-in, and
+//! negotiated uncompressed IPv4.
 use crate::{
     Call, Event,
     https::{interrupted_by_record, open, read_frame},
@@ -9,8 +10,9 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::time::timeout;
 use tokio_rustls::client::TlsStream;
-use vpn_ppp_eap::{Action, Peer};
-pub use vpn_ppp_eap::{EapTls, Gateway};
+use vpn_core::{LegacyMechanism, LegacyReporter};
+use vpn_ppp_eap::{Action, ChapAction, ChapError, ChapPeer, Peer};
+pub use vpn_ppp_eap::{ChapCredentials, EapTls, Gateway, PppAuth};
 use zeroize::Zeroizing;
 
 mod engine;
@@ -19,11 +21,29 @@ pub use engine::{SstpConfig, SstpEngine};
 const BAD: ErrorKind = ErrorKind::InvalidData;
 const LCP: u16 = 0xc021;
 const EAP: u16 = 0xc227;
+const CHAP: u16 = 0xc223;
+/// LCP Authentication-Protocol options (RFC 1661 §6.2, RFC 2759 §2).
+const AUTH_EAP: &[u8] = &[3, 4, 0xc2, 0x27];
+const AUTH_MSCHAPV2: &[u8] = &[3, 5, 0xc2, 0x23, 0x81];
 const IPCP: u16 = 0x8021;
-const IPV6CP: u16 = 0x8057;
-const CCP: u16 = 0x80fd;
 const IP: u16 = 0x0021;
 pub(crate) const LIMIT: usize = 1500;
+
+/// The authentication of one link. The link accepts its LCP option and no other.
+enum Auth {
+    Eap(Box<Peer>),
+    /// Also tells the application once the response is about to be sent.
+    Chap(ChapPeer, LegacyReporter),
+}
+
+impl Auth {
+    fn option(&self) -> &'static [u8] {
+        match self {
+            Self::Eap(_) => AUTH_EAP,
+            Self::Chap(..) => AUTH_MSCHAPV2,
+        }
+    }
+}
 
 struct Channel<S> {
     io: BufReader<TlsStream<S>>,
@@ -72,11 +92,11 @@ pub(crate) fn inbound<'a>(
                 return Err(Error::from(BAD));
             }
             let proto = u16::from_be_bytes([bytes[0], bytes[1]]);
-            // Some peers open multiple NCPs in parallel. Decline only these
-            // optional protocols; do not end an authenticated IPv4 call or
-            // pretend to support compressed traffic or IPv6. Call::receive
-            // forbids either NCP before successful authentication and binding.
-            if matches!(proto, CCP | IPV6CP) {
+            // Peers open other NCPs in parallel: CCP, IPV6CP, and RouterOS also
+            // MPLSCP. Decline what this link does not speak (RFC 1661 §5.7); do
+            // not end an authenticated IPv4 call for it. Call::receive forbids
+            // every NCP before successful authentication and binding.
+            if !matches!(proto, LCP | CHAP | EAP | IPCP | IP) {
                 let wire = encapsulate(call, LCP, &rejects.reply(bytes))?;
                 return Ok(Inbound::Reply(wire, false));
             }
@@ -129,10 +149,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
         }
     }
 
-    async fn lcp(&mut self) -> Result<usize> {
+    /// `wanted` is the only Authentication-Protocol option this link acknowledges.
+    async fn lcp(&mut self, wanted: &[u8]) -> Result<usize> {
         self.send(LCP, &control(1, 1, &[])).await?;
         let mut local = false;
         let mut remote = None;
+        // The peer asked to authenticate us with something else.
+        let mut other_auth = false;
         for _ in 0..16 {
             let (proto, packet) = self.next().await?;
             if proto != LCP {
@@ -153,7 +176,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
                                     return Err(Error::from(BAD));
                                 }
                             }
-                            [3, 4, 0xc2, 0x27] => auth = true,
+                            o if o == wanted => auth = true,
+                            // RFC 1661 §6.2: an unacceptable Authentication-Protocol is
+                            // answered with a Nak naming ours (below), never a Reject.
+                            [3, ..] => other_auth = true,
                             [5, 6, _, _, _, _] => {}
                             _ => reject.extend_from_slice(option),
                         }
@@ -161,8 +187,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
                     let response = if !reject.is_empty() {
                         control(4, id, &reject)
                     } else if !auth {
-                        // Never Ack a peer configuration lacking EAP.
-                        control(3, id, &[3, 4, 0xc2, 0x27])
+                        // Never Ack a peer configuration lacking our method.
+                        control(3, id, wanted)
                     } else {
                         remote = Some(mru);
                         control(2, id, body)
@@ -170,16 +196,53 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
                     self.send(LCP, &response).await?;
                 }
                 2 if id == 1 && body.is_empty() => local = true,
+                5 => {
+                    self.send(LCP, &control(6, id, &[])).await?;
+                    return Err(no_auth(other_auth));
+                }
                 _ => return Err(Error::from(BAD)),
             }
             if local && let Some(mru) = remote {
                 return Ok(mru);
             }
         }
+        Err(no_auth(other_auth))
+    }
+
+    async fn authenticate(&mut self, auth: Auth) -> Result<()> {
+        let key = match auth {
+            Auth::Eap(peer) => self.eap(peer).await?,
+            Auth::Chap(peer, legacy) => self.chap(peer, &legacy).await?,
+        };
+        let binding = self.call.bind(&key).map_err(|_| Error::from(BAD))?;
+        self.write(&binding).await
+    }
+
+    /// MS-CHAPv2. Returns the higher-layer authentication key of MS-SSTP §3.2.5.2.4:
+    /// the client's MPPE send key, then its receive key.
+    async fn chap(
+        &mut self,
+        mut peer: ChapPeer,
+        legacy: &LegacyReporter,
+    ) -> Result<Zeroizing<[u8; 32]>> {
+        // TLS delivers every packet once: one challenge, repeated at most, and a verdict.
+        for _ in 0..8 {
+            let (proto, packet) = self.next().await?;
+            if proto != CHAP {
+                return Err(Error::from(BAD));
+            }
+            match peer.step(&packet).map_err(refused)? {
+                ChapAction::Reply(response) => {
+                    legacy.report(LegacyMechanism::PppMschapv2);
+                    self.send(CHAP, &response).await?;
+                }
+                ChapAction::Authenticated(key) => return Ok(key),
+            }
+        }
         Err(Error::from(BAD))
     }
 
-    async fn authenticate(&mut self, mut peer: Peer) -> Result<()> {
+    async fn eap(&mut self, mut peer: Box<Peer>) -> Result<Zeroizing<[u8; 32]>> {
         // RFC 3748 §4.1: answer a repeated Request with the exact previous
         // Response. Re-entering TLS would advance the fragment/handshake state.
         // Only a byte-identical Request on this link can use the one-entry
@@ -196,15 +259,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
                 self.send(EAP, response).await?;
                 continue;
             }
-            match peer.step(&packet)? {
+            match peer.step(&packet).map_err(crate::https::eap_error)? {
                 Action::Reply(bytes) => {
                     let response = Zeroizing::new(bytes);
                     self.send(EAP, &response).await?;
                     last = Some((packet, response));
                 }
-                Action::Authenticated(key) => {
-                    let binding = self.call.bind(&key).map_err(|_| Error::from(BAD))?;
-                    return self.write(&binding).await;
+                Action::Authenticated(msk) => {
+                    let mut key = Zeroizing::new([0; 32]);
+                    key.copy_from_slice(&msk[..32]);
+                    return Ok(key);
                 }
             }
         }
@@ -297,6 +361,27 @@ fn config(address: Ipv4Addr, dns: [Option<Ipv4Addr>; 2]) -> Vec<u8> {
     body
 }
 
+/// LCP ended without our authentication method: `Unsupported` when the peer only
+/// offered others (RouterOS offers MS-CHAP and no EAP), else malformed.
+fn no_auth(other_auth: bool) -> Error {
+    if other_auth {
+        Error::new(ErrorKind::Unsupported, "peer offers other authentication")
+    } else {
+        Error::from(BAD)
+    }
+}
+
+/// `PermissionDenied` with the reason when the credentials were refused or the server
+/// did not prove that it knows the password, else malformed.
+fn refused(error: ChapError) -> Error {
+    match error {
+        ChapError::Refused(_) | ChapError::ServerNotAuthenticated => {
+            Error::new(ErrorKind::PermissionDenied, error)
+        }
+        _ => Error::from(BAD),
+    }
+}
+
 fn control(code: u8, id: u8, body: &[u8]) -> Vec<u8> {
     let mut packet = vec![code, id];
     packet.extend_from_slice(&((4 + body.len()) as u16).to_be_bytes());
@@ -350,14 +435,14 @@ pub async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
     gateway: Gateway,
     auth: EapTls,
 ) -> Result<Session<S>> {
-    negotiate(stream, gateway, 443, Peer::new(auth)?).await
+    negotiate(stream, gateway, 443, Auth::Eap(Box::new(Peer::new(auth)?))).await
 }
 
 async fn negotiate<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
     gateway: Gateway,
     port: u16,
-    peer: Peer,
+    auth: Auth,
 ) -> Result<Session<S>> {
     timeout(Duration::from_secs(60), async move {
         let (io, call) = open(stream, gateway.ca, &gateway.name, port).await?;
@@ -367,9 +452,9 @@ async fn negotiate<S: AsyncRead + AsyncWrite + Unpin>(
             rejects: ProtocolRejects { id: 0, mru: LIMIT },
         };
         async {
-            let mtu = channel.lcp().await?;
+            let mtu = channel.lcp(auth.option()).await?;
             channel.rejects.mru = mtu;
-            channel.authenticate(peer).await?;
+            channel.authenticate(auth).await?;
             let (address, dns) = channel.ipcp().await?;
             Ok((address, dns, mtu))
         }

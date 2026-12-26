@@ -1,7 +1,8 @@
 //! MS-SSTP v1, client-side call state for a verified bidirectional HTTPS channel.
 //!
 //! [`connect`] establishes a bounded IPv4 link over a caller-provided transport,
-//! including TLS, EAP-TLS with a client certificate, binding and IPCP. The optional
+//! including TLS, EAP-TLS with a client certificate, binding and IPCP. [`SstpConfig`] can
+//! instead use PPP MS-CHAPv2, when its security policy allows that legacy mechanism. The optional
 //! [`SstpEngine`] uses a caller-selected numeric TCP endpoint and explicit IPv4
 //! networks. Neither path installs a host route or touches the system resolver.
 //! See `docs/research/sstp-transport.md` for the supported subset and evidence.
@@ -15,7 +16,9 @@ mod link;
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub mod testing;
-pub use link::{EapTls, Gateway, Session, SstpConfig, SstpEngine, connect};
+pub use link::{
+    ChapCredentials, EapTls, Gateway, PppAuth, Session, SstpConfig, SstpEngine, connect,
+};
 
 /// The largest SSTP message (12-bit length including the four-byte header).
 pub const MAX_PACKET: usize = 0xfff;

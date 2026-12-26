@@ -11,7 +11,7 @@
 //! path, then opens the result, so the fuzzer reaches what lies behind the integrity
 //! check. The other bits of that byte choose the protection suite, as each target says.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -23,17 +23,24 @@ use super::{
     esp_cbc_child, esp_pair, every_payload, ike_rekey_request, ipv4, rfc_peer, rfc_server,
     sk_cbc_pair, sk_pair, wire_header,
 };
+use crate::IkePresharedKey;
+use crate::auth::{METHOD_SHARED_KEY, shared_key_auth};
 use crate::cbc_hmac::Integ;
 use crate::eap::EapStep;
 use crate::eap::test_server::EapServer;
 use crate::esp::{EspSa, push_plaintext, seal_raw};
-use crate::handshake::{AuthSession, AuthStep, InitDone, InitEvent, InitExchange, PINNED_SPIS};
+use crate::handshake::{
+    AuthSession, AuthStep, ClientAuth, InitDone, InitEvent, InitExchange, PINNED_SPIS,
+};
 use crate::keys::{DhGroup, KeyShare, Prf};
-use crate::proposal::{Cipher, IkeSuite};
+use crate::proposal::{self, Cipher, IkeSuite};
 use crate::rekey;
 use crate::sk::{IkeSaCrypto, Reassembly};
 use crate::verifier::{GatewayId, GatewayTrust};
-use crate::wire::{self, Header, Identification, Payload, exchange, flags, payload_type};
+use crate::wire::{
+    self, Configuration, Header, Identification, Notify, Payload, TrafficSelector, cfg, exchange,
+    flags, notify, payload_type,
+};
 
 /// FortiGate gateway-authentication captures: an IKE_SA_INIT reply and the IKE_AUTH
 /// payloads that authenticate the gateway, with a real certificate chain.
@@ -88,6 +95,13 @@ pub fn ike_message(data: &[u8]) {
     if let Some((&first, chain)) = data.split_first() {
         let _ = wire::decode_payloads(first, chain);
     }
+}
+
+/// IKEv1 messages from a gateway: main mode answers, and quick mode and INFORMATIONAL
+/// payloads behind the authentication; the low two bits of the first byte choose.
+#[cfg(feature = "l2tp")]
+pub fn ikev1_message(data: &[u8]) {
+    crate::ikev1::fuzz::message(data);
 }
 
 /// SK protection for a mode byte: bits 1-2 select AES-256-GCM (0) or AES-256-CBC with
@@ -158,6 +172,11 @@ const AUTH_COMPAT: u8 = 0b10;
 /// Mode bit of [`ike_auth_reply`]: the records are `IKE_SA_INIT` replies.
 const AUTH_INIT_REPLY: u8 = 0b100;
 
+/// Mode bit of [`ike_auth_reply`]: both sides use a pre-shared key.
+const AUTH_PSK: u8 = 0b1000;
+/// That key.
+const PSK: &str = "not-a-real-pre-shared-key";
+
 /// Trust anchors from the capture CAs, parsed once.
 fn capture_trust() -> &'static GatewayTrust {
     static TRUST: OnceLock<GatewayTrust> = OnceLock::new();
@@ -169,7 +188,7 @@ fn capture_trust() -> &'static GatewayTrust {
 /// An `IKE_AUTH` session after its first request, on a pinned `IKE_SA_INIT` with
 /// fragmentation negotiated, trusting the capture CAs at the capture time, and the SK
 /// protection the gateway answers it with.
-fn auth_session(compat: bool) -> (AuthSession, IkeSaCrypto) {
+fn auth_session(compat: bool, psk: bool) -> (AuthSession, IkeSaCrypto) {
     let cipher = if compat {
         Cipher::Cbc {
             key_len: 32,
@@ -200,12 +219,22 @@ fn auth_session(compat: bool) -> (AuthSession, IkeSaCrypto) {
         GatewayId::parse(CAPTURE_GATEWAY_ID).expect("the capture gateway name parses"),
         UnixTime::since_unix_epoch(Duration::from_secs(CAPTURE_TIME)),
         &SystemRandom::new(),
-        &profile
-            .eap_password
-            .as_ref()
-            .expect("the test configuration has a password")
-            .secret(),
-        None,
+        if psk {
+            ClientAuth::Psk(
+                IkePresharedKey::new(PSK.into()),
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+            )
+        } else {
+            ClientAuth::password(
+                &profile.eap_identity,
+                &profile
+                    .eap_password
+                    .as_ref()
+                    .expect("the test configuration has a password")
+                    .secret(),
+                None,
+            )
+        },
     )
     .expect("a pinned session starts");
     session
@@ -221,9 +250,9 @@ fn gateway_addr() -> SocketAddr {
 /// Feeds `IKE_SA_INIT` replies to a fresh exchange, each with our SPI written over its
 /// first eight bytes as a gateway echoes it, until one is accepted; its KE value is then
 /// agreed with ours as the handshake does.
-fn init_replies(compat: bool, data: &[u8]) {
+fn init_replies(data: &[u8]) {
     let rng = SystemRandom::new();
-    let mut init = InitExchange::new(gateway_addr(), compat, &rng).expect("a key share");
+    let mut init = InitExchange::new(gateway_addr(), &rng).expect("a key share");
     for record in records(data) {
         let mut msg = record.to_vec();
         let spi_i = &init.request()[..8];
@@ -250,18 +279,22 @@ fn init_replies(compat: bool, data: &[u8]) {
 /// parser of a fresh exchange (`InitExchange::on_message`, then `complete`), with our SPI
 /// written over each record's first eight bytes.
 ///
-/// The gateway's AUTH signs values only the real gateway knows, so the EAP and final
-/// phases behind it stay unreachable; [`eap_mschapv2`] covers the EAP parser.
+/// Mode bit 3 authenticates both sides with a fixed pre-shared key instead.
+///
+/// A certificate gateway's AUTH signs values only the real gateway knows, so the EAP and
+/// final phases behind it stay unreachable; [`eap_mschapv2`] covers the EAP parser. The
+/// pre-shared key's AUTH covers fixed values here, so the seeds pass it, and mutations of
+/// what follows reach the configuration and CHILD SA checks.
 pub fn ike_auth_reply(data: &[u8]) {
     let Some((&mode, rest)) = data.split_first() else {
         return;
     };
     let compat = mode & AUTH_COMPAT != 0;
     if mode & AUTH_INIT_REPLY != 0 {
-        init_replies(compat, rest);
+        init_replies(rest);
         return;
     }
-    let (mut session, mut gateway) = auth_session(compat);
+    let (mut session, mut gateway) = auth_session(compat, mode & AUTH_PSK != 0);
     let (spi_i, spi_r) = PINNED_SPIS;
     let mut header = Header {
         spi_i,
@@ -425,18 +458,16 @@ const REKEY_SUITE: IkeSuite = IkeSuite {
 };
 /// That IKE SA's `SK_d`.
 const REKEY_SK_D: [u8; 32] = [0x5d; 32];
-/// Mode bit of `ike_create_child_sa`: our offers included AES-CBC/HMAC.
-const REKEY_COMPAT: u8 = 0b1;
 
 /// A gateway's `CREATE_CHILD_SA` request (`rekey::parse`, `answer_child`, `answer_ike`)
 /// as the driver answers it on a fixed IKE SA (AES-256-GCM, PRF-HMAC-SHA2-256, a fixed
-/// `SK_d`) whose CHILD SA uses AES-256-GCM. The first input byte is the mode: bit 0 says
-/// whether our offers included AES-CBC/HMAC. The second is the first payload type and the
+/// `SK_d`) whose CHILD SA uses AES-256-GCM. The first input byte is
+/// unused, kept so that saved corpora still apply. The second is the first payload type and the
 /// rest the decrypted payload chain. An accepted rekey builds the new ESP SA or IKE SA
 /// keys and encodes the response. The answer's nonce, SPI and key share come from the
 /// system random generator; no branch depends on their values.
 pub fn ike_create_child_sa(data: &[u8]) {
-    let Some((&mode, rest)) = data.split_first() else {
+    let Some((_, rest)) = data.split_first() else {
         return;
     };
     let Some((&first, chain)) = rest.split_first() else {
@@ -448,7 +479,6 @@ pub fn ike_create_child_sa(data: &[u8]) {
     let ctx = rekey::Context {
         suite: REKEY_SUITE,
         sk_d: &REKEY_SK_D,
-        compat: mode & REKEY_COMPAT != 0,
     };
     let rng = SystemRandom::new();
     let reply = match rekey::parse(&payloads) {
@@ -511,7 +541,7 @@ fn rekey_seeds() -> Vec<Vec<u8>> {
         integ: Integ::Sha256,
     };
     out.push(rekey_input(
-        REKEY_COMPAT,
+        1,
         &child_rekey_request(ESP_GATEWAY_SPI, new_spi, &ni, None, cbc),
     ));
     let mut additional = child_rekey_request(ESP_GATEWAY_SPI, new_spi, &ni, None, gcm);
@@ -707,6 +737,65 @@ fn eap_conversation(mut server: EapServer) -> Vec<Vec<u8>> {
     sent
 }
 
+/// Answers of a gateway that knows [`PSK`]: complete, without a CHILD SA, and a refusal.
+fn psk_replies(compat: bool) -> [Vec<Payload>; 3] {
+    let (session, _) = auth_session(compat, true);
+    let idr = GatewayId::parse(CAPTURE_GATEWAY_ID)
+        .expect("the capture gateway name parses")
+        .idr();
+    let octets = session.responder_octets(&idr);
+    let proof = [
+        Payload::IdR(idr),
+        Payload::Auth {
+            method: METHOD_SHARED_KEY,
+            data: shared_key_auth(Prf::HmacSha256, PSK.as_bytes(), &octets).to_vec(),
+        },
+    ];
+    let selector = |start: [u8; 4], end: [u8; 4]| {
+        vec![TrafficSelector {
+            ip_protocol: 0,
+            start_port: 0,
+            end_port: 65535,
+            start: IpAddr::from(start),
+            end: IpAddr::from(end),
+        }]
+    };
+    let mut offer = proposal::esp_offer([0xc1, 0xc2, 0xc3, 0xc4]);
+    offer.truncate(1);
+    // The first algorithm of each kind.
+    let mut kinds = Vec::new();
+    offer[0].transforms.retain(|t| {
+        let new = !kinds.contains(&t.kind);
+        kinds.push(t.kind);
+        new
+    });
+    let complete = proof.iter().cloned().chain([
+        Payload::Cp(Configuration {
+            cfg_type: cfg::REPLY,
+            attributes: vec![
+                (cfg::INTERNAL_IP4_ADDRESS, vec![10, 209, 0, 2]),
+                (cfg::INTERNAL_IP4_NETMASK, vec![255; 4]),
+                (cfg::INTERNAL_IP4_DNS, vec![10, 209, 0, 1]),
+                (
+                    cfg::INTERNAL_IP4_SUBNET,
+                    vec![10, 209, 0, 0, 255, 255, 0, 0],
+                ),
+            ],
+        }),
+        Payload::Sa(offer),
+        Payload::TsI(selector([10, 209, 0, 2], [10, 209, 0, 2])),
+        Payload::TsR(selector([10, 209, 0, 0], [10, 209, 255, 255])),
+    ]);
+    [
+        complete.collect(),
+        proof.to_vec(),
+        vec![Payload::Notify(Notify::new(
+            notify::AUTHENTICATION_FAILED,
+            Vec::new(),
+        ))],
+    ]
+}
+
 /// `(target name, input)` pairs from the committed captures and the unit-test vectors,
 /// for every entry point here; the seal-first targets have seeds in both modes.
 pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
@@ -726,6 +815,11 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
     let (_, mut sender) = sk_pair();
     let sealed = sender.seal(&header, &every_payload()).expect("seals");
     out.push(("ike_message", sealed));
+
+    #[cfg(feature = "l2tp")]
+    for input in crate::ikev1::fuzz::seeds() {
+        out.push(("ikev1_message", input));
+    }
 
     // ike_sk_open: AES-GCM and AES-CBC with HMAC-SHA2-256, both modes, whole and in
     // fragments.
@@ -747,7 +841,7 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
     // ike_auth_reply: the captured gateway authentications, sealed by us or as received,
     // and the captured IKE_SA_INIT replies.
     for compat in [0u8, AUTH_COMPAT] {
-        let (_, mut gateway) = auth_session(compat != 0);
+        let (_, mut gateway) = auth_session(compat != 0, false);
         let (spi_i, spi_r) = PINNED_SPIS;
         let header = Header {
             spi_i,
@@ -768,6 +862,18 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
         }
         let replies: Vec<Vec<u8>> = CAPTURES.iter().map(|c| capture_init_reply(c)).collect();
         out.push(("ike_auth_reply", framed(compat | AUTH_INIT_REPLY, &replies)));
+    }
+
+    // The pre-shared key's AUTH with an address, DNS, a route and a CHILD SA; then without
+    // the CHILD SA, and refused.
+    for suite in [0u8, AUTH_COMPAT] {
+        for payloads in psk_replies(suite != 0) {
+            let (whole, _) = plaintext_records(&payloads, 1);
+            out.push((
+                "ike_auth_reply",
+                framed(suite | SEAL_FIRST | AUTH_PSK, &[whole]),
+            ));
+        }
     }
 
     // ike_gateway_id: the captured name, the configuration builder's, addresses, and a
@@ -871,10 +977,7 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
     for input in rekey_seeds() {
         out.push(("ike_create_child_sa", input));
     }
-    out.push((
-        "ike_create_child_sa",
-        rekey_input(REKEY_COMPAT, &every_payload()),
-    ));
+    out.push(("ike_create_child_sa", rekey_input(1, &every_payload())));
     out
 }
 
@@ -910,6 +1013,12 @@ mod tests {
         assert!(run("ike_message", ike_message) >= 10);
     }
 
+    #[cfg(feature = "l2tp")]
+    #[test]
+    fn ikev1_message_survives_seeds_and_garbage() {
+        assert_eq!(run("ikev1_message", ikev1_message), 6);
+    }
+
     #[test]
     fn ike_sk_open_survives_seeds_and_garbage() {
         assert_eq!(run("ike_sk_open", ike_sk_open), 8);
@@ -918,6 +1027,24 @@ mod tests {
     #[test]
     fn ike_auth_reply_survives_seeds_and_garbage() {
         assert!(run("ike_auth_reply", ike_auth_reply) >= 10);
+    }
+
+    #[test]
+    fn a_pre_shared_key_seed_completes_the_exchange() {
+        for compat in [false, true] {
+            let (mut session, mut gateway) = auth_session(compat, true);
+            let (spi_i, spi_r) = PINNED_SPIS;
+            let header = Header {
+                spi_i,
+                spi_r,
+                exchange: exchange::IKE_AUTH,
+                flags: flags::RESPONSE,
+                message_id: 1,
+            };
+            let [complete, _, _] = psk_replies(compat);
+            let message = gateway.seal(&header, &complete).expect("seals");
+            assert!(matches!(session.on_response(&message), AuthStep::Done(_)));
+        }
     }
 
     #[test]
@@ -952,12 +1079,10 @@ mod tests {
     fn rekey_seeds_are_accepted() {
         let rng = SystemRandom::new();
         for input in rekey_seeds() {
-            let compat = input[0] & REKEY_COMPAT != 0;
             let payloads = wire::decode_payloads(input[1], &input[2..]).unwrap();
             let ctx = rekey::Context {
                 suite: REKEY_SUITE,
                 sk_d: &REKEY_SK_D,
-                compat,
             };
             let accepted = match rekey::parse(&payloads).unwrap() {
                 rekey::Request::Child(req) => {
@@ -1006,7 +1131,7 @@ mod tests {
     #[test]
     fn captured_gateway_authentication_reaches_the_auth_check() {
         for compat in [false, true] {
-            let (mut session, mut gateway) = auth_session(compat);
+            let (mut session, mut gateway) = auth_session(compat, false);
             let (spi_i, spi_r) = PINNED_SPIS;
             let header = Header {
                 spi_i,

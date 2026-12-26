@@ -502,7 +502,9 @@ async fn a_password_prompt_is_relayed_over_the_control_endpoint() {
 
     use vpn_cli::control::{Answerer, PromptOutcome, PromptQuestion};
     use vpn_cli::daemon::{ConfigFactory, serve_with_factory};
-    use vpn_client::{ConnectConfig, MockBehavior, MockEngine, PromptRequest, TunnelConfig};
+    use vpn_client::{
+        ConnectConfig, LegacyMechanism, MockBehavior, MockEngine, PromptRequest, TunnelConfig,
+    };
 
     struct Password(Arc<Mutex<Vec<String>>>);
     impl Answerer for Password {
@@ -531,6 +533,7 @@ async fn a_password_prompt_is_relayed_over_the_control_endpoint() {
             }],
         });
         kept.lock().unwrap().push(peer);
+        let engine = engine.using_legacy(&[LegacyMechanism::IkeV1]);
         Ok(ConnectConfig::Mock(engine))
     });
     let server = tokio::spawn(serve_with_factory(
@@ -568,6 +571,7 @@ async fn a_password_prompt_is_relayed_over_the_control_endpoint() {
         (listed[0].protocol.as_str(), listed[0].last_error.as_deref()),
         ("mock", None)
     );
+    assert_eq!(listed[0].legacy_mechanisms, ["ikev1"]);
 
     ask(run.path(), &spawn_with(&[]), &Request::Shutdown).await;
     tokio::time::timeout(START, server)

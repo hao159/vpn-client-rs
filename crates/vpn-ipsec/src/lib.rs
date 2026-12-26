@@ -10,9 +10,9 @@
 //!
 //! FortiGate gateways (ADR 0008) add RFC 4754 ECDSA AUTH, configuration subnets, an
 //! appended one-time code ([`IpsecConfig::otp`]) and a bounded wait for a push approval
-//! ([`IpsecConfig::push_wait`]). [`IpsecConfig::fortigate_compat`] opts a profile into
-//! AES-CBC with HMAC-SHA2 (offered after AES-GCM) and RSA SHA-1 AUTH; without it the offer
-//! is unchanged.
+//! ([`IpsecConfig::push_wait`]). AES-CBC with HMAC-SHA2 is always offered after AES-GCM.
+//! Legacy mechanisms, such as an RSA SHA-1 gateway AUTH, need an opt-in in
+//! [`IpsecConfig::security`] (ADR 0013).
 //!
 //! Source compatibility: [`IpsecConfig`] gained fields and a `Default`. Struct literals
 //! must end with `..IpsecConfig::default()`.
@@ -30,7 +30,11 @@ mod engine;
 mod esp;
 mod exchange;
 mod handshake;
+#[cfg(feature = "l2tp")]
+mod ikev1;
 mod keys;
+#[cfg(feature = "l2tp")]
+mod l2tp_engine;
 mod l2tp_policy;
 #[cfg(feature = "l2tp")]
 mod l2tp_session;
@@ -45,8 +49,15 @@ mod wire;
 #[doc(hidden)]
 pub mod testing;
 
-pub use config::{DEFAULT_DPD_INTERVAL, DEFAULT_MTU, EapPassword, IpsecConfig};
+pub use config::{DEFAULT_DPD_INTERVAL, DEFAULT_MTU, EapPassword, IkePresharedKey, IpsecConfig};
 pub use engine::IpsecEngine;
+#[cfg(feature = "l2tp")]
+pub use l2tp_engine::{IkeVersion, L2tpConfig, L2tpEngine};
+#[cfg(feature = "l2tp")]
+pub use vpn_l2tp::{
+    ChapCredentials, EapTls as L2tpEapTls, Gateway as L2tpGateway, PppAuth as L2tpPppAuth,
+};
+pub use vpn_ppp_eap::{EapTls, Gateway as EapTlsServer};
 
 /// Entry points for the ignored live tests against the lab gateway. Not a stable API.
 #[doc(hidden)]

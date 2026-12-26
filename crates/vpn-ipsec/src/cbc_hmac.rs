@@ -1,5 +1,5 @@
-//! AES-CBC with a truncated HMAC-SHA2 tag (RFC 3602, RFC 4868), offered only with
-//! `fortigate_compat` for gateways whose policy has no AES-GCM.
+//! AES-CBC with a truncated HMAC-SHA2 tag (RFC 3602, RFC 4868), offered
+//! after AES-GCM for gateways whose policy has none.
 //!
 //! Both users, SK payloads and ESP, encrypt then MAC: the tag covers the ciphertext and
 //! everything before it, and an inbound message is decrypted only after its tag verified
@@ -100,6 +100,43 @@ impl fmt::Debug for CbcHmac {
     }
 }
 
+/// AES-CBC over whole blocks with a 16- or 32-byte `key`, in place and without padding.
+pub(crate) fn encrypt(key: &[u8], iv: &[u8; BLOCK_LEN], buf: &mut [u8]) -> Result<(), NotAligned> {
+    if !buf.len().is_multiple_of(BLOCK_LEN) {
+        return Err(NotAligned);
+    }
+    let len = buf.len();
+    let done = match key.len() {
+        16 => cbc::Encryptor::<Aes128>::new_from_slices(key, iv)
+            .map_err(|_| NotAligned)?
+            .encrypt_padded::<NoPadding>(buf, len)
+            .is_ok(),
+        _ => cbc::Encryptor::<Aes256>::new_from_slices(key, iv)
+            .map_err(|_| NotAligned)?
+            .encrypt_padded::<NoPadding>(buf, len)
+            .is_ok(),
+    };
+    if done { Ok(()) } else { Err(NotAligned) }
+}
+
+/// The inverse of [`encrypt`]. It authenticates nothing.
+pub(crate) fn decrypt(key: &[u8], iv: &[u8; BLOCK_LEN], buf: &mut [u8]) -> Result<(), NotAligned> {
+    if !buf.len().is_multiple_of(BLOCK_LEN) {
+        return Err(NotAligned);
+    }
+    let done = match key.len() {
+        16 => cbc::Decryptor::<Aes128>::new_from_slices(key, iv)
+            .map_err(|_| NotAligned)?
+            .decrypt_padded::<NoPadding>(buf)
+            .is_ok(),
+        _ => cbc::Decryptor::<Aes256>::new_from_slices(key, iv)
+            .map_err(|_| NotAligned)?
+            .decrypt_padded::<NoPadding>(buf)
+            .is_ok(),
+    };
+    if done { Ok(()) } else { Err(NotAligned) }
+}
+
 impl CbcHmac {
     /// Keys for one direction: a 16- or 32-byte AES key and an `integ`-sized HMAC key.
     pub(crate) fn new(integ: Integ, encr_key: &[u8], integ_key: &[u8]) -> Result<Self, KeyLength> {
@@ -127,40 +164,13 @@ impl CbcHmac {
 
     /// Encrypts `buf` in place; it must be a whole number of blocks.
     pub(crate) fn encrypt(&self, iv: &[u8; BLOCK_LEN], buf: &mut [u8]) -> Result<(), NotAligned> {
-        if !buf.len().is_multiple_of(BLOCK_LEN) {
-            return Err(NotAligned);
-        }
-        let len = buf.len();
-        let done = match self.encr.len() {
-            16 => cbc::Encryptor::<Aes128>::new_from_slices(&self.encr, iv)
-                .map_err(|_| NotAligned)?
-                .encrypt_padded::<NoPadding>(buf, len)
-                .is_ok(),
-            _ => cbc::Encryptor::<Aes256>::new_from_slices(&self.encr, iv)
-                .map_err(|_| NotAligned)?
-                .encrypt_padded::<NoPadding>(buf, len)
-                .is_ok(),
-        };
-        if done { Ok(()) } else { Err(NotAligned) }
+        encrypt(&self.encr, iv, buf)
     }
 
     /// Decrypts `buf` in place; it must be a whole number of blocks. Call only after the
     /// tag verified.
     pub(crate) fn decrypt(&self, iv: &[u8; BLOCK_LEN], buf: &mut [u8]) -> Result<(), NotAligned> {
-        if !buf.len().is_multiple_of(BLOCK_LEN) {
-            return Err(NotAligned);
-        }
-        let done = match self.encr.len() {
-            16 => cbc::Decryptor::<Aes128>::new_from_slices(&self.encr, iv)
-                .map_err(|_| NotAligned)?
-                .decrypt_padded::<NoPadding>(buf)
-                .is_ok(),
-            _ => cbc::Decryptor::<Aes256>::new_from_slices(&self.encr, iv)
-                .map_err(|_| NotAligned)?
-                .decrypt_padded::<NoPadding>(buf)
-                .is_ok(),
-        };
-        if done { Ok(()) } else { Err(NotAligned) }
+        decrypt(&self.encr, iv, buf)
     }
 
     /// Appends the truncated tag over everything already in `out`.

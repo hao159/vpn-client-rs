@@ -14,7 +14,7 @@ members = ["."]
 
 [dependencies]
 libfuzzer-sys = "0.4"
-vpn-ipsec = { path = "../crates/vpn-ipsec", features = ["testing", "l2tp-transport"] }
+vpn-ipsec = { path = "../crates/vpn-ipsec", features = ["testing", "l2tp", "l2tp-transport"] }
 vpn-openvpn = { path = "../crates/vpn-openvpn", features = ["testing"] }
 vpn-fortissl = { path = "../crates/vpn-fortissl", features = ["testing"] }
 vpn-wireguard = { path = "../crates/vpn-wireguard", features = ["testing"] }
@@ -24,6 +24,7 @@ vpn-sstp = { path = "../crates/vpn-sstp", features = ["testing"] }
 vpn-anyconnect = { path = "../crates/vpn-anyconnect", features = ["testing"] }
 vpn-l2tp = { path = "../crates/vpn-l2tp", features = ["testing", "eap-tls"] }
 vpn-ppp-eap = { path = "../crates/vpn-ppp-eap", features = ["testing"] }
+vpn-trust = { path = "../crates/vpn-trust", features = ["testing"] }
 
 [[example]]
 name = "extract_seeds"
@@ -77,6 +78,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "ikev1_message"
+path = "fuzz_targets/ikev1_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "ike_create_child_sa"
 path = "fuzz_targets/ike_create_child_sa.rs"
 test = false
@@ -86,6 +94,13 @@ bench = false
 [[bin]]
 name = "openvpn_packet"
 path = "fuzz_targets/openvpn_packet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "openvpn_stream"
+path = "fuzz_targets/openvpn_stream.rs"
 test = false
 doc = false
 bench = false
@@ -273,8 +288,22 @@ doc = false
 bench = false
 
 [[bin]]
+name = "ppp_chap"
+path = "fuzz_targets/ppp_chap.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "esp_transport_open"
 path = "fuzz_targets/esp_transport_open.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "trust_bundle"
+path = "fuzz_targets/trust_bundle.rs"
 test = false
 doc = false
 bench = false

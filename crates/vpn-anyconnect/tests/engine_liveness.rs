@@ -68,6 +68,7 @@ async fn connect(
     let (events, rx) = mpsc::channel(16);
     let ctx = EngineContext {
         cancel: Default::default(),
+        legacy: vpn_core::LegacyReporter::new(events.clone()),
         events,
         packet_capacity: 16,
         deadline: ConnectDeadline::new(LIMIT, Duration::ZERO),
@@ -141,4 +142,40 @@ async fn a_silent_peer_is_probed_within_a_minute_even_without_or_with_long_dpd()
         }
         assert!(expired, "{dpd_header:?}");
     }
+}
+
+/// A Linux gateway announces itself on its tunnel device with an IPv6 multicast listener
+/// report as soon as the device is up, also when the tunnel has no IPv6.
+#[tokio::test]
+async fn an_ipv6_packet_in_an_ipv4_tunnel_is_dropped_and_the_session_goes_on() {
+    let (mut tls, mut tunnel, mut events) = connect("").await;
+    let mut report = vec![0; 76];
+    report[0] = 0x60;
+    report[5] = 36;
+    report[7] = 1;
+    report[8..10].copy_from_slice(&[0xfe, 0x80]);
+    report[23] = 1;
+    report[24..26].copy_from_slice(&[0xff, 0x02]);
+    report[39] = 0x16;
+    let wire = [b"STF\x01\0\x4c\0\0", report.as_slice(), PROBE].concat();
+    tls.write_all(&wire).await.unwrap();
+    tls.flush().await.unwrap();
+    let mut reply = [0; 8];
+    timeout(LIMIT, tls.read_exact(&mut reply))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&reply, b"STF\x01\0\0\x04\0");
+    assert!(!tunnel.driver.is_finished());
+    assert!(tunnel.packets.rx.try_recv().is_err());
+    let dropped = async {
+        loop {
+            if let SessionEvent::PacketsDropped { direction, count } = events.recv().await.unwrap()
+            {
+                return (direction, count);
+            }
+        }
+    };
+    let dropped = timeout(LIMIT, dropped).await.unwrap();
+    assert_eq!(dropped, (vpn_core::Direction::Inbound, 1));
 }

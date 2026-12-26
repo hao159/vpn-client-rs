@@ -1,4 +1,4 @@
-//! Engine and driver tests against the in-test server over localhost UDP.
+//! Engine and driver tests against the in-test server over localhost.
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -164,7 +164,7 @@ async fn spawn_test_server_at(
                 if data.is_none()
                     && let Some(k) = &server.keys
                 {
-                    data = Some(DataKeys::new(k, 3, false));
+                    data = Some(DataKeys::new(k, Some(3), false));
                 }
                 if let (Some(dc), Some((key_id, keys))) =
                     (data.as_mut(), server.renegotiated.last())
@@ -217,6 +217,7 @@ fn config(pki: &Pki, remotes: Vec<String>) -> OpenVpnConfig {
         mtu: crate::DEFAULT_MTU,
         reneg_sec: crate::DEFAULT_RENEG_SEC,
         control_auth: crate::ControlAuthConfig::None,
+        security: vpn_core::SecurityPolicy::STRICT,
     }
 }
 
@@ -232,6 +233,7 @@ fn ctx(
     (
         EngineContext {
             cancel: cancel.clone(),
+            legacy: vpn_core::LegacyReporter::new(events.clone()),
             events,
             packet_capacity: 8,
             deadline: vpn_core::ConnectDeadline::new(timeout, Duration::ZERO),
@@ -470,6 +472,24 @@ async fn closed_packet_channel_notifies_the_server() {
     assert_eq!(obs.lock().unwrap().exit_notifications, 1);
 }
 
+/// So does a tunnel the client gives up: the server may still hold it, and would keep its
+/// address from the next connection.
+#[tokio::test]
+async fn a_lost_tunnel_notifies_the_server() {
+    let pki = Pki::new();
+    let push = PUSH_REPLY.replace("ping 10,ping-restart 60", "ping-restart 1");
+    let (addr, obs) = spawn_server(&pki, push, Behavior::default()).await;
+    let (ctx, _cancel, _events) = ctx(Duration::from_secs(10));
+    let t = engine(&pki, addr).connect(ctx).await.unwrap();
+    let r = tokio::time::timeout(Duration::from_secs(10), t.driver)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(r, Err(VpnError::TunnelLost(_))), "{r:?}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(obs.lock().unwrap().exit_notifications, 1);
+}
+
 /// Inbound packets need a routed source and our address as destination; outbound
 /// packets need a routed destination. Others are dropped, never delivered or sent.
 #[tokio::test]
@@ -615,7 +635,7 @@ async fn spawn_logging_reconnecting_server(
                 if conn.data.is_none()
                     && let Some(k) = &conn.server.keys
                 {
-                    conn.data = Some(DataChannel::new(k, 3, false));
+                    conn.data = Some(DataChannel::new(k, Some(3), false));
                 }
             }
             while let Some(d) = conn.server.poll_transmit(std::time::Instant::now()) {
@@ -652,9 +672,18 @@ async fn connect_managed(
     vpn_core::TunnelSession,
     mpsc::UnboundedReceiver<vpn_core::NetstackPackets>,
 ) {
+    manage(engine(pki, addr)).await
+}
+
+async fn manage(
+    engine: OpenVpnEngine,
+) -> (
+    vpn_core::TunnelSession,
+    mpsc::UnboundedReceiver<vpn_core::NetstackPackets>,
+) {
     let (tx, generations) = mpsc::unbounded_channel();
     let session = vpn_core::TunnelSession::connect_managed(
-        Arc::new(engine(pki, addr)),
+        Arc::new(engine),
         vpn_core::SessionOptions::default(),
         Arc::new(Generations(tx)),
     )
@@ -1001,4 +1030,6 @@ async fn wrong_tls_auth_key_direction_times_out_the_connect() {
 }
 
 mod failover;
+mod revocation;
+mod tcp;
 mod user_auth;

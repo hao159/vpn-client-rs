@@ -76,6 +76,7 @@ pub(crate) fn context_with(
     (
         EngineContext {
             cancel: cancel.clone(),
+            legacy: vpn_core::LegacyReporter::new(events.clone()),
             events,
             packet_capacity: 64,
             deadline: ConnectDeadline::new(connect, Duration::from_secs(300)),

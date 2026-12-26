@@ -1,20 +1,20 @@
 //! TLS to the gateway portal.
 //!
 //! This crate builds its own `rustls::ClientConfig`: the ring provider, the profile CA
-//! as the only root, webpki's standard chain and hostname verification, TLS 1.2 and
-//! 1.3. Credentials are written only after the handshake verified the gateway, which
+//! as the only root, webpki's standard chain and hostname verification, the CA's
+//! validity and its revocation lists if there are any, TLS 1.2 and 1.3. Credentials are written only after the handshake verified the gateway, which
 //! rustls guarantees because application data cannot be sent before then.
 
 use std::sync::Arc;
 
-use rustls::client::WebPkiServerVerifier;
+use rustls::ClientConfig;
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-use rustls::{ClientConfig, RootCertStore};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 use vpn_core::VpnError;
+use vpn_trust::{TrustStore, server_verifier};
 
 use crate::config::FortiSslConfig;
 
@@ -29,32 +29,27 @@ pub(crate) fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
-/// Builds the client configuration: `ca` as the only roots, standard hostname
+/// Builds the client configuration: `trust` as the only roots, standard hostname
 /// verification, TLS 1.3 and 1.2, and the optional client certificate.
 pub(crate) fn client_config(
-    ca: &[CertificateDer<'static>],
+    trust: TrustStore,
     client: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>,
 ) -> Result<Arc<ClientConfig>, VpnError> {
     let provider = provider();
-    let mut roots = RootCertStore::empty();
-    for cert in ca {
-        roots
-            .add(cert.clone())
-            .map_err(|e| VpnError::Config(format!("ca certificate unusable: {e}")))?;
-    }
-    let verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
-        .build()
-        .map_err(|e| VpnError::Config(format!("tls verifier: {e}")))?;
+    let verifier = server_verifier(Arc::new(trust), provider.clone());
     let builder = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
         .map_err(|e| VpnError::Config(format!("tls: {e}")))?
-        .with_webpki_verifier(verifier);
-    let cfg = match client {
+        .dangerous()
+        .with_custom_certificate_verifier(verifier);
+    let mut cfg = match client {
         Some((chain, key)) => builder
             .with_client_auth_cert(chain, key)
             .map_err(|e| VpnError::Config(format!("client certificate or key: {e}")))?,
         None => builder.with_no_client_auth(),
     };
+    // Every connection verifies the gateway's certificate.
+    cfg.resumption = rustls::client::Resumption::disabled();
     Ok(Arc::new(cfg))
 }
 
@@ -84,7 +79,7 @@ impl Endpoint {
     /// Validates `config` and prepares the TLS configuration.
     pub(crate) fn new(config: &FortiSslConfig) -> Result<Self, VpnError> {
         config.validate()?;
-        let ca = crate::config::parse_certs(&config.ca_pem, "ca")?;
+        let ca = crate::config::parse_ca(&config.ca_pem)?;
         let client = config
             .client_certificate
             .as_ref()
@@ -108,13 +103,12 @@ impl Endpoint {
             port: config.gateway.port,
             server_name,
             authority,
-            tls: client_config(&ca, client)?,
+            tls: client_config(ca, client)?,
             strict: false,
         })
     }
 
     pub(crate) fn require_fresh_tls(&mut self) {
-        Arc::make_mut(&mut self.tls).resumption = rustls::client::Resumption::disabled();
         self.strict = true;
     }
 
@@ -128,7 +122,7 @@ impl Endpoint {
             .await
             .map_err(|e| {
                 if self.strict && !is_transport_loss(&e) {
-                    VpnError::Rejected(format!("gateway TLS refused: {e}"))
+                    VpnError::Rejected(format!("gateway TLS refused: {}", error_text(&e)))
                 } else {
                     classify_tls_error(e)
                 }
@@ -143,7 +137,15 @@ pub(crate) fn is_transport_loss(e: &std::io::Error) -> bool {
     use std::io::ErrorKind::*;
     matches!(
         e.kind(),
-        UnexpectedEof | ConnectionReset | ConnectionAborted | BrokenPipe | TimedOut | NotConnected
+        UnexpectedEof
+            | ConnectionReset
+            | ConnectionAborted
+            | BrokenPipe
+            | TimedOut
+            | NotConnected
+            | HostUnreachable
+            | NetworkUnreachable
+            | NetworkDown
     )
 }
 
@@ -165,6 +167,11 @@ pub(crate) fn is_unauthenticated_record(e: &std::io::Error) -> bool {
         })
 }
 
+/// rustls' error text can echo names from the gateway's certificate.
+fn error_text(e: &std::io::Error) -> String {
+    vpn_core::sanitize_text(e.to_string().as_bytes(), 300)
+}
+
 /// A certificate failure is a policy refusal that a retry cannot fix; everything else
 /// (resets, protocol errors) may be transient.
 fn classify_tls_error(e: std::io::Error) -> VpnError {
@@ -178,9 +185,9 @@ fn classify_tls_error(e: std::io::Error) -> VpnError {
             )
         });
     if certificate {
-        VpnError::Rejected(format!("gateway certificate refused: {e}"))
+        VpnError::Rejected(format!("gateway certificate refused: {}", error_text(&e)))
     } else {
-        VpnError::Handshake(format!("tls: {e}"))
+        VpnError::Handshake(format!("tls: {}", error_text(&e)))
     }
 }
 
@@ -194,6 +201,33 @@ mod tests {
 
     fn tls(error: rustls::Error) -> Error {
         Error::new(ErrorKind::InvalidData, error)
+    }
+
+    #[test]
+    fn no_connection_resumes_an_earlier_one() {
+        let ca = vpn_trust::testing::expired_ca();
+        let trust = TrustStore::from_pem(&ca.pem()).unwrap();
+        let config = client_config(trust, None).unwrap();
+        assert_eq!(
+            format!("{:?}", config.resumption),
+            format!("{:?}", rustls::client::Resumption::disabled())
+        );
+    }
+
+    #[test]
+    fn names_from_a_certificate_cannot_forge_terminal_or_log_lines() {
+        let presented = vec!["\u{1b}[2Jevil\nerror: forged".to_owned(); 50];
+        let e = classify_tls_error(tls(rustls::Error::InvalidCertificate(
+            CertificateError::NotValidForNameContext {
+                expected: ServerName::try_from("vpn.test").unwrap(),
+                presented,
+            },
+        )));
+        let VpnError::Rejected(text) = e else {
+            panic!("{e:?}")
+        };
+        assert!(!text.chars().any(char::is_control), "{text:?}");
+        assert!(text.len() < 400, "{}", text.len());
     }
 
     #[test]

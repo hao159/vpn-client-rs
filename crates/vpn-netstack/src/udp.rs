@@ -14,12 +14,22 @@ use crate::config::NetStackConfig;
 use crate::error::NetStackError;
 use crate::stack::{NetStack, Shared};
 
-/// Maximum datagrams buffered per direction on one UDP socket.
+/// Datagrams that wait on one UDP socket to be sent. A sender waits for a free place.
 ///
 /// Because smoltcp stores payloads in a contiguous byte ring buffer that inserts wrap
 /// padding when a datagram does not fit at the tail, eight is an upper bound rather than
 /// a guaranteed usable queue depth for mixed-size datagrams.
-pub(crate) const UDP_MAX_DATAGRAMS: usize = 8;
+pub(crate) const UDP_TX_DATAGRAMS: usize = 8;
+
+/// Datagrams that wait on one UDP socket to be read; a new one is lost when all places are
+/// taken. It holds several batches of the stack, because a tunnel over TCP delivers in
+/// bursts.
+pub(crate) const UDP_RX_DATAGRAMS: usize = 256;
+
+/// Bytes for received datagrams on one UDP socket, for a tunnel with a large MTU, which a
+/// server can choose. A batch of the stack fits at an MTU of 9000. The memory is used once
+/// filled, and kept until the socket closes.
+pub(crate) const UDP_RX_BYTES: usize = 600 * 1024;
 
 /// IPv4 (20 B) + UDP (8 B) header overhead.
 const IPV4_UDP_OVERHEAD: usize = 28;
@@ -61,11 +71,6 @@ fn resolve_bind_addr(
         .find(|ip| ip.is_ipv4() == requested.is_ipv4())
         .ok_or(NetStackError::AddressFamily(requested))?;
 
-    if configured.is_unspecified() {
-        return Err(NetStackError::InvalidAddress(format!(
-            "stack has no concrete local address for {requested}"
-        )));
-    }
     let requested_ip = requested.ip();
     if !requested_ip.is_unspecified() && requested_ip != configured {
         return Err(NetStackError::InvalidAddress(format!(
@@ -112,15 +117,15 @@ impl NetStack {
                 return Err(NetStackError::AddressInUse(resolved));
             };
             let bound = SocketAddr::new(resolved.ip(), port);
-            let payload_bytes = UDP_MAX_DATAGRAMS * max_payload;
-            let rx_buf = udp::PacketBuffer::new(
-                vec![udp::PacketMetadata::EMPTY; UDP_MAX_DATAGRAMS],
-                vec![0u8; payload_bytes],
-            );
-            let tx_buf = udp::PacketBuffer::new(
-                vec![udp::PacketMetadata::EMPTY; UDP_MAX_DATAGRAMS],
-                vec![0u8; payload_bytes],
-            );
+            let buffer = |datagrams: usize, bytes: usize| {
+                udp::PacketBuffer::new(
+                    vec![udp::PacketMetadata::EMPTY; datagrams],
+                    vec![0u8; bytes],
+                )
+            };
+            let rx_bytes = (UDP_RX_DATAGRAMS * max_payload).min(UDP_RX_BYTES);
+            let rx_buf = buffer(UDP_RX_DATAGRAMS, rx_bytes);
+            let tx_buf = buffer(UDP_TX_DATAGRAMS, UDP_TX_DATAGRAMS * max_payload);
             let mut socket = udp::Socket::new(rx_buf, tx_buf);
             socket
                 .bind(IpListenEndpoint {

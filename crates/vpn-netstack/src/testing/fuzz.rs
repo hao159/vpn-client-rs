@@ -17,13 +17,13 @@ use ipnet::IpNet;
 use smoltcp::phy::ChecksumCapabilities;
 use smoltcp::time::{Duration as SmolDuration, Instant};
 use smoltcp::wire::{
-    Icmpv4Packet, Icmpv4Repr, Icmpv6Packet, Icmpv6Repr, IpAddress, IpProtocol, IpRepr, TcpControl,
-    TcpPacket, TcpRepr, TcpSeqNumber, UdpPacket, UdpRepr,
+    Icmpv4Packet, Icmpv4Repr, Icmpv6Packet, Icmpv6Repr, IpAddress, IpProtocol, IpRepr, Ipv4Packet,
+    TcpControl, TcpPacket, TcpRepr, TcpSeqNumber, UdpPacket, UdpRepr,
 };
 use tokio::sync::mpsc;
 
 use crate::config::NetStackConfig;
-use crate::ports::PortAllocator;
+use crate::ports::PortTable;
 use crate::stack::{MIN_POLL, NetStack, new_shared, poll_step};
 use crate::tcp::{TcpListener, TcpStream};
 use crate::udp::UdpSocket;
@@ -81,6 +81,8 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
         frame(&passive_connection(peer_v6, own_v6)),
         frame(&[udp_packet(peer_v4, own_v4, b"query")]),
         frame(&[udp_packet(peer_v6, own_v6, b"query")]),
+        frame(&fragments_v4(&udp_packet(peer_v4, own_v4, &[b'q'; 64]))),
+        frame(&fragments_v6(&udp_packet(peer_v6, own_v6, &[b'q'; 64]))),
         frame(&[icmpv4_echo(PEER_V4, OWN_V4)]),
         frame(&[icmpv6_echo(PEER_V6, OWN_V6)]),
     ];
@@ -120,8 +122,8 @@ impl Harness {
         };
         config.validate().expect("fixed config is valid");
         let (packets, engine) = vpn_core::packet_channel(vpn_core::DEFAULT_PACKET_CAPACITY);
-        let shared = new_shared(config, packets.tx, None, RANDOM_SEED, START);
-        shared.lock().ports = PortAllocator::with_start(CONNECT_PORT);
+        let shared = new_shared(config, packets.tx, None, || RANDOM_SEED, START);
+        shared.lock().ports = PortTable::drawing(|| CONNECT_PORT);
         let stack = NetStack::without_task(shared);
 
         let listener =
@@ -157,7 +159,7 @@ impl Harness {
                 .shared
                 .lock()
                 .device
-                .push_inbound(Bytes::copy_from_slice(packet));
+                .push_inbound(Bytes::copy_from_slice(packet), self.clock);
         }
         let sent = self.poll().1;
         self.clock += STEP;
@@ -382,6 +384,32 @@ fn udp_packet(src: IpAddress, dst: IpAddress, payload: &[u8]) -> Vec<u8> {
             );
         },
     )
+}
+
+/// `packet` in two IPv4 fragments.
+fn fragments_v4(packet: &[u8]) -> [Vec<u8>; 2] {
+    [(0, true, &packet[20..60]), (40, false, &packet[60..])].map(|(offset, more, data)| {
+        let mut out = [&packet[..20], data].concat();
+        let len = u16::try_from(out.len()).expect("small packet");
+        let mut ip = Ipv4Packet::new_unchecked(&mut out[..]);
+        ip.set_total_len(len);
+        ip.set_dont_frag(false);
+        ip.set_more_frags(more);
+        ip.set_frag_offset(offset);
+        ip.fill_checksum();
+        out
+    })
+}
+
+/// `packet` in two IPv6 fragments.
+fn fragments_v6(packet: &[u8]) -> [Vec<u8>; 2] {
+    [(0u8, 1u8, &packet[40..80]), (40, 0, &packet[80..])].map(|(offset, more, data)| {
+        let header = [packet[6], 0, 0, offset | more, 0, 0, 0, 1];
+        let mut out = [&packet[..40], &header, data].concat();
+        out[5] = u8::try_from(out.len() - 40).expect("small packet");
+        out[6] = IpProtocol::Ipv6Frag.into();
+        out
+    })
 }
 
 fn icmpv4_echo(src: Ipv4Addr, dst: Ipv4Addr) -> Vec<u8> {

@@ -38,7 +38,7 @@
 //!   [`ConnectConfig`]; other protocols build their `ConnectConfig` variant directly.
 //! - [`VpnClient::connect`] establishes the tunnel and returns a [`Session`];
 //!   [`VpnClient::connect_rebinding`] also replaces a lost WireGuard, OpenVPN, IPsec,
-//!   certificate-based SSTP or fresh-cookie-enabled CSTP
+//!   certificate-based SSTP, L2TP/IPsec or fresh-cookie-enabled CSTP
 //!   tunnel on the same session. [`ConnectOptions`] carries timeouts, retries, cancellation and the
 //!   [`Prompter`] for interactive authentication.
 //! - A [`Session`] opens [`TcpStream`]s and [`UdpSocket`]s through its tunnel, resolves
@@ -56,6 +56,7 @@
 //! | `fortissl` | no | Fortinet SSL VPN tunnel mode | experimental |
 //! | `anyconnect` | no | IPv4 or dual-stack split CSTP over TLS, caller-authorized cookie | experimental |
 //! | `sstp` | no | SSTP TOML profiles, verified TLS, EAP-TLS 1.3 and IPv4 split routes | experimental |
+//! | `l2tp` | no | L2TP/IPsec library engine: IKEv2 transport mode, PPP EAP-TLS, IPv4 split routes | experimental |
 //! | `mock` | no | In-process mock engine for tests | test surface, no promise |
 //!
 //! [`protocols`] lists the compiled-in engines. The stability classes come from ADR 0009
@@ -100,7 +101,9 @@ pub use error::{DnsError, Error};
 #[cfg(feature = "ipsec")]
 #[doc(hidden)]
 pub use profile::IpsecSection;
-pub use profile::Profile;
+#[cfg(feature = "l2tp")]
+#[doc(hidden)]
+pub use profile::L2tpSection;
 #[cfg(feature = "sstp")]
 #[doc(hidden)]
 pub use profile::SstpSection;
@@ -115,14 +118,16 @@ pub use profile::{OpenVpnSection, UserAuthSection};
 #[cfg(feature = "wireguard")]
 #[doc(hidden)]
 pub use profile::{PeerSection, WireGuardSection};
+pub use profile::{Profile, ProfileReconnect};
 pub use session::Session;
 #[cfg(feature = "anyconnect")]
 pub use vpn_anyconnect::AnyConnectConfig;
 #[cfg(feature = "mock")]
 pub use vpn_core::mock::{MockBehavior, MockEngine, MockPeers};
 pub use vpn_core::{
-    Capabilities, ChannelPrompter, Direction, OperatingMode, OtpMode, PendingPrompt, PromptAnswer,
-    PromptAnswers, PromptId, PromptRequest, Prompter, ProtocolKind, ReconnectPolicy, SessionEvent,
+    Capabilities, ChannelPrompter, Direction, LegacyMechanism, OperatingMode, OtpMode,
+    PendingPrompt, PromptAnswer, PromptAnswers, PromptId, PromptRequest, Prompter, ProtocolKind,
+    ReconnectPolicy, RecoveryPolicy, RecoveryStop, SecurityPolicy, SecurityWarning, SessionEvent,
     SessionId, SessionState, TunnelConfig, prompt_channel, sanitize_text,
 };
 #[cfg(feature = "fortissl")]
@@ -131,7 +136,12 @@ pub use vpn_fortissl::{
     FortiSslCookie, Gateway as FortiSslGateway,
 };
 #[cfg(feature = "ipsec")]
-pub use vpn_ipsec::{EapPassword, IpsecConfig};
+pub use vpn_ipsec::{
+    EapPassword, EapTls as IpsecEapTls, EapTlsServer as IpsecEapTlsServer, IkePresharedKey,
+    IpsecConfig,
+};
+#[cfg(feature = "l2tp")]
+pub use vpn_ipsec::{IkeVersion, L2tpConfig, L2tpEapTls, L2tpGateway, L2tpPppAuth};
 #[cfg(feature = "l2tp-lab")]
 #[doc(hidden)]
 pub use vpn_ipsec::{L2tpLabAuth, L2tpLabGateway};
@@ -140,6 +150,8 @@ pub use vpn_netstack::{TcpStream, UdpSocket};
 pub use vpn_openvpn::{
     ClientCert, ClientKey, ControlAuthConfig, OpenVpnConfig, StaticKey, TlsAuthDigest, UserAuth,
 };
+#[cfg(any(feature = "sstp", feature = "l2tp"))]
+pub use vpn_ppp_eap::ChapCredentials;
 #[cfg(feature = "sstp")]
 pub use vpn_sstp::{EapTls as SstpEapTls, Gateway as SstpGateway, SstpConfig};
 #[cfg(feature = "wireguard")]
@@ -149,7 +161,7 @@ pub use vpn_wireguard::{PeerConfig, PresharedKey, PrivateKey, PublicKey, WireGua
 /// `wireguard`), OpenVPN (feature `openvpn`, experimental), IPsec (feature `ipsec`,
 /// experimental), Fortinet SSL VPN (feature `fortissl`, experimental),
 /// IPv4 or dual-stack CSTP (feature `anyconnect`, experimental), SSTP (feature `sstp`, experimental),
-/// then Mock
+/// L2TP/IPsec (feature `l2tp`, experimental), then Mock
 /// (feature `mock`).
 pub fn protocols() -> Vec<Capabilities> {
     Vec::from([
@@ -165,6 +177,8 @@ pub fn protocols() -> Vec<Capabilities> {
         vpn_anyconnect::AnyConnectEngine::static_capabilities(),
         #[cfg(feature = "sstp")]
         vpn_sstp::SstpEngine::static_capabilities(),
+        #[cfg(feature = "l2tp")]
+        vpn_ipsec::L2tpEngine::static_capabilities(),
         #[cfg(feature = "mock")]
         vpn_core::mock::MockEngine::static_capabilities(),
     ])

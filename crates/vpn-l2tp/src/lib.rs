@@ -298,12 +298,18 @@ impl Call {
     /// Borrow the PPP payload only for this local tunnel and session.
     /// Data sequencing/reordering is not implemented in this profile.
     pub fn decode_ppp<'a>(&self, bytes: &'a [u8]) -> Result<&'a [u8], Error> {
+        let ppp = wire::payload(bytes, self.local)?;
         if self.phase != Phase::Ppp {
             return Err(Error::State);
         }
-        wire::payload(bytes, self.local)
+        Ok(ppp)
     }
 }
+
+/// Bytes of the L2TP header on every data message this client sends: flags
+/// and version, tunnel id and session id, with no length, sequence or offset
+/// fields ([Call::encode_ppp]).
+pub const DATA_HEADER_LEN: usize = 6;
 
 #[cfg(test)]
 mod tests;
@@ -318,7 +324,8 @@ pub use ipcp::Ipcp;
 mod ppp;
 #[cfg(feature = "eap-tls")]
 pub use ppp::{
-    PppError, PppFrame, PppLink, PppLinkControl, PppLinkError, PppOptions, PppSetup, Refused,
+    LCP_REPLY_LIMIT, PppError, PppFrame, PppLink, PppLinkControl, PppLinkError, PppOptions,
+    PppSetup, Refused,
 };
 #[cfg(feature = "eap-tls")]
-pub use vpn_ppp_eap::{EapTls, EapTlsPolicy, Gateway};
+pub use vpn_ppp_eap::{ChapCredentials, EapTls, EapTlsPolicy, Gateway, PeerFactory, PppAuth};

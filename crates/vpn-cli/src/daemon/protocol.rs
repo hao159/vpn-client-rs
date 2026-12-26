@@ -33,6 +33,9 @@ pub struct ProfileRef {
     pub profile: String,
     /// Absolute profiles directory, as the client resolved it.
     pub profiles_dir: PathBuf,
+    /// Whether its password files may lie outside `profiles_dir`; read when it connects.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_outside_secrets: bool,
 }
 
 /// A request from a client to the daemon.
@@ -95,6 +98,10 @@ pub struct SessionInfo {
     pub protocol: String,
     /// Why the session failed, once it has; `None` while it is up.
     pub last_error: Option<String>,
+    /// Names of the legacy mechanisms the session has used since it started, as in a
+    /// profile's `allow_legacy`; empty without that opt-in.
+    #[serde(default)]
+    pub legacy_mechanisms: Vec<String>,
 }
 
 /// Which exit code class a daemon error maps to in the CLI.
@@ -429,6 +436,7 @@ mod tests {
         ProfileRef {
             profile: "company".into(),
             profiles_dir: PathBuf::from("/profiles"),
+            allow_outside_secrets: false,
         }
     }
 

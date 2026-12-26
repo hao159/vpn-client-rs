@@ -6,8 +6,52 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.0-beta.1] - 2026-12-25
+
+**This beta has not been independently audited.** Its security reviews were done by AI and do not replace a review by a professional person. Do not protect anything with it that you cannot afford to expose, and report vulnerabilities [privately](https://github.com/hao159/vpn-client-rs/security/policy).
+
+New are L2TP/IPsec, OpenVPN over TCP, a reconnect policy, certificate revocation lists and named opt-ins for old mechanisms. Read "Changed" before you update: it names a breaking change to profiles, and trust and defaults became stricter. On Linux, 11 to 64 sessions at once ran for [24 hours](https://github.com/hao159/vpn-client-rs/blob/v0.2.0-beta.1/plans/reports/261225-0524-stability-24h.md) against stock Debian servers with 70 planned faults, and every lost tunnel came back. The first entry under "Fixed" was made after that run.
+
+Known limits:
+
+- macOS and Windows are tested in CI only, not on real machines.
+- A beta carries no API promise. Every protocol except WireGuard is experimental. Fortinet SSL VPN was never tested against a gateway, and AnyConnect needs a cookie from another client and has no DTLS.
+- Uploads over WireGuard, OpenVPN over UDP and IPsec reach 30 to 60 % of the stock clients' rate on a path that loses packets.
+- A TCP stream whose application resumes reading after minutes can wait up to two more minutes before all data flows again, because the peer has slowed its retransmissions.
+- Without a revocation list from the application, no certificate is checked for revocation, and nothing says so.
+- IPsec, L2TP, SSTP and OpenVPN carry only IPv4 inside the tunnel.
+
+Distributed as a git tag and a GitHub pre-release only; nothing is published to crates.io.
+
 ### Added
 
+- `vpn-core`: `SecurityPolicy`, `LegacyMechanism` and `SessionEvent::SecurityWarning`. A connection refuses mechanisms with a known weakness unless its own policy (`allow_legacy` in a profile) names them; nothing falls back, and the session reports each one when it is used, also when the attempt then fails; `legacy_mechanisms()` and `vpn-client status` list them ([ADR 0013](docs/adr/0013-secure-by-default-compatibility-by-opt-in.md)).
+- OpenVPN opt-ins `openvpn-tls12-without-ems` and `openvpn-tls1-prf-data-keys`, separately, for servers such as RouterOS.
+- IKEv2: EAP-TLS, and mutual pre-shared keys as the opt-in `ike-preshared-key`.
+- SSTP and L2TP: PPP MS-CHAPv2 as the opt-in `ppp-mschapv2`. SSTP crypto binding stays required.
+- L2TP/IPsec works through address translation, has TOML profiles, and can use IKEv1 main mode with a pre-shared key as the opt-in `ikev1`.
+- MikroTik RouterOS 7.24.8 lab: WireGuard, OpenVPN, IKEv2, SSTP and L2TP/IPsec carry traffic ([report](docs/reports/interop-routeros-2026-12.md)).
+
+- `SessionOptions::accept_new_tunnel_config` (`accept_new_address` in a profile), off by default: a reconnecting session takes the new address, routes, DNS servers and MTU of a server with an address pool, and announces the old and the new configuration with `SessionEvent::TunnelConfigChanged` ([ADR 0004 amendment](docs/adr/0004-engine-contract.md#amendment-2026-12-22-a-reconnect-may-take-a-new-configuration)).
+- OpenVPN over TCP: a remote written `tcp://host:port`, also imported from an `.ovpn` file. UDP stays the default, and the client never changes the transport by itself ([ADR 0006 amendment](docs/adr/0006-openvpn-rust-native.md#amendment-2026-12-22-tcp-transport)).
+- `VpnClient::connect_with_recovery` and `RecoveryPolicy`, or a `[reconnect]` table in a profile: reconnecting with limits on attempts and time, backoff with jitter, and events that name each loss, failed attempt and reason for stopping. It is opt-in and never retries refused credentials, failed certificate checks or policy refusals. New errors: `VpnError::ServerClosed` and `VpnError::AuthenticationFailed` ([ADR 0004 amendment](docs/adr/0004-engine-contract.md#amendment-2026-12-22-a-policy-for-recoveries)).
+- Certificate revocation from supplied CRLs, for every verified peer certificate. `X509 CRL` blocks in a `ca_pem` or in a profile's CA file are enforced; `Gateway::with_crls` (SSTP, and EAP-TLS in SSTP, L2TP and IKEv2) and `AnyConnectConfig::with_crls` take DER lists. With a list, a certificate that is revoked, of unknown status or covered only by an expired list is refused. Nothing is fetched ([ADR 0014](docs/adr/0014-certificate-revocation-by-supplied-crls.md)).
+
+- `Profile::allow_outside_secrets`, and `--allow-outside-secrets` of `vpn-client connect` and `proxy`.
+
+### Changed
+
+- **Breaking:** a profile's `password_file`, `psk_file` and `ppp_password_file` must lie inside the profiles directory, without `..`, unless the caller allows other places. A profile from someone else could name any file of the user and have it sent to its server.
+- IKEv2: a gateway that does not answer the password in time is a failed attempt that is retried, unless `push_wait` or a one-time code is set. A short network failure ended the session for good. Set `push_wait` for a gateway that sends push approvals, or it may send one for each attempt.
+- A UDP socket inside a tunnel holds 256 received datagrams instead of 8. Bursts, which every tunnel over TCP delivers, lost datagrams before the application could read them.
+- A CA certificate that has expired or is not valid yet no longer verifies a server, in any protocol. It was accepted before, because the trust anchor carries no validity. Other certificates in the same CA file still work.
+- With an IKE pre-shared key the client no longer sends `INITIAL_CONTACT`, which could end the session of another client that uses the same key.
+- `ike-rsa-sha1-auth` together with a pre-shared key is a configuration error.
+- IKEv2 offers AES-CBC with HMAC-SHA2 after AES-GCM by default. `fortigate_compat` now only allows an RSA-SHA1 gateway signature.
+
+### Added (interop labs)
+
+- Debian lab: stock strongSwan, Libreswan, OpenVPN, WireGuard, SoftEther, ocserv and xl2tpd with pppd, one server per host, each proven with its stock client first (`scripts/interop/debian-lab`, `crates/vpn-client/tests/debian_lab.rs`). RouterOS 6.49 joins the RouterOS lab (`lab.sh provision v6`, `routeros6_lab.rs`).
 - Desktop stock peers: the macOS and Windows clients against stock OpenVPN 2.6.14 and strongSwan 6.0.1 in a Debian guest under QEMU's emulator on the same runner (`scripts/interop/desktop-guest/run.py`, workflow `desktop-stock-peer.yml`). Echo, tunnel DNS and a rebind pass for each protocol, each confirmed against the peer's logs, SA list or DNS counters ([report](docs/reports/interop-desktop-stock-peer.md)).
 - NAT lab: IKEv2 (`run-m3.sh nat`) and WireGuard (`run-nat-wireguard.sh`) through a masquerading Linux router in Docker. strongSwan sees the stock control and the Rust client only at the router's translated tuple, matched against the router's `conntrack` table. WireGuard keeps its session and its original TCP stream when the router changes the client's outside address and port ([report](docs/reports/interop-nat-lab.md)). `netstack-peer` gains `-listen`.
 - WireGuard loopback: a peer process restart case (`run-loopback.sh restart|daemon-restart`, also in the daemon workflow). The CLI session re-handshakes with the restarted peer within the failed-rekey window, stays connected with the same session ID, and a new echo passes through the original listener ([CI](docs/reports/ci-matrix-2026-12.md#linux-peer-process-restart)). `netstack-peer` gains `-state-file` and `-resume`.
@@ -18,6 +62,33 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- TCP inside a tunnel: a stream that the application did not read from for more than two minutes could be reset although the peer answered every probe. The answers can lie outside the receive window, where smoltcp's timeout does not count them. In a test with 40 paused streams at a time, about one in seven was lost. A silent peer is still given up after 130 s ([ADR 0003](docs/adr/0003-smoltcp-userspace-stack.md#consequences)).
+- L2TP over IKEv2: a gateway may rekey the ESP SA with wider traffic selectors, as strongSwan does with those of its configuration. The client narrows them to its one UDP flow; behind an address translation it still refuses a range of addresses. It refused before, so the tunnel was lost and reconnected about every 66 minutes.
+- OpenVPN: when the server gives a session up because its renegotiation got no answer, the client notices and reconnects. It used the old key for up to an hour before, then passed no traffic for a minute. A forged packet cannot end the tunnel this way, and does not make the client send its password again.
+- OpenVPN over UDP: the client tells the server when it gives up a tunnel, so the server can assign the same address again.
+- OpenVPN: a server that sends data after it closed TLS no longer keeps the client in an endless loop.
+- TCP inside a tunnel: every connection has its own random source port and a sequence number from its own random seed. A host in the tunnel could compute those of later connections from three earlier ones.
+- A multicast, broadcast or unspecified tunnel address from a server is refused. It panicked the client.
+- IKEv1: a gateway that names an extreme lifetime no longer panics the driver.
+- IKEv2: a replaced ESP SA stops receiving after its lifetime also when the gateway never deletes it.
+- Held packet fragments no longer keep the whole read buffer they came in.
+- OpenVPN logs only the first malformed push reply as a warning, and AnyConnect and SSTP report dropped packets once a second instead of one event for each.
+- Fortinet SSL VPN: every connection verifies the gateway's certificate again; TLS sessions are not resumed. Names from a certificate are shortened and stripped of control characters in errors.
+- A CA bundle with a PEM block that is no certificate, list, key or parameter set is refused, and so is one with Base64 lines outside a complete block. A revocation list with a damaged marker or under another label was ignored without a word. The same holds for DER or UTF-16 data beside PEM blocks, and for a list beside the client certificate of OpenVPN and Fortinet SSL VPN.
+- OpenVPN: a restart notice during the setup is a failed attempt and not a refusal.
+- IKEv2: a certificate check that failed, or a refusal, in two of the three tries of a connect is a failed authentication, also when the third try ends otherwise or the gateway answers no more, as strongSwan does with five half-open handshakes. A recovery would have retried it.
+- SSTP: an HTTP 502, 503 or 504, which a front end sends while the service behind it starts, is a failed attempt and not a refusal.
+- OpenVPN: a server that sends its reset before it acknowledges the client's, as RouterOS does, no longer waits for a retransmission.
+- Fragmented packets inside a tunnel now arrive. A sender fragments there once a gateway has told it that the path is narrower than the tunnel MTU, and the userspace stack dropped every such IPv4 and IPv6 fragment without a sign. With IPsec this lost all large UDP datagrams from the network behind the gateway.
+- SSTP: a TLS error of the authentication server inside EAP-TLS is reported as such and is final. It was blamed on the gateway, and a malformed record was retried as if the connection had been damaged. Names from a certificate are shortened and stripped of control characters in errors.
+- AnyConnect: an IPv6 packet in an IPv4-only tunnel is dropped. It ended the session, and a Linux gateway sends one by itself as soon as its tunnel device is up.
+- OpenVPN: a server that pushes no `peer-id`, such as SoftEther, works. Its data channel uses the older `P_DATA_V1` packets, as the stock client does.
+- SSTP: a TLS refusal names its reason, for example a gateway such as RouterOS 6 that has no AES-GCM cipher suite.
+- L2TP: a message for an earlier tunnel from the same address, which RouterOS sends after its IPsec SAs are gone, no longer ends every reconnect attempt.
+- L2TP: one lost packet no longer ends a connect. The last message of an IKEv1 quick mode is repeated until the gateway uses the new SAs, and a PPP request the gateway repeats under a new identifier is acknowledged again.
+- OpenVPN: a server that acknowledges the client's reset in a separate packet no longer hangs the connect.
+- SSTP: a server without EAP is refused with that reason. A Terminate-Request is acknowledged.
+- EAP-TLS: the TLS message length may be repeated in every fragment, as FreeRADIUS sends it.
 - `desktop-stock-peer.py` builds each test suite with its protocol feature; before, cargo refused to build it. On failure it now shows the panic message and both sides of an assertion.
 - `vpn-sstp`: a TLS record injected on-path after the TLS handshake but before the tunnel was up (during the HTTP exchange or PPP negotiation) ended a managed SSTP attempt as `Rejected`, so the session failed instead of retrying. That attempt now fails as an interruption and is retried, as on an established tunnel. A TLS alert, a certificate failure and failures during the TLS handshake itself still end the session. FortiSSL already retried in this window; a test now covers its tunnel upgrade and PPP negotiation.
 
@@ -107,5 +178,6 @@ First release. WireGuard is the default feature of `vpn-client-rs` and carries t
 - `vpn-cli`: an import refusal never quotes an unrecognized directive made only of hex digits, which could be a line of a static key pasted without its header.
 - `vpn-cli`: `profiles import` checks an existing profiles directory's owner and mode with the rule and message the profile loader uses, and refuses before writing, instead of reporting success for a profile that `connect` then refuses.
 
-[Unreleased]: https://github.com/hao159/vpn-client-rs/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/hao159/vpn-client-rs/compare/v0.2.0-beta.1...HEAD
+[0.2.0-beta.1]: https://github.com/hao159/vpn-client-rs/compare/v0.1.0...v0.2.0-beta.1
 [0.1.0]: https://github.com/hao159/vpn-client-rs/releases/tag/v0.1.0

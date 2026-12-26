@@ -12,6 +12,8 @@ use tokio::time::Instant;
 
 use super::*;
 use crate::auth::METHOD_DIGITAL_SIGNATURE;
+use vpn_ppp_eap::testing::EapTlsServer;
+
 use crate::cbc_hmac::{ENCR_AES_CBC, Integ};
 use crate::config::tests::config;
 use crate::eap::test_server::EapServer;
@@ -22,6 +24,9 @@ use crate::testing::in_flight::Link;
 use crate::verifier::tests::{GATEWAY, Leaf, TestCa};
 use crate::wire::{Proposal, Transform, payload_type, protocol, transform_type};
 
+mod client_auth;
+#[cfg(feature = "l2tp")]
+pub(crate) mod l2tp_peer;
 #[cfg(feature = "l2tp")]
 mod transport_child;
 mod transport_review;
@@ -32,6 +37,35 @@ pub(crate) const ASSIGNED: Ipv4Addr = Ipv4Addr::new(10, 209, 0, 2);
 
 /// Builds a replacement EAP request from the identifier of the response it answers.
 type MakeEap = fn(u8) -> Vec<u8>;
+
+/// The gateway's side of the client's EAP method.
+enum EapSide {
+    Mschapv2(Box<EapServer>),
+    Tls(Box<EapTlsServer>),
+}
+
+impl EapSide {
+    fn start(&mut self) -> Vec<u8> {
+        match self {
+            Self::Mschapv2(s) => s.start(),
+            Self::Tls(s) => s.start(),
+        }
+    }
+
+    fn handle(&mut self, response: &[u8]) -> Vec<u8> {
+        match self {
+            Self::Mschapv2(s) => s.handle(response),
+            Self::Tls(s) => s.handle(response),
+        }
+    }
+
+    fn msk(&self) -> Option<Vec<u8>> {
+        match self {
+            Self::Mschapv2(s) => s.msk().map(|m| m.to_vec()),
+            Self::Tls(s) => s.msk(),
+        }
+    }
+}
 
 /// The gateway's AUTH in the first IKE_AUTH response.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -67,6 +101,14 @@ struct Fragmenting {
 /// How the in-test gateway behaves.
 #[derive(Clone, Default)]
 pub(crate) struct Behaviour {
+    /// Authenticate clients with EAP-TLS over a connection of this server.
+    eap_tls: Option<fn() -> rustls::ServerConnection>,
+    /// Start with EAP-MSCHAPv2 and switch to EAP-TLS when the client asks for it.
+    other_eap_method_first: bool,
+    /// Authenticate both sides with this pre-shared key.
+    psk: Option<&'static str>,
+    /// Name another gateway in the IDr of a pre-shared key exchange.
+    psk_other_idr: bool,
     /// Explicitly opt the in-memory responder into the review-only L2TP child.
     transport: Option<transport_review::Reply>,
     /// Record IKE_SA_INIT datagrams with the actual UDP endpoints for NAT-D checks.
@@ -75,7 +117,7 @@ pub(crate) struct Behaviour {
     /// then its own address.
     natd: Option<(SocketAddr, SocketAddr)>,
     /// On loopback, answer with NAT detection for the addresses actually seen: no translation.
-    natd_untranslated: bool,
+    pub(crate) natd_untranslated: bool,
     /// Demand a COOKIE before answering.
     cookie: bool,
     /// Answer INVALID_KE_PAYLOAD unless the KE uses this group.
@@ -96,6 +138,8 @@ pub(crate) struct Behaviour {
     first_auth_notify: Option<u16>,
     /// Never answer IKE_AUTH on the first IKE SA, as after a forged IKE_SA_INIT reply.
     silent_first_sa: bool,
+    /// Answer only this many IKE_SA_INIT requests, as a gateway that limits half-open SAs.
+    init_answers: Option<usize>,
     /// Offer only an IPv6 TSr, which the engine cannot route.
     pub(crate) tsr_ipv6_only: bool,
     /// Replace the gateway's n-th EAP request (0-based) with `f(id)`, where `id` is the
@@ -117,7 +161,9 @@ pub(crate) struct Behaviour {
     pub(crate) hold_verdict: Option<Duration>,
     /// Answer every IKE_SA_INIT with INVALID_KE_PAYLOAD naming this raw group number.
     invalid_ke_raw: Option<u16>,
-    /// Accept only AES-256-CBC with this integrity (proposal 2 of a compat offer), as a
+    /// ... but the first so many as usual.
+    invalid_ke_after: usize,
+    /// Accept only AES-256-CBC with this integrity (proposal 2 of our offer), as a
     /// FortiGate whose policy has no AES-GCM; refuse other offers with
     /// NO_PROPOSAL_CHOSEN.
     pub(crate) cbc_only: Option<Integ>,
@@ -144,8 +190,9 @@ struct Sa {
     init_response: Vec<u8>,
     keys: IkeKeys,
     crypto: IkeSaCrypto,
-    eap: EapServer,
+    eap: EapSide,
     idi: Option<Identification>,
+    initial_contact: bool,
     child_spi_i: Option<Vec<u8>>,
     leaf_forged: bool,
     eap_requests: usize,
@@ -160,7 +207,7 @@ impl Behaviour {
     }
 }
 
-/// The proposal number a compat offer gives `cipher`.
+/// The proposal number our offer gives `cipher`.
 fn proposal_number(cipher: Cipher) -> u8 {
     match cipher {
         Cipher::Gcm { .. } => 1,
@@ -306,6 +353,9 @@ impl Gateway {
             Err(_) => return Vec::new(),
         };
         if h.exchange == exchange::IKE_SA_INIT {
+            if self.b.init_answers == Some(self.init_count) {
+                return Vec::new();
+            }
             self.init(&h, &payloads, msg)
         } else {
             let mut out: Vec<Vec<u8>> = self.auth(&h, msg).into_iter().collect();
@@ -380,7 +430,9 @@ impl Gateway {
                 ))],
             )];
         }
-        if let Some(raw) = self.b.invalid_ke_raw {
+        if let Some(raw) = self.b.invalid_ke_raw
+            && self.init_count >= self.b.invalid_ke_after
+        {
             return vec![Self::plain(
                 h,
                 [0; 8],
@@ -480,6 +532,14 @@ impl Gateway {
         if self.b.corrupt_authenticator {
             eap = eap.corrupt_authenticator();
         }
+        let eap = match self.b.eap_tls {
+            Some(connection) => {
+                let mut server = EapTlsServer::new(connection());
+                server.other_method_first = self.b.other_eap_method_first;
+                EapSide::Tls(Box::new(server))
+            }
+            None => EapSide::Mschapv2(Box::new(eap)),
+        };
         self.sa = Some(Sa {
             cipher,
             spi_i: h.spi_i,
@@ -493,6 +553,7 @@ impl Gateway {
             crypto,
             eap,
             idi: None,
+            initial_contact: false,
             child_spi_i: None,
             leaf_forged: (self.b.forge_first_auth || self.b.misname_first_auth)
                 && self.init_count == 1,
@@ -582,8 +643,22 @@ impl Gateway {
                     .unwrap(),
             );
         }
-        let reply: Vec<Payload> = if let Some(Payload::IdI(idi)) =
-            payloads.iter().find(|p| matches!(p, Payload::IdI(_)))
+        sa.initial_contact |= payloads
+            .iter()
+            .any(|p| matches!(p, Payload::Notify(n) if n.kind == notify::INITIAL_CONTACT));
+        if self.b.psk.is_some() {
+            sa.idi = payloads.iter().find_map(|p| match p {
+                Payload::IdI(id) => Some(id.clone()),
+                _ => None,
+            });
+            sa.child_spi_i = payloads.iter().find_map(|p| match p {
+                Payload::Sa(props) => Some(props[0].spi.clone()),
+                _ => None,
+            });
+        }
+        let reply: Vec<Payload> = if let Some(Payload::IdI(idi)) = payloads
+            .iter()
+            .find(|p| self.b.psk.is_none() && matches!(p, Payload::IdI(_)))
         {
             // First IKE_AUTH: identities, CERT, AUTH and the first EAP request.
             sa.idi = Some(idi.clone());
@@ -639,9 +714,12 @@ impl Gateway {
         } else if let Some(Payload::Auth { data, .. }) =
             payloads.iter().find(|p| matches!(p, Payload::Auth { .. }))
         {
-            let msk = sa.eap.msk().expect("EAP finished before AUTH");
+            let msk = match self.b.psk {
+                Some(psk) => psk.as_bytes().to_vec(),
+                None => sa.eap.msk().expect("EAP finished before AUTH"),
+            };
             let idi = sa.idi.clone().unwrap();
-            let expected = auth::msk_auth(
+            let expected = auth::shared_key_auth(
                 sa.prf,
                 &msk,
                 &auth::signed_octets(sa.prf, &sa.init_request, &sa.nr, &sa.keys.sk_pi, &idi),
@@ -654,8 +732,13 @@ impl Gateway {
             } else if let Some(kind) = self.b.final_notify {
                 vec![Payload::Notify(Notify::new(kind, vec![]))]
             } else {
-                let idr = GatewayId::parse(GATEWAY).unwrap().idr();
-                let mut ours = auth::msk_auth(
+                let name = if self.b.psk_other_idr {
+                    "other.example"
+                } else {
+                    GATEWAY
+                };
+                let idr = GatewayId::parse(name).unwrap().idr();
+                let mut ours = auth::shared_key_auth(
                     sa.prf,
                     &msk,
                     &auth::signed_octets(sa.prf, &sa.init_response, &sa.ni, &sa.keys.sk_pr, &idr),
@@ -676,6 +759,9 @@ impl Gateway {
                     end: IpAddr::V4(a),
                 };
                 let mut reply = Vec::new();
+                if self.b.psk.is_some() {
+                    reply.push(Payload::IdR(idr));
+                }
                 if let Some(secs) = self.b.auth_lifetime_first_sa
                     && self.init_count == 1
                 {
@@ -793,16 +879,58 @@ impl Gateway {
     }
 }
 
+/// What the scripted gateway does with the datagrams that are not IKE.
+pub(crate) trait DataPeer: Send + 'static {
+    /// Called after each IKE message the gateway handled.
+    fn after_ike(&mut self, _gw: &mut Gateway) {}
+
+    /// Whether to drop this datagram unread; `ike_sa_init` tells a new IKE_SA_INIT.
+    fn drops(&mut self, _ike_sa_init: bool) -> bool {
+        false
+    }
+
+    /// The answer to a non-IKE datagram, if any.
+    fn on_datagram(&mut self, gw: &mut Gateway, datagram: &[u8]) -> Option<Vec<u8>>;
+
+    /// The next datagram the peer sends of its own accord.
+    fn outbound(&mut self) -> impl std::future::Future<Output = Vec<u8>> + Send {
+        std::future::pending()
+    }
+}
+
+/// The tunnel-mode default: ESP packets are echoed once the child SA exists.
+struct Echo;
+
+impl DataPeer for Echo {
+    fn on_datagram(&mut self, gw: &mut Gateway, datagram: &[u8]) -> Option<Vec<u8>> {
+        gw.esp_echo(datagram)
+    }
+}
+
 /// Runs the gateway on a loopback socket; returns its address and a handle that yields
 /// the gateway after the test. ESP packets are echoed once the child SA exists.
 pub(crate) async fn serve(
-    mut gw: Gateway,
+    gw: Gateway,
 ) -> (
     SocketAddr,
     tokio::task::JoinHandle<Gateway>,
     tokio::sync::oneshot::Sender<()>,
 ) {
-    let socket = std::sync::Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    serve_with(gw, socket, Echo)
+}
+
+/// [`serve`] on `socket`, with `peer` handling the datagrams that are not IKE.
+pub(crate) fn serve_with(
+    mut gw: Gateway,
+    socket: UdpSocket,
+    mut peer: impl DataPeer,
+) -> (
+    SocketAddr,
+    tokio::task::JoinHandle<Gateway>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let socket = std::sync::Arc::new(socket);
     let addr = socket.local_addr().unwrap();
     let (stop_tx, mut stop) = tokio::sync::oneshot::channel::<()>();
     // Virtual time stands still while a datagram between the client and the gateway is in
@@ -811,6 +939,8 @@ pub(crate) async fn serve(
     let task = tokio::spawn(async move {
         let mut buf = vec![0u8; 65_536];
         let mut stopping = false;
+        // Where the client's datagrams last came from, for what the peer sends unasked.
+        let mut client = None;
         loop {
             // After the stop the gateway keeps answering until the socket has been quiet
             // for `QUIET` of real time, so a client's last DELETE, sent just before, is
@@ -833,8 +963,15 @@ pub(crate) async fn serve(
                         Err(e) => panic!("scripted gateway receive: {e}"),
                     };
                     link.gateway_read();
+                    let ike_sa_init = n >= 4
+                        && buf[..4] == [0; 4]
+                        && buf[4..n].get(18) == Some(&exchange::IKE_SA_INIT);
+                    if peer.drops(ike_sa_init) {
+                        continue;
+                    }
+                    client = Some(from);
                     if n < 4 || buf[..4] != [0; 4] {
-                        if let Some(echo) = gw.esp_echo(&buf[..n]) {
+                        if let Some(echo) = peer.on_datagram(&mut gw, &buf[..n]) {
                             send_to(&socket, &link, &echo, from).await;
                         }
                         continue;
@@ -850,6 +987,7 @@ pub(crate) async fn serve(
                         .into_iter()
                         .map(|resp| [&[0u8; 4][..], &resp].concat())
                         .collect();
+                    peer.after_ike(&mut gw);
                     match gw.hold.take() {
                         Some(delay) => {
                             let socket = std::sync::Arc::clone(&socket);
@@ -866,6 +1004,11 @@ pub(crate) async fn serve(
                                 send_to(&socket, &link, &d, from).await;
                             }
                         }
+                    }
+                }
+                out = peer.outbound(), if client.is_some() => {
+                    if let Some(to) = client {
+                        send_to(&socket, &link, &out, to).await;
                     }
                 }
                 _ = &mut stop, if !stopping => stopping = true,
@@ -896,16 +1039,21 @@ struct Outcome {
 }
 
 async fn run_with(b: Behaviour, password: &str) -> Outcome {
+    run_as(b, |cfg| {
+        cfg.eap_password = Some(crate::config::EapPassword::new(password.into()));
+    })
+    .await
+}
+
+/// Runs the handshake as [`IDENTITY`] with the client authentication `client` configures.
+async fn run_as(b: Behaviour, client: impl FnOnce(&mut IpsecConfig)) -> Outcome {
     let ca = TestCa::new("test ca");
-    // A CBC-only gateway is reachable only with the compat offer.
-    let compat = b.cbc_only.is_some();
     let gw = Gateway::new(b, &ca);
     let (addr, task, stop) = serve(gw).await;
     let mut cfg = config(addr, ca.pem.clone());
     cfg.gateway_id = GATEWAY.into();
     cfg.eap_identity = IDENTITY.into();
-    cfg.eap_password = Some(crate::config::EapPassword::new(password.into()));
-    cfg.fortigate_compat = compat;
+    client(&mut cfg);
     // The default 15 s connect timeout minus the engine's margin.
     let start = Instant::now();
     let ex = Exchanger::connect(
@@ -941,14 +1089,14 @@ fn rejected_with(o: &Outcome, needle: &str) {
 
 /// After every attempt failed before the gateway authenticated, the error is retryable
 /// for the session, so a forged refusal cannot end it, and it keeps the last reason.
-fn retryable_before_auth(o: &Outcome, needle: &str) {
+fn unproven_in_every_try(o: &Outcome, needle: &str) {
     match &o.result {
-        Err(VpnError::Handshake(why)) => assert!(
+        Err(VpnError::AuthenticationFailed(why)) => assert!(
             why.contains(needle) && why.contains("before the gateway authenticated"),
             "failed for {why:?}, expected {needle:?}"
         ),
-        Err(e) => panic!("expected a retryable Handshake({needle}), got {e:?}"),
-        Ok(_) => panic!("expected a retryable Handshake({needle}), connected"),
+        Err(e) => panic!("expected AuthenticationFailed({needle}), got {e:?}"),
+        Ok(_) => panic!("expected AuthenticationFailed({needle}), connected"),
     }
 }
 
@@ -990,7 +1138,6 @@ async fn connects_and_hands_over_the_sa() {
         // Our narrowed selectors, which a CHILD SA rekey we start proposes again.
         assert_eq!(sa.tunnel.local_selectors.len(), 1);
         assert_eq!(sa.tunnel.local_selectors[0].start, IpAddr::V4(ASSIGNED));
-        assert!(!sa.compat);
         // IKE_AUTH requests: identities, [EAP Identity], MSCHAPv2 response, Success
         // acknowledgement, AUTH. The IV counter moved with the SA.
         assert_eq!(sa.next_request_id, if identity_round { 6 } else { 5 });
@@ -1147,7 +1294,7 @@ async fn no_eap_leaves_before_the_gateway_authenticates() {
             ..Default::default()
         })
         .await;
-        retryable_before_auth(&o, needle);
+        unproven_in_every_try(&o, needle);
         assert_eq!(
             o.gateway.eap_seen_unauthenticated, 0,
             "{needle}: an EAP response was sent to an unauthenticated gateway"
@@ -1160,16 +1307,88 @@ async fn no_eap_leaves_before_the_gateway_authenticates() {
     }
 }
 
+/// strongSwan answers no more than five half-open IKE SAs of a client, and each refused try
+/// leaves one. A timeout must neither hide the refusal nor make a proven one retryable.
 #[tokio::test(start_paused = true)]
-async fn refusal_before_the_gateway_authenticates_restarts_and_stays_retryable() {
+async fn a_gateway_that_stops_answering_does_not_hide_why_it_was_refused() {
+    let answering = |answers| {
+        run(Behaviour {
+            first_auth: FirstAuth::BadSignature,
+            init_answers: Some(answers),
+            ..Default::default()
+        })
+    };
+    unproven_in_every_try(&answering(2).await, "gateway AUTH");
+    // A single refusal may be forged, so the session may still retry.
+    match answering(1).await.result {
+        Err(VpnError::Handshake(why)) => assert!(why.contains("gateway AUTH"), "{why}"),
+        Err(e) => panic!("expected a handshake error, got {e:?}"),
+        Ok(_) => panic!("connected"),
+    }
+    assert!(matches!(
+        answering(0).await.result,
+        Err(VpnError::Timeout { .. })
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn refusal_before_the_gateway_authenticates_restarts_and_is_never_a_final_rejection() {
     let o = run(Behaviour {
         first_auth_notify: Some(notify::AUTHENTICATION_FAILED),
         ..Default::default()
     })
     .await;
-    retryable_before_auth(&o, "IKE_AUTH refused: AUTHENTICATION_FAILED");
+    unproven_in_every_try(&o, "IKE_AUTH refused: AUTHENTICATION_FAILED");
     assert_eq!(o.gateway.init_count, MAX_ATTEMPTS);
     assert_eq!(o.gateway.deletes, 0);
+}
+
+/// The gateway may be busy or out of addresses for a moment, and one try without an answer
+/// leaves open whether it would have proven itself.
+#[tokio::test(start_paused = true)]
+async fn a_passing_refusal_is_no_failed_authentication() {
+    for kind in [
+        notify::TEMPORARY_FAILURE,
+        notify::INTERNAL_ADDRESS_FAILURE,
+        notify::NO_ADDITIONAL_SAS,
+    ] {
+        let o = run(Behaviour {
+            first_auth_notify: Some(kind),
+            ..Default::default()
+        })
+        .await;
+        assert!(
+            matches!(&o.result, Err(VpnError::Handshake(why)) if why.contains("IKE_AUTH refused")),
+            "{kind}: {:?}",
+            o.result.err()
+        );
+    }
+}
+
+/// A gateway that then insists on another group, or someone who forges that, does not make
+/// two refused tries retryable.
+#[tokio::test(start_paused = true)]
+async fn an_unusable_group_does_not_hide_a_failed_authentication() {
+    let o = run(Behaviour {
+        first_auth: FirstAuth::BadSignature,
+        invalid_ke_raw: Some(14),
+        invalid_ke_after: 2,
+        ..Default::default()
+    })
+    .await;
+    unproven_in_every_try(&o, "gateway AUTH");
+}
+
+/// Two refused tries are a failed authentication, also if the third got no answer.
+#[tokio::test(start_paused = true)]
+async fn a_silent_try_does_not_hide_a_failed_authentication() {
+    let o = run(Behaviour {
+        first_auth_notify: Some(notify::AUTHENTICATION_FAILED),
+        silent_first_sa: true,
+        ..Default::default()
+    })
+    .await;
+    unproven_in_every_try(&o, "IKE_AUTH refused: AUTHENTICATION_FAILED");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1434,7 +1653,7 @@ async fn fragments_without_negotiated_fragmentation_are_ignored() {
 fn init_exchange_ignores_other_messages() {
     let rng = SystemRandom::new();
     let gw: SocketAddr = "192.0.2.1:4500".parse().unwrap();
-    let mut init = InitExchange::new(gw, false, &rng).unwrap();
+    let mut init = InitExchange::new(gw, &rng).unwrap();
     let req = init.request().to_vec();
     let (h, payloads) = wire::decode_message(&req).unwrap();
     assert_eq!(h.exchange, exchange::IKE_SA_INIT);

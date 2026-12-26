@@ -1,5 +1,5 @@
 //! Encrypted and Authenticated (SK) payload protection (RFC 7296 §3.14): AES-GCM
-//! (RFC 5282), or with `fortigate_compat` AES-CBC with a truncated HMAC (RFC 3602,
+//! (RFC 5282), or AES-CBC with a truncated HMAC (RFC 3602,
 //! RFC 4868).
 //!
 //! With AES-GCM the SK payload body is `IV (8) | ciphertext | ICV (16)`, the nonce is

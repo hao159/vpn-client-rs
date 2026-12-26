@@ -3,15 +3,13 @@
 
 use std::{ops::Range, sync::Arc, time::Duration};
 
-use rustls::{
-    ClientConfig, RootCertStore,
-    pki_types::{CertificateDer, ServerName},
-};
+use rustls::{ClientConfig, pki_types::ServerName};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     time::timeout,
 };
 use tokio_rustls::{TlsConnector, client::TlsStream};
+use vpn_trust::{TrustStore, server_verifier};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::{Cstp, Error, Event, Outbound, Parameters};
@@ -135,7 +133,9 @@ impl Connect {
     /// Authenticate the peer with the supplied DER CA certificate as the
     /// sole trust root. The caller supplies the connected byte transport;
     /// the client never sends the cookie on plaintext or follows redirects.
-    /// A 20-second budget covers TLS, CONNECT and the full response head.
+    /// DER certificate revocation lists may follow the certificate in `ca_der`;
+    /// every certificate of the peer's chain then needs a current one of its issuer
+    /// that does not name it. A 20-second budget covers TLS, CONNECT and the full response head.
     pub async fn establish<S: AsyncRead + AsyncWrite + Unpin>(
         self,
         transport: S,
@@ -151,15 +151,17 @@ impl Connect {
         transport: S,
         ca_der: &[u8],
     ) -> Result<(Parameters, Channel<S>), TransportError> {
-        let mut roots = RootCertStore::empty();
-        roots
-            .add(CertificateDer::from(ca_der))
-            .map_err(|_| TransportError::Configuration)?;
-        let config = ClientConfig::builder_with_provider(provider())
+        let trust = TrustStore::from_der(ca_der).map_err(|_| TransportError::Configuration)?;
+        let provider = provider();
+        let verifier = server_verifier(Arc::new(trust), provider.clone());
+        let mut config = ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
             .map_err(|_| TransportError::Configuration)?
-            .with_root_certificates(roots)
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
             .with_no_client_auth();
+        // Every connection verifies the gateway's certificate.
+        config.resumption = rustls::client::Resumption::disabled();
         let connector = TlsConnector::from(Arc::new(config));
         let mut tls = connector
             .connect(self.server, transport)
@@ -169,7 +171,10 @@ impl Connect {
                 | std::io::ErrorKind::ConnectionReset
                 | std::io::ErrorKind::TimedOut
                 | std::io::ErrorKind::ConnectionAborted
-                | std::io::ErrorKind::BrokenPipe => TransportError::Interrupted,
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::HostUnreachable
+                | std::io::ErrorKind::NetworkUnreachable
+                | std::io::ErrorKind::NetworkDown => TransportError::Interrupted,
                 _ => TransportError::Tls,
             })?;
         {

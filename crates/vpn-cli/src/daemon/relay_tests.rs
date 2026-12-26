@@ -100,6 +100,7 @@ impl Harness {
         ProfileRef {
             profile: name.to_owned(),
             profiles_dir: self.profiles.path().to_owned(),
+            allow_outside_secrets: false,
         }
     }
 

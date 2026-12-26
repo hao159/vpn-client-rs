@@ -41,11 +41,11 @@ use tokio::sync::oneshot;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use vpn_core::{
-    EnginePackets, NetstackPackets, TunnelConfig, VpnError, inbound_allowed, ipv4_source,
-    outbound_allowed,
+    EnginePackets, LegacyMechanism, LegacyReporter, NetstackPackets, TunnelConfig, VpnError,
+    inbound_allowed, ipv4_source, outbound_allowed,
 };
 use vpn_l2tp::{
-    EapTls, EapTlsPolicy, EspTransport, Ids, Incoming, Phase, PppError, PppFrame, PppLink,
+    EapTlsPolicy, EspTransport, Ids, Incoming, Phase, PppAuth, PppError, PppFrame, PppLink,
     PppLinkControl, PppLinkError, PppOptions, PppSetup, ProtectedCall, ProtectedError,
 };
 
@@ -66,8 +66,19 @@ const PPP_RESTART: Duration = Duration::from_secs(3);
 const PPP_MAX_RESTARTS: u8 = 10;
 /// The longest a teardown takes, including waits for room in the driver channel.
 const TEARDOWN: Duration = Duration::from_secs(2);
-/// The tunnel MTU never exceeds this, whatever MRU the peer negotiates.
-const MAX_MTU: usize = 1400;
+/// The tunnel MTU never exceeds this, whatever MRU the peer negotiates. It is also the
+/// MRU our LCP Configure-Request asks for, so a peer with the default MRU of 1500 sends
+/// no inbound packet larger than the tunnel MTU.
+pub(crate) const MAX_MTU: usize = 1400;
+/// The driver MTU for the transport child: the largest L2TP data message the session
+/// sends, a [`MAX_MTU`] packet in PPP and L2TP framing, plus the IPv4 and UDP headers the
+/// driver counts against it.
+pub(crate) const DRIVER_MTU: usize =
+    MAX_MTU + FRAMED_IPV4.len() + vpn_l2tp::DATA_HEADER_LEN + IPV4_UDP_HEADERS;
+// The LCP replies of the open link carry the same four-byte PPP header as IPv4.
+const _: () = assert!(vpn_l2tp::LCP_REPLY_LIMIT <= MAX_MTU);
+/// IPv4 and UDP headers of a transport-mode payload (RFC 791, RFC 768).
+const IPV4_UDP_HEADERS: usize = 28;
 /// Data payloads that may arrive between ICCN and its ACK; they are replayed into PPP.
 const EARLY_PAYLOADS: usize = 8;
 /// Call serial number and transmit speed in the ICRQ and ICCN.
@@ -77,7 +88,7 @@ const SPEED: u32 = 10_000_000;
 const FRAMED_IPV4: [u8; 4] = [255, 3, 0x00, 0x21];
 /// The EAP-TLS tolerances ADR 0012 approves for the L2TP path only: TLS 1.2 beside 1.3,
 /// and an EAP-Success id one past the last response id, after mutual TLS.
-const L2TP_EAP_POLICY: EapTlsPolicy = EapTlsPolicy {
+pub(crate) const L2TP_EAP_POLICY: EapTlsPolicy = EapTlsPolicy {
     allow_tls12: true,
     success_id_plus_one: true,
 };
@@ -86,8 +97,8 @@ const L2TP_EAP_POLICY: EapTlsPolicy = EapTlsPolicy {
 pub(crate) struct SessionConfig {
     /// Our L2TP tunnel and session ids.
     pub(crate) ids: Ids,
-    /// The PPP EAP-TLS identities.
-    pub(crate) auth: EapTls,
+    /// The PPP EAP-TLS identities or MS-CHAPv2 credentials.
+    pub(crate) auth: PppAuth,
     /// Networks routed through the tunnel; inner packets outside them are dropped.
     pub(crate) routes: Vec<IpNet>,
 }
@@ -98,6 +109,8 @@ pub(crate) struct SessionContext {
     pub(crate) cancel: CancellationToken,
     /// Receives the tunnel configuration once IPCP completes.
     pub(crate) established: oneshot::Sender<TunnelConfig>,
+    /// Told when the session answers an MS-CHAPv2 challenge.
+    pub(crate) legacy: LegacyReporter,
 }
 
 /// The driver's side of the transport child. The driver opens and authenticates every
@@ -139,6 +152,7 @@ pub(crate) async fn run(
     let SessionContext {
         cancel,
         established,
+        legacy,
     } = ctx;
     let mut wire = Wire {
         tx: driver.tx,
@@ -163,6 +177,7 @@ pub(crate) async fn run(
     let options = PppOptions {
         request_dns: true,
         eap: L2TP_EAP_POLICY,
+        mru: Some(MAX_MTU as u16),
     };
     let (mut setup, first) = match PppSetup::try_start(call, auth, options) {
         Ok(started) => started,
@@ -174,7 +189,7 @@ pub(crate) async fn run(
     let negotiated = tokio::select! {
         biased;
         _ = cancel.cancelled() => Err(VpnError::Cancelled),
-        r = negotiate(&mut wire, &mut setup, first, early) => r,
+        r = negotiate(&mut wire, &mut setup, first, early, &legacy) => r,
     };
     if let Err(e) = negotiated {
         let mut call = setup.into_call();
@@ -186,7 +201,9 @@ pub(crate) async fn run(
             "incomplete L2TP PPP negotiation".into(),
         ));
     };
-    let mtu = link.peer_mru.min(MAX_MTU);
+    // One MTU for both directions, for the session's filters and the netstack alike: no
+    // more than the peer may receive, nor than it agreed to send us.
+    let mtu = link.peer_mru.min(link.mru).min(MAX_MTU);
     let mut session = Data {
         wire,
         call,
@@ -267,6 +284,14 @@ fn is_configure_request(l2tp: &[u8]) -> bool {
         l2tp.get(6..11),
         Some([255, 3, 0xc0, 0x21, 1] | [255, 3, 0x80, 0x21, 1])
     ) && l2tp[0] & 0x80 == 0
+}
+
+/// Reports MS-CHAPv2 when the L2TP data message of ours carries its Response: from then on
+/// the gateway can work on the password, whether or not the link comes up.
+fn report_chap(l2tp: &[u8], legacy: &LegacyReporter) {
+    if l2tp[0] & 0x80 == 0 && matches!(l2tp.get(6..11), Some([255, 3, 0xc2, 0x23, 2])) {
+        legacy.report(LegacyMechanism::PppMschapv2);
+    }
 }
 
 /// The retransmission schedule of our one outstanding control message.
@@ -419,6 +444,9 @@ async fn open_call(
 fn ppp_failure(e: PppError<Infallible>) -> VpnError {
     match e {
         PppError::Authentication => VpnError::Rejected("L2TP PPP authentication failed".into()),
+        PppError::Refused(text) => VpnError::Rejected(format!(
+            "L2TP gateway refused the MS-CHAPv2 credentials: {text}"
+        )),
         PppError::Address(_) => VpnError::Rejected("L2TP IPCP negotiation failed".into()),
         PppError::Limit => VpnError::Handshake("L2TP PPP negotiation did not converge".into()),
         PppError::Protected(ProtectedError::ProtectionLost(never)) => match never {},
@@ -438,6 +466,7 @@ async fn negotiate(
     setup: &mut PppSetup<DriverTransport>,
     first: Vec<u8>,
     early: Vec<Bytes>,
+    legacy: &LegacyReporter,
 ) -> Result<(), VpnError> {
     wire.send(first).await?;
     let mut restart = Instant::now() + PPP_RESTART;
@@ -448,6 +477,7 @@ async fn negotiate(
                 restart = Instant::now() + PPP_RESTART;
                 restarts = 0;
             }
+            report_chap(&reply, legacy);
             wire.send(reply).await?;
         }
     }
@@ -488,6 +518,7 @@ async fn negotiate(
                         restart = Instant::now() + PPP_RESTART;
                         restarts = 0;
                     }
+                    report_chap(&reply, legacy);
                     wire.send(reply).await?;
                 }
             }
@@ -612,7 +643,9 @@ impl Data {
     ) -> Result<Option<Stop>, VpnError> {
         let incoming = match self.call.receive(payload) {
             Ok(incoming) => incoming,
-            Err(e) if self.call.phase() == Phase::Closed => return Err(call_error(e)),
+            Err(e) if self.call.phase() == Phase::Closed => {
+                return Err(VpnError::TunnelLost(call_error(e).to_string()));
+            }
             Err(e) => {
                 // A malformed or misaddressed payload does not end an open call.
                 tracing::debug!(error = ?e, "L2TP payload dropped");
@@ -758,4 +791,4 @@ fn link_lost(e: PppLinkError) -> VpnError {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

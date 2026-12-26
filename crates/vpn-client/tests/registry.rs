@@ -18,6 +18,8 @@ fn protocols_lists_compiled_engines_in_order() {
         (ProtocolKind::AnyConnect, true, false),
         #[cfg(feature = "sstp")]
         (ProtocolKind::Sstp, false, false),
+        #[cfg(feature = "l2tp")]
+        (ProtocolKind::L2tp, false, true),
         #[cfg(feature = "mock")]
         (ProtocolKind::Mock, true, false),
     ];

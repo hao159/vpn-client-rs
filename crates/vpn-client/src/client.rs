@@ -95,6 +95,10 @@ pub enum ConnectConfig {
     /// Experimental SSTP with EAP-TLS and IPv4 split routes.
     #[cfg(feature = "sstp")]
     Sstp(vpn_sstp::SstpConfig),
+    /// Experimental L2TP/IPsec: IKEv2 transport mode, PPP with EAP-TLS and IPv4 split
+    /// routes.
+    #[cfg(feature = "l2tp")]
+    L2tp(vpn_ipsec::L2tpConfig),
     /// An in-process mock tunnel for tests.
     #[cfg(feature = "mock")]
     Mock(vpn_core::mock::MockEngine),
@@ -146,10 +150,15 @@ impl fmt::Debug for ConnectConfig {
                     "eap_password",
                     &if c.eap_password.is_some() {
                         "<redacted>"
+                    } else if c.eap_tls.is_some() || c.psk.is_some() {
+                        "<unused>"
                     } else {
                         "<prompt>"
                     },
                 )
+                // Their own Debug redacts the key.
+                .field("eap_tls", &c.eap_tls)
+                .field("psk", &c.psk)
                 .finish(),
             #[cfg(feature = "fortissl")]
             ConnectConfig::FortiSsl(c) => f
@@ -166,6 +175,8 @@ impl fmt::Debug for ConnectConfig {
             ConnectConfig::AnyConnect(_) => f.write_str("ConnectConfig::AnyConnect(<redacted>)"),
             #[cfg(feature = "sstp")]
             ConnectConfig::Sstp(_) => f.write_str("ConnectConfig::Sstp(<redacted>)"),
+            #[cfg(feature = "l2tp")]
+            ConnectConfig::L2tp(_) => f.write_str("ConnectConfig::L2tp(<redacted>)"),
             #[cfg(feature = "mock")]
             ConnectConfig::Mock(_) => f.write_str("ConnectConfig::Mock"),
         }
@@ -189,6 +200,8 @@ impl ConnectConfig {
             ConnectConfig::AnyConnect(_) => false,
             #[cfg(feature = "sstp")]
             ConnectConfig::Sstp(_) => false,
+            #[cfg(feature = "l2tp")]
+            ConnectConfig::L2tp(ref c) => c.ipsec.needs_prompter(),
             #[cfg(feature = "mock")]
             ConnectConfig::Mock(ref engine) => engine.needs_prompter(),
         }
@@ -210,6 +223,8 @@ impl ConnectConfig {
             ConnectConfig::AnyConnect(ref c) => c.supports_rebinding(),
             #[cfg(feature = "sstp")]
             ConnectConfig::Sstp(_) => true,
+            #[cfg(feature = "l2tp")]
+            ConnectConfig::L2tp(_) => true,
             #[cfg(feature = "mock")]
             ConnectConfig::Mock(ref engine) => engine.rebinds(),
         }
@@ -237,6 +252,8 @@ fn rebinding_engine(config: ConnectConfig) -> Result<Arc<dyn VpnEngine>, Error> 
         )),
         #[cfg(feature = "sstp")]
         ConnectConfig::Sstp(c) => Ok(Arc::new(vpn_sstp::SstpEngine::new_rebinding(c))),
+        #[cfg(feature = "l2tp")]
+        ConnectConfig::L2tp(c) => Ok(Arc::new(vpn_ipsec::L2tpEngine::new_rebinding(c)?)),
         #[cfg(feature = "mock")]
         ConnectConfig::Mock(engine) if engine.rebinds() => Ok(Arc::new(engine)),
         #[cfg(feature = "mock")]
@@ -323,13 +340,17 @@ impl VpnClient {
         events: Option<mpsc::Sender<SessionEvent>>,
     ) -> Result<Session, Error> {
         check_prompter(&config, &options)?;
-        // Retain one-shot SSTP/CSTP semantics outside connect_rebinding,
+        // Retain one-shot SSTP/CSTP/L2TP semantics outside connect_rebinding,
         // even if the caller provided credentials for managed recovery.
-        #[cfg(any(feature = "anyconnect", feature = "sstp"))]
+        #[cfg(any(feature = "anyconnect", feature = "sstp", feature = "l2tp"))]
         let options = {
             let mut options = options;
             #[cfg(feature = "sstp")]
             if matches!(&config, ConnectConfig::Sstp(_)) {
+                options.session.reconnect.max_attempts = 1;
+            }
+            #[cfg(feature = "l2tp")]
+            if matches!(&config, ConnectConfig::L2tp(_)) {
                 options.session.reconnect.max_attempts = 1;
             }
             #[cfg(feature = "anyconnect")]
@@ -356,6 +377,8 @@ impl VpnClient {
             ConnectConfig::AnyConnect(c) => Arc::new(vpn_anyconnect::AnyConnectEngine::new(c)),
             #[cfg(feature = "sstp")]
             ConnectConfig::Sstp(c) => Arc::new(vpn_sstp::SstpEngine::new(c)),
+            #[cfg(feature = "l2tp")]
+            ConnectConfig::L2tp(c) => Arc::new(vpn_ipsec::L2tpEngine::new(c)?),
             #[cfg(feature = "mock")]
             ConnectConfig::Mock(engine) => Arc::new(engine),
         };
@@ -387,17 +410,13 @@ impl VpnClient {
         };
         let id = tunnel.id();
         lock(&self.registry).insert(id, SessionSummary { id });
-        Ok(Session::new(
-            id,
-            tunnel,
-            SessionSlot::with_initial(netstack, parent_cancel),
-            Arc::clone(&self.registry),
-        ))
+        let slot = SessionSlot::with_initial(netstack, tunnel.tunnel_config(), parent_cancel);
+        Ok(Session::new(id, tunnel, slot, Arc::clone(&self.registry)))
     }
 
     /// Establishes a tunnel with automatic bounded session rebinding on the same
     /// [`Session`]. Accepts WireGuard, OpenVPN, IPsec, certificate-based SSTP,
-    /// and CSTP with an asynchronous fresh-cookie provider
+    /// L2TP/IPsec, and CSTP with an asynchronous fresh-cookie provider
     /// ([`ConnectConfig::supports_rebinding`]); others fail with
     /// [`VpnError::Unsupported`](vpn_core::VpnError::Unsupported).
     ///
@@ -413,7 +432,11 @@ impl VpnClient {
     /// routes, DNS, MTU) matches the first one; otherwise the session ends
     /// [`SessionState::Failed`](vpn_core::SessionState::Failed) with a
     /// [`SessionEvent::Warning`](vpn_core::SessionEvent::Warning) saying the
-    /// configuration changed. A reconnect that prompts the user, and whose prompt is
+    /// configuration changed. With
+    /// [`SessionOptions::accept_new_tunnel_config`](vpn_core::SessionOptions::accept_new_tunnel_config)
+    /// the session takes the new configuration as a whole instead, announces it with
+    /// [`SessionEvent::TunnelConfigChanged`](vpn_core::SessionEvent::TunnelConfigChanged)
+    /// and returns it from [`Session::current_tunnel_config`]. A reconnect that prompts the user, and whose prompt is
     /// dismissed, also ends `Failed` with a warning.
     pub async fn connect_rebinding(
         &self,
@@ -423,6 +446,28 @@ impl VpnClient {
         check_prompter(&config, &options)?;
         let engine = rebinding_engine(config)?;
         self.connect_managed_engine(engine, options).await
+    }
+
+    /// As [`Self::connect_rebinding`], with `recovery` in place of `options.session.reconnect`
+    /// for everything after the first connect: the number of attempts, the delays and their
+    /// random part, a time limit, and whether to return after the server closed the tunnel
+    /// in order.
+    ///
+    /// The session reports a recovery with [`SessionEvent::TunnelLost`],
+    /// [`SessionEvent::ReconnectAttemptFailed`], [`SessionEvent::Reconnected`] and
+    /// [`SessionEvent::ReconnectStopped`], whose cause tells a refusal from a server that
+    /// cannot be reached. Between two tunnels every socket and lookup of the session fails:
+    /// nothing leaves outside the tunnel.
+    pub async fn connect_with_recovery(
+        &self,
+        config: ConnectConfig,
+        options: ConnectOptions,
+        recovery: vpn_core::RecoveryPolicy,
+    ) -> Result<Session, Error> {
+        check_prompter(&config, &options)?;
+        let engine = rebinding_engine(config)?;
+        self.connect_supervised_engine(engine, options, Some(recovery))
+            .await
     }
 
     /// Opt in to Fortinet SSL recovery after unambiguous transport loss.
@@ -460,9 +505,22 @@ impl VpnClient {
         engine: Arc<dyn VpnEngine>,
         options: ConnectOptions,
     ) -> Result<Session, Error> {
+        self.connect_supervised_engine(engine, options, None).await
+    }
+
+    async fn connect_supervised_engine(
+        &self,
+        engine: Arc<dyn VpnEngine>,
+        options: ConnectOptions,
+        recovery: Option<vpn_core::RecoveryPolicy>,
+    ) -> Result<Session, Error> {
         let slot = SessionSlot::new_empty(options.session.cancel.clone());
         let handler = slot.handler();
-        let tunnel = TunnelSession::connect_managed(engine, options.session, handler).await?;
+        let options = options.session;
+        let tunnel = match recovery {
+            Some(p) => TunnelSession::connect_managed_with(engine, options, handler, p).await?,
+            None => TunnelSession::connect_managed(engine, options, handler).await?,
+        };
         let id = tunnel.id();
         lock(&self.registry).insert(id, SessionSummary { id });
         Ok(Session::new(id, tunnel, slot, Arc::clone(&self.registry)))
@@ -1142,6 +1200,226 @@ mod tests {
                 assert_eq!(engine.attempts(), 2, "mismatch must not retry");
                 session.disconnect().await.unwrap();
             }
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    /// Options that let the session take another tunnel configuration.
+    fn accepting_options(max_attempts: u32) -> ConnectOptions {
+        let mut options = fast_options(max_attempts);
+        options.session.accept_new_tunnel_config = true;
+        options
+    }
+
+    fn drain(events: &mut mpsc::Receiver<SessionEvent>) -> Vec<SessionEvent> {
+        std::iter::from_fn(|| events.try_recv().ok()).collect()
+    }
+
+    fn changes(events: &[SessionEvent]) -> Vec<(TunnelConfig, TunnelConfig)> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                SessionEvent::TunnelConfigChanged { previous, current } => {
+                    Some(((**previous).clone(), (**current).clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The whole configuration moves to the new tunnel at once: its address, MTU and DNS
+    /// server are in use, nothing of the old tunnel is, and the application is told
+    /// before the session counts as connected. Keeping the address afterwards is silent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_accepted_new_address_replaces_the_whole_configuration() {
+        timeout(LIMIT, async {
+            // Nothing answers at the first tunnel's DNS server.
+            let first = TunnelConfig {
+                dns: vec!["10.0.0.200".parse().unwrap()],
+                ..base_tunnel()
+            };
+            let second = TunnelConfig {
+                addresses: vec!["10.0.0.77/24".parse().unwrap()],
+                dns: vec![IpAddr::V4(PEER_V4)],
+                mtu: 1300,
+                routes: vec![
+                    "10.0.0.0/24".parse().unwrap(),
+                    "10.9.0.0/16".parse().unwrap(),
+                ],
+            };
+            let (s1, rx1) = step_ok(first.clone());
+            let (s2, rx2) = step_ok(second.clone());
+            let (s3, rx3) = step_ok(second.clone());
+            let engine = ScriptedEngine::new(vec![s1, s2, s3]);
+            let mut session = VpnClient::new()
+                .connect_managed_engine(engine as Arc<dyn VpnEngine>, accepting_options(1))
+                .await
+                .expect("connect");
+            let mut events = session.take_events().unwrap();
+            let mut watch = session.watch_state();
+            assert_eq!(*session.current_tunnel_config(), first);
+            let old_ip = first.addresses[0].addr();
+            let new_ip = second.addresses[0].addr();
+            let old_udp = session.udp_bind(SocketAddr::new(old_ip, 0)).unwrap();
+            assert!(session.udp_bind(SocketAddr::new(new_ip, 0)).is_err());
+            drain(&mut events);
+
+            let ctl1 = rx1.await.unwrap();
+            ctl1.exit_tx
+                .send(Err(VpnError::TunnelLost("lost".into())))
+                .unwrap();
+            let ctl2 = rx2.await.unwrap();
+            let _peer =
+                spawn_gen_peer(ctl2.peer_packets, b'2', Ipv4Addr::new(10, 99, 0, 22), false);
+            watch
+                .wait_for(|s| *s == SessionState::Connected)
+                .await
+                .unwrap();
+
+            // Seen with the state, not some time later.
+            assert_eq!(*session.current_tunnel_config(), second);
+            assert_eq!(
+                *session.tunnel_config(),
+                first,
+                "the first configuration is kept"
+            );
+            let seen = drain(&mut events);
+            assert_eq!(
+                changes(&seen),
+                [(first.clone(), second.clone())],
+                "{seen:?}"
+            );
+            let changed = seen
+                .iter()
+                .position(|e| matches!(e, SessionEvent::TunnelConfigChanged { .. }));
+            let connected = seen
+                .iter()
+                .position(|e| *e == SessionEvent::StateChanged(SessionState::Connected));
+            assert!(changed < connected, "{seen:?}");
+
+            // The old address is gone with the old sockets; the new one works.
+            assert!(session.udp_bind(SocketAddr::new(old_ip, 0)).is_err());
+            let peer = SocketAddr::from((PEER_V4, 7007));
+            assert!(old_udp.send_to(b"stale", peer).await.is_err());
+            let udp = session.udp_bind("0.0.0.0:0".parse().unwrap()).unwrap();
+            assert_eq!(udp.local_addr().ip(), new_ip);
+            udp.send_to(b"ok", peer).await.unwrap();
+            let mut buf = [0u8; 16];
+            let (n, _) = udp.recv_from(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"2ok");
+            assert_eq!(
+                session.resolve("svc.test").await.unwrap(),
+                [IpAddr::V4(Ipv4Addr::new(10, 99, 0, 22))],
+                "lookups still ask the first tunnel's DNS server"
+            );
+
+            ctl2.exit_tx
+                .send(Err(VpnError::TunnelLost("lost again".into())))
+                .unwrap();
+            let _ctl3 = rx3.await.unwrap();
+            watch
+                .wait_for(|s| *s == SessionState::Connected)
+                .await
+                .unwrap();
+            let seen = drain(&mut events);
+            assert!(changes(&seen).is_empty(), "same address: {seen:?}");
+            assert_eq!(*session.current_tunnel_config(), second);
+            session.disconnect().await.unwrap();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    /// A replacement that cannot be used is stopped and leaves nothing behind: the attempt
+    /// counts as failed when the configuration is invalid, and the session ends when the
+    /// network stack refuses it. The last good configuration stays the current one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unusable_new_configuration_is_cleaned_up_and_never_published() {
+        timeout(LIMIT, async {
+            let without_address = TunnelConfig {
+                addresses: Vec::new(),
+                ..base_tunnel()
+            };
+            // Valid for the session, but a stack holds one IPv4 address.
+            let two_addresses = TunnelConfig {
+                addresses: vec![
+                    "10.0.0.8/24".parse().unwrap(),
+                    "10.0.0.9/24".parse().unwrap(),
+                ],
+                ..base_tunnel()
+            };
+            for (unusable, attempts) in [(without_address, 3), (two_addresses, 2)] {
+                let (s1, rx1) = step_ok(base_tunnel());
+                let (s2, rx2) = step_ok(unusable);
+                let engine = ScriptedEngine::new(vec![s1, s2]);
+                let mut session = VpnClient::new()
+                    .connect_managed_engine(
+                        Arc::clone(&engine) as Arc<dyn VpnEngine>,
+                        accepting_options(2),
+                    )
+                    .await
+                    .expect("connect");
+                let mut events = session.take_events().unwrap();
+                let mut watch = session.watch_state();
+                let ctl1 = rx1.await.unwrap();
+                ctl1.exit_tx
+                    .send(Err(VpnError::TunnelLost("lost".into())))
+                    .unwrap();
+                let ctl2 = rx2.await.unwrap();
+                watch
+                    .wait_for(|s| *s == SessionState::Failed)
+                    .await
+                    .unwrap();
+                assert!(*ctl2.stopped_rx.borrow(), "the refused tunnel still runs");
+                assert_eq!(engine.attempts(), attempts);
+                let seen = drain(&mut events);
+                assert!(changes(&seen).is_empty(), "{seen:?}");
+                assert_eq!(*session.current_tunnel_config(), base_tunnel());
+                assert!(session.udp_bind("0.0.0.0:0".parse().unwrap()).is_err());
+                assert!(session.resolve("svc.test").await.is_err());
+                session.disconnect().await.unwrap();
+            }
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    /// An attempt that fails between the two tunnels changes nothing until one succeeds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_attempt_before_the_new_address_is_retried() {
+        timeout(LIMIT, async {
+            let mut moved = base_tunnel();
+            moved.addresses = vec!["10.0.0.99/24".parse().unwrap()];
+            let mut invalid = moved.clone();
+            invalid.mtu = 100;
+            let (s1, rx1) = step_ok(base_tunnel());
+            let (s2, rx2) = step_ok(invalid);
+            let (s3, _rx3) = step_ok(moved.clone());
+            let engine =
+                ScriptedEngine::new(vec![s1, ScriptStep::Fail("no answer".into()), s2, s3]);
+            let mut session = VpnClient::new()
+                .connect_managed_engine(engine as Arc<dyn VpnEngine>, accepting_options(3))
+                .await
+                .expect("connect");
+            let mut events = session.take_events().unwrap();
+            let mut watch = session.watch_state();
+            let ctl1 = rx1.await.unwrap();
+            ctl1.exit_tx
+                .send(Err(VpnError::TunnelLost("lost".into())))
+                .unwrap();
+            let ctl2 = rx2.await.unwrap();
+            watch
+                .wait_for(|s| *s == SessionState::Connected)
+                .await
+                .unwrap();
+            assert!(*ctl2.stopped_rx.borrow(), "the refused tunnel still runs");
+            assert_eq!(
+                changes(&drain(&mut events)),
+                [(base_tunnel(), moved.clone())]
+            );
+            assert_eq!(*session.current_tunnel_config(), moved);
+            session.disconnect().await.unwrap();
         })
         .await
         .expect("test timed out");

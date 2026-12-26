@@ -4,14 +4,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ring::digest::{SHA256, digest};
-use rustls::client::WebPkiServerVerifier;
+use rustls::ClientConfig;
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{ClientConfig, RootCertStore};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::time::timeout;
 use tokio_rustls::{TlsConnector, client::TlsStream};
-use webpki::{EndEntityCert, KeyUsage};
+use vpn_trust::{TrustStore, server_verifier};
+use webpki::KeyUsage;
 
 use super::{CONNECT_REQUEST, Call, Event, Zeroizing, packet_len};
 
@@ -27,24 +27,28 @@ fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
-fn client_config(roots: RootCertStore) -> Result<ClientConfig> {
+fn client_config(trust: Arc<TrustStore>) -> Result<ClientConfig> {
     let provider = provider();
-    let verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
-        .build()
-        .map_err(|_| Error::from(BAD))?;
-    Ok(ClientConfig::builder_with_provider(provider)
+    let verifier = server_verifier(trust, provider.clone());
+    let mut config = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
         .map_err(|_| Error::from(BAD))?
-        .with_webpki_verifier(verifier)
-        .with_no_client_auth())
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    // Every connection verifies the gateway's certificate. The crypto binding takes that
+    // certificate, and TLS 1.2 without Extended Master Secret is only safe without
+    // resumed sessions.
+    config.resumption = rustls::client::Resumption::disabled();
+    Ok(config)
 }
 
 /// Whether rustls refused a record after the TLS handshake: a bad MAC, or a malformed
 /// or out-of-place record. Records are not authenticated until decrypted, so an
 /// on-path attacker can cause this by injecting one; it is lost transport, not a
 /// gateway decision. An alert the gateway sent is protected after the handshake and
-/// is not included, nor is a certificate failure. The EAP-TLS peer reports its own
-/// TLS errors without a rustls source, so only the outer stream can match.
+/// is not included, nor is a certificate failure. TLS errors of the EAP-TLS peer lose
+/// their rustls source in [`eap_error`], so only the outer stream can match.
 pub(crate) fn is_unauthenticated_record(error: &Error) -> bool {
     error
         .get_ref()
@@ -57,6 +61,56 @@ pub(crate) fn is_unauthenticated_record(error: &Error) -> bool {
                     | rustls::Error::NoCertificatesPresented
             )
         })
+}
+
+/// Why the outer TLS connection failed, when TLS itself refused it. A gateway without an
+/// AEAD cipher suite, such as RouterOS 6, answers with a bare handshake failure, so that
+/// alert is explained.
+pub(crate) fn tls_refusal(error: &Error) -> Option<String> {
+    let tls = error.get_ref()?.downcast_ref::<rustls::Error>()?;
+    Some(match tls {
+        rustls::Error::AlertReceived(rustls::AlertDescription::HandshakeFailure) => {
+            "the gateway probably accepts none of our cipher suites; this client requires TLS \
+             1.2 with ECDHE and AES-GCM or ChaCha20-Poly1305, or TLS 1.3"
+                .into()
+        }
+        other => printable(other),
+    })
+}
+
+/// An error of the EAP-TLS exchange inside the tunnel. The server that sent it is not the
+/// gateway and may be another machine, and it speaks inside the authenticated outer stream:
+/// its TLS errors are refusals, never damaged transport or a fault of the outer connection.
+pub(crate) fn eap_error(error: Error) -> Error {
+    match error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+    {
+        Some(tls) => Error::new(
+            ErrorKind::PermissionDenied,
+            format!("EAP-TLS: {}", printable(tls)),
+        ),
+        None => error,
+    }
+}
+
+/// The text of a TLS error for a log or terminal. It can quote names from the peer's
+/// certificate, which the peer chooses.
+fn printable(tls: &rustls::Error) -> String {
+    const MAX: usize = 200;
+    let text = tls.to_string();
+    let clean = |c: char| {
+        if c == ' ' || c.is_ascii_graphic() {
+            c
+        } else {
+            '?'
+        }
+    };
+    let mut out: String = text.chars().take(MAX).map(clean).collect();
+    if text.chars().nth(MAX).is_some() {
+        out.push_str("...");
+    }
+    out
 }
 
 /// After the TLS handshake, reports a refused record as an interrupted connection,
@@ -83,11 +137,14 @@ async fn read_head(stream: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8>> {
 pub(crate) fn validate_response(buf: &[u8]) -> Result<()> {
     let mut slots = [httparse::EMPTY_HEADER; 32];
     let mut res = httparse::Response::new(&mut slots);
-    if res.parse(buf) != Ok(httparse::Status::Complete(buf.len()))
-        || res.version != Some(1)
-        || res.code != Some(200)
-    {
+    if res.parse(buf) != Ok(httparse::Status::Complete(buf.len())) || res.version != Some(1) {
         return Err(Error::from(BAD));
+    }
+    match res.code {
+        Some(200) => {}
+        // The web front end is up before the service behind it, as after a restart.
+        Some(502..=504) => return Err(Error::from(std::io::ErrorKind::ConnectionAborted)),
+        _ => return Err(Error::from(BAD)),
     }
     let mut length = false;
     for header in res.headers {
@@ -139,15 +196,14 @@ pub(crate) async fn open<S: AsyncRead + AsyncWrite + Unpin>(
     host: &str,
     port: u16,
 ) -> Result<(BufReader<TlsStream<S>>, Call)> {
-    let mut roots = RootCertStore::empty();
-    roots.add(ca).map_err(|_| Error::from(BAD))?;
-    let config = client_config(roots.clone())?;
+    let trust = Arc::new(TrustStore::from_der(&ca).map_err(|e| Error::new(BAD, e))?);
+    let config = client_config(trust.clone())?;
     let name = ServerName::try_from(host.to_owned()).map_err(|_| Error::from(BAD))?;
     let tls = TlsConnector::from(Arc::new(config))
         .connect(name, channel)
         .await?;
     // Handshake failures stay as they are; from here on, see `interrupted_by_record`.
-    call(tls, roots, host, port)
+    call(tls, trust, host, port)
         .await
         .map_err(interrupted_by_record)
 }
@@ -156,7 +212,7 @@ pub(crate) async fn open<S: AsyncRead + AsyncWrite + Unpin>(
 /// call connect on the established TLS stream.
 async fn call<S: AsyncRead + AsyncWrite + Unpin>(
     tls: TlsStream<S>,
-    roots: RootCertStore,
+    trust: Arc<TrustStore>,
     host: &str,
     port: u16,
 ) -> Result<(BufReader<TlsStream<S>>, Call)> {
@@ -166,19 +222,16 @@ async fn call<S: AsyncRead + AsyncWrite + Unpin>(
         .peer_certificates()
         .and_then(|certs| certs.split_first())
         .ok_or(Error::from(BAD))?;
-    // Rustls has already verified TLS, the configured CA and hostname. In
+    // Rustls has already verified TLS, the configured CA, revocation and hostname. In
     // addition require an explicit ServerAuth EKU, not an omitted extension.
     const SERVER_AUTH: &[u8] = &[0x2b, 6, 1, 5, 5, 7, 3, 1];
-    EndEntityCert::try_from(leaf)
-        .map_err(|_| Error::from(BAD))?
-        .verify_for_usage(
+    trust
+        .verify(
+            leaf,
             webpki::ALL_VERIFICATION_ALGS,
-            &roots.roots,
             intermediates,
             UnixTime::now(),
             KeyUsage::required(SERVER_AUTH),
-            None,
-            None,
         )
         .map_err(|_| Error::from(BAD))?;
     let leaf_hash = digest(&SHA256, leaf.as_ref())
@@ -211,6 +264,45 @@ async fn call<S: AsyncRead + AsyncWrite + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tls_refusal_says_why_and_other_errors_do_not_match() {
+        let tls = |e: rustls::Error| tls_refusal(&Error::new(BAD, e));
+        let alert = rustls::Error::AlertReceived(rustls::AlertDescription::HandshakeFailure);
+        assert!(tls(alert).unwrap().contains("cipher suites"));
+        let expired = rustls::Error::InvalidCertificate(rustls::CertificateError::Expired);
+        assert!(tls(expired).unwrap().contains("certificate"));
+        assert_eq!(tls_refusal(&Error::from(BAD)), None);
+    }
+
+    #[test]
+    fn names_from_a_certificate_cannot_flood_or_control_the_terminal() {
+        let mut presented = vec!["DnsName(\"a\u{1b}[2J\nerror: forged\u{202e}\")".to_string()];
+        presented.extend((0..900).map(|n| format!("DnsName(\"{n}.test\")")));
+        let error =
+            rustls::Error::InvalidCertificate(rustls::CertificateError::NotValidForNameContext {
+                expected: SERVER.try_into().unwrap(),
+                presented,
+            });
+        let text = tls_refusal(&Error::new(BAD, error)).unwrap();
+        assert!(text.contains(SERVER) && text.len() <= 203, "{text}");
+        assert!(text.chars().all(|c| c == ' ' || c.is_ascii_graphic()));
+    }
+
+    #[test]
+    fn tls_errors_inside_eap_are_refusals_that_do_not_name_the_gateway() {
+        for inner in [
+            rustls::Error::AlertReceived(rustls::AlertDescription::HandshakeFailure),
+            rustls::Error::InvalidMessage(rustls::InvalidMessage::InvalidContentType),
+        ] {
+            let error = eap_error(Error::new(BAD, inner));
+            assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+            assert!(error.to_string().starts_with("EAP-TLS: "));
+            assert!(!is_unauthenticated_record(&error));
+            assert_eq!(tls_refusal(&error), None);
+        }
+        assert_eq!(eap_error(Error::from(BAD)).kind(), BAD);
+    }
 
     #[test]
     fn only_refused_records_become_interruptions() {
@@ -248,6 +340,12 @@ mod tests {
     const SERVER: &str = "sstp.test";
     const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551615\r\n\r\n";
     fn pki(eku: bool) -> (TlsAcceptor, CertificateDer<'static>, [u8; 32]) {
+        let (acceptor, trusted, hash, _) = pki_with_crls(eku);
+        (acceptor, trusted, hash)
+    }
+
+    /// Also the lists of the CA: fresh and empty, revoking the server, and stale.
+    fn pki_with_crls(eku: bool) -> (TlsAcceptor, CertificateDer<'static>, [u8; 32], [Vec<u8>; 3]) {
         let ca_key = KeyPair::generate().unwrap();
         let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
         ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -257,18 +355,21 @@ mod tests {
             params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         }
         let leaf_key = KeyPair::generate().unwrap();
-        let leaf = params
-            .signed_by(&leaf_key, &Issuer::new(ca, ca_key))
-            .unwrap()
-            .der()
-            .clone();
+        let issuer = Issuer::new(ca, ca_key);
+        let leaf = params.signed_by(&leaf_key, &issuer).unwrap().der().clone();
+        let crl = |revoked: &[&[u8]], days| {
+            vpn_trust::testing::crl(&issuer, revoked, days)
+                .der()
+                .to_vec()
+        };
+        let crls = [crl(&[], 5), crl(&[&leaf], 5), crl(&[], -1)];
         let hash = digest(&SHA256, leaf.as_ref()).as_ref().try_into().unwrap();
         let key = PrivateKeyDer::try_from(leaf_key.serialize_der()).unwrap();
         let config = ServerConfig::builder()
             .with_no_client_auth()
             .with_single_cert(vec![leaf], key)
             .unwrap();
-        (TlsAcceptor::from(Arc::new(config)), trusted, hash)
+        (TlsAcceptor::from(Arc::new(config)), trusted, hash, crls)
     }
 
     #[tokio::test]
@@ -345,6 +446,55 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn revocation_and_ca_validity_are_checked_before_post() {
+        let (acceptor, ca, _, [fresh, revoked, stale]) = pki_with_crls(true);
+        let (_, _, _, [foreign, ..]) = pki_with_crls(true);
+        let expired = vpn_trust::testing::expired_ca().der().to_vec();
+        let with = |crl: &[u8]| [&ca[..], crl].concat();
+        for (trust, refusal) in [
+            (with(&fresh), None),
+            (with(&revoked), Some("Revoked")),
+            (with(&stale), Some("revocation list expired")),
+            // The test CAs share one empty name, so this list fails on its signature.
+            (with(&foreign), Some("BadSignature")),
+            (expired, Some("CA certificate has expired")),
+        ] {
+            let (client, server) = duplex(4096);
+            let acceptor = acceptor.clone();
+            let peer = async {
+                let mut tls = acceptor.accept(server).await.ok()?;
+                let head = read_head(&mut tls).await.ok()?;
+                Some(head.starts_with(METHOD.as_bytes()))
+            };
+            let (posted, result) = timeout(Duration::from_secs(5), async {
+                tokio::join!(peer, open(client, trust.into(), SERVER, 443))
+            })
+            .await
+            .unwrap();
+            // The peer never answers the request, so even an accepted call ends.
+            let error = result.err().unwrap();
+            match refusal {
+                None => assert_eq!(posted, Some(true)),
+                Some(why) => {
+                    assert_eq!(posted, None);
+                    let text = tls_refusal(&error).expect("a TLS refusal");
+                    assert!(text.contains(why), "{text}");
+                    assert!(!is_unauthenticated_record(&error));
+                }
+            }
+        }
+    }
+
+    /// MikroTik RouterOS 7 answers the duplex request with a status line that has no
+    /// reason phrase and no space after the code, captured from RouterOS 7.24.8.
+    #[test]
+    fn routeros_status_line_without_a_reason_opens_the_call() {
+        let routeros = b"HTTP/1.1 200\r\nContent-Length: 18446744073709551615\r\n\
+            Server: MikroTik-SSTP\r\nDate: Tue, 22 Dec 2026 05:37:33 GMT\r\n\r\n";
+        assert!(validate_response(routeros).is_ok());
+    }
+
     #[test]
     fn only_a_successful_duplex_response_opens_the_call() {
         assert!(validate_response(RESPONSE).is_ok());
@@ -355,6 +505,18 @@ mod tests {
             "HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551615\r\nContent-Length: 18446744073709551615\r\n\r\n",
         ] {
             assert!(validate_response(response.as_bytes()).is_err());
+        }
+        // Only these say that the service behind the front end is not up yet.
+        for (code, kind) in [
+            (401, BAD),
+            (403, BAD),
+            (500, BAD),
+            (502, ErrorKind::ConnectionAborted),
+            (503, ErrorKind::ConnectionAborted),
+        ] {
+            let response = format!("HTTP/1.1 {code} No\r\nContent-Length: 0\r\n\r\n");
+            let refused = validate_response(response.as_bytes()).unwrap_err();
+            assert_eq!(refused.kind(), kind, "{code}");
         }
     }
 }

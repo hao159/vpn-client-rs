@@ -32,7 +32,7 @@ fn seen(key_id: u8, secret: &str) -> (u8, String, String) {
 #[test]
 fn credentials_go_in_key_method_2() {
     let creds = Credentials::new("alice".into(), Zeroizing::new("s3cret".into()));
-    let (m, sent_token) = key_method_2(Some(&creds)).unwrap();
+    let (m, sent_token) = key_method_2(Some(&creds), &[0; 112], OCC_OPTIONS);
     assert!(!sent_token);
     let mut r = Reader(&m[5 + 112..]);
     let opts_len = usize::from(r.u16().unwrap());
@@ -81,13 +81,13 @@ fn a_refused_token_on_renegotiation_loses_the_tunnel() {
 }
 
 #[test]
-fn refused_credentials_on_renegotiation_lose_the_tunnel() {
+fn refused_credentials_on_renegotiation_are_an_authentication_failure() {
     let (mut c, mut s, t0) = established_with_auth(|_| {});
     s.auth.as_mut().unwrap().password = "changed".into();
     s.start_renegotiation();
     let err = exchange(&mut c, &mut s, t0).unwrap_err();
     assert!(
-        matches!(&err, VpnError::TunnelLost(m) if m == "credentials rejected on renegotiation"),
+        matches!(&err, VpnError::AuthenticationFailed(m) if m == "credentials rejected on renegotiation"),
         "{err:?}"
     );
     // Without a token, the renegotiation resent the password.

@@ -73,14 +73,14 @@ use crate::sk::IkeSaCrypto;
 use crate::wire::{Delete, Header, Payload, TrafficSelector, exchange, flags, notify, protocol};
 
 /// Interval of drop reports.
-const REPORT_INTERVAL: Duration = Duration::from_secs(1);
+pub(crate) const REPORT_INTERVAL: Duration = Duration::from_secs(1);
 /// A NAT keepalive goes out after this long without outbound traffic (RFC 3948 §2.3).
-const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
+pub(crate) const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
 /// A NAT keepalive datagram.
-const KEEPALIVE: [u8; 1] = [0xff];
+pub(crate) const KEEPALIVE: [u8; 1] = [0xff];
 /// Waits between sends of our requests: each is sent once and retransmitted after each
 /// wait but the last; the gateway is lost when the last wait ends unanswered.
-const LIVENESS_WAITS: [Duration; 5] = [
+pub(crate) const LIVENESS_WAITS: [Duration; 5] = [
     Duration::from_secs(1),
     Duration::from_secs(2),
     Duration::from_secs(4),
@@ -90,7 +90,7 @@ const LIVENESS_WAITS: [Duration; 5] = [
 /// How long an SA the gateway deleted after a rekey still receives: for ESP packets in
 /// flight, and for a retransmitted DELETE of an old IKE SA. strongSwan's own value is
 /// `delete_rekeyed_delay`, 5 s.
-const RETIRED_SA_LINGER: Duration = Duration::from_secs(5);
+pub(crate) const RETIRED_SA_LINGER: Duration = Duration::from_secs(5);
 /// Our CHILD SA rekey time, before jitter. Above strongSwan's default (54 to 60 min), so a
 /// default gateway rekeys first and collisions stay rare.
 const CHILD_LIFETIME: Duration = Duration::from_secs(72 * 60);
@@ -102,7 +102,7 @@ const IKE_JITTER: Duration = Duration::from_secs(10 * 60);
 /// space [`EspSa`] stops at.
 pub(crate) const CHILD_PACKET_LIMIT: u64 = 1 << 31;
 /// Shortest wait before a declined rekey is tried again.
-const MIN_REKEY_RETRY: Duration = Duration::from_secs(2);
+pub(crate) const MIN_REKEY_RETRY: Duration = Duration::from_secs(2);
 /// Exit reason when the gateway's authentication lifetime is nearly over.
 pub(crate) const REAUTHENTICATION_DUE: &str = "gateway authentication lifetime";
 /// The earliest a gateway authentication lifetime ends the tunnel, so a tiny or zero
@@ -168,6 +168,9 @@ pub(crate) enum ChildKind {
     Transport {
         local: std::net::SocketAddrV4,
         remote: std::net::SocketAddrV4,
+        /// The translation between them. The gateway may name a translated host by
+        /// another address, and a UDP checksum over the addresses proves nothing.
+        nat: crate::l2tp_policy::Nat,
     },
 }
 
@@ -196,18 +199,35 @@ impl ChildKind {
         let _ = reply;
     }
 
-    /// Whether a CREATE_CHILD_SA message for this child keeps its mode and selectors:
-    /// always for a tunnel, whose selectors a rekey may narrow; for a transport child,
-    /// one `USE_TRANSPORT_MODE` and exactly these selectors (TSi of the exchange's
-    /// initiator first).
-    fn kept(self, payloads: &[Payload], tsi: &[TrafficSelector], tsr: &[TrafficSelector]) -> bool {
+    /// Narrows the selectors of the gateway's CHILD SA rekey `req`, whose TSi is its own
+    /// side, to the ones this child keeps; the answer repeats them. A tunnel takes them as
+    /// offered. A transport child takes only its UDP flow: false when `payloads` do not
+    /// ask for transport mode or do not cover that flow.
+    fn narrow(self, payloads: &[Payload], req: &mut rekey::ChildRekey) -> bool {
         #[cfg(feature = "l2tp")]
-        if let ChildKind::Transport { .. } = self {
-            let mode = payloads
-                .iter()
-                .filter(|p| matches!(p, Payload::Notify(n) if n.kind == crate::l2tp_policy::USE_TRANSPORT_MODE))
-                .collect::<Vec<_>>();
-            let selectors = |want: &[TrafficSelector], tsi: bool| {
+        if let ChildKind::Transport { local, remote, nat } = self {
+            use crate::l2tp_policy::narrow;
+            let (Some(tsi), Some(tsr)) = (
+                narrow(&req.tsi, remote, nat.peer),
+                narrow(&req.tsr, local, nat.local),
+            ) else {
+                return false;
+            };
+            req.tsi = vec![tsi];
+            req.tsr = vec![tsr];
+            return asks_transport_once(payloads);
+        }
+        let _ = (payloads, req);
+        true
+    }
+
+    /// Whether the answer to our CHILD SA rekey keeps the child's mode and selectors:
+    /// always for a tunnel, whose selectors a rekey may narrow; for a transport child,
+    /// one `USE_TRANSPORT_MODE` and exactly its UDP flow, with our side as TSi.
+    fn kept(self, payloads: &[Payload]) -> bool {
+        #[cfg(feature = "l2tp")]
+        if let ChildKind::Transport { local, remote, nat } = self {
+            let selectors = |endpoint, translated, tsi: bool| {
                 let found = payloads
                     .iter()
                     .filter_map(|p| match (p, tsi) {
@@ -215,11 +235,13 @@ impl ChildKind {
                         _ => None,
                     })
                     .collect::<Vec<_>>();
-                found.len() == 1 && found[0] == want
+                matches!(found[..], [ts] if crate::l2tp_policy::names(ts, endpoint, translated))
             };
-            return mode == [&transport_mode()] && selectors(tsi, true) && selectors(tsr, false);
+            return asks_transport_once(payloads)
+                && selectors(local, nat.local, true)
+                && selectors(remote, nat.peer, false);
         }
-        let _ = (payloads, tsi, tsr);
+        let _ = payloads;
         true
     }
 }
@@ -231,6 +253,18 @@ fn transport_mode() -> Payload {
         crate::l2tp_policy::USE_TRANSPORT_MODE,
         Vec::new(),
     ))
+}
+
+/// Exactly one `USE_TRANSPORT_MODE`, and an empty one.
+#[cfg(feature = "l2tp")]
+fn asks_transport_once(payloads: &[Payload]) -> bool {
+    let modes: Vec<_> = payloads
+        .iter()
+        .filter(
+            |p| matches!(p, Payload::Notify(n) if n.kind == crate::l2tp_policy::USE_TRANSPORT_MODE),
+        )
+        .collect();
+    modes == [&transport_mode()]
 }
 
 /// Everything [`run`] needs.
@@ -505,8 +539,6 @@ struct State {
     /// Outbound packets still use the previous CHILD SA (RFC 7296 §2.8: the rekey
     /// responder switches on the DELETE or on the first packet on the new SA).
     outbound_on_previous: bool,
-    /// Our offers included AES-CBC/HMAC, so a rekey may select it.
-    compat: bool,
     /// Our and the gateway's traffic selectors, which our CHILD SA rekeys propose.
     selectors: (Vec<TrafficSelector>, Vec<TrafficSelector>),
     lifetimes: Lifetimes,
@@ -531,7 +563,7 @@ struct State {
 
 /// Maps a UDP I/O result: errors that ICMP or a local condition can cause are counted
 /// and ignored (`Ok(None)`), as unauthenticated input must not end the tunnel.
-fn check_io<T>(r: io::Result<T>, transient: &mut u64) -> vpn_core::Result<Option<T>> {
+pub(crate) fn check_io<T>(r: io::Result<T>, transient: &mut u64) -> vpn_core::Result<Option<T>> {
     match r {
         Ok(v) => Ok(Some(v)),
         Err(e) if vpn_core::is_transient_udp_error(&e) => {
@@ -641,7 +673,6 @@ impl State {
         rekey::Context {
             suite: entry.suite,
             sk_d: &entry.sk_d,
-            compat: self.compat,
         }
     }
 
@@ -772,6 +803,14 @@ impl State {
         {
             self.outbound_on_previous = false;
             tracing::debug!("previous child SA expired; outbound switched");
+        }
+        // The gateway may never delete them.
+        for replaced in [&mut self.previous_child, &mut self.redundant_child] {
+            if let Some(child) = replaced
+                && now >= child.schedule.expire_at
+            {
+                child.retire_at.get_or_insert(now + RETIRED_SA_LINGER);
+            }
         }
         if let Some(p) = &mut self.pending {
             if now >= p.resend_at {
@@ -910,13 +949,17 @@ impl State {
         let opened = match self.kind {
             ChildKind::Tunnel => sa.open(datagram, Instant::now().into_std()).map(Some),
             #[cfg(feature = "l2tp")]
-            ChildKind::Transport { local, remote } => crate::esp::transport::open_udp(
+            ChildKind::Transport { local, remote, nat } => crate::esp::transport::open_udp(
                 sa,
                 local,
                 remote,
                 datagram,
                 Instant::now().into_std(),
-                crate::esp::transport::Checksum::ZeroAllowed,
+                if nat.any() {
+                    crate::esp::transport::Checksum::Ignored
+                } else {
+                    crate::esp::transport::Checksum::ZeroAllowed
+                },
             ),
         };
         match opened {
@@ -1164,7 +1207,7 @@ impl State {
         }
         match request {
             Request::NewChild => Err(Refusal::NoAdditionalSas),
-            Request::Child(req) => {
+            Request::Child(mut req) => {
                 if req.spi != self.child.esp.outbound_spi() {
                     let replaced = [&self.previous_child, &self.redundant_child]
                         .into_iter()
@@ -1176,11 +1219,7 @@ impl State {
                         Refusal::ChildNotFound(req.spi)
                     });
                 }
-                // The gateway's TSi is its own side.
-                if !self
-                    .kind
-                    .kept(payloads, &self.selectors.1, &self.selectors.0)
-                {
+                if !self.kind.narrow(payloads, &mut req) {
                     tracing::debug!("gateway CHILD SA rekey changes the transport child; refused");
                     return Err(Refusal::NoProposal);
                 }
@@ -1331,10 +1370,7 @@ impl State {
         let target = offer.rekeyed;
         let result =
             rekey::complete_child(&mut offer, self.context(slot), payloads).and_then(|done| {
-                if self
-                    .kind
-                    .kept(payloads, &self.selectors.0, &self.selectors.1)
-                {
+                if self.kind.kept(payloads) {
                     Ok(done)
                 } else {
                     Err(Declined::Malformed("transport mode or selectors not kept"))
@@ -1545,9 +1581,9 @@ impl State {
         match self.kind {
             ChildKind::Tunnel => sa.seal(p, &mut self.out),
             #[cfg(feature = "l2tp")]
-            ChildKind::Transport { local, remote } => {
+            ChildKind::Transport { local, remote, nat } => {
                 use crate::esp::transport::{Failure, seal_udp};
-                match seal_udp(sa, local, remote, p, &mut self.out) {
+                match seal_udp(sa, local, remote, !nat.any(), p, &mut self.out) {
                     Ok(()) => Ok(()),
                     Err(Failure::Protection(e)) => Err(e),
                     Err(Failure::Size) => unreachable!("outbound() bounds the payload"),
@@ -1729,7 +1765,6 @@ pub(crate) async fn run_with_kind(params: DriverParams, kind: ChildKind) -> vpn_
         previous_child: None,
         redundant_child: None,
         outbound_on_previous: false,
-        compat: ike.compat,
         selectors: (ike.tunnel.local_selectors, ike.tunnel.routes),
         lifetimes,
         reauthenticate_at: ike.auth_lifetime.and_then(reauthentication_time),

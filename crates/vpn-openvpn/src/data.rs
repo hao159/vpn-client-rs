@@ -1,8 +1,12 @@
-//! AES-256-GCM `DATA_V2` data channel with a replay window.
+//! AES-256-GCM data channel with a replay window.
 //!
 //! Packet layout (openvpn `crypto.c`, `ssl.c`): `[DATA_V2 << 3 | key_id][peer_id:24]
 //! [packet_id:32][tag:16][ciphertext]`. Nonce = `packet_id ‖ implicit_iv(8)`; additional
 //! data = the first four header bytes ‖ `packet_id`. The tag precedes the ciphertext.
+//!
+//! A server that pushes no peer id uses the older `DATA_V1`: `[DATA_V1 << 3 | key_id]
+//! [packet_id:32][tag:16][ciphertext]`, with `packet_id` alone as additional data. A
+//! changed first byte then names no key or another one, and the tag does not verify.
 //!
 //! [`DataChannel`] is one key id. [`DataKeys`] holds the keys of a session across
 //! renegotiations: each with its own replay window, inbound accepted on every installed
@@ -15,7 +19,7 @@ use vpn_core::{ReplayWindow, VpnError};
 use zeroize::Zeroize;
 
 use crate::control::{KEY_MATERIAL_LEN, KeyMaterial};
-use crate::wire::{DATA_V2, split_header};
+use crate::wire::{DATA_V1, DATA_V2, split_header};
 
 /// Plaintext of a keepalive (`ping.c`).
 pub(crate) const PING_MAGIC: [u8; 16] = [
@@ -27,11 +31,13 @@ pub(crate) const OCC_MAGIC: [u8; 16] = [
 ];
 /// OCC opcode announcing that the sender exits (`occ.h`).
 pub(crate) const OCC_EXIT: u8 = 6;
-/// Header length: opcode/peer id (4) + packet id (4).
+/// Longest header: opcode/peer id (4) + packet id (4).
 const HEADER: usize = 8;
+/// Packet id length.
+const PACKET_ID: usize = 4;
 /// AEAD tag length.
 const TAG: usize = 16;
-/// Bytes added to each plaintext.
+/// Most bytes added to each plaintext.
 pub(crate) const OVERHEAD: usize = HEADER + TAG;
 /// Late packets (openvpn default `replay-window 64 15`; the 64-packet window is
 /// [`vpn_core::REPLAY_WINDOW`]) are accepted only this long after a higher packet id arrived.
@@ -39,6 +45,16 @@ const REPLAY_TIME: Duration = Duration::from_secs(15);
 /// Outbound packet id from which the client asks for a renegotiation (openvpn
 /// `packet_id.h`, `PACKET_ID_WRAP_TRIGGER`), well before the id would wrap.
 pub(crate) const RENEGOTIATE_AT_PACKET_ID: u32 = 0xFF00_0000;
+/// Most AES blocks and packets under one key and direction. Up to here an attacker tells
+/// AES-GCM from an ideal cipher with a probability of at most 2^-57
+/// (draft-irtf-cfrg-aead-limits, the bound openvpn 2.7 uses). Full-size packets reach it
+/// after about a terabyte, long before their ids run out.
+const KEY_USAGE_LIMIT: u64 = 1 << 36;
+/// Usage from which the client asks for a renegotiation.
+const RENEGOTIATE_AT_USAGE: u64 = KEY_USAGE_LIMIT / 8 * 7;
+/// Packets that may fail authentication under one key before it opens nothing more, which
+/// bounds the chance of a forgery.
+const FORGERY_LIMIT: u64 = 1 << 36;
 
 /// One direction's key: cipher key and implicit IV. The implicit IV is zeroized on drop;
 /// ring keeps its expanded AES key schedule in memory it does not zeroize.
@@ -101,21 +117,38 @@ pub(crate) struct DataChannel {
     key_id: u8,
     tx: DirectionKey,
     rx: DirectionKey,
-    peer_id: u32,
+    /// `None`: `DATA_V1` packets.
+    peer_id: Option<u32>,
     next_tx_id: u32,
+    /// [`usage`] of everything sealed and opened with this key.
+    tx_usage: u64,
+    rx_usage: u64,
+    /// Packets that failed authentication.
+    forged: u64,
     replay: ReplayWindow,
+}
+
+/// What one packet adds to a key's usage: the blocks of its plaintext, one for the
+/// additional data, and the invocation itself.
+fn usage(plaintext: usize) -> u64 {
+    plaintext.div_ceil(16) as u64 + 2
 }
 
 impl DataChannel {
     /// Convenience constructor for fixtures with the initial key.
     #[cfg(any(test, feature = "testing"))]
-    pub(crate) fn new(keys: &KeyMaterial, peer_id: u32, client: bool) -> Self {
+    pub(crate) fn new(keys: &KeyMaterial, peer_id: Option<u32>, client: bool) -> Self {
         Self::for_key(0, keys, peer_id, client)
     }
 
     /// Splits the TLS-EKM block for key id `key_id` (0..=7): client→server
     /// keys first. `client` selects our side.
-    pub(crate) fn for_key(key_id: u8, keys: &KeyMaterial, peer_id: u32, client: bool) -> Self {
+    pub(crate) fn for_key(
+        key_id: u8,
+        keys: &KeyMaterial,
+        peer_id: Option<u32>,
+        client: bool,
+    ) -> Self {
         debug_assert!(key_id < 8, "key ids are three bits");
         let half = KEY_MATERIAL_LEN / 2;
         let (c2s, s2c) = (
@@ -127,79 +160,113 @@ impl DataChannel {
             key_id: key_id & 0x07,
             tx,
             rx,
-            peer_id: peer_id & 0x00ff_ffff,
+            peer_id: peer_id.map(|id| id & 0x00ff_ffff),
             next_tx_id: 1,
+            tx_usage: 0,
+            rx_usage: 0,
+            forged: 0,
             replay: ReplayWindow::new(Some(REPLAY_TIME)),
         }
     }
 
-    fn header(&self) -> [u8; 4] {
-        let mut h = (self.peer_id).to_be_bytes();
-        h[0] = (DATA_V2 << 3) | self.key_id;
-        h
+    /// What precedes the packet id: four bytes with a peer id, one without.
+    fn prefix(&self) -> ([u8; 4], usize) {
+        match self.peer_id {
+            Some(id) => {
+                let mut h = id.to_be_bytes();
+                h[0] = (DATA_V2 << 3) | self.key_id;
+                (h, 4)
+            }
+            None => ([(DATA_V1 << 3) | self.key_id, 0, 0, 0], 1),
+        }
     }
 
-    /// True once the next packet id reached [`RENEGOTIATE_AT_PACKET_ID`].
+    /// Where the additional data starts: `DATA_V1` does not authenticate its first byte.
+    fn aad_start(&self, prefix: usize) -> usize {
+        if self.peer_id.is_some() { 0 } else { prefix }
+    }
+
+    /// True once the packet ids or the usage of either direction near their limit. The
+    /// peer's direction counts too: a server without a limit of its own relies on us.
     pub(crate) fn wants_renegotiation(&self) -> bool {
         self.next_tx_id >= RENEGOTIATE_AT_PACKET_ID
+            || self.tx_usage >= RENEGOTIATE_AT_USAGE
+            || self.rx_usage >= RENEGOTIATE_AT_USAGE
+            || self.forged >= FORGERY_LIMIT / 2
     }
 
-    /// True when every packet id is used: [`DataChannel::seal`] fails from now on.
+    /// True when the key opens no more packets.
+    fn inbound_spent(&self) -> bool {
+        self.rx_usage >= KEY_USAGE_LIMIT || self.forged >= FORGERY_LIMIT
+    }
+
+    /// True when every packet id or the key's usage is spent: [`DataChannel::seal`] fails
+    /// from now on.
     fn exhausted(&self) -> bool {
-        self.next_tx_id == u32::MAX
+        self.next_tx_id == u32::MAX || self.tx_usage >= KEY_USAGE_LIMIT
     }
 
     /// Encrypts `plaintext` into `out` (cleared first). Fails with `TunnelLost` before
-    /// the 32-bit packet id would wrap: the key must not be reused.
+    /// the 32-bit packet id would wrap or the key's usage passes its limit.
     pub(crate) fn seal(&mut self, plaintext: &[u8], out: &mut Vec<u8>) -> Result<(), VpnError> {
         if self.exhausted() {
             return Err(VpnError::TunnelLost(
-                "data channel packet ids exhausted before a renegotiation replaced the key".into(),
+                "data channel key used up before a renegotiation replaced it".into(),
             ));
         }
         let id = self.next_tx_id;
         self.next_tx_id += 1;
-        let head = self.header();
+        self.tx_usage += usage(plaintext.len());
+        let (prefix, len) = self.prefix();
+        let header = len + PACKET_ID;
         out.clear();
-        out.extend_from_slice(&head);
+        out.extend_from_slice(&prefix[..len]);
         out.extend_from_slice(&id.to_be_bytes());
         out.extend_from_slice(&[0u8; TAG]);
         out.extend_from_slice(plaintext);
-        let aad: [u8; HEADER] = out[..HEADER].try_into().expect("header length");
+        let (head, body) = out.split_at_mut(header + TAG);
+        let aad = Aad::from(&head[self.aad_start(len)..header]);
         let tag = self
             .tx
             .key
-            .seal_in_place_separate_tag(self.tx.nonce(id), Aad::from(aad), &mut out[OVERHEAD..])
+            .seal_in_place_separate_tag(self.tx.nonce(id), aad, body)
             .map_err(|_| VpnError::Engine("aead seal failed".into()))?;
-        out[HEADER..OVERHEAD].copy_from_slice(tag.as_ref());
+        head[header..].copy_from_slice(tag.as_ref());
         Ok(())
     }
 
     /// Checks, decrypts and records one data datagram. The replay window advances only
     /// after authentication succeeds.
     pub(crate) fn open(&mut self, datagram: &[u8], now: Instant) -> Result<Inbound, DropReason> {
-        if datagram.len() < OVERHEAD {
+        let (prefix, len) = self.prefix();
+        let header = len + PACKET_ID;
+        if datagram.len() < header + TAG || datagram[..len] != prefix[..len] {
             return Err(DropReason::Header);
         }
-        let (opcode, key_id) = split_header(datagram[0]);
-        let peer = u32::from_be_bytes([0, datagram[1], datagram[2], datagram[3]]);
-        let id = u32::from_be_bytes(datagram[4..8].try_into().expect("4 bytes"));
-        if opcode != DATA_V2 || key_id != self.key_id || peer != self.peer_id || id == 0 {
+        let id = u32::from_be_bytes(datagram[len..header].try_into().expect("4 bytes"));
+        if id == 0 {
             return Err(DropReason::Header);
         }
         if !self.replay.check(id, now) {
             return Err(DropReason::Replay);
         }
-        let aad: [u8; HEADER] = datagram[..HEADER].try_into().expect("header length");
-        let tag = Tag::try_from(&datagram[HEADER..OVERHEAD]).map_err(|_| DropReason::Header)?;
-        let mut buf = datagram[OVERHEAD..].to_vec();
+        if self.inbound_spent() {
+            return Err(DropReason::Auth);
+        }
+        let aad = Aad::from(&datagram[self.aad_start(len)..header]);
+        let tag = Tag::try_from(&datagram[header..header + TAG]).map_err(|_| DropReason::Header)?;
+        let mut buf = datagram[header + TAG..].to_vec();
         let plain_len = self
             .rx
             .key
-            .open_in_place_separate_tag(self.rx.nonce(id), Aad::from(aad), tag, &mut buf, 0..)
-            .map_err(|_| DropReason::Auth)?
+            .open_in_place_separate_tag(self.rx.nonce(id), aad, tag, &mut buf, 0..)
+            .map_err(|_| {
+                self.forged += 1;
+                DropReason::Auth
+            })?
             .len();
         buf.truncate(plain_len);
+        self.rx_usage += usage(plain_len);
         self.replay.commit(id, now);
         Ok(if buf == PING_MAGIC {
             Inbound::Ping
@@ -222,7 +289,7 @@ const MAX_KEYS: usize = 3;
 /// [`DataKeys::switch_to`] names it or the first authenticated packet arrives on it, as
 /// openvpn's `tls_select_encryption_key` keeps the older key until then.
 pub(crate) struct DataKeys {
-    peer_id: u32,
+    peer_id: Option<u32>,
     client: bool,
     keys: Vec<DataChannel>,
     /// Key id used for sealing; always one of `keys`.
@@ -231,7 +298,7 @@ pub(crate) struct DataKeys {
 
 impl DataKeys {
     /// Starts with key id 0 from the first handshake's key material.
-    pub(crate) fn new(keys: &KeyMaterial, peer_id: u32, client: bool) -> Self {
+    pub(crate) fn new(keys: &KeyMaterial, peer_id: Option<u32>, client: bool) -> Self {
         Self {
             peer_id,
             client,
@@ -305,15 +372,20 @@ impl DataKeys {
         }
     }
 
-    /// True when the newest key, the one sending ends up on, reached the packet-id
-    /// renegotiation trigger.
+    /// True when the newest key, the one sending ends up on, nears one of its limits.
     pub(crate) fn wants_renegotiation(&self) -> bool {
         self.keys
             .last()
             .is_some_and(DataChannel::wants_renegotiation)
     }
 
-    /// Seals with the send key. A send key whose packet ids are exhausted hands over to
+    /// True when the newest key received as much as one key may, or as many forgeries. An
+    /// older key in that state only stops opening packets.
+    pub(crate) fn inbound_spent(&self) -> bool {
+        self.keys.last().is_some_and(DataChannel::inbound_spent)
+    }
+
+    /// Seals with the send key. A send key that is used up hands over to
     /// the newest key, when there is a newer one, instead of failing.
     pub(crate) fn seal(&mut self, plaintext: &[u8], out: &mut Vec<u8>) -> Result<(), VpnError> {
         let Some(mut i) = self.position(self.send) else {
@@ -348,8 +420,8 @@ mod tests {
     fn pair() -> (DataChannel, DataChannel) {
         let k = keys();
         (
-            DataChannel::new(&k, 7, true),
-            DataChannel::new(&k, 7, false),
+            DataChannel::new(&k, Some(7), true),
+            DataChannel::new(&k, Some(7), false),
         )
     }
 
@@ -374,7 +446,7 @@ mod tests {
     #[test]
     fn tag_precedes_ciphertext_and_aad_covers_header() {
         let k = keys();
-        let mut c = DataChannel::new(&k, 0x0a0b0c, true);
+        let mut c = DataChannel::new(&k, Some(0x0a0b0c), true);
         let mut out = Vec::new();
         c.seal(b"payload", &mut out).unwrap();
         let direct = DirectionKey::new(&k[..128]);
@@ -389,11 +461,53 @@ mod tests {
         assert_eq!(&out[24..], &buf[..]);
     }
 
+    /// Without a peer id: one header byte, and the packet id alone as additional data.
+    #[test]
+    fn a_server_without_a_peer_id_gets_the_older_packet_format() {
+        let k = keys();
+        let mut c = DataChannel::for_key(2, &k, None, true);
+        let mut s = DataChannel::for_key(2, &k, None, false);
+        let (mut out, now) = (Vec::new(), Instant::now());
+        c.seal(b"payload", &mut out).unwrap();
+        let direct = DirectionKey::new(&k[..128]);
+        let mut buf = b"payload".to_vec();
+        let tag = direct
+            .key
+            .seal_in_place_separate_tag(direct.nonce(1), Aad::from(1u32.to_be_bytes()), &mut buf)
+            .unwrap();
+        let expected = [&[(DATA_V1 << 3) | 2, 0, 0, 0, 1], tag.as_ref(), &buf].concat();
+        assert_eq!(out, expected);
+
+        for (i, reason) in [
+            (0, DropReason::Header),
+            (4, DropReason::Auth),
+            (5, DropReason::Auth),
+            (21, DropReason::Auth),
+        ] {
+            let mut forged = out.clone();
+            forged[i] ^= 0x80;
+            assert_eq!(s.open(&forged, now), Err(reason), "byte {i}");
+        }
+        for len in 0..21 {
+            assert_eq!(s.open(&out[..len], now), Err(DropReason::Header));
+        }
+        let opened = Ok(Inbound::Packet(b"payload".to_vec()));
+        assert_eq!(s.open(&out, now), opened);
+        assert_eq!(s.open(&out, now), Err(DropReason::Replay));
+        // A session has one format: neither end takes the other's packets.
+        let mut with_id = DataChannel::for_key(2, &k, Some(7), false);
+        assert_eq!(with_id.open(&out, now), Err(DropReason::Header));
+        DataChannel::for_key(2, &k, Some(7), true)
+            .seal(b"payload", &mut out)
+            .unwrap();
+        assert_eq!(s.open(&out, now), Err(DropReason::Header));
+    }
+
     #[test]
     fn key_directions_are_split() {
         let k = keys();
-        let mut c = DataChannel::new(&k, 7, true);
-        let mut c2 = DataChannel::new(&k, 7, true);
+        let mut c = DataChannel::new(&k, Some(7), true);
+        let mut c2 = DataChannel::new(&k, Some(7), true);
         let mut out = Vec::new();
         c.seal(b"abc", &mut out).unwrap();
         // Another client cannot open client->server traffic.
@@ -520,24 +634,24 @@ mod tests {
     #[test]
     fn key_id_is_in_the_header_and_checked() {
         let k = keys_for(5);
-        let mut c = DataChannel::for_key(5, &k, 7, true);
-        let mut s = DataChannel::for_key(5, &k, 7, false);
+        let mut c = DataChannel::for_key(5, &k, Some(7), true);
+        let mut s = DataChannel::for_key(5, &k, Some(7), false);
         let out = sealed(&mut c, b"abc");
         assert_eq!(out[0], (DATA_V2 << 3) | 5);
         assert_eq!(
             s.open(&out, Instant::now()),
             Ok(Inbound::Packet(b"abc".to_vec()))
         );
-        let mut other = DataChannel::for_key(4, &k, 7, false);
+        let mut other = DataChannel::for_key(4, &k, Some(7), false);
         assert_eq!(other.open(&out, Instant::now()), Err(DropReason::Header));
     }
 
     #[test]
     fn old_key_opens_until_retired_and_each_key_has_its_own_replay_window() {
         let now = Instant::now();
-        let mut client = DataKeys::new(&keys_for(0), 7, true);
-        let mut server0 = DataChannel::for_key(0, &keys_for(0), 7, false);
-        let mut server1 = DataChannel::for_key(1, &keys_for(1), 7, false);
+        let mut client = DataKeys::new(&keys_for(0), Some(7), true);
+        let mut server0 = DataChannel::for_key(0, &keys_for(0), Some(7), false);
+        let mut server1 = DataChannel::for_key(1, &keys_for(1), Some(7), false);
         let old = sealed(&mut server0, b"old");
         client.install(1, &keys_for(1));
         assert_eq!(client.send_key_id(), 0, "sending stays on the old key");
@@ -557,13 +671,13 @@ mod tests {
     #[test]
     fn sending_moves_on_switch_or_first_packet_on_the_new_key_never_back() {
         let now = Instant::now();
-        let mut client = DataKeys::new(&keys_for(0), 7, true);
+        let mut client = DataKeys::new(&keys_for(0), Some(7), true);
         client.install(1, &keys_for(1));
         let mut out = Vec::new();
         client.seal(b"x", &mut out).unwrap();
         assert_eq!(split_header(out[0]).1, 0);
         // An inbound packet on the new key moves sending to it.
-        let mut server1 = DataChannel::for_key(1, &keys_for(1), 7, false);
+        let mut server1 = DataChannel::for_key(1, &keys_for(1), Some(7), false);
         client.open(&sealed(&mut server1, b"hi"), now).unwrap();
         assert_eq!(client.send_key_id(), 1);
         client.seal(b"x", &mut out).unwrap();
@@ -582,7 +696,7 @@ mod tests {
 
     #[test]
     fn retiring_the_send_key_moves_sending_to_the_oldest_remaining_key() {
-        let mut k = DataKeys::new(&keys_for(0), 7, true);
+        let mut k = DataKeys::new(&keys_for(0), Some(7), true);
         k.install(1, &keys_for(1));
         k.retire(0);
         assert_eq!(k.send_key_id(), 1);
@@ -594,7 +708,7 @@ mod tests {
 
     #[test]
     fn packet_id_trigger_and_handover_on_exhaustion() {
-        let mut k = DataKeys::new(&keys_for(0), 7, true);
+        let mut k = DataKeys::new(&keys_for(0), Some(7), true);
         assert!(!k.wants_renegotiation());
         k.keys[0].next_tx_id = RENEGOTIATE_AT_PACKET_ID - 1;
         let mut out = Vec::new();
@@ -607,5 +721,50 @@ mod tests {
         k.seal(b"x", &mut out).unwrap();
         assert_eq!(split_header(out[0]).1, 1, "exhausted send key hands over");
         assert_eq!(k.send_key_id(), 1);
+    }
+    #[test]
+    fn a_key_near_its_usage_limit_is_replaced_and_never_used_past_it() {
+        let mut k = DataKeys::new(&keys_for(0), Some(7), true);
+        let mut out = Vec::new();
+        k.seal(&[0; 1400], &mut out).unwrap();
+        assert_eq!(k.keys[0].tx_usage, 88 + 2);
+        k.keys[0].tx_usage = RENEGOTIATE_AT_USAGE - 1;
+        assert!(!k.wants_renegotiation());
+        k.seal(b"x", &mut out).unwrap();
+        assert!(k.wants_renegotiation());
+        k.keys[0].tx_usage = KEY_USAGE_LIMIT;
+        let r = k.seal(b"x", &mut out);
+        assert!(matches!(r, Err(VpnError::TunnelLost(_))));
+        k.install(1, &keys_for(1));
+        k.seal(b"x", &mut out).unwrap();
+        assert_eq!(split_header(out[0]).1, 1, "a used up key hands over");
+    }
+
+    #[test]
+    fn received_traffic_and_forgeries_wear_a_key_too() {
+        let now = Instant::now();
+        let mut client = DataKeys::new(&keys_for(0), Some(7), true);
+        let mut server = DataChannel::for_key(0, &keys_for(0), Some(7), false);
+        client.keys[0].rx_usage = RENEGOTIATE_AT_USAGE - 1;
+        client.open(&sealed(&mut server, b"x"), now).unwrap();
+        assert!(client.wants_renegotiation());
+
+        client.keys[0].rx_usage = 0;
+        client.keys[0].forged = FORGERY_LIMIT - 1;
+        let mut forged = sealed(&mut server, b"x");
+        forged[10] ^= 1;
+        assert_eq!(client.open(&forged, now), Err(DropReason::Auth));
+        assert!(client.wants_renegotiation());
+        assert!(client.inbound_spent());
+        let genuine = sealed(&mut server, b"x");
+        assert_eq!(client.open(&genuine, now), Err(DropReason::Auth));
+
+        client.keys[0].forged = 0;
+        assert!(!client.inbound_spent());
+        client.keys[0].rx_usage = KEY_USAGE_LIMIT;
+        assert_eq!(client.open(&genuine, now), Err(DropReason::Auth));
+        // The key that replaces it goes on.
+        client.install(1, &keys_for(1));
+        assert!(!client.inbound_spent());
     }
 }

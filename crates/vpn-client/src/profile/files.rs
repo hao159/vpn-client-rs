@@ -130,7 +130,7 @@ pub(crate) fn read_named_file(
 /// `max` bytes are refused. Errors name the file and the rule, never the contents. The
 /// returned text is allocated at its exact length, so the caller can move it into a
 /// zeroizing secret without leaving a copy behind.
-#[cfg(any(feature = "openvpn", feature = "ipsec"))]
+#[cfg(any(feature = "openvpn", feature = "ipsec", feature = "sstp"))]
 pub(crate) fn password_text(raw: &[u8], path: &Path, max: usize) -> Result<String, Error> {
     let line = raw.strip_suffix(b"\n").unwrap_or(raw);
     let line = line.strip_suffix(b"\r").unwrap_or(line);
@@ -278,4 +278,126 @@ pub(crate) fn read_private_file(
         .read_to_end(&mut raw)
         .map_err(context)?;
     Ok(raw)
+}
+
+/// The number of PEM blocks `bytes` begins, whatever their type. A marker counts wherever
+/// it stands, in either case and with any number of dashes: the PEM reader skips one that
+/// is damaged or does not start a line, as after a file without a final newline, and the
+/// comparison with this count then refuses the file.
+#[cfg(any(feature = "sstp", feature = "ipsec"))]
+fn pem_blocks(bytes: &[u8]) -> usize {
+    const BEGIN: &[u8] = b"-BEGIN ";
+    bytes
+        .windows(BEGIN.len())
+        .filter(|w| w.eq_ignore_ascii_case(BEGIN))
+        .count()
+}
+
+// Typed PEM iterators skip other sections. Account for every BEGIN line so
+// mixed files are not silently accepted. Reject duplicate keys before decoding.
+/// The PEM objects of type `T` in the file `path` (the value of `field`), refusing
+/// a file that holds anything else, and a private key file with more than one key.
+#[cfg(any(feature = "sstp", feature = "ipsec"))]
+pub(crate) fn pem<T: rustls::pki_types::pem::PemObject>(
+    files: &mut super::NamedFiles<'_, '_>,
+    path: &Path,
+    field: &str,
+    kind: FileKind,
+) -> Result<Vec<T>, Error> {
+    let (_, bytes) = files.read(path, field, kind)?;
+    let invalid = || files.invalid(format_args!("{field}: invalid or unexpected PEM material"));
+    let blocks = pem_blocks(&bytes);
+    if blocks == 0
+        || (kind == FileKind::PrivateKey && blocks != 1)
+        || vpn_trust::has_stray_pem(&bytes)
+    {
+        return Err(invalid());
+    }
+    let values = T::pem_slice_iter(&bytes)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| invalid())?;
+    if values.len() != blocks {
+        return Err(invalid());
+    }
+    Ok(values)
+}
+
+/// The one PEM object of type `T` in the file `path`, as [`pem`] reads it.
+#[cfg(any(feature = "sstp", feature = "ipsec"))]
+pub(crate) fn one<T: rustls::pki_types::pem::PemObject>(
+    files: &mut super::NamedFiles<'_, '_>,
+    path: &Path,
+    field: &str,
+    kind: FileKind,
+) -> Result<T, Error> {
+    let [value] = pem(files, path, field, kind)?
+        .try_into()
+        .map_err(|_| files.invalid(format_args!("{field}: expected exactly one PEM object")))?;
+    Ok(value)
+}
+
+/// The TLS server `name` with the one CA certificate in the file `path` (the value of
+/// `field`) and the certificate revocation lists beside it, refusing a file that holds
+/// anything else.
+#[cfg(any(feature = "sstp", feature = "ipsec"))]
+pub(crate) fn gateway(
+    files: &mut super::NamedFiles<'_, '_>,
+    name: String,
+    path: &Path,
+    field: &str,
+) -> Result<vpn_ppp_eap::Gateway, Error> {
+    use rustls::pki_types::pem::{PemObject, SectionKind};
+
+    let (_, bytes) = files.read(path, field, FileKind::Certificate)?;
+    let invalid = || files.invalid(format_args!("{field}: invalid or unexpected PEM material"));
+    let sections = <(SectionKind, Vec<u8>)>::pem_slice_iter(&bytes)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| invalid())?;
+    if sections.len() != pem_blocks(&bytes) || vpn_trust::has_stray_pem(&bytes) {
+        return Err(invalid());
+    }
+    let (mut certificates, mut crls) = (Vec::new(), Vec::new());
+    for (kind, der) in sections {
+        match kind {
+            SectionKind::Certificate => certificates.push(der),
+            SectionKind::Crl => crls.push(der.into()),
+            _ => return Err(invalid()),
+        }
+    }
+    let [ca] = certificates.try_into().map_err(|_| {
+        files.invalid(format_args!(
+            "{field}: expected exactly one PEM certificate"
+        ))
+    })?;
+    let gateway = vpn_ppp_eap::Gateway {
+        name,
+        ca: ca.into(),
+    };
+    gateway
+        .with_crls(crls)
+        .map_err(|e| files.invalid(format_args!("{field}: {e}")))
+}
+
+/// The EAP-TLS fields of a table, all present.
+#[cfg(any(feature = "sstp", feature = "ipsec"))]
+pub(crate) struct EapTlsFields {
+    pub(crate) identity: String,
+    pub(crate) server_name: String,
+    pub(crate) ca: std::path::PathBuf,
+    pub(crate) cert: std::path::PathBuf,
+    pub(crate) key: std::path::PathBuf,
+}
+
+/// Reads the files of `fields` into an EAP-TLS identity.
+#[cfg(any(feature = "sstp", feature = "ipsec"))]
+pub(crate) fn eap_tls(
+    files: &mut super::NamedFiles<'_, '_>,
+    fields: EapTlsFields,
+) -> Result<vpn_ppp_eap::EapTls, Error> {
+    Ok(vpn_ppp_eap::EapTls {
+        identity: fields.identity,
+        server: gateway(files, fields.server_name, &fields.ca, "eap_ca_file")?,
+        chain: pem(files, &fields.cert, "cert_file", FileKind::Certificate)?,
+        private_key: one(files, &fields.key, "key_file", FileKind::PrivateKey)?,
+    })
 }

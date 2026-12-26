@@ -49,3 +49,12 @@ Profiles may be written by someone else, so neither a profile's author nor a wri
 ## Amendment, 2026-12-11: OpenVPN and IPsec profiles
 
 M7 extends these rules to OpenVPN and IPsec profiles ([ADR 0011](0011-production-openvpn-and-ipsec.md)). A client key, a static tls-crypt or tls-auth key and a password are secrets: each lives in its own file under the key-file rules above. A CA or client certificate is public and follows the profile-file rules. A profile without a password file is prompted for the password. `.ovpn` files are only imported into this format; the runtime never reads them.
+
+## Amendment, 2026-12-23: password files stay in the profiles directory
+
+A password file takes any line of text, and OpenVPN sends it to the server the profile names. A profile from someone else could so name a file such as an access token of the user. By user decision on 2026-12-23, a file named by `password_file`, `psk_file` or `ppp_password_file` must lie inside the profiles directory, in every protocol: a relative path, or an absolute one below the directory, without `..`. The check comes before the file is opened. It resolves links in both paths, so a linked folder does not lead outside; a link in place of the file itself is refused as before.
+
+- **Opting out** is the caller's: `Profile::allow_outside_secrets`, or `--allow-outside-secrets` of `connect` and `proxy`. A key in the profile would let its author opt out.
+- **Keys** may still lie elsewhere: private keys, OpenVPN static keys and WireGuard's `preshared_key_file`. They must parse as a key, and they are never sent.
+- **Breaking:** a profile whose password file lies elsewhere stops loading, with a message that names both ways out.
+- **Not covered:** a profile can name a password file of another profile in the same directory.

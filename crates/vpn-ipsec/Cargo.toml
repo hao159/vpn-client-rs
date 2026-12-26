@@ -1,6 +1,6 @@
 [package]
 name = "vpn-ipsec"
-description = "Experimental IKEv2/IPsec (EAP-MSCHAPv2, UDP-encapsulated ESP) tunnel backend for vpn-client-rs"
+description = "Experimental IKEv2/IPsec (EAP-MSCHAPv2, EAP-TLS, UDP-encapsulated ESP) tunnel backend for vpn-client-rs"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -16,7 +16,7 @@ workspace = true
 testing = []
 # Experimental L2TP/IPsec: the driver's transport-mode child and its UDP framing, and
 # the L2TP/PPP session with EAP-TLS that runs over it.
-l2tp = ["dep:vpn-l2tp", "vpn-l2tp/eap-tls", "dep:smoltcp"]
+l2tp = ["dep:crypto-bigint", "dep:vpn-l2tp", "vpn-l2tp/eap-tls", "dep:smoltcp"]
 # Private protected control + bounded lab socket, not an engine or a public connect option.
 l2tp-transport = ["l2tp"]
 l2tp-eap-tls = ["l2tp-transport", "vpn-l2tp/eap-tls"]
@@ -30,10 +30,9 @@ aes.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
 cbc.workspace = true
-des = { workspace = true, features = ["zeroize"] }
+crypto-bigint = { workspace = true, optional = true }
 getrandom.workspace = true
 ipnet.workspace = true
-md4 = { workspace = true, features = ["zeroize"] }
 ring.workspace = true
 rustls-pki-types.workspace = true
 rustls-webpki.workspace = true
@@ -46,12 +45,15 @@ tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 vpn-core.workspace = true
-vpn-l2tp = { path = "../vpn-l2tp", version = "0.1.0", optional = true }
+vpn-l2tp = { path = "../vpn-l2tp", version = "0.2.0-beta.1", optional = true }
+vpn-ppp-eap = { path = "../vpn-ppp-eap", version = "0.2.0-beta.1" }
+vpn-trust.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+vpn-trust = { workspace = true, features = ["testing"] }
 # Socket-free ESP transport-mode interop with the L2TP state machine.
-vpn-l2tp = { path = "../vpn-l2tp", version = "0.1.0" }
+vpn-l2tp = { path = "../vpn-l2tp", version = "0.2.0-beta.1" }
 smoltcp.workspace = true
 criterion.workspace = true
 rcgen.workspace = true
@@ -60,6 +62,7 @@ time.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber.workspace = true
 vpn-netstack.workspace = true
+vpn-ppp-eap = { path = "../vpn-ppp-eap", version = "0.2.0-beta.1", features = ["testing"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 libc.workspace = true

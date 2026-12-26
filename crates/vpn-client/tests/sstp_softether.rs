@@ -198,7 +198,9 @@ fn a_recovery_allows_one_lost_transport_and_one_reconnect_only() {
         StateChanged(Connected),
     ]);
     assert!(!clean_recovery_events(Cut::Reset, &twice, &teardown));
-    let refused = Warning("tunnel driver stopped: SSTP peer disconnected".into());
+    let refused = Warning(
+        "tunnel driver stopped: the server closed the tunnel: SSTP peer disconnected".into(),
+    );
     assert!(!clean_recovery_events(
         Cut::Reset,
         &[StateChanged(Connected), refused],

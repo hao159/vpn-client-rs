@@ -2,7 +2,10 @@
 //! echo keepalive, answering peer echoes and rejecting unknown protocols.
 //! Sans-I/O: the caller seals replies and supplies the clock.
 
-use super::{EAP, IPCP, IPV4, LCP, code_reject, known_lcp_code, protocol_reject, terminate_ack};
+use super::{
+    CHAP, EAP, IPCP, IPV4, LCP, code_reject, known_lcp_code, protocol_reject, reply_limit,
+    terminate_ack,
+};
 use crate::Ipcp;
 use std::time::{Duration, Instant};
 
@@ -49,6 +52,10 @@ pub struct PppLinkControl {
     peer_mru: usize,
     ipcp: Ipcp,
     reject_id: u8,
+    /// The peer's Configure-Ack of our last LCP request, unframed.
+    acked: Vec<u8>,
+    /// The link authenticated with CHAP, whose verdict may arrive twice.
+    chap: bool,
     echo_id: u8,
     missed: u8,
     due: Instant,
@@ -68,11 +75,24 @@ impl PppLinkControl {
             peer_mru,
             ipcp,
             reject_id,
+            acked: vec![2, 1, 0, 4],
+            chap: false,
             echo_id: 0,
             missed: 0,
             due: now + ECHO_INTERVAL,
             retired: false,
         }
+    }
+
+    /// Discard late duplicates of `acked`, the Configure-Ack of our last LCP
+    /// request, rather than ending the link.
+    pub(super) fn acknowledging(self, acked: Vec<u8>) -> Self {
+        Self { acked, ..self }
+    }
+
+    /// Discard late CHAP packets, which would otherwise get a Protocol-Reject.
+    pub(super) fn discarding_chap(self, chap: bool) -> Self {
+        Self { chap, ..self }
     }
 
     /// The latest instant at which [Self::poll] must run next.
@@ -143,6 +163,7 @@ impl PppLinkControl {
             },
             // Reauthentication is unsupported; unframed IPv4 is not accepted.
             EAP | IPV4 => Ok(PppFrame::Discarded),
+            CHAP if self.chap => Ok(PppFrame::Discarded),
             _ => {
                 self.reject_id = self.reject_id.wrapping_add(1);
                 Ok(PppFrame::Reply(protocol_reject(
@@ -171,8 +192,8 @@ impl PppLinkControl {
             .map(|_| &packet[8..]);
         match (code, echo) {
             (9, Some(data)) => {
-                // Never exceed the peer's MRU.
-                let data = &data[..data.len().min(self.peer_mru - 8)];
+                // Never exceed the peer's MRU, nor what the link's frames carry.
+                let data = &data[..data.len().min(reply_limit(self.peer_mru) - 8)];
                 let [hi, lo] = ((8 + data.len()) as u16).to_be_bytes();
                 let reply = [&[255, 3, 0xc0, 0x21, 10, id, hi, lo, 0, 0, 0, 0][..], data].concat();
                 Ok(PppFrame::Reply(reply))
@@ -186,8 +207,8 @@ impl PppLinkControl {
             }
             // Echoes with a foreign magic, and Discard-Requests.
             (9..=11, _) => Ok(PppFrame::Discarded),
-            // A late duplicate Ack of our only Configure-Request.
-            (2, _) if packet == [2, 1, 0, 4] => Ok(PppFrame::Discarded),
+            // A late duplicate Ack of our last Configure-Request.
+            (2, _) if packet == self.acked.as_slice() => Ok(PppFrame::Discarded),
             (5, _) => Ok(PppFrame::Terminated(terminate_ack(id))),
             _ if !known_lcp_code(code) => {
                 self.reject_id = self.reject_id.wrapping_add(1);

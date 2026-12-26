@@ -1,22 +1,23 @@
 //! Gateway authentication (RFC 7296 §2.15, RFC 7427): the gateway's certificate chain,
 //! its binding to the configured gateway identity, and the AUTH signature.
 //!
-//! The certificate must chain to the profile CA only (never system roots), the leaf must
-//! be an end entity, and an EKU extension, if present, must contain serverAuth or
+//! The certificate must chain to the profile CA only (never system roots), which must be
+//! valid itself; when the CA file holds revocation lists, no certificate of the chain may
+//! be revoked or of unknown status (see [`vpn_trust`]). The leaf must be an end entity, and an EKU extension, if present, must contain serverAuth or
 //! `id-kp-ipsecIKE`. The configured identity must equal IDr and be named by the
 //! certificate's subject alternative names. Exactly one CERT payload may be such a leaf;
 //! other certificates are intermediates or ignored roots.
 //!
 //! AUTH may use the Digital Signature method (RFC 7427) or RFC 4754 ECDSA (methods 9 and
-//! 10), with ECDSA P-256/SHA-256 or P-384/SHA-384, and, only with `fortigate_compat`,
+//! 10), with ECDSA P-256/SHA-256 or P-384/SHA-384, and, only with the `ike-rsa-sha1-auth` opt-in,
 //! the legacy RSA method 1 (PKCS#1 v1.5 with SHA-1, see [`crate::legacy_sig`]). This
 //! verifier is security-critical.
 
-use std::fmt;
 use std::net::IpAddr;
+use std::sync::Arc;
 
-use rustls_pki_types::pem::PemObject;
-use rustls_pki_types::{CertificateDer, DnsName, ServerName, TrustAnchor, UnixTime};
+use rustls_pki_types::{CertificateDer, DnsName, ServerName, UnixTime};
+use vpn_trust::{CaNotValid, TrustError, TrustStore};
 use webpki::{EndEntityCert, ExtendedKeyUsageValidator, KeyPurposeIdIter, KeyUsage};
 
 use crate::wire::{Identification, id_type};
@@ -51,9 +52,13 @@ const ALG_ECDSA_SHA384: &[u8] = &[
 /// Why the gateway was not authenticated. Every variant is terminal.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum VerifyError {
-    /// The profile CA PEM holds no usable certificate.
-    #[error("gateway CA certificate is unusable")]
-    BadCaPem,
+    /// The profile CA PEM holds no certificate, or a certificate or revocation list that
+    /// is unusable.
+    #[error(transparent)]
+    BadCa(#[from] TrustError),
+    /// No profile CA certificate is valid now.
+    #[error(transparent)]
+    CaNotValid(#[from] CaNotValid),
     /// The configured gateway identity is neither an IP literal nor a DNS name.
     #[error("gateway identity is not an IP address or DNS name")]
     BadGatewayId,
@@ -72,6 +77,15 @@ pub(crate) enum VerifyError {
     /// The certificate is not valid yet.
     #[error("gateway certificate is not valid yet")]
     NotYetValid,
+    /// The issuer revoked a certificate of the chain.
+    #[error("gateway certificate is revoked")]
+    Revoked,
+    /// No supplied revocation list covers a certificate of the chain.
+    #[error("gateway certificate has an unknown revocation status")]
+    RevocationUnknown,
+    /// A needed revocation list is past its nextUpdate.
+    #[error("certificate revocation list of the gateway's CA has expired")]
+    CrlExpired,
     /// The end-entity certificate is a CA certificate.
     #[error("gateway certificate is a CA certificate")]
     CaUsedAsEndEntity,
@@ -90,9 +104,9 @@ pub(crate) enum VerifyError {
     /// The AUTH method is not one this client verifies.
     #[error("gateway AUTH method {0} is not allowed")]
     AuthMethod(u8),
-    /// The legacy RSA method needs the profile's `fortigate_compat` opt-in.
-    #[error("gateway AUTH method 1 (RSA with SHA-1) needs fortigate_compat")]
-    RsaNeedsCompat,
+    /// The legacy RSA method needs the connection's `ike-rsa-sha1-auth` opt-in.
+    #[error("gateway AUTH method 1 (RSA with SHA-1) needs the ike-rsa-sha1-auth opt-in")]
+    RsaNotAllowed,
     /// More than one certificate qualifies as the gateway's leaf.
     #[error("more than one gateway certificate names the configured gateway")]
     AmbiguousLeaf,
@@ -111,46 +125,35 @@ pub(crate) enum VerifyError {
     Signature,
 }
 
-/// The trust anchors for gateway certificates: the profile CA certificate(s) only.
-#[derive(Clone)]
+/// What gateway certificates are checked against: the profile CA certificate(s) only, and
+/// the revocation lists beside them.
+#[derive(Clone, Debug)]
 pub(crate) struct GatewayTrust {
-    anchors: Vec<TrustAnchor<'static>>,
-}
-
-impl fmt::Debug for GatewayTrust {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("GatewayTrust")
-            .field("anchors", &self.anchors.len())
-            .finish()
-    }
+    store: Arc<TrustStore>,
 }
 
 impl GatewayTrust {
-    /// Trust anchors from every certificate in `ca_pem`; at least one is required.
-    pub(crate) fn from_pem(ca_pem: &str) -> Result<Self, VerifyError> {
-        let certs = CertificateDer::pem_slice_iter(ca_pem.as_bytes())
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| VerifyError::BadCaPem)?;
-        if certs.is_empty() {
-            return Err(VerifyError::BadCaPem);
+    /// No trust anchor, so no certificate ever verifies: for a pre-shared key.
+    pub(crate) fn none() -> Self {
+        Self {
+            store: Arc::default(),
         }
-        let anchors = certs
-            .iter()
-            .map(|c| {
-                webpki::anchor_from_trusted_cert(c)
-                    .map(|a| a.to_owned())
-                    .map_err(|_| VerifyError::BadCaPem)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(Self { anchors })
+    }
+
+    /// Trust anchors from every certificate in `ca_pem`, of which at least one is
+    /// required, and its revocation lists.
+    pub(crate) fn from_pem(ca_pem: &str) -> Result<Self, VerifyError> {
+        Ok(Self {
+            store: Arc::new(TrustStore::from_pem(ca_pem)?),
+        })
     }
 
     /// CERTREQ data: the SHA-1 hash of each CA's complete SubjectPublicKeyInfo, outer
     /// SEQUENCE included (RFC 7296 §3.7), concatenated. webpki keeps only the SEQUENCE's
     /// contents, so they are wrapped again here.
     pub(crate) fn certreq_hashes(&self) -> Option<Vec<u8>> {
-        let mut out = Vec::with_capacity(20 * self.anchors.len());
-        for anchor in &self.anchors {
+        let mut out = Vec::with_capacity(20 * self.store.anchors().len());
+        for anchor in self.store.anchors() {
             let contents = anchor.subject_public_key_info.as_ref();
             let mut spki = vec![0x30];
             der_length(contents.len(), &mut spki);
@@ -322,16 +325,16 @@ fn qualify_leaf(
     now: UnixTime,
 ) -> Result<(), VerifyError> {
     let cert = EndEntityCert::try_from(der).map_err(|_| VerifyError::BadCertificate)?;
-    cert.verify_for_usage(
-        webpki::ALL_VERIFICATION_ALGS,
-        &trust.anchors,
-        intermediates,
-        now,
-        IkeGatewayEku,
-        None,
-        None,
-    )
-    .map_err(chain_error)?;
+    trust
+        .store
+        .verify(
+            der,
+            webpki::ALL_VERIFICATION_ALGS,
+            intermediates,
+            now,
+            IkeGatewayEku,
+        )
+        .map_err(chain_error)?;
     if !id.matches(idr) && !names_own_subject(&cert, idr) {
         return Err(VerifyError::IdentityMismatch);
     }
@@ -354,8 +357,15 @@ fn names_own_subject(cert: &EndEntityCert<'_>, idr: &Identification) -> bool {
     idr.data == name
 }
 
-fn chain_error(e: webpki::Error) -> VerifyError {
+fn chain_error(e: vpn_trust::VerifyError) -> VerifyError {
+    let e = match e {
+        vpn_trust::VerifyError::Ca(e) => return e.into(),
+        vpn_trust::VerifyError::Certificate(e) => e,
+    };
     match e {
+        webpki::Error::CertRevoked => VerifyError::Revoked,
+        webpki::Error::UnknownRevocationStatus => VerifyError::RevocationUnknown,
+        webpki::Error::CrlExpired { .. } => VerifyError::CrlExpired,
         webpki::Error::UnknownIssuer => VerifyError::UnknownIssuer,
         webpki::Error::CertExpired { .. } => VerifyError::Expired,
         webpki::Error::CertNotValidYet { .. } => VerifyError::NotYetValid,
@@ -371,13 +381,13 @@ impl VerifiedGateway {
     /// - Method 14: `data` is `L | AlgorithmIdentifier (L bytes) | signature` (RFC 7427
     ///   §3), and the signature is a DER `ECDSA-Sig-Value`.
     /// - Methods 9 and 10: `data` is the fixed-length `r ‖ s` (RFC 4754 §7).
-    /// - Method 1, only when `compat`: `data` is a PKCS#1 v1.5 SHA-1 signature.
+    /// - Method 1, only when `allow_rsa_sha1`: `data` is a PKCS#1 v1.5 SHA-1 signature.
     pub(crate) fn verify_auth(
         &self,
         method: u8,
         data: &[u8],
         signed_octets: &[u8],
-        compat: bool,
+        allow_rsa_sha1: bool,
     ) -> Result<(), VerifyError> {
         let leaf = CertificateDer::from(self.leaf.as_slice());
         let cert = EndEntityCert::try_from(&leaf).map_err(|_| VerifyError::BadCertificate)?;
@@ -402,8 +412,10 @@ impl VerifiedGateway {
                     .ok_or(VerifyError::MalformedAuth)?;
                 return check(alg, &der);
             }
-            AUTH_RSA_SHA1 if compat => return check(&crate::legacy_sig::RSA_PKCS1_SHA1, data),
-            AUTH_RSA_SHA1 => return Err(VerifyError::RsaNeedsCompat),
+            AUTH_RSA_SHA1 if allow_rsa_sha1 => {
+                return check(&crate::legacy_sig::RSA_PKCS1_SHA1, data);
+            }
+            AUTH_RSA_SHA1 => return Err(VerifyError::RsaNotAllowed),
             other => return Err(VerifyError::AuthMethod(other)),
         }
         let (&len, rest) = data.split_first().ok_or(VerifyError::MalformedAuth)?;
@@ -447,6 +459,7 @@ pub(crate) mod tests {
         ECDSA_P384_SHA384_ASN1_SIGNING, ECDSA_P384_SHA384_FIXED_SIGNING, EcdsaKeyPair,
         EcdsaSigningAlgorithm,
     };
+    use rustls_pki_types::pem::PemObject;
 
     use super::*;
 
@@ -491,8 +504,16 @@ pub(crate) mod tests {
 
     impl TestCa {
         pub(crate) fn new(cn: &str) -> Self {
+            Self::valid(cn, -10, 3650)
+        }
+
+        /// A CA valid from `from` to `to` days from now.
+        fn valid(cn: &str, from: i64, to: i64) -> Self {
             let key = KeyPair::generate().unwrap();
-            let params = ca_params(cn);
+            let mut params = ca_params(cn);
+            let now = time::OffsetDateTime::now_utc();
+            params.not_before = now + time::Duration::days(from);
+            params.not_after = now + time::Duration::days(to);
             let cert = params.self_signed(&key).unwrap();
             Self {
                 pem: cert.pem(),
@@ -511,6 +532,13 @@ pub(crate) mod tests {
                 issuer: Issuer::new(params, key),
             };
             (ca, der)
+        }
+
+        /// The PEM CRL of this CA listing `revoked`, with its nextUpdate in `days` days.
+        pub(crate) fn crl(&self, revoked: &[&[u8]], days: i64) -> String {
+            vpn_trust::testing::crl(&self.issuer, revoked, days)
+                .pem()
+                .unwrap()
         }
 
         pub(crate) fn trust(&self) -> GatewayTrust {
@@ -639,6 +667,77 @@ pub(crate) mod tests {
             verify(&ca, &[leaf.der], &dns_id()).unwrap_err(),
             VerifyError::UnknownIssuer
         );
+    }
+
+    /// Verifies `certs` against the CA bundle `ca_pem`.
+    fn verify_with(ca_pem: &str, certs: &[Vec<u8>], id: &GatewayId) -> Result<(), VerifyError> {
+        let trust = GatewayTrust::from_pem(ca_pem)?;
+        verify_gateway(&trust, certs, id, &id.idr(), now()).map(drop)
+    }
+
+    #[test]
+    fn revocation_lists_in_the_ca_bundle_are_enforced() {
+        let ca = TestCa::new("ca");
+        let (leaf, other) = (ca.gateway().der, ca.gateway().der);
+        let certs = [leaf.clone()];
+        let with = |crl: String| verify_with(&format!("{}{crl}", ca.pem), &certs, &dns_id());
+        with(ca.crl(&[&other], 5)).unwrap();
+        assert_eq!(with(ca.crl(&[&leaf], 5)), Err(VerifyError::Revoked));
+        assert_eq!(
+            with(TestCa::new("other").crl(&[], 5)),
+            Err(VerifyError::RevocationUnknown)
+        );
+        assert_eq!(with(ca.crl(&[], -1)), Err(VerifyError::CrlExpired));
+        // The same issuer name, signed by another key.
+        assert_eq!(
+            with(TestCa::new("ca").crl(&[], 5)),
+            Err(VerifyError::Chain("InvalidCrlSignatureForPublicKey".into()))
+        );
+        assert!(matches!(
+            with(ca.pem.replace("CERTIFICATE", "X509 CRL")),
+            Err(VerifyError::BadCa(TrustError::Crl(_)))
+        ));
+        // The name is still checked.
+        assert_eq!(
+            verify_with(
+                &format!("{}{}", ca.pem, ca.crl(&[], 5)),
+                &certs,
+                &GatewayId::parse("other.example.com").unwrap()
+            ),
+            Err(VerifyError::NameMismatch)
+        );
+    }
+
+    #[test]
+    fn a_revoked_intermediate_is_refused() {
+        let ca = TestCa::new("ca");
+        let (sub, sub_der) = ca.intermediate("sub");
+        let certs = [sub.gateway().der, sub_der.clone()];
+        let with = |root_crl: String| {
+            let bundle = format!("{}{root_crl}{}", ca.pem, sub.crl(&[], 5));
+            verify_with(&bundle, &certs, &dns_id())
+        };
+        with(ca.crl(&[], 5)).unwrap();
+        assert_eq!(with(ca.crl(&[&sub_der], 5)), Err(VerifyError::Revoked));
+        assert_eq!(with(String::new()), Err(VerifyError::RevocationUnknown));
+    }
+
+    #[test]
+    fn a_ca_outside_its_validity_is_refused_unless_the_bundle_has_a_valid_one() {
+        let valid = TestCa::new("new");
+        for (from, to) in [(-10, -1), (1, 10)] {
+            let ca = TestCa::valid("old", from, to);
+            let certs = [ca.gateway().der];
+            let error = verify_with(&ca.pem, &certs, &dns_id()).unwrap_err();
+            assert_eq!(error, VerifyError::CaNotValid(CaNotValid));
+            assert!(error.to_string().contains("CA certificate has expired"));
+            let bundle = format!("{}{}", ca.pem, valid.pem);
+            verify_with(&bundle, &[valid.gateway().der], &dns_id()).unwrap();
+            assert_eq!(
+                verify_with(&bundle, &certs, &dns_id()),
+                Err(VerifyError::UnknownIssuer)
+            );
+        }
     }
 
     #[test]
@@ -924,10 +1023,10 @@ pub(crate) mod tests {
                 Err(VerifyError::AuthMethod(method))
             );
         }
-        // RSA with SHA-1 only with fortigate_compat.
+        // RSA with SHA-1 only with its opt-in.
         assert_eq!(
             verified.verify_auth(AUTH_RSA_SHA1, &auth, SIGNED, false),
-            Err(VerifyError::RsaNeedsCompat)
+            Err(VerifyError::RsaNotAllowed)
         );
         // RFC 7427 data is not a fixed-length RFC 4754 signature.
         for method in [AUTH_ECDSA_P256, AUTH_ECDSA_P384] {
@@ -1006,7 +1105,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn legacy_rsa_auth_needs_compat_and_a_2048_bit_key() {
+    fn legacy_rsa_auth_needs_its_opt_in_and_a_2048_bit_key() {
         let trust = GatewayTrust::from_pem(legacy_rsa::CA_PEM).unwrap();
         let id = dns_id();
         let chain = |leaf: &[u8]| {
@@ -1025,7 +1124,7 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(
             v2048.verify_auth(AUTH_RSA_SHA1, legacy_rsa::SIG_2048, SIGNED, false),
-            Err(VerifyError::RsaNeedsCompat)
+            Err(VerifyError::RsaNotAllowed)
         );
         let mut forged = legacy_rsa::SIG_2048.to_vec();
         forged[100] ^= 1;
@@ -1218,15 +1317,18 @@ pub(crate) mod tests {
     fn ca_pem_must_hold_a_certificate() {
         assert_eq!(
             GatewayTrust::from_pem("").unwrap_err(),
-            VerifyError::BadCaPem
+            VerifyError::BadCa(TrustError::NoCertificate)
         );
         assert_eq!(
             GatewayTrust::from_pem("-----BEGIN CERTIFICATE-----\n!!\n-----END CERTIFICATE-----\n")
                 .unwrap_err(),
-            VerifyError::BadCaPem
+            VerifyError::BadCa(TrustError::Pem)
         );
         let two = format!("{}{}", TestCa::new("a").pem, TestCa::new("b").pem);
-        assert_eq!(GatewayTrust::from_pem(&two).unwrap().anchors.len(), 2);
+        assert_eq!(
+            GatewayTrust::from_pem(&two).unwrap().store.anchors().len(),
+            2
+        );
     }
 
     #[test]
@@ -1373,9 +1475,9 @@ pub(crate) mod tests {
             // FortiGate sends the leaf, then the issuing root it holds.
             assert_eq!(c.certs.len(), 2, "{name}");
             let v = verify_capture(&c, fortigate::CA_ECDSA).unwrap();
-            for compat in [false, true] {
-                v.verify_auth(c.auth_method, &c.auth_data, &c.octets, compat)
-                    .unwrap_or_else(|e| panic!("{name} (compat {compat}): {e:?}"));
+            for allowed in [false, true] {
+                v.verify_auth(c.auth_method, &c.auth_data, &c.octets, allowed)
+                    .unwrap_or_else(|e| panic!("{name} (RSA-SHA1 {allowed}): {e:?}"));
             }
             let mut forged = c.octets.clone();
             forged[0] ^= 1;
@@ -1388,7 +1490,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_fortigate_rsa_gateway_signs_with_sha1_and_needs_compat() {
+    fn a_fortigate_rsa_gateway_signs_with_sha1_and_needs_the_opt_in() {
         // RSA-2048, and RSA-4096, whose first IKE_AUTH response exceeds 1280 bytes.
         for (name, bytes) in [("rsa-method1", 1200..1280), ("rsa4096-nofrag", 1700..1800)] {
             let c = fortigate::capture(name);
@@ -1404,7 +1506,7 @@ pub(crate) mod tests {
                 .unwrap();
             assert_eq!(
                 v.verify_auth(c.auth_method, &c.auth_data, &c.octets, false),
-                Err(VerifyError::RsaNeedsCompat)
+                Err(VerifyError::RsaNotAllowed)
             );
         }
     }
@@ -1427,9 +1529,9 @@ pub(crate) mod tests {
         let c = fortigate::capture("rsa-method14");
         assert_eq!(c.auth_method, AUTH_DIGITAL_SIGNATURE);
         let v = verify_capture(&c, fortigate::CA_RSA).unwrap();
-        for compat in [false, true] {
+        for allowed in [false, true] {
             assert_eq!(
-                v.verify_auth(c.auth_method, &c.auth_data, &c.octets, compat),
+                v.verify_auth(c.auth_method, &c.auth_data, &c.octets, allowed),
                 Err(VerifyError::SignatureAlgorithm)
             );
         }

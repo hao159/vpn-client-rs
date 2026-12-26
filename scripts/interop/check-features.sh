@@ -10,7 +10,7 @@ registry() {
     echo "$output"
     grep -Fxq 'test protocols_lists_compiled_engines_in_order ... ok' <<< "$output"
 }
-for feature in wireguard openvpn ipsec fortissl anyconnect sstp mock; do
+for feature in wireguard openvpn ipsec fortissl anyconnect sstp l2tp mock; do
     echo "Checking vpn-client-rs: $feature only"
     args=(--locked --offline -p vpn-client-rs --no-default-features --features "$feature")
     cargo build "${args[@]}"
