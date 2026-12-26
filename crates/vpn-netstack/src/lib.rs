@@ -6,9 +6,10 @@
 mod config;
 mod device;
 mod error;
-mod liveness;
+mod flows;
 mod ports;
 mod reassembly;
+mod segment;
 mod stack;
 mod tcp;
 #[cfg(any(test, feature = "testing"))]
