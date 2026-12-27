@@ -10,7 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 **This beta has not been independently audited.** Its security reviews were done by AI and do not replace a review by a professional person. Do not protect anything with it that you cannot afford to expose, and report vulnerabilities [privately](https://github.com/hao159/vpn-client-rs/security/policy).
 
-New are L2TP/IPsec, OpenVPN over TCP, a reconnect policy, certificate revocation lists and named opt-ins for old mechanisms. Read "Changed" before you update: it names a breaking change to profiles, and trust and defaults became stricter. On Linux, 11 to 64 sessions at once ran for [24 hours](https://github.com/hao159/vpn-client-rs/blob/v0.2.0-beta.1/plans/reports/261225-0524-stability-24h.md) against stock Debian servers with 70 planned faults, and every lost tunnel came back. The first two entries under "Fixed" were made after that run.
+New are L2TP/IPsec, OpenVPN over TCP, a reconnect policy, certificate revocation lists and named opt-ins for old mechanisms. Read "Changed" before you update: it names a breaking change to profiles, and trust and defaults became stricter. On Linux, 11 to 64 sessions at once ran this version for [24 hours](https://github.com/hao159/vpn-client-rs/blob/main/plans/reports/261226-2106-stability-24h.md) against stock Debian servers with 70 planned faults, and every lost tunnel came back.
 
 Known limits:
 

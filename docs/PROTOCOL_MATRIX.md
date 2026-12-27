@@ -100,8 +100,8 @@ separate controlled peers from offline tests. For each platform, real
 suspend/resume, Wi-Fi changes, NAT rebinding by a home or carrier NAT and
 24-hour operation across rekeys remain **NOT RUN** unless an explicit run is
 linked. A [Linux router in Docker](reports/interop-nat-lab.md) is the only NAT tested. On Linux, a
-[24-hour run](../plans/reports/261225-0524-stability-24h.md) against the Debian servers
-passed; it does not cover RouterOS, AnyConnect or IPv6. A release check
+[24-hour run](../plans/reports/261226-2106-stability-24h.md) of 0.2.0-beta.1 against the Debian
+servers passed; it does not cover RouterOS, AnyConnect or IPv6. A release check
 should record the exact build, peer version, outage and first recovered echo,
 old-handle rejection, DNS and route policy before/after, and process, socket
 and SA teardown. Do not collect raw credentials or packet captures in reports.
