@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::handshake::transport::{ReviewTransport, Step};
+use crate::wire::id_type;
 use std::net::SocketAddrV4;
 
 pub(super) const LOCAL: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 4), 45020);

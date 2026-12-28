@@ -677,7 +677,7 @@ mtu = 1380
                 "vpn.example.com",
                 "expected host:port",
             ),
-            ("alice@example.com", "alice", "eap_identity"),
+            ("alice@example.com", "alice smith", "eap_identity"),
             (
                 "dpd_interval_secs = 45",
                 "dpd_interval_secs = 1",
