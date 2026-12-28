@@ -4,7 +4,8 @@
 
 | Version | Supported |
 | --- | --- |
-| 0.2.0-beta.1 | Yes, as a beta. It has not been independently audited. |
+| 0.2.0-beta.2 | Yes, as a beta. It has not been independently audited. |
+| 0.2.0-beta.1 | Only by an update to the latest beta. |
 | 0.1.x | Only by an update to the beta. It does not have the security fixes made since, which the [changelog](CHANGELOG.md) lists. |
 | Earlier commits | No |
 
