@@ -12,7 +12,7 @@ How to build, configure and run vpn-client-rs, and how to use it as a library. T
 
 To try a real macOS, Windows or Linux machine, with network changes and sleep: [test-on-a-real-machine.md](test-on-a-real-machine.md).
 
-Maintainers with a lab: [debian-interop-lab.md](debian-interop-lab.md) sets up seven stock VPN servers and runs the live tests.
+Maintainers with a lab: [debian-interop-lab.md](debian-interop-lab.md) sets up seven stock VPN servers and runs the live tests; the [RRAS report](../reports/interop-windows-rras-2026-12.md#reproduce) does the same for Windows Server.
 
 Design records live next to this guide: [ARCHITECTURE](../ARCHITECTURE.md), [SECURITY_MODEL](../SECURITY_MODEL.md) and the [ADRs](../adr/). The API reference is the rustdoc, built locally with `cargo doc --workspace --all-features --no-deps --open`.
 

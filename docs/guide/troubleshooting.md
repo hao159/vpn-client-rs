@@ -16,6 +16,8 @@ The peer never answered the WireGuard handshake. The client makes three attempts
 3. Keys: the peer must list the public key of your `private_key_file`, and your `public_key` must be the peer's. A preshared key must match on both sides.
 4. With `-vv` on the command that starts the daemon, `daemon.log` shows `Sending handshake_initiation` lines and, on success, `Received handshake_response`.
 
+With an IKEv2 or L2TP gateway, an error or debug log that ends in `NO_PROPOSAL_CHOSEN` means that the gateway only offers algorithms the client refuses. RRAS on Windows Server does so by default: [settings it needs](../reports/interop-windows-rras-2026-12.md#settings-the-server-needs).
+
 ICMP errors (port or host unreachable) do not end an attempt early: they are counted as transient ([ARCHITECTURE](../ARCHITECTURE.md#concurrency-and-backpressure)).
 
 ## Password prompts
