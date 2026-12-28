@@ -132,3 +132,39 @@ async fn gateway_disconnect_is_acknowledged_and_not_reported_as_idle_expiry() {
         assert!(!matches!(event, SessionEvent::ConnectionExpired));
     }
 }
+
+#[tokio::test]
+async fn a_ppp_terminate_request_is_acknowledged_and_closes_the_session() {
+    for proto in [[0xc0, 0x21], [0x80, 0x21]] {
+        let (mut io, tunnel, _events) = connect().await;
+        // Terminate-Request 7 with four bytes of data, as Windows sends it.
+        let mut request = vec![16, 0, 0, 16, 0xff, 3, proto[0], proto[1]];
+        request.extend_from_slice(&[5, 7, 0, 8, 1, 2, 3, 4]);
+        io.write_all(&request).await.unwrap();
+        io.flush().await.unwrap();
+        assert_eq!(
+            timeout(LIMIT, frame(&mut io)).await.unwrap(),
+            [16, 0, 0, 12, 0xff, 3, proto[0], proto[1], 6, 7, 0, 4]
+        );
+        assert!(matches!(
+            timeout(LIMIT, tunnel.driver).await.unwrap().unwrap(),
+            Err(VpnError::ServerClosed(_))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn any_other_ppp_control_packet_on_an_open_link_is_a_refusal() {
+    // A new Configure-Request, and a Terminate-Request longer than its frame.
+    for packet in [[1, 7, 0, 4], [5, 7, 0, 9]] {
+        let (mut io, tunnel, _events) = connect().await;
+        let mut request = vec![16, 0, 0, 12, 0xff, 3, 0xc0, 0x21];
+        request.extend_from_slice(&packet);
+        io.write_all(&request).await.unwrap();
+        io.flush().await.unwrap();
+        assert!(matches!(
+            timeout(LIMIT, tunnel.driver).await.unwrap().unwrap(),
+            Err(VpnError::Rejected(_))
+        ));
+    }
+}
