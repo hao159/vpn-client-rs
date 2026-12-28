@@ -142,8 +142,9 @@ pub(crate) fn validate_response(buf: &[u8]) -> Result<()> {
     }
     match res.code {
         Some(200) => {}
-        // The web front end is up before the service behind it, as after a restart.
-        Some(502..=504) => return Err(Error::from(std::io::ErrorKind::ConnectionAborted)),
+        // The web front end is up before the service behind it, as after a restart. Windows
+        // then says 401 for a moment; no login has been sent yet, that is up to PPP.
+        Some(401 | 502..=504) => return Err(Error::from(std::io::ErrorKind::ConnectionAborted)),
         _ => return Err(Error::from(BAD)),
     }
     let mut length = false;
@@ -508,9 +509,9 @@ mod tests {
         }
         // Only these say that the service behind the front end is not up yet.
         for (code, kind) in [
-            (401, BAD),
             (403, BAD),
             (500, BAD),
+            (401, ErrorKind::ConnectionAborted),
             (502, ErrorKind::ConnectionAborted),
             (503, ErrorKind::ConnectionAborted),
         ] {

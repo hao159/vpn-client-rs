@@ -333,6 +333,8 @@ pub(crate) mod id_type {
     pub(crate) const IPV6_ADDR: u8 = 5;
     /// DER-encoded ASN.1 distinguished name.
     pub(crate) const DER_ASN1_DN: u8 = 9;
+    /// Opaque bytes, whatever the peers agreed on.
+    pub(crate) const KEY_ID: u8 = 11;
 }
 
 impl Identification {

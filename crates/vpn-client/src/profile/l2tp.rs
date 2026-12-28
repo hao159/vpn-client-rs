@@ -29,8 +29,8 @@ pub struct L2tpSection {
     /// `psk_file`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ca_file: Option<PathBuf>,
-    /// IKE EAP identity, `user@domain`; with `psk_file`, our IKE identity, or absent for
-    /// our address.
+    /// IKE EAP identity, `user@domain` or a user name; with `psk_file`, our IKE identity,
+    /// or absent for our address.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub eap_identity: String,
     /// File holding an IKE pre-shared key, instead of EAP and the gateway certificate.

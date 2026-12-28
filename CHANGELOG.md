@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+SSTP, IKEv2 and L2TP/IPsec now have a [live run against Windows Server 2022](docs/reports/interop-windows-rras-2026-12.md).
+
+### Fixed
+
+- IKEv2: `eap_identity` may be a name without a domain, such as a local Windows account (`alice` or `HOST\alice`). Before, only `user@domain` was accepted.
+- SSTP: a server that closes PPP in order, as Windows does, ends the session as `VpnError::ServerClosed` instead of a protocol violation, so `after_server_close` applies.
+- SSTP: an HTTP 401 before the login, which Windows sends while it starts, counts as a passing refusal, like 502 to 504.
+
 ## [0.2.0-beta.1] - 2026-12-25
 
 **This beta has not been independently audited.** Its security reviews were done by AI and do not replace a review by a professional person. Do not protect anything with it that you cannot afford to expose, and report vulnerabilities [privately](https://github.com/hao159/vpn-client-rs/security/policy).

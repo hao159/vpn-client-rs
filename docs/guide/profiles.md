@@ -143,7 +143,7 @@ Field rules come from [`profile/ipsec.rs`](../../crates/vpn-client/src/profile/i
 | `gateway` | yes | The gateway's UDP endpoint as `host:port`, normally port 4500. A host name is resolved on each connect attempt; its first IPv4 address is used, or its first address when it has none. |
 | `gateway_id` | yes | The gateway's identity, a DNS name or IP address; it must match the gateway's IDr and, except with `psk_file`, a subjectAltName of its certificate. |
 | `ca_file` | without `psk_file` | PEM certificate(s) of the CA that signed the gateway certificate. May also hold [revocation lists](#certificate-revocation-lists). |
-| `eap_identity` | without `psk_file` | The EAP identity, `user@domain`. With `psk_file`: our IKE identity, or absent for our own address. |
+| `eap_identity` | without `psk_file` | The EAP identity: `user@domain`, or a user name without a domain, such as a local account of a Windows server (`"alice"`, or `"HOST\\alice"` with the backslash doubled as TOML wants). With `psk_file`: our IKE identity, or absent for our own address. |
 | `password_file` | no | The EAP password (secret). Without it, the password is asked through the prompter on each connect attempt, before any one-time code. |
 | `otp` | no | `"append"` asks for a one-time code on each attempt and appends it to the password; default `"none"`. |
 | `dpd_interval_secs` | no | Seconds without traffic from the gateway before the client checks it is alive, 10 to 3600; default 30. |
@@ -189,8 +189,8 @@ rules](#file-permission-rules). Never include a key or password in TOML.
 Supply 1–64 canonical IPv4 split networks, not a default route. Include the
 network of any intended IPCP DNS server. The authenticated [loopback
 test](../../crates/vpn-client/tests/sstp/profile.rs) checks this profile
-path with distinct temporary CAs. It does not establish [RRAS
-interoperability](../research/sstp-transport.md).
+path with distinct temporary CAs. EAP-TLS against Windows Server has not been
+tested; [MS-CHAPv2 has](../reports/interop-windows-rras-2026-12.md).
 
 For a server that offers only MS-CHAPv2, such as RouterOS, replace the five
 EAP fields with a user name and password and allow the mechanism:

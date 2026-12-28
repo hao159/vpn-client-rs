@@ -26,8 +26,8 @@ pub struct IpsecSection {
     /// File holding the PEM CA certificate(s) of the gateway; required without `psk_file`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ca_file: Option<PathBuf>,
-    /// EAP identity, `user@domain`; with `psk_file`, our IKE identity, or absent for our
-    /// address.
+    /// EAP identity, `user@domain` or a user name; with `psk_file`, our IKE identity, or
+    /// absent for our address.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub eap_identity: String,
     /// File holding the EAP password; without one, the password is prompted.

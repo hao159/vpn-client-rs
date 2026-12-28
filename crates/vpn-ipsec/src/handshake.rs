@@ -38,7 +38,7 @@ use vpn_core::{
 use vpn_ppp_eap::{Action, Peer, PeerFactory};
 
 use crate::auth::{self, METHOD_SHARED_KEY};
-use crate::config::{EAP_TLS_POLICY, IkePresharedKey, IpsecConfig, client_id};
+use crate::config::{EAP_TLS_POLICY, IkePresharedKey, IpsecConfig, client_id, eap_id};
 use crate::eap::{EapError, EapPeer, EapStep, Msk};
 use crate::exchange::{ExchangeError, Exchanger, SaContext, Verdict, informational};
 use crate::keys::{self, ChildKeys, DhGroup, IkeKeys, KeyShare, Role, Secret};
@@ -49,7 +49,7 @@ use crate::sk::{IkeSaCrypto, Reassembly};
 use crate::verifier::{AUTH_RSA_SHA1, GatewayId, GatewayTrust, VerifiedGateway, verify_gateway};
 use crate::wire::{
     self, Configuration, Delete, Header, Identification, Notify, Payload, TrafficSelector, cfg,
-    exchange, flags, id_type, notify, protocol,
+    exchange, flags, notify, protocol,
 };
 
 /// Bytes of our nonce.
@@ -717,10 +717,7 @@ impl AuthSession {
                 GatewayId::Ip(*local).idr()
             }
             ClientAuth::Psk(..) => client_id(&config.eap_identity)?,
-            ClientAuth::Mschapv2(_) | ClientAuth::EapTls(_) => Identification::new(
-                id_type::RFC822_ADDR,
-                config.eap_identity.as_bytes().to_vec(),
-            ),
+            ClientAuth::Mschapv2(_) | ClientAuth::EapTls(_) => eap_id(&config.eap_identity)?,
         };
         let crypto = IkeSaCrypto::for_cipher(
             init.suite.cipher,

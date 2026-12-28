@@ -117,7 +117,8 @@ pub struct IpsecConfig {
     /// The gateway's identity: a DNS name or an IP address. It must match the gateway's
     /// IDr and, unless `psk` is set, a subjectAltName of its certificate.
     pub gateway_id: String,
-    /// EAP identity, an RFC 822 address; also sent as `ID_RFC822_ADDR` in IDi. With a
+    /// EAP identity: `user@domain`, also sent as `ID_RFC822_ADDR` in IDi, or a name without
+    /// a domain, sent as `ID_KEY_ID`, such as a local account of a Windows server. With a
     /// pre-shared key: our IKE identity, an RFC 822 address, a DNS name or an IP address,
     /// or empty for the address we connect from.
     pub eap_identity: String,
@@ -273,7 +274,7 @@ impl IpsecConfig {
             }
             return Ok(());
         }
-        validate_rfc822(&self.eap_identity)?;
+        eap_id(&self.eap_identity)?;
         if let Some(auth) = &self.eap_tls {
             PeerFactory::with_policy(auth.clone(), EAP_TLS_POLICY).map_err(|e| {
                 VpnError::Config(format!("invalid IKEv2 EAP-TLS configuration: {e}"))
@@ -335,6 +336,25 @@ pub(crate) fn client_id(identity: &str) -> Result<Identification, VpnError> {
     GatewayId::parse(identity)
         .map(|id| id.idr())
         .map_err(|_| VpnError::Config("invalid IKE identity".into()))
+}
+
+/// The IDi of an EAP login: an RFC 822 address, or an opaque key id for a name without a
+/// domain, such as the local account of a Windows server (`alice` or `HOST\alice`).
+pub(crate) fn eap_id(identity: &str) -> Result<Identification, VpnError> {
+    if identity.contains('@') {
+        return client_id(identity);
+    }
+    let printable = identity.bytes().all(|b| (0x21..=0x7e).contains(&b));
+    if identity.is_empty() || identity.len() > MAX_IDENTITY_LEN || !printable {
+        return Err(VpnError::Config(
+            "eap_identity must be user@domain or a user name of printable ASCII without spaces"
+                .into(),
+        ));
+    }
+    Ok(Identification::new(
+        id_type::KEY_ID,
+        identity.as_bytes().to_vec(),
+    ))
 }
 
 /// `local@domain`, printable ASCII without spaces, one `@`, both parts non-empty.
@@ -439,6 +459,23 @@ pub(crate) mod tests {
             assert!(validate_rfc822(bad).is_err(), "{bad:?}");
         }
         assert!(validate_rfc822(&format!("{}@x", "a".repeat(260))).is_err());
+    }
+
+    #[test]
+    fn an_eap_login_may_be_a_name_without_a_domain() {
+        for (name, kind) in [
+            ("user@example.test", id_type::RFC822_ADDR),
+            ("alice", id_type::KEY_ID),
+            (r"HOST\alice", id_type::KEY_ID),
+        ] {
+            let expected = Identification::new(kind, name.as_bytes().to_vec());
+            assert_eq!(eap_id(name).unwrap(), expected);
+        }
+        for bad in ["", "two words", "user@", "@x", "a@b@c", "\u{e9}ve", "a\nb"] {
+            assert!(eap_id(bad).is_err(), "{bad:?}");
+        }
+        assert!(eap_id(&"a".repeat(MAX_IDENTITY_LEN)).is_ok());
+        assert!(eap_id(&"a".repeat(MAX_IDENTITY_LEN + 1)).is_err());
     }
 
     #[test]

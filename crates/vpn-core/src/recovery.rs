@@ -51,7 +51,7 @@ pub struct RecoveryPolicy {
     ///
     /// All of this is about a tunnel that is up. A gateway that closes the connection while
     /// a new tunnel is being set up refuses it, except for the restart notice of OpenVPN and
-    /// an HTTP 502 to 504 of SSTP; a CSTP gateway that answers so ends the session.
+    /// an HTTP 401 or 502 to 504 of SSTP; a CSTP gateway that answers so ends the session.
     pub after_server_close: bool,
 }
 

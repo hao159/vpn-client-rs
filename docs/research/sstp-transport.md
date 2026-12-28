@@ -5,7 +5,8 @@ The optional `sstp` library feature adds a Mode A engine and
 or system VPN. The [Linux stock lab](../../scripts/interop/softether/README.md)
 verified two certificate-only sessions and a UDP round trip through
 SoftEther Developer Edition 5.2.5192 in an isolated container.
-No Windows RRAS server or externally routed network was used.
+A later run [passed against Windows RRAS](../reports/interop-windows-rras-2026-12.md)
+with MS-CHAPv2, not with EAP-TLS.
 The standalone library still accepts a caller-supplied byte transport. The
 [landscape](protocol-landscape.md#sstp) describes the earlier research snapshot.
 

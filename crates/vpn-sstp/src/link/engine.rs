@@ -1,7 +1,7 @@
 //! Mode A adapter. Each attempt consumes one fresh TLS client state.
 use super::{
-    Auth, Channel, ChapCredentials, Gateway, IP, Inbound, PppAuth, check_ip, encapsulate, inbound,
-    negotiate, read_frame,
+    Auth, Channel, ChapCredentials, Gateway, IP, IPCP, Inbound, LCP, PppAuth, check_ip, control,
+    encapsulate, inbound, negotiate, parse, read_frame,
 };
 use ipnet::Ipv4Net;
 use rustls::pki_types::ServerName;
@@ -371,6 +371,18 @@ async fn run(
                     Err(TrySendError::Full(_)) => drops.add(Direction::Inbound),
                     Err(TrySendError::Closed(_)) => break,
                 }
+            }
+            // Windows closes PPP first and the SSTP call after it (RFC 1661 §5.5).
+            Inbound::Data(proto @ (LCP | IPCP), packet) => {
+                let Ok((5, id, _)) = parse(packet) else {
+                    return Err(invalid());
+                };
+                if let Ok(wire) = encapsulate(&call, proto, &control(6, id, &[])) {
+                    let _ = write(&mut writer, &wire, &ctx).await;
+                }
+                return Err(VpnError::ServerClosed(
+                    "PPP peer terminated the link".into(),
+                ));
             }
             Inbound::Data(_, _) => return Err(invalid()),
         }

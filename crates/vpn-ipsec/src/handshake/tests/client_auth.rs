@@ -1,5 +1,6 @@
 //! EAP-TLS and pre-shared key client authentication against the scripted gateway.
 
+use crate::wire::id_type;
 use vpn_core::{EngineContext, LegacyReporter, SessionEvent, VpnEngine};
 use vpn_ppp_eap::testing::{Rogue, credentials, rogue_server, server, server_with};
 
