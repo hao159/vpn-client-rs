@@ -31,13 +31,13 @@ cargo test --workspace --all-features
 
 ## Use the library
 
-The library crate is the package `vpn-client-rs`; its import name is `vpn_client`. Depend on it through git, pinned to a release tag. The current release is the beta `v0.2.0-beta.1`, which has not been independently audited; `v0.1.0` lacks its security fixes.
+The library crate is the package `vpn-client-rs`; its import name is `vpn_client`. Depend on it through git, pinned to a release tag. The current release is the beta `v0.2.0-beta.2`, which has not been independently audited; `v0.1.0` lacks its security fixes.
 
 ```toml
 [dependencies]
-vpn-client-rs = { git = "https://github.com/hao159/vpn-client-rs", tag = "v0.2.0-beta.1" }
+vpn-client-rs = { git = "https://github.com/hao159/vpn-client-rs", tag = "v0.2.0-beta.2" }
 # Only for SessionOptions (timeouts, retries, prompter, cancellation):
-vpn-core = { git = "https://github.com/hao159/vpn-client-rs", tag = "v0.2.0-beta.1" }
+vpn-core = { git = "https://github.com/hao159/vpn-client-rs", tag = "v0.2.0-beta.2" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 # Required: the workspace patches smoltcp to a git revision, and a [patch] section
@@ -69,7 +69,7 @@ At least one of `wireguard`, `openvpn`, `ipsec`, `fortissl`, `anyconnect`, `sstp
 Example: the library with only the experimental OpenVPN engine.
 
 ```toml
-vpn-client-rs = { git = "https://github.com/hao159/vpn-client-rs", tag = "v0.2.0-beta.1", default-features = false, features = ["openvpn"] }
+vpn-client-rs = { git = "https://github.com/hao159/vpn-client-rs", tag = "v0.2.0-beta.2", default-features = false, features = ["openvpn"] }
 ```
 
 ## API documentation
