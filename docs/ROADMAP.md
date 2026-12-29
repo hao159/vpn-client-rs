@@ -17,7 +17,9 @@ Milestones are ordered; each starts only after the previous one meets its exit c
    IKEv2 and WireGuard passed [through a real Linux address translator](reports/ci-matrix-2026-12.md#linux-nat-lab),
    including a WireGuard NAT rebinding. macOS and Windows clients passed echo, DNS and a rebind against
    [stock OpenVPN and strongSwan](reports/ci-matrix-2026-12.md#desktop-stock-peers) in an emulated Debian
-   guest on the runner. Every item this gate listed now has a run.
+   guest on the runner. A client on Windows Server 2022 passed the
+   [live tests](reports/interop-windows-client-2026-12.md) of RouterOS and the Debian servers. Every
+   item this gate listed now has a run.
 2. **Finish the application paths.** Follow the [expansion gates](PROTOCOL_EXPANSION.md)
    for L2TP/IPsec; stock xl2tpd and
    [RRAS](reports/interop-windows-rras-2026-12.md) have passed. CSTP managed

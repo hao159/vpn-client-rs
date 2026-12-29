@@ -98,8 +98,8 @@ pub fn ssh(args: &[&str]) -> std::process::Output {
     if !cfg!(windows) {
         return ssh.output().expect("run ssh");
     }
-    // The ssh of Windows never ends when its stdout is a pipe, or when the command writes
-    // a few hundred bytes to a stderr that is a pipe or a file.
+    // The ssh of Windows never ends when its stdout or stderr is a pipe, or when the
+    // command writes about a kilobyte to a stderr that is a file.
     let file = std::env::temp_dir().join(format!("vpnrs-lab-{}", nonce()));
     ssh.stdout(std::fs::File::create(&file).expect("create output file"));
     ssh.stderr(std::process::Stdio::null());
