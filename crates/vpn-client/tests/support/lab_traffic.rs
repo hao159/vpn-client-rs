@@ -91,23 +91,21 @@ pub fn lab(host: &str, command: &str) -> String {
     String::from_utf8_lossy(&out.stdout).replace('\r', "")
 }
 
-/// Runs ssh with `args` and collects its output.
+/// Runs ssh with `args` and collects its output. On Windows stderr is dropped.
 pub fn ssh(args: &[&str]) -> std::process::Output {
     let mut ssh = Command::new("ssh");
     ssh.args(args);
     if !cfg!(windows) {
         return ssh.output().expect("run ssh");
     }
-    // The ssh of Windows never ends when its stdout or stderr is a pipe.
+    // The ssh of Windows never ends when its stdout is a pipe, or when the command writes
+    // a few hundred bytes to a stderr that is a pipe or a file.
     let file = std::env::temp_dir().join(format!("vpnrs-lab-{}", nonce()));
-    let (out, err) = (file.with_extension("out"), file.with_extension("err"));
-    ssh.stdout(std::fs::File::create(&out).expect("create output file"));
-    ssh.stderr(std::fs::File::create(&err).expect("create error file"));
+    ssh.stdout(std::fs::File::create(&file).expect("create output file"));
+    ssh.stderr(std::process::Stdio::null());
     let mut output = ssh.output().expect("run ssh");
-    output.stdout = std::fs::read(&out).expect("read output file");
-    output.stderr = std::fs::read(&err).expect("read error file");
-    let _ = std::fs::remove_file(&out);
-    let _ = std::fs::remove_file(&err);
+    output.stdout = std::fs::read(&file).expect("read output file");
+    let _ = std::fs::remove_file(&file);
     output
 }
 
