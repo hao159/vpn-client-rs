@@ -330,10 +330,19 @@ pub async fn assert_dns_through_tunnel(session: &Session) {
 /// Split tunnel: LAN traffic, nothing else routed, MTU, DNS through the tunnel, and a
 /// host that never changes.
 pub async fn split_suite(profile: &str) {
+    tunnel_suite(profile, false).await;
+}
+
+/// [`split_suite`], or the same for a tunnel that takes every IPv4 destination.
+pub async fn tunnel_suite(profile: &str, full: bool) {
     let before = host_snapshot();
     let session = connect(profile).await;
     assert_lan_traffic(&session, profile).await;
-    assert_unrouted(&session, OUTSIDE).await;
+    let default = "0.0.0.0/0".parse().unwrap();
+    assert_eq!(session.tunnel_config().routes.contains(&default), full);
+    if !full {
+        assert_unrouted(&session, OUTSIDE).await;
+    }
     assert_unrouted(&session, "[2606:4700:4700::1111]:80".parse().unwrap()).await;
     assert_mtu(&session).await;
     assert_dns_through_tunnel(&session).await;

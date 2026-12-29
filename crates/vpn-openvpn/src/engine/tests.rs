@@ -458,6 +458,44 @@ fn tunnel_config_uses_pushed_values_and_default_mtu() {
     );
 }
 
+/// After `redirect-gateway`, a destination that no route names is reached; without it, its
+/// packets never leave the client.
+#[tokio::test]
+async fn a_full_tunnel_carries_packets_to_any_ipv4_destination() {
+    let packet = |last: u8| {
+        let mut p = vec![0u8; 24];
+        p[0] = 0x45;
+        p[3] = 24;
+        p[8] = 64;
+        p[9] = 17;
+        p[12..16].copy_from_slice(&[10, 208, 0, 2]);
+        p[16..20].copy_from_slice(&[198, 51, 100, last]);
+        p
+    };
+    for full in [true, false] {
+        let pki = Pki::new();
+        let extra = if full { ",redirect-gateway def1" } else { "" };
+        let (addr, obs) =
+            spawn_server(&pki, format!("{PUSH_REPLY}{extra}"), Behavior::default()).await;
+        let (ctx, cancel, _events) = ctx(Duration::from_secs(10));
+        let mut t = engine(&pki, addr).connect(ctx).await.unwrap();
+        t.packets.tx.send(packet(9).into()).await.unwrap();
+        let answer = tokio::time::timeout(Duration::from_millis(700), t.packets.rx.recv());
+        // The server swaps the addresses, so the answer comes from the destination.
+        match answer.await {
+            Ok(Some(p)) => {
+                assert!(full, "a packet outside the routes was sent");
+                assert_eq!(p[12..16], [198, 51, 100, 9]);
+            }
+            Ok(None) => panic!("the tunnel ended"),
+            Err(_) => assert!(!full, "no answer through the full tunnel"),
+        }
+        assert_eq!(obs.lock().unwrap().data_packets.len(), usize::from(full));
+        cancel.cancel();
+        t.driver.await.unwrap().unwrap();
+    }
+}
+
 /// Sessions retire the netstack before cancelling the tunnel: a closed packet channel
 /// also sends the exit notification.
 #[tokio::test]

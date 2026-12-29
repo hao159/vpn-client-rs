@@ -108,5 +108,5 @@ Worked example, OpenVPN ([ADR 0006](adr/0006-openvpn-rust-native.md)): `vpn-open
 - smoltcp: no path-MTU discovery; it ignores received SACK blocks, which `vpn-netstack` partly makes up for ([ADR 0003](adr/0003-smoltcp-userspace-stack.md)).
 - IPv6 inner traffic works for WireGuard and CSTP only.
 - On macOS and Windows, live interop covers WireGuard, OpenVPN and IKEv2, on CI runners ([results by OS](PROTOCOL_MATRIX.md#independent-peer-results-by-client-os)).
-- OpenVPN: split tunnel only (a pushed `redirect-gateway` is refused), AES-256-GCM, IPv4 inner traffic only ([ADR 0006](adr/0006-openvpn-rust-native.md), [feature matrix](PROTOCOL_MATRIX.md#feature-matrix-openvpn)).
+- OpenVPN: AES-256-GCM, IPv4 inner traffic only ([ADR 0006](adr/0006-openvpn-rust-native.md), [feature matrix](PROTOCOL_MATRIX.md#feature-matrix-openvpn)).
 - IKEv2/IPsec: UDP-encapsulated ESP only, IPv4 inner traffic only; a gateway `AUTH_LIFETIME` ends the tunnel at 90 % for a reconnect ([ADR 0007](adr/0007-ipsec-rust-native.md), [feature matrix](PROTOCOL_MATRIX.md)).

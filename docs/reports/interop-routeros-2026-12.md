@@ -47,8 +47,9 @@ log to confirm that the query arrived from the tunnel address.
 | WAN down for 20 s | pass | pass | pass | pass | pass |
 
 Also: WireGuard full tunnel to the Internet, and two concurrent sessions for
-WireGuard and for OpenVPN. RouterOS's pushed `redirect-gateway` is refused by
-design ([ADR 0006](../adr/0006-openvpn-rust-native.md)).
+WireGuard and for OpenVPN. RouterOS's pushed `redirect-gateway` was refused at the time;
+since 2026-12-28 it gives a full tunnel, which reached the Internet through the router
+([ADR 0006](../adr/0006-openvpn-rust-native.md#amendment-2026-12-28-full-tunnel)).
 
 ### All protocols at once
 

@@ -60,7 +60,7 @@ static_key() {
 units() { # the services that make a server work
     case "$1" in
         strongswan) echo strongswan ;;
-        openvpn) echo openvpn-server@vpnrs-{cert,password,tls12,rekey,tcp,tcp-password,tcp-rekey} ;;
+        openvpn) echo openvpn-server@vpnrs-{cert,password,tls12,rekey,full,tcp,tcp-password,tcp-rekey} ;;
         wireguard) echo wg-quick@wg-vpnrs ;;
         softether) echo vpnrs-softether vpnrs-softether-dhcp ;;
         ocserv) echo ocserv ;;
@@ -254,6 +254,7 @@ profiles() {
     openvpn_profile ovpn-password 1195 ca $id - OVPN_PASSWORD "$crypt"
     openvpn_profile ovpn-tls12 1196 ca $id alice OVPN_PASSWORD "$auth" "$digest"
     openvpn_profile ovpn-rekey 1197 ca $id alice -
+    openvpn_profile ovpn-full 1198 ca $id alice -
     openvpn_profile ovpn-tcp tcp:1194 ca $id alice -
     openvpn_profile ovpn-tcp6 tcp6:1194 ca $id alice -
     openvpn_profile ovpn-tcp-password tcp:1195 ca $id - OVPN_PASSWORD "$crypt"
