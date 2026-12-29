@@ -21,7 +21,14 @@ cd vpn-client-rs
 cargo build --release --locked -p vpn-cli
 ```
 
-The binary is `target/release/vpn-client` (`vpn-client.exe` on Windows). Copy it to a directory on your `PATH`. The default CLI supports WireGuard, OpenVPN and IPsec profiles; see [cli.md](cli.md).
+The binary is `target/release/vpn-client` (`vpn-client.exe` on Windows). Copy it to a directory on your `PATH`. The default CLI supports WireGuard, OpenVPN, IPsec, SSTP and L2TP/IPsec profiles; see [cli.md](cli.md).
+
+On Windows the binary needs the Microsoft Visual C++ runtime (`vcruntime140.dll`), which a freshly installed Windows does not have: without it the program ends at once with code `0xC0000135`. For a binary that runs on any machine, link the runtime in. In PowerShell:
+
+```powershell
+$env:RUSTFLAGS = '-C target-feature=+crt-static'
+cargo build --release -p vpn-cli
+```
 
 To check a build without a VPN server, run the offline tests:
 
