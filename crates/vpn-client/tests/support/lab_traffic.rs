@@ -120,6 +120,32 @@ pub fn nonce() -> String {
 }
 
 /// The host's routes, addresses, links and resolver configuration.
+#[cfg(windows)]
+pub fn host_snapshot() -> String {
+    let script = "$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'
+        'routes'; Get-NetRoute | Sort-Object ifIndex, DestinationPrefix, NextHop |
+            ForEach-Object { '{0} {1} {2} {3}' -f $_.ifIndex, $_.DestinationPrefix, $_.NextHop, $_.RouteMetric }
+        'addresses'; Get-NetIPAddress | Sort-Object ifIndex, IPAddress |
+            ForEach-Object { '{0} {1}/{2}' -f $_.ifIndex, $_.IPAddress, $_.PrefixLength }
+        'links'; Get-NetAdapter -IncludeHidden | Sort-Object ifIndex |
+            ForEach-Object { '{0} {1} {2}' -f $_.ifIndex, $_.Name, $_.Status }
+        'dns'; Get-DnsClientServerAddress | Sort-Object InterfaceIndex, AddressFamily |
+            ForEach-Object { '{0} {1}' -f $_.InterfaceIndex, ($_.ServerAddresses -join ',') }";
+    let out = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .output()
+        .expect("run powershell");
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        out.status.success() && text.contains("dns"),
+        "snapshot failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    text
+}
+
+/// The host's routes, addresses, links and resolver configuration.
+#[cfg(not(windows))]
 pub fn host_snapshot() -> String {
     let script = concat!(
         env!("CARGO_MANIFEST_DIR"),
