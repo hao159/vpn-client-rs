@@ -82,10 +82,18 @@ pub fn print_events(session: &mut Session) {
 pub fn lab(host: &str, command: &str) -> String {
     let config = std::env::var(super::SSH_CONFIG_ENV)
         .unwrap_or_else(|_| panic!("set {} for this test", super::SSH_CONFIG_ENV));
-    let out = Command::new("ssh")
-        .args(["-F", &config, "-o", "BatchMode=yes", host, command])
-        .output()
-        .expect("run ssh");
+    let mut ssh = Command::new("ssh");
+    ssh.args(["-F", &config, "-o", "BatchMode=yes", host, command]);
+    // The ssh of Windows never ends when its stdout is a pipe.
+    let file = std::env::temp_dir().join(format!("vpnrs-lab-{}", nonce()));
+    if cfg!(windows) {
+        ssh.stdout(std::fs::File::create(&file).expect("create output file"));
+    }
+    let mut out = ssh.output().expect("run ssh");
+    if cfg!(windows) {
+        out.stdout = std::fs::read(&file).expect("read output file");
+        let _ = std::fs::remove_file(&file);
+    }
     assert!(
         out.status.success(),
         "{host}: {command}: {}",
