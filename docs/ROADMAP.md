@@ -1,8 +1,7 @@
 # Roadmap
 
-**Current scope:** seven Mode A network engines. WireGuard, OpenVPN and IKEv2
-have CLI and profile support. SSTP and L2TP/IPsec have profiles and are used through
-the library. CSTP and Fortinet SSL are opt-in library paths. Only the two Fortinet paths
+**Current scope:** seven Mode A network engines. WireGuard, OpenVPN,
+IKEv2, SSTP and L2TP/IPsec have CLI and profile support. CSTP and Fortinet SSL are opt-in library paths. Only the two Fortinet paths
 have no live result; Fortinet IPsec is part of IKEv2, not an eighth engine. See the [protocol matrix](PROTOCOL_MATRIX.md)
 and [hosted checks by revision](reports/ci-matrix-2026-12.md).
 

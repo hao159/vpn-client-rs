@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- `vpn-client` connects SSTP and L2TP/IPsec profiles. Its cargo features `sstp` and `l2tp` are on by default.
+- `SstpConfig::endpoint`.
 - OpenVPN: a full tunnel. When the server pushes `redirect-gateway`, every IPv4 destination of the session goes through the tunnel; before, the connect was refused. The host's routes do not change, and IPv6 destinations stay unreachable ([ADR 0006 amendment](docs/adr/0006-openvpn-rust-native.md#amendment-2026-12-28-full-tunnel)).
 
 ## [0.2.0-beta.2] - 2026-12-28

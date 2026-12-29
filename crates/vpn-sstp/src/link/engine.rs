@@ -114,6 +114,11 @@ impl SstpConfig {
             routes,
         })
     }
+
+    /// The server's TCP endpoint.
+    pub fn endpoint(&self) -> SocketAddr {
+        self.endpoint
+    }
 }
 
 /// Experimental SSTP v1 engine for an in-process IPv4 network stack.

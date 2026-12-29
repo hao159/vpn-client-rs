@@ -847,6 +847,10 @@ pub fn remote_label(config: &ConnectConfig) -> String {
         ConnectConfig::OpenVpn(c) => c.remotes.join(", "),
         #[cfg(feature = "ipsec")]
         ConnectConfig::Ipsec(c) => c.gateway.clone(),
+        #[cfg(feature = "sstp")]
+        ConnectConfig::Sstp(c) => c.endpoint().to_string(),
+        #[cfg(feature = "l2tp")]
+        ConnectConfig::L2tp(c) => c.ipsec.gateway.clone(),
         #[cfg(any(test, feature = "testing"))]
         ConnectConfig::Mock(_) => "mock".to_owned(),
         _ => "the configured server".to_owned(),
@@ -1129,6 +1133,59 @@ mod tests {
         let (_, options, reconnect) = load_connect_config(dir.path(), "gw", false).expect("load");
         assert!(options.session.accept_new_tunnel_config);
         assert_eq!(reconnect, ProfileReconnect::Off);
+    }
+
+    /// SSTP and L2TP profiles load like the others: their password comes from a file, and
+    /// `status` and the log name the configured server.
+    #[cfg(all(feature = "sstp", feature = "l2tp"))]
+    #[test]
+    fn sstp_and_l2tp_profiles_load_and_name_their_gateway() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, contents: &str, _mode: u32| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, contents).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(_mode)).unwrap();
+            }
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let ca = &vpn_client::testing::pki::profile_pki().ca_pem;
+        write("ca.pem", ca, 0o644);
+        write("alice.pass", "not a real password\n", 0o600);
+        write("ike.psk", "not a real pre-shared key\n", 0o600);
+        write(
+            "sstp.toml",
+            "protocol = \"sstp\"\n[sstp]\nendpoint = \"192.0.2.1:443\"\n\
+             gateway_name = \"vpn.example.com\"\ngateway_ca_file = \"ca.pem\"\n\
+             username = \"alice\"\npassword_file = \"alice.pass\"\n\
+             allow_legacy = [\"ppp-mschapv2\"]\nroutes = [\"10.0.1.0/24\"]\n",
+            0o644,
+        );
+        write(
+            "l2tp.toml",
+            "protocol = \"l2tp\"\n[l2tp]\ngateway = \"192.0.2.2:4500\"\n\
+             gateway_id = \"192.0.2.2\"\nike_version = 1\npsk_file = \"ike.psk\"\n\
+             ppp_username = \"alice\"\nppp_password_file = \"alice.pass\"\n\
+             allow_legacy = [\"ikev1\", \"ike-preshared-key\", \"ppp-mschapv2\"]\n\
+             routes = [\"10.0.1.0/24\"]\n",
+            0o644,
+        );
+        for (name, server, protocol) in [
+            ("sstp", "192.0.2.1:443", ProtocolKind::Sstp),
+            ("l2tp", "192.0.2.2:4500", ProtocolKind::L2tp),
+        ] {
+            let (config, ..) = load_connect_config(dir.path(), name, false).expect(name);
+            assert!(!config.needs_prompter(), "{name}");
+            assert!(config.supports_rebinding(), "{name}");
+            assert_eq!(remote_label(&config), server);
+            assert_eq!(protocol_name(protocol), name);
+        }
     }
 
     /// A session that ends on its own (here: its parent token is cancelled, as a failed
