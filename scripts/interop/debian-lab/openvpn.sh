@@ -45,7 +45,7 @@ dh none
 tls-version-min 1.2
 data-ciphers AES-256-GCM
 keepalive 10 60
-push "route 172.30.54.0 255.255.255.0"
+push "${push_route:-route 172.30.54.0 255.255.255.0}"
 push "dhcp-option DNS 172.30.54.10"
 verb 3
 CONF
@@ -80,6 +80,11 @@ remote-cert-tls client
 tls-version-min 1.3
 reneg-sec 60
 CONF
+# Names no network of the lab: only the full tunnel leads there.
+push_route='redirect-gateway def1 bypass-dhcp' server full udp4 1198 10.240.11.224 <<'CONF'
+remote-cert-tls client
+tls-version-min 1.3
+CONF
 # One socket for both address families.
 server tcp tcp6-server 1194 10.240.11.96 <<'CONF'
 remote-cert-tls client
@@ -98,7 +103,7 @@ tls-version-min 1.3
 reneg-sec 60
 CONF
 sleep 2
-for name in cert password tls12 rekey tcp tcp-password tcp-rekey; do
+for name in cert password tls12 rekey full tcp tcp-password tcp-rekey; do
     systemctl is-active -q "openvpn-server@vpnrs-$name"
     ip -br addr show "vo-$name" >/dev/null
 done

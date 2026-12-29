@@ -97,3 +97,12 @@ RouterOS 7.24.8 needs both. Allowing one does not allow the other, neither is tr
 - RouterOS sends its reset before it acknowledges the client's. Over UDP the client waited for the retransmission; over TCP there is none. The client keeps one such reset and uses it only after an acknowledgement has proven the session.
 
 Data keys are renegotiated at 7/8 of 2^36 AES blocks and packets and never used beyond that number; a key that failed to authenticate 2^36 packets ends the tunnel. Both directions count. A server certificate that fails validation is a final refusal, no longer a retryable error. An alert that refuses the client's certificate is final once it is authenticated; before that it is an `AuthenticationFailed`, and an alert that comes before the server's first TLS message is an ordinary failed attempt, because the server cannot have seen the certificate.
+
+## Amendment, 2026-12-28: full tunnel
+
+A pushed `redirect-gateway` was refused, because only pushed routes reached the tunnel and all other traffic would have been lost without an error. It now adds the route `0.0.0.0/0` to the session.
+
+- It needs no opt-in. The server could already push any route, also `route 0.0.0.0 0.0.0.0`, and only traffic that the application sends through the session is concerned. The host's routes, DNS and other programs are not.
+- Nothing goes around the tunnel. The flags about a host (`def1`, `local`, `bypass-dhcp`, `block-local` and so on) mean nothing here, and a `route ... net_gateway` that a stock client sends outside goes through the tunnel.
+- `!ipv4` leaves the default route out. `ipv6` is ignored, because the tunnel carries only IPv4; an IPv6 destination fails.
+- As with other routes, a reconnect that changes between split and full ends the session unless it accepts a new configuration.

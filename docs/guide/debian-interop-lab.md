@@ -30,7 +30,7 @@ client host ── router ──────────────────
 | Server | Software | Services | Client pool | IPv6 pool |
 | --- | --- | --- | --- | --- |
 | strongswan | strongSwan 6.0.1 | IKEv2 EAP-MSCHAPv2, EAP-TLS, PSK | 10.240.10.0/24 | |
-| openvpn | OpenVPN 2.6.14 | seven, see below | 10.240.11.0/24 | |
+| openvpn | OpenVPN 2.6.14 | eight, see below | 10.240.11.0/24 | |
 | wireguard | kernel 6.12 | UDP 51820, one peer with a PSK, one without | 10.240.12.0/24 | fd54:240:12::/64 |
 | softether | SoftEther 5.2.5192 | TCP 443 SSTP and OpenVPN, UDP 1194 OpenVPN, L2TP/IPsec | 10.240.13.0/24 | |
 | ocserv | ocserv 1.3.0 | TCP 443 CSTP, no DTLS | 10.240.14.0/24 | fd54:240:14::/64 |
@@ -46,6 +46,7 @@ where noted:
 | UDP 1195 | password, tls-crypt | `ovpn-password` |
 | UDP 1196 | certificate and password, tls-auth, TLS 1.2 | `ovpn-tls12` |
 | UDP 1197 | certificate, new keys every 60 s | `ovpn-rekey` |
+| UDP 1198 | certificate, full tunnel (`redirect-gateway`) | `ovpn-full` |
 | TCP 1194, IPv4 and IPv6 | certificate | `ovpn-tcp`, `ovpn-tcp6` |
 | TCP 1195 | password, tls-crypt | `ovpn-tcp-password` |
 | TCP 1196 | certificate, new keys every 60 s | `ovpn-tcp-rekey` |

@@ -1,7 +1,7 @@
 # VPN-LAB OpenVPN servers, tunnel 10.77.20.0/24, username/password through PPP secrets,
 # AES-256-GCM, server certificate vpnrs-server (import it first: lab.sh provision certs).
 #   UDP 1194  split tunnel: pushes 172.30.50.0/24 and DNS 172.30.50.10
-#   UDP 1195  the same plus redirect-gateway, which vpn-client-rs refuses by design
+#   UDP 1195  the same plus redirect-gateway, for a full tunnel
 #   TCP 1194  as UDP 1194
 :local pool "vpnrs-ovpn"
 /ip pool

@@ -90,7 +90,8 @@ impl AuthTokenPush {
 pub(crate) struct PushOptions {
     /// Local tunnel address and its subnet (`ifconfig` under `topology subnet`).
     pub(crate) address: Ipv4Net,
-    /// Pushed routes (`route`), excluding routes via `net_gateway`.
+    /// Pushed routes (`route`), excluding routes via `net_gateway`; `0.0.0.0/0` for a
+    /// full tunnel (`redirect-gateway`).
     pub(crate) routes: Vec<Ipv4Net>,
     /// `route-gateway`, if pushed.
     pub(crate) route_gateway: Option<Ipv4Addr>,
@@ -194,6 +195,7 @@ pub(crate) fn parse(message: &str) -> Result<PushOptions, PushError> {
     let mut route_gateway: Option<Ipv4Addr> = None;
     let mut ekm = false;
     let mut routes = Vec::new();
+    let mut full_tunnel = false;
     let mut dns = Vec::new();
     let mut auth_token = AuthTokenPush::default();
 
@@ -205,13 +207,10 @@ pub(crate) fn parse(message: &str) -> Result<PushOptions, PushError> {
             continue;
         }
         match name {
-            "redirect-gateway" => {
-                // Only the pushed routes reach the tunnel; ignoring this would drop
-                // all other traffic without any error.
-                return Err(refused(
-                    "server pushed `redirect-gateway`; full-tunnel routing is not supported",
-                ));
-            }
+            // Every IPv4 destination of this session goes through the tunnel. The other
+            // flags are about routes and DHCP of a host, which this client never touches,
+            // and about IPv6, which the tunnel does not carry.
+            "redirect-gateway" => full_tunnel = !words.any(|flag| flag == "!ipv4"),
             "comp-lzo" | "compress" => {
                 return Err(refused(format!(
                     "server pushed `{name}`; compression is refused"
@@ -322,6 +321,9 @@ pub(crate) fn parse(message: &str) -> Result<PushOptions, PushError> {
     }
     if ping_restart == Some(0) {
         return Err(invalid("ping-restart: zero"));
+    }
+    if full_tunnel {
+        routes.push(Ipv4Net::default());
     }
     Ok(PushOptions {
         address,
@@ -459,8 +461,6 @@ mod tests {
             with("compress stub-v2"),
             with("compress lz4"),
             with("push-continuation 2"),
-            with("redirect-gateway def1"),
-            with("redirect-gateway def1 bypass-dhcp"),
             without("cipher") + ",cipher AES-128-GCM",
             without("topology"),
             without("topology") + ",topology net30",
@@ -520,12 +520,20 @@ mod tests {
     }
 
     #[test]
-    fn redirect_gateway_is_refused_with_a_clear_error() {
-        let err = VpnError::from(parse(&with("redirect-gateway def1")).unwrap_err());
-        assert!(
-            matches!(&err, VpnError::Rejected(m) if m.contains("redirect-gateway") && m.contains("not supported")),
-            "{err}"
-        );
+    fn redirect_gateway_routes_every_ipv4_destination() {
+        let all: Ipv4Net = "0.0.0.0/0".parse().unwrap();
+        for push in [
+            "redirect-gateway",
+            "redirect-gateway def1",
+            "redirect-gateway def1 bypass-dhcp ipv6",
+            "redirect-gateway def1,route 192.0.2.0 255.255.255.0 net_gateway",
+        ] {
+            assert_eq!(parse(&with(push)).unwrap().routes, [all], "{push}");
+        }
+        // Not for IPv4, or only the flags without the default route.
+        for push in ["redirect-gateway ipv6 !ipv4", "redirect-private def1"] {
+            assert!(parse(&with(push)).unwrap().routes.is_empty(), "{push}");
+        }
     }
 
     #[derive(Clone, Default)]

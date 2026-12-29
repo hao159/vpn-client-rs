@@ -27,11 +27,12 @@ pools="${VPNRS_TARGET_POOLS:-10.240.0.0/16}"
 
 unit=/etc/systemd/system/vpnrs-target-networks.service
 dns=/etc/dnsmasq.d/vpnrs-lab-networks.conf
+dns_order=/etc/systemd/system/dnsmasq.service.d/vpnrs-target.conf
 dir=/etc/vpnrs-target
 
 if [ "${1:-}" = cleanup ]; then
     systemctl disable --now vpnrs-target-networks iperf3 vpnrs-echo6-tcp vpnrs-echo6-udp 2>/dev/null || true
-    rm -rf "$unit" "$dns" "$dir" /etc/systemd/system/vpnrs-echo6-*.service /var/www/html/vpnrs-64m
+    rm -rf "$unit" "$dns" "$dns_order" "$dir" /etc/systemd/system/vpnrs-echo6-*.service /var/www/html/vpnrs-64m
     systemctl daemon-reload
     systemctl restart dnsmasq
     echo "target networks removed"
@@ -58,6 +59,13 @@ mkdir -p "$dir"
 {
     echo '#!/bin/sh'
     echo 'set -e'
+    # At boot this can run before the container has its addresses.
+    echo "for dev in $dns_ifs $lab_if; do"
+    echo '    n=0'
+    echo '    until ip -4 -o addr show dev "$dev" 2>/dev/null | grep -q inet; do'
+    echo '        n=$((n + 1)); [ "$n" -le 60 ] || exit 1; sleep 0.5'
+    echo '    done'
+    echo 'done'
     for route in $routes; do
         echo "ip route replace ${route%%>*} via ${route##*>}"
     done
@@ -138,6 +146,9 @@ done
     done
 } > "$dns"
 dnsmasq --test 2>/dev/null
+# It fails for good when an interface it names is not there yet.
+mkdir -p "${dns_order%/*}"
+printf '[Unit]\nWants=vpnrs-target-networks.service\nAfter=vpnrs-target-networks.service\n' > "$dns_order"
 
 systemctl daemon-reload
 systemctl enable vpnrs-target-networks iperf3 vpnrs-echo6-tcp vpnrs-echo6-udp >/dev/null 2>&1

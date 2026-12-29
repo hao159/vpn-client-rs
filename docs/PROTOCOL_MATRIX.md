@@ -23,7 +23,7 @@ and [other protocol families](research/protocol-landscape.md).
 | Library feature | Profile and CLI | `connect_rebinding` | Boundary |
 | --- | --- | --- | --- |
 | `wireguard` (default) | TOML, always in CLI | yes | One peer per session |
-| `openvpn` | TOML, `.ovpn` importer, default CLI | yes | UDP or TCP, supported split-route subset |
+| `openvpn` | TOML, `.ovpn` importer, default CLI | yes | UDP or TCP, pushed split routes or a full tunnel, IPv4 |
 | `ipsec` | TOML, default CLI | yes | IKEv2 tunnel mode; Fortinet options share this engine |
 | `fortissl` | none | no | Fortinet SSL, not a generic PPP profile |
 | `sstp` | [TOML](guide/profiles.md#sstp), no CLI | yes, opt-in | Verified HTTPS and mutual EAP-TLS with separate trust decisions; always a full new handshake. |
@@ -172,7 +172,7 @@ Prototype scope from [ADR 0006](adr/0006-openvpn-rust-native.md). The M2/M7 resu
 | Exit notification on disconnect | verified live on Linux | `live_openvpn_echo` plus the server log; offline `closed_packet_channel_notifies_the_server` |
 | Server certificate verification (CA chain, EKU serverAuth, optional common name, handshake signatures) | verified offline | `tls::tests::*`, `handshake_signed_by_another_key_is_refused_and_retryable`, `tls12_server_without_ems_is_refused_and_retryable` |
 | Compression refusal | verified offline | `captured_compression_reply_is_refused` (push captured from a stock 2.6 server with `compress stub-v2`), `pushed_compression_is_rejected` |
-| Full-tunnel push (`redirect-gateway`) | refused with `VpnError::Rejected` naming the option; only pushed routes are supported | `redirect_gateway_is_refused_with_a_clear_error` |
+| Full-tunnel push (`redirect-gateway`) | verified live on Linux: every IPv4 destination of the session goes through the tunnel, against OpenVPN 2.6.14 and, to the Internet, RouterOS 7.24.8. The host's routes never change. `!ipv4` is honoured. A route the server excludes with `net_gateway` goes through the tunnel too, never around it. IPv6 destinations stay unreachable | `openvpn::a_pushed_full_tunnel_*` in `tests/debian_lab.rs` and `tests/routeros_lab.rs`; offline: `redirect_gateway_routes_every_ipv4_destination`, `a_full_tunnel_carries_packets_to_any_ipv4_destination` |
 | Server refusals not retried (`AUTH_FAILED`, `HALT`, refused push); every TLS failure before the handshake completes (alert, refused ServerHello or certificate) is retried | verified offline | `auth_failed_is_terminal_and_sanitized`, `rejected_connect_is_not_retried`, `alert_before_server_authentication_is_retryable`, `server_from_other_ca_is_refused_and_retryable` |
 | Ping and ping-restart | verified offline | `idle_tunnel_sends_pings`, `ping_restart_fires_under_busy_outbound_traffic` |
 | UDP sockets and tunnel DNS through an OpenVPN session | verified live on Linux | `live_openvpn_udp_dns`, run `m2dns-20261211222140-…` under the leak audit: a UDP echo from `10.208.0.1:7`, A and AAAA resolved by the responder behind the server ([M7 interop](reports/interop-openvpn-ipsec-m7-2026-12.md)) |

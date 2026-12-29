@@ -209,6 +209,13 @@ mod openvpn {
 
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs the Debian lab"]
+    async fn a_pushed_full_tunnel_carries_traffic() {
+        // The server names no network, so the target is reached by the default route alone.
+        tunnel_suite("ovpn-full", true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the Debian lab"]
     async fn bad_logins_and_unproven_servers_are_refused() {
         refused(&[
             "ovpn-wrong-password",

@@ -63,6 +63,40 @@ async fn wan_outage(profile: &str, recover: Duration) {
     session.disconnect().await.expect("disconnect");
 }
 
+/// A full tunnel: the LAN target, a public web server and public names, all through VPN-LAB.
+async fn full_tunnel_suite(profile: &str) {
+    let session = connect(profile).await;
+    assert_lan_traffic(&session, profile).await;
+    // Any HTTP answer proves the round trip; 1.1.1.1 redirects plain HTTP to HTTPS.
+    let reply = http_get(&session, OUTSIDE, "one.one.one.one", "/")
+        .await
+        .expect("internet via tunnel");
+    assert!(
+        reply.starts_with("HTTP/1."),
+        "unexpected reply {:?}",
+        reply.lines().next()
+    );
+    // RouterOS refreshes its connection list every few seconds.
+    let query = format!(
+        ":put [:len [/ip firewall connection find src-address~\"^{}\" dst-address~\"^1.1.1.1\" protocol=tcp]]",
+        session.tunnel_config().addresses[0].addr()
+    );
+    let mut tracked = false;
+    for _ in 0..10 {
+        if lab("vpn-lab", &query).trim() != "0" {
+            tracked = true;
+            break;
+        }
+        sleep(Duration::from_secs(1)).await;
+    }
+    assert!(tracked, "VPN-LAB did not carry the Internet connection");
+    match session.resolve("deb.debian.org").await {
+        Ok(addrs) => assert!(!addrs.is_empty()),
+        Err(e) => panic!("resolve through the tunnel's forwarding DNS: {e}"),
+    }
+    session.disconnect().await.expect("disconnect");
+}
+
 mod wireguard {
     use super::*;
 
@@ -75,33 +109,7 @@ mod wireguard {
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs the RouterOS lab"]
     async fn full_tunnel_reaches_the_internet_through_the_server() {
-        let session = connect("wg-full").await;
-        assert_lan_traffic(&session, "wg-full").await;
-        // Any HTTP answer proves the round trip; 1.1.1.1 redirects plain HTTP to HTTPS.
-        let reply = http_get(&session, OUTSIDE, "one.one.one.one", "/")
-            .await
-            .expect("internet via tunnel");
-        assert!(
-            reply.starts_with("HTTP/1."),
-            "unexpected reply {:?}",
-            reply.lines().next()
-        );
-        // RouterOS refreshes its connection list every few seconds.
-        let query = ":put [:len [/ip firewall connection find src-address~\"^10.77.10.2\" dst-address~\"^1.1.1.1\" protocol=tcp]]";
-        let mut tracked = false;
-        for _ in 0..10 {
-            if lab("vpn-lab", query).trim() != "0" {
-                tracked = true;
-                break;
-            }
-            sleep(Duration::from_secs(1)).await;
-        }
-        assert!(tracked, "VPN-LAB did not carry the Internet connection");
-        match session.resolve("deb.debian.org").await {
-            Ok(addrs) => assert!(!addrs.is_empty()),
-            Err(e) => panic!("resolve through the tunnel's forwarding DNS: {e}"),
-        }
-        session.disconnect().await.expect("disconnect");
+        full_tunnel_suite("wg-full").await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -186,9 +194,8 @@ mod openvpn {
 
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs the RouterOS lab"]
-    async fn pushed_redirect_gateway_is_refused() {
-        let errors = refused(&["ovpn-full"]).await;
-        assert!(errors[0].contains("redirect-gateway"), "{errors:?}");
+    async fn a_pushed_full_tunnel_reaches_the_internet_through_the_server() {
+        full_tunnel_suite("ovpn-full").await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
