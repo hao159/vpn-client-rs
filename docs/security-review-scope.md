@@ -1,6 +1,6 @@
 # Security review scope
 
-This is the starting packet for a human security reviewer of version 0.1.0. Each area below was reviewed by AI agents on 2026-12-09, with areas E, F and G added on the dates in their headings; no human has reviewed it yet. The agents verified every finding against the source or a test, and the fixes listed here landed with regression tests. Mitigations, their tests and the known limits are in [SECURITY_MODEL.md](SECURITY_MODEL.md); this file does not repeat them.
+This is the starting packet for a human security reviewer of the current beta, 0.2.0-beta.2. Each area below was reviewed by AI agents on 2026-12-09, with the areas from E on added on the dates in their headings; no human has reviewed it yet. The agents verified every finding against the source or a test, and the fixes listed here landed with regression tests. Mitigations, their tests and the known limits are in [SECURITY_MODEL.md](SECURITY_MODEL.md); this file does not repeat them.
 
 ## Threat model in brief
 
@@ -78,6 +78,11 @@ This is the starting packet for a human security reviewer of version 0.1.0. Each
 - CA certificates and CRLs for every verifier: `crates/vpn-trust`, with its own DER reader for validity dates; how each engine maps its refusals.
 - OpenVPN: stream framing and send limits `crates/vpn-openvpn/src/link.rs`, the reset kept before the session is known and the error classes in `control.rs`, usage limits in `data.rs` and `driver.rs`.
 - Recoveries: `crates/vpn-core/src/recovery.rs`, `session.rs` (`supervise_managed`), and which engine errors mean `TunnelLost`, `ServerClosed` or `Rejected`.
+
+### J. Changes since 0.2.0-beta.1 (added 2026-12-28)
+
+- An EAP login name without a domain, sent as an opaque `ID_KEY_ID`: `eap_id` in `crates/vpn-ipsec/src/config.rs`.
+- SSTP: an orderly PPP close by the server in `crates/vpn-sstp/src/link/engine.rs`, and which HTTP answers before the login count as passing in `https.rs`.
 
 ## Testing behind this review
 

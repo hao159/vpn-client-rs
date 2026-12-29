@@ -45,7 +45,7 @@ negotiated session configuration before using a route or address family.
 | Fortinet IPsec / SSL | licence pending | licence pending | licence pending |
 | SSTP | [SoftEther DE 5.2.5192](https://github.com/hao159/vpn-client-rs/actions/runs/49140380602/job/151163673216): two authenticated IPv4 leases, UDP both ways and teardown | not run | not run |
 | CSTP | [ocserv 1.3.0-2 IPv4](https://github.com/hao159/vpn-client-rs/actions/runs/49137916570/job/151155863305) and [dual stack](https://github.com/hao159/vpn-client-rs/actions/runs/49137916570/job/151155863086): OpenConnect login, Rust leases, split policy, DNS, TCP/UDP both families, teardown and disjoint-policy refusal. Six inbound drops observed during multicast, **not Cisco** | not run | not run |
-| L2TP/IPsec | [Partial only](https://github.com/hao159/vpn-client-rs/actions/runs/49143344404/job/151173137275): strongSwan 6.0.1/XFRM + scripted LNS, mutual EAP-TLS, IPCP, protected UDP/TCP echo, StopCCN + IKE DELETE; stock xl2tpd 1.3.18 SCCRP refused (missing UDP checksum) | not run | not run |
+| L2TP/IPsec | [RouterOS 7.24.8](reports/interop-routeros-2026-12.md), [xl2tpd with pppd](reports/interop-debian-lab-2026-12.md) and [RRAS](reports/interop-windows-rras-2026-12.md) | not run | not run |
 
 Against MikroTik RouterOS 7.24.8 all five protocols carry traffic. WireGuard and
 IKEv2 with EAP do so with the default policy; OpenVPN, SSTP and L2TP need
