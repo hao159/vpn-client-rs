@@ -10,6 +10,12 @@ use rustls::{
 };
 use std::{io::Write, sync::Arc};
 
+/// The provider the client uses, so that no test depends on a process-wide default.
+#[expect(deprecated, reason = "use the same ring provider as the client")]
+fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 fn credential(
     issuer: &Issuer<'_, KeyPair>,
     name: &str,
@@ -43,9 +49,11 @@ pub(super) fn repeatable(mutual: bool) -> (EapTls, Arc<ServerConfig>) {
         credential(&issuer, "client.test", ExtendedKeyUsagePurpose::ClientAuth);
     let mut roots = RootCertStore::empty();
     roots.add(ca.clone()).unwrap();
-    let builder = ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13]);
+    let builder = ServerConfig::builder_with_provider(provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap();
     let builder = if mutual {
-        let verifier = WebPkiClientVerifier::builder(Arc::new(roots))
+        let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider())
             .build()
             .unwrap();
         builder.with_client_cert_verifier(verifier)
