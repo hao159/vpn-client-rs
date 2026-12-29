@@ -94,7 +94,8 @@ pub struct SessionInfo {
     pub uptime_s: u64,
     /// Netstack drop counters.
     pub netstack_drops: Drops,
-    /// Protocol of the session: `wireguard`, `openvpn`, `ipsec` (or `mock` in tests).
+    /// Protocol of the session: `wireguard`, `openvpn`, `ipsec`, `sstp`,
+    /// `l2tp` (or `mock` in tests).
     pub protocol: String,
     /// Why the session failed, once it has; `None` while it is up.
     pub last_error: Option<String>,

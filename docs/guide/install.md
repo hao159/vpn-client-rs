@@ -60,11 +60,11 @@ Features of the `vpn-client-rs` package, from [`crates/vpn-client/Cargo.toml`](.
 | `ipsec` | no | IKEv2/IPsec, EAP-MSCHAPv2, UDP-encapsulated ESP; experimental prototype | Experimental: may change in any release |
 | `fortissl` | no | Fortinet SSL VPN tunnel mode; experimental, not verified against a gateway | Experimental: may change in any release |
 | `anyconnect` | no | CSTP over TLS, IPv4 or opt-in dual stack, explicit split routes, one caller-authorized cookie; library only | Experimental: scripted peer only |
-| `sstp` | no | IPv4 SSTP over TLS, EAP-TLS client certificate and explicit routes; library only | Experimental: [SoftEther DE 5.2.5192](../../scripts/interop/softether/README.md) IPCP and UDP on Linux; [Windows Server 2022](../reports/interop-windows-rras-2026-12.md) with MS-CHAPv2 |
+| `sstp` | no | IPv4 SSTP over TLS, EAP-TLS client certificate and explicit routes, TOML profiles | Experimental: [SoftEther DE 5.2.5192](../../scripts/interop/softether/README.md) IPCP and UDP on Linux; [Windows Server 2022](../reports/interop-windows-rras-2026-12.md) with MS-CHAPv2 |
 | `mock` | no | An in-process mock engine for tests and offline examples | Test surface: no promise, not for production |
 | `testing` | no | Fuzz entry points, `#[doc(hidden)]` | Test surface: no promise, not for production |
 
-At least one of `wireguard`, `openvpn`, `ipsec`, `fortissl`, `anyconnect`, `sstp` or `mock` must be enabled ([`lib.rs`](../../crates/vpn-client/src/lib.rs)). The CLI (package `vpn-cli`, binary `vpn-client`) always includes WireGuard and by default also enables its `openvpn` and `ipsec` features; its subcommands, flags, exit codes and the `status --json` schema carry the 0.x promise, and its human-readable output carries none.
+At least one of `wireguard`, `openvpn`, `ipsec`, `fortissl`, `anyconnect`, `sstp` or `mock` must be enabled ([`lib.rs`](../../crates/vpn-client/src/lib.rs)). The CLI (package `vpn-cli`, binary `vpn-client`) always includes WireGuard and by default also enables its `openvpn`, `ipsec`, `sstp` and `l2tp` features; its subcommands, flags, exit codes and the `status --json` schema carry the 0.x promise, and its human-readable output carries none.
 
 Example: the library with only the experimental OpenVPN engine.
 

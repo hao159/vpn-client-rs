@@ -26,8 +26,8 @@ and [other protocol families](research/protocol-landscape.md).
 | `openvpn` | TOML, `.ovpn` importer, default CLI | yes | UDP or TCP, pushed split routes or a full tunnel, IPv4 |
 | `ipsec` | TOML, default CLI | yes | IKEv2 tunnel mode; Fortinet options share this engine |
 | `fortissl` | none | no | Fortinet SSL, not a generic PPP profile |
-| `sstp` | [TOML](guide/profiles.md#sstp), no CLI | yes, opt-in | Verified HTTPS and mutual EAP-TLS with separate trust decisions; always a full new handshake. |
-| `l2tp` | [TOML](guide/profiles.md#l2tp), no CLI | yes | Transport-mode IPsec, also through NAT; IPv4 split routes only |
+| `sstp` | [TOML](guide/profiles.md#sstp), default CLI | yes, opt-in | Verified HTTPS, and EAP-TLS with separate trust decisions or opt-in MS-CHAPv2; always a full new handshake. |
+| `l2tp` | [TOML](guide/profiles.md#l2tp), default CLI | yes | Transport-mode IPsec, also through NAT; IPv4 split routes only |
 | `anyconnect` | [Nonsecret TOML reader](../crates/vpn-anyconnect/README.md), no CLI or writer | only with `with_cookie_refresh` | The application supplies a newly authorized cookie per attempt. Endpoint, identity, CA and route policy cannot be replaced by the callback. |
 
 This gives **seven** network engines. Fortinet IPsec is an option

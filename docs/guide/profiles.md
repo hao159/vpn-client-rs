@@ -1,6 +1,6 @@
 # Profiles
 
-A profile is a TOML file `<name>.toml` in a profiles directory. `Profile::load` accepts WireGuard, OpenVPN, IPsec and opt-in [SSTP](#sstp) profiles; see the [library guide](library.md#other-protocols) for Fortinet SSL VPN and CSTP ([`profile.rs`](../../crates/vpn-client/src/profile.rs), [ADR 0005](../adr/0005-profiles-and-credentials.md), [ADR 0011](../adr/0011-production-openvpn-and-ipsec.md)). Secrets are never written inline: keys and passwords live in separate files that the profile references by path. OpenVPN and IPsec are experimental and need the `openvpn` and `ipsec` features, which the `vpn-client` binary enables by default; a profile for a protocol compiled out is refused with ``protocol `openvpn` is not enabled in this build``.
+A profile is a TOML file `<name>.toml` in a profiles directory. `Profile::load` accepts WireGuard, OpenVPN, IPsec, [SSTP](#sstp) and [L2TP](#l2tp) profiles, each with its feature; see the [library guide](library.md#other-protocols) for Fortinet SSL VPN and CSTP ([`profile.rs`](../../crates/vpn-client/src/profile.rs), [ADR 0005](../adr/0005-profiles-and-credentials.md), [ADR 0011](../adr/0011-production-openvpn-and-ipsec.md)). Secrets are never written inline: keys and passwords live in separate files that the profile references by path. OpenVPN and IPsec are experimental and need the `openvpn` and `ipsec` features, which the `vpn-client` binary enables by default; a profile for a protocol compiled out is refused with ``protocol `openvpn` is not enabled in this build``.
 
 ## Where profiles live
 
@@ -41,7 +41,7 @@ Unknown fields are refused, so a typo is an error rather than a silently ignored
 
 | Field | Required | Meaning |
 | --- | --- | --- |
-| `protocol` | yes | `"wireguard"` for this table; `"openvpn"`, `"ipsec"` and `"sstp"` are described below. Any other value is `unsupported protocol`. |
+| `protocol` | yes | `"wireguard"` for this table; `"openvpn"`, `"ipsec"`, `"sstp"` and `"l2tp"` are described below. Any other value is `unsupported protocol`. |
 | `[wireguard]` | yes | The interface table; missing it is `missing [wireguard] table`. |
 | `private_key_file` | yes | Path to a file holding the base64 private key (one 44-character line). |
 | `addresses` | yes | Tunnel addresses in CIDR form: at least one, at most one IPv4 and one IPv6 network. |
@@ -156,12 +156,12 @@ Field rules come from [`profile/ipsec.rs`](../../crates/vpn-client/src/profile/i
 
 ## SSTP
 
-Experimental library feature `sstp`, **not a CLI profile**. For a profile
-called `office.toml`, load
+Experimental; the `vpn-client` CLI has it by default, the library behind the feature
+`sstp`. In the library, for a profile called `office.toml`, load
 `Profile::load(dir, "office")?.into_connect_config()?` and pass that
 configuration to `VpnClient::connect` for one attempt or `connect_rebinding`
 for [managed certificate-based recovery](library.md#events-state-and-rebinding).
-There is no fallback to a password. Reload explicitly after changing key files.
+There is no fallback to a password, and the CLI does not ask for one: MS-CHAPv2 needs a `password_file`. Reload explicitly after changing key files.
 
 ```toml
 protocol = "sstp"
@@ -206,8 +206,9 @@ login to that TLS connection.
 
 ## L2TP
 
-Experimental library feature `l2tp`, **not a CLI profile**; load it like an
-SSTP profile. IPsec protects L2TP in transport mode, also through address
+Experimental; the CLI has it by default, the library behind the feature `l2tp`.
+The PPP password always comes from `ppp_password_file`; only the IKE password may be
+[prompted](#paths-and-password-files). IPsec protects L2TP in transport mode, also through address
 translation, and PPP authenticates separately inside it.
 
 ```toml

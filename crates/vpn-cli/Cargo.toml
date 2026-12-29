@@ -26,9 +26,11 @@ doc = false
 
 # Experimental protocols the binary loads from profiles; WireGuard is always built in.
 [features]
-default = ["openvpn", "ipsec"]
+default = ["openvpn", "ipsec", "sstp", "l2tp"]
 openvpn = ["vpn-client-rs/openvpn"]
 ipsec = ["vpn-client-rs/ipsec"]
+sstp = ["vpn-client-rs/sstp"]
+l2tp = ["vpn-client-rs/l2tp"]
 # A daemon entry point whose sessions come from a configuration factory instead of
 # profiles, for the prompt relay tests with the mock engine.
 testing = ["vpn-client-rs/mock"]

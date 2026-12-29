@@ -28,7 +28,7 @@ wireguard = ["dep:vpn-wireguard"]
 openvpn = ["dep:vpn-openvpn"]
 # Experimental IKEv2/IPsec (EAP-MSCHAPv2, UDP-encapsulated ESP); not in `default`.
 ipsec = ["dep:vpn-ipsec", "dep:rustls", "dep:vpn-ppp-eap", "dep:vpn-trust"]
-# Library only: IKEv2 transport-mode L2TP with PPP EAP-TLS and explicit IPv4 routes.
+# Experimental L2TP/IPsec in transport mode with explicit IPv4 routes.
 l2tp = ["ipsec", "vpn-ipsec/l2tp"]
 # Only the offline strongSwan + scripted LNS interoperability guest.
 l2tp-lab = ["ipsec", "vpn-ipsec/l2tp-lab"]
@@ -36,7 +36,7 @@ l2tp-lab = ["ipsec", "vpn-ipsec/l2tp-lab"]
 fortissl = ["dep:vpn-fortissl"]
 # Library only: IPv4 split tunnel and caller-authorized CSTP cookie.
 anyconnect = ["dep:vpn-anyconnect"]
-# Library only: verified HTTPS + EAP-TLS 1.3 and explicit IPv4 routes.
+# Experimental SSTP over verified HTTPS with explicit IPv4 routes.
 sstp = ["dep:vpn-sstp", "dep:rustls", "dep:vpn-ppp-eap", "dep:vpn-trust"]
 mock = ["vpn-core/mock"]
 # Fuzz entry points, for the fuzz crate and benchmarks.

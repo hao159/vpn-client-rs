@@ -39,6 +39,14 @@ with loss, many sessions at once, a long soak, and other Windows versions.
 For the rekey test the key lifetimes were set to 300 s. In 14 minutes RRAS replaced the ESP
 keys three times and the IKE keys twice, and none of 828 requests, one a second, failed.
 
+### Through the CLI
+
+`vpn-client connect`, `proxy`, `status --json` and `disconnect` ran on Linux with the
+SSTP and L2TP profiles of this server and of RouterOS 7.24.8 (L2TP over IKEv1 and IKEv2).
+Each fetched the target's page through the proxy; from this server also a 64 MB file over
+each protocol. A wrong password, an untrusted CA, another host name and a wrong pre-shared
+key each failed the connect with the reason.
+
 ## Settings the server needs
 
 ```powershell

@@ -106,3 +106,7 @@ The maintainer reversed four limits above, on the evidence of the [RouterOS inte
 - **IKEv1** is the opt-in `ikev1`, chosen with `ike_version = 1`. It has its own driver, because its exchanges, SA lifetimes and message protection share nothing with IKEv2; the L2TP/PPP session above it and the ESP layer below it are the same.
 
 Two clients behind the same translator cannot both protect UDP port 1701 to one gateway: it sees two SAs for one flow. Give each its own `local_port`.
+
+## Amendment, 2026-12-28: the CLI
+
+The daemon and `vpn-client` load L2TP and SSTP profiles, and their cargo features are on by default in `vpn-cli`, as those of OpenVPN and IPsec are. In the library both stay off by default. The PPP password comes from a file only.

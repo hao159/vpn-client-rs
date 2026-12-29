@@ -1,6 +1,6 @@
 # Command-line client
 
-The `vpn-client` binary (package `vpn-cli`) connects WireGuard, OpenVPN and IPsec [profiles](profiles.md) and relays loopback TCP connections into a tunnel. Like the library it changes no interface, route or DNS setting on the host: only programs that connect to a `proxy` listener use the tunnel. Build it as in [install.md](install.md).
+The `vpn-client` binary (package `vpn-cli`) connects WireGuard, OpenVPN, IPsec, SSTP and L2TP/IPsec [profiles](profiles.md) and relays loopback TCP connections into a tunnel. Like the library it changes no interface, route or DNS setting on the host: only programs that connect to a `proxy` listener use the tunnel. Build it as in [install.md](install.md).
 
 Its subcommands, flags, exit codes and the `status --json` schema carry the 0.x stability promise; human-readable output carries none ([ADR 0009](../adr/0009-versioning-and-releases.md#stability-promise), [ADR 0010](../adr/0010-cli-control-daemon.md#cli-contract)).
 
@@ -198,7 +198,7 @@ The JSON document, `schema_version` 1 ([`session_cmds.rs`](../../crates/vpn-cli/
 | `sessions[].state` | string | `connecting`, `reconnecting`, `connected`, `disconnecting`, `disconnected` or `failed`. |
 | `sessions[].uptime_s` | integer | Seconds since the session connected. |
 | `sessions[].netstack_drops.inbound`, `.outbound` | integer | Packets the userspace network stack dropped in each direction. |
-| `sessions[].protocol` | string | `wireguard`, `openvpn` or `ipsec`. |
+| `sessions[].protocol` | string | `wireguard`, `openvpn`, `ipsec`, `sstp` or `l2tp`. |
 | `sessions[].last_error` | string or null | Why a `failed` session failed, such as `reauthentication needed: run vpn-client connect --profile corp`; `null` otherwise. |
 | `sessions[].legacy_mechanisms` | array | Names of the [legacy mechanisms](profiles.md#legacy-compatibility) the session has used, empty for most. `connect` prints a warning for each on stderr, and the text form of `status` adds `legacy: <names>`. |
 
