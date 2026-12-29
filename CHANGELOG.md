@@ -12,6 +12,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `SstpConfig::endpoint`.
 - OpenVPN: a full tunnel. When the server pushes `redirect-gateway`, every IPv4 destination of the session goes through the tunnel; before, the connect was refused. The host's routes do not change, and IPv6 destinations stay unreachable ([ADR 0006 amendment](docs/adr/0006-openvpn-rust-native.md#amendment-2026-12-28-full-tunnel)).
 
+### Fixed
+
+- A connect whose server did not prove its identity says so also when the server stops answering before the last attempt. It reported only a timeout, for example for an IKEv2 gateway with an untrusted certificate that limits half-open connections.
+
 ## [0.2.0-beta.2] - 2026-12-28
 
 SSTP, IKEv2 and L2TP/IPsec now have a [live run against Windows Server 2022](docs/reports/interop-windows-rras-2026-12.md).
