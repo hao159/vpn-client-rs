@@ -82,24 +82,33 @@ pub fn print_events(session: &mut Session) {
 pub fn lab(host: &str, command: &str) -> String {
     let config = std::env::var(super::SSH_CONFIG_ENV)
         .unwrap_or_else(|_| panic!("set {} for this test", super::SSH_CONFIG_ENV));
-    let mut ssh = Command::new("ssh");
-    ssh.args(["-F", &config, "-o", "BatchMode=yes", host, command]);
-    // The ssh of Windows never ends when its stdout is a pipe.
-    let file = std::env::temp_dir().join(format!("vpnrs-lab-{}", nonce()));
-    if cfg!(windows) {
-        ssh.stdout(std::fs::File::create(&file).expect("create output file"));
-    }
-    let mut out = ssh.output().expect("run ssh");
-    if cfg!(windows) {
-        out.stdout = std::fs::read(&file).expect("read output file");
-        let _ = std::fs::remove_file(&file);
-    }
+    let out = ssh(&["-F", &config, "-o", "BatchMode=yes", host, command]);
     assert!(
         out.status.success(),
         "{host}: {command}: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     String::from_utf8_lossy(&out.stdout).replace('\r', "")
+}
+
+/// Runs ssh with `args` and collects its output.
+pub fn ssh(args: &[&str]) -> std::process::Output {
+    let mut ssh = Command::new("ssh");
+    ssh.args(args);
+    if !cfg!(windows) {
+        return ssh.output().expect("run ssh");
+    }
+    // The ssh of Windows never ends when its stdout or stderr is a pipe.
+    let file = std::env::temp_dir().join(format!("vpnrs-lab-{}", nonce()));
+    let (out, err) = (file.with_extension("out"), file.with_extension("err"));
+    ssh.stdout(std::fs::File::create(&out).expect("create output file"));
+    ssh.stderr(std::fs::File::create(&err).expect("create error file"));
+    let mut output = ssh.output().expect("run ssh");
+    output.stdout = std::fs::read(&out).expect("read output file");
+    output.stderr = std::fs::read(&err).expect("read error file");
+    let _ = std::fs::remove_file(&out);
+    let _ = std::fs::remove_file(&err);
+    output
 }
 
 /// The legacy mechanisms a session of `profile` reports, in order.
