@@ -39,13 +39,13 @@ negotiated session configuration before using a route or address family.
 
 | Family | Linux | macOS | Windows |
 | --- | --- | --- | --- |
-| WireGuard | [Lab](reports/interop-wireguard-m6-2026-12.md), [loopback](reports/interop-behavior-2026-12.md) | wireguard-go loopback | wireguard-go loopback |
-| OpenVPN | [M7](reports/interop-openvpn-ipsec-m7-2026-12.md); [stock DNS fallback](https://github.com/hao159/vpn-client-rs/actions/runs/49150816355/job/151197037462) | [stock 2.6.14 in a QEMU guest](reports/interop-desktop-stock-peer.md): echo, DNS, key-expiry rebind | [stock 2.6.14 in a QEMU guest](reports/interop-desktop-stock-peer.md): echo, DNS, key-expiry rebind |
-| IKEv2 | [M7 strongSwan](reports/interop-openvpn-ipsec-m7-2026-12.md); [fragmented IKE_AUTH](https://github.com/hao159/vpn-client-rs/actions/runs/49150816355/job/151197037180) | [strongSwan 6.0.1 in a QEMU guest](reports/interop-desktop-stock-peer.md): echo, DNS, `AUTH_LIFETIME` rebind | [strongSwan 6.0.1 in a QEMU guest](reports/interop-desktop-stock-peer.md): echo, DNS, `AUTH_LIFETIME` rebind |
+| WireGuard | [Lab](reports/interop-wireguard-m6-2026-12.md), [loopback](reports/interop-behavior-2026-12.md) | wireguard-go loopback | wireguard-go loopback; [Windows Server 2022 client](reports/interop-windows-client-2026-12.md) |
+| OpenVPN | [M7](reports/interop-openvpn-ipsec-m7-2026-12.md); [stock DNS fallback](https://github.com/hao159/vpn-client-rs/actions/runs/49150816355/job/151197037462) | [stock 2.6.14 in a QEMU guest](reports/interop-desktop-stock-peer.md): echo, DNS, key-expiry rebind | [stock 2.6.14 in a QEMU guest](reports/interop-desktop-stock-peer.md): echo, DNS, key-expiry rebind; [Windows Server 2022 client](reports/interop-windows-client-2026-12.md) |
+| IKEv2 | [M7 strongSwan](reports/interop-openvpn-ipsec-m7-2026-12.md); [fragmented IKE_AUTH](https://github.com/hao159/vpn-client-rs/actions/runs/49150816355/job/151197037180) | [strongSwan 6.0.1 in a QEMU guest](reports/interop-desktop-stock-peer.md): echo, DNS, `AUTH_LIFETIME` rebind | [strongSwan 6.0.1 in a QEMU guest](reports/interop-desktop-stock-peer.md): echo, DNS, `AUTH_LIFETIME` rebind; [Windows Server 2022 client](reports/interop-windows-client-2026-12.md) |
 | Fortinet IPsec / SSL | licence pending | licence pending | licence pending |
-| SSTP | [SoftEther DE 5.2.5192](https://github.com/hao159/vpn-client-rs/actions/runs/49140380602/job/151163673216): two authenticated IPv4 leases, UDP both ways and teardown | not run | not run |
-| CSTP | [ocserv 1.3.0-2 IPv4](https://github.com/hao159/vpn-client-rs/actions/runs/49137916570/job/151155863305) and [dual stack](https://github.com/hao159/vpn-client-rs/actions/runs/49137916570/job/151155863086): OpenConnect login, Rust leases, split policy, DNS, TCP/UDP both families, teardown and disjoint-policy refusal. Six inbound drops observed during multicast, **not Cisco** | not run | not run |
-| L2TP/IPsec | [RouterOS 7.24.8](reports/interop-routeros-2026-12.md), [xl2tpd with pppd](reports/interop-debian-lab-2026-12.md) and [RRAS](reports/interop-windows-rras-2026-12.md) | not run | not run |
+| SSTP | [SoftEther DE 5.2.5192](https://github.com/hao159/vpn-client-rs/actions/runs/49140380602/job/151163673216): two authenticated IPv4 leases, UDP both ways and teardown | not run | [Windows Server 2022 client](reports/interop-windows-client-2026-12.md) |
+| CSTP | [ocserv 1.3.0-2 IPv4](https://github.com/hao159/vpn-client-rs/actions/runs/49137916570/job/151155863305) and [dual stack](https://github.com/hao159/vpn-client-rs/actions/runs/49137916570/job/151155863086): OpenConnect login, Rust leases, split policy, DNS, TCP/UDP both families, teardown and disjoint-policy refusal. Six inbound drops observed during multicast, **not Cisco** | not run | [Windows Server 2022 client](reports/interop-windows-client-2026-12.md) |
+| L2TP/IPsec | [RouterOS 7.24.8](reports/interop-routeros-2026-12.md), [xl2tpd with pppd](reports/interop-debian-lab-2026-12.md) and [RRAS](reports/interop-windows-rras-2026-12.md) | not run | [Windows Server 2022 client](reports/interop-windows-client-2026-12.md) |
 
 Against MikroTik RouterOS 7.24.8 all five protocols carry traffic. WireGuard and
 IKEv2 with EAP do so with the default policy; OpenVPN, SSTP and L2TP need
@@ -57,6 +57,9 @@ once, are in the [Debian interop report](reports/interop-debian-lab-2026-12.md).
 
 SSTP, IKEv2 and L2TP against Windows Server 2022, from a Linux client, are in the
 [RRAS interop report](reports/interop-windows-rras-2026-12.md).
+
+A client on Windows Server 2022 against RouterOS and the Debian servers is in the
+[Windows client report](reports/interop-windows-client-2026-12.md).
 
 The table records historical peer runs, not results on the latest revision. It excludes **purely** [scripted adapters](reports/interop-adapters-2026-12.md)
 and workspace CI. A successful Windows client test with a scripted peer does not

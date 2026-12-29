@@ -214,6 +214,68 @@ async fn rejected_connect_is_not_retried() {
     assert_eq!(engine.0.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
+/// Refuses the identity of the server once, then stops answering or fails in another way.
+struct SilentAfterRefusal {
+    attempts: std::sync::atomic::AtomicU32,
+    then_silent: bool,
+}
+
+#[async_trait::async_trait]
+impl VpnEngine for SilentAfterRefusal {
+    fn capabilities(&self) -> Capabilities {
+        MockEngine::static_capabilities()
+    }
+
+    async fn connect(&self, _ctx: EngineContext) -> Result<EstablishedTunnel> {
+        let earlier = self
+            .attempts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(match (earlier, self.then_silent) {
+            (0, _) => VpnError::AuthenticationFailed("untrusted certificate".into()),
+            (_, true) => VpnError::Timeout {
+                operation: "handshake",
+                after: Duration::from_millis(1),
+            },
+            (_, false) => VpnError::Handshake("no route".into()),
+        })
+    }
+}
+
+/// A server may stop answering a client that failed a few times. The caller still learns
+/// that the server did not prove its identity, after the same number of attempts.
+#[tokio::test]
+async fn a_refused_identity_is_reported_when_later_attempts_time_out() {
+    for managed in [false, true] {
+        for then_silent in [true, false] {
+            let engine = Arc::new(SilentAfterRefusal {
+                attempts: Default::default(),
+                then_silent,
+            });
+            let opts = SessionOptions {
+                reconnect: fast_policy(3),
+                ..SessionOptions::default()
+            };
+            let error = if managed {
+                let handler = Arc::new(KeepPackets::default());
+                TunnelSession::connect_managed(engine.clone(), opts, handler).await
+            } else {
+                connect(engine.clone(), opts).await
+            }
+            .err()
+            .expect("no server");
+            match error {
+                VpnError::AuthenticationFailed(why) if then_silent => {
+                    assert_eq!(why, "untrusted certificate")
+                }
+                VpnError::Handshake(_) if !then_silent => {}
+                other => panic!("managed {managed}, silent {then_silent}: {other}"),
+            }
+            let attempts = engine.attempts.load(std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(attempts, 3);
+        }
+    }
+}
+
 #[tokio::test]
 async fn retries_exhausted() {
     let (engine, _peers) = mock(5, Duration::ZERO);

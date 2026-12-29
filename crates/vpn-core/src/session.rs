@@ -489,6 +489,16 @@ async fn run_one_attempt(
     }
 }
 
+/// Why the attempts of one connect failed, when they ended with `last`. A gateway may stop
+/// answering a client that it saw fail a few times, so a refused proof of identity in an
+/// earlier attempt says more than the timeout of the last one.
+fn overall_error(last: VpnError, refused: Option<String>) -> VpnError {
+    match (last, refused) {
+        (VpnError::Timeout { .. }, Some(why)) => VpnError::AuthenticationFailed(why),
+        (last, _) => last,
+    }
+}
+
 /// Shared retry loop for raw `TunnelSession::connect`.
 async fn connect_attempts_raw(
     engine: &Arc<dyn VpnEngine>,
@@ -500,6 +510,7 @@ async fn connect_attempts_raw(
 ) -> Result<(EstablishedTunnel, CancellationToken)> {
     let max_attempts = opts.reconnect.max_attempts.max(1);
     let mut last_err = VpnError::Engine("no connect attempt made".into());
+    let mut refused = None;
 
     for attempt in 1..=max_attempts {
         match run_one_attempt(engine, opts, events_tx, legacy, session_cancel, None, None).await {
@@ -509,6 +520,9 @@ async fn connect_attempts_raw(
             OneAttemptOutcome::Terminal(f) => return Err(f.error),
             OneAttemptOutcome::Retryable(e) => {
                 tracing::debug!(attempt, error = %e, "connect attempt failed");
+                if let VpnError::AuthenticationFailed(why) = &e {
+                    refused = Some(why.clone());
+                }
                 last_err = e;
                 if attempt < max_attempts {
                     set_state(state_tx, events_tx, SessionState::Reconnecting { attempt });
@@ -523,7 +537,7 @@ async fn connect_attempts_raw(
         }
     }
 
-    Err(last_err)
+    Err(overall_error(last_err, refused))
 }
 
 /// Shared retry loop for managed connect and rebind generations.
@@ -543,6 +557,7 @@ async fn connect_attempts_managed(
     handler: &Arc<dyn GenerationHandler>,
 ) -> Result<(TunnelConfig, JoinHandle<Result<()>>, CancellationToken), Failure> {
     let max_attempts = budget.rules.policy.max_attempts.max(1);
+    let mut refused = None;
     loop {
         let outcome = run_one_attempt(
             engine,
@@ -594,6 +609,9 @@ async fn connect_attempts_managed(
             OneAttemptOutcome::Retryable(e) => e,
         };
         tracing::debug!(attempt, %error, "managed connect attempt failed");
+        if let VpnError::AuthenticationFailed(why) = &error {
+            refused = Some(why.clone());
+        }
         budget.failed = attempt;
         let delay = budget.rules.delay(attempt);
         let left = budget
@@ -609,7 +627,10 @@ async fn connect_attempts_managed(
             None
         };
         if let Some(cause) = stop {
-            return Err(Failure { error, cause });
+            return Err(Failure {
+                error: overall_error(error, refused),
+                cause,
+            });
         }
         if rebind.is_some() {
             let _ = events_tx.try_send(SessionEvent::ReconnectAttemptFailed {

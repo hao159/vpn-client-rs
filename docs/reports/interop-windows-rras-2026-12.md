@@ -6,8 +6,8 @@ not: their default policy is too weak for this library, so an administrator has 
 [set a stronger one](#settings-the-server-needs). PPTP was not tested, because the library
 does not support it and its encryption is broken.
 
-The run found three defects in the library, all fixed. The client ran on Linux; this says
-nothing about a client on Windows.
+The run found three defects in the library, all fixed. The client ran on Linux; a client
+on Windows has [its own report](interop-windows-client-2026-12.md).
 
 ## Compatibility matrix
 

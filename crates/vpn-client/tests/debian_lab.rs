@@ -919,11 +919,8 @@ mod ocserv {
     }
 
     fn anyconnect(ca: &str, name: &str, cookie: Vec<u8>) -> AnyConnectConfig {
-        let ssh = std::env::var(SSH_CONFIG_ENV).expect("ssh config");
-        let out = std::process::Command::new("ssh")
-            .args(["-T", "-G", "-F", &ssh, "vpn-ocserv"])
-            .output()
-            .expect("ssh -G");
+        let config = std::env::var(SSH_CONFIG_ENV).expect("ssh config");
+        let out = ssh(&["-T", "-G", "-F", &config, "vpn-ocserv"]);
         let text = String::from_utf8(out.stdout).unwrap();
         let ip = text.lines().find_map(|l| l.strip_prefix("hostname "));
         let endpoint = SocketAddr::new(ip.unwrap().parse().unwrap(), 443);
