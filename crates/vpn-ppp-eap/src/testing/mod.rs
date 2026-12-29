@@ -143,11 +143,14 @@ fn connection(
     key: PrivateKeyDer<'static>,
 ) -> ServerConnection {
     let pki = pki();
-    let builder = ServerConfig::builder_with_protocol_versions(&[version]);
+    let provider = crate::provider();
+    let builder = ServerConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[version])
+        .expect("protocol version");
     let builder = if mutual {
         let mut roots = RootCertStore::empty();
         roots.add(pki.ca.clone()).expect("trust the test CA");
-        let verifier = WebPkiClientVerifier::builder(Arc::new(roots))
+        let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
             .build()
             .expect("client certificate verifier");
         builder.with_client_cert_verifier(verifier)

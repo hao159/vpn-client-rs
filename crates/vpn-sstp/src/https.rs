@@ -366,7 +366,9 @@ mod tests {
         let crls = [crl(&[], 5), crl(&[&leaf], 5), crl(&[], -1)];
         let hash = digest(&SHA256, leaf.as_ref()).as_ref().try_into().unwrap();
         let key = PrivateKeyDer::try_from(leaf_key.serialize_der()).unwrap();
-        let config = ServerConfig::builder()
+        let config = ServerConfig::builder_with_provider(super::provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(vec![leaf], key)
             .unwrap();

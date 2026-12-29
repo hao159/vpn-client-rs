@@ -63,6 +63,12 @@ pub(super) fn fixture(mutual: bool) -> Fixture {
     repeatable(mutual).0
 }
 
+/// The provider the client uses, so that no test depends on a process-wide default.
+#[expect(deprecated, reason = "use the same ring provider as the client")]
+fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 /// Every handshake gets the same identities, never the same connection.
 pub(super) fn repeatable(mutual: bool) -> (Fixture, Arc<ServerConfig>) {
     // Separate issuers catch accidental reuse of the HTTPS trust root for EAP.
@@ -74,7 +80,9 @@ pub(super) fn repeatable(mutual: bool) -> (Fixture, Arc<ServerConfig>) {
         ExtendedKeyUsagePurpose::ServerAuth,
     );
     let digest = digest(&SHA256, outer.as_ref()).as_ref().try_into().unwrap();
-    let https = ServerConfig::builder()
+    let https = ServerConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_no_client_auth()
         .with_single_cert(vec![outer.clone()], secret)
         .unwrap();
@@ -82,9 +90,11 @@ pub(super) fn repeatable(mutual: bool) -> (Fixture, Arc<ServerConfig>) {
     let servers = [outer, cert.clone()];
     let mut roots = RootCertStore::empty();
     roots.add(trust.clone()).unwrap();
-    let server = ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13]);
+    let server = ServerConfig::builder_with_provider(provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap();
     let server = if mutual {
-        let verifier = WebPkiClientVerifier::builder(Arc::new(roots))
+        let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider())
             .build()
             .unwrap();
         server.with_client_cert_verifier(verifier)

@@ -1,11 +1,9 @@
 # Roadmap
 
-**Current scope:** six Mode A network engines. WireGuard, OpenVPN and IKEv2
-have CLI/profile support and independent peer results. Fortinet SSL, SSTP
-and CSTP are opt-in library paths. Only Fortinet SSL remains scripted-only;
-Linux SoftEther and ocserv provide limited independent SSTP/CSTP evidence. Fortinet
-IPsec is part of IKEv2, not a seventh engine. L2TP/IPsec has protected setup
-and point-to-point IPv4 echo tests but no application session. See the [protocol matrix](PROTOCOL_MATRIX.md)
+**Current scope:** seven Mode A network engines. WireGuard, OpenVPN and IKEv2
+have CLI and profile support. SSTP and L2TP/IPsec have profiles and are used through
+the library. CSTP and Fortinet SSL are opt-in library paths. Only the two Fortinet paths
+have no live result; Fortinet IPsec is part of IKEv2, not an eighth engine. See the [protocol matrix](PROTOCOL_MATRIX.md)
 and [hosted checks by revision](reports/ci-matrix-2026-12.md).
 
 Milestones are ordered; each starts only after the previous one meets its exit criteria. None has a date. Three exceptions, by user decision: M5 runs in parallel with M4 while M4's live steps wait for a FortiGate licence (2026-12-09), M6 starts while M4 waits for that licence and M5's `0.1.0` tag waits for M4 (2026-12-09), and M7 starts while both still wait (2026-12-11). On 2026-12-16 the user closed M4 with its live steps recorded as blocked, so the `0.1.0` tag no longer waits for a licence.
@@ -45,7 +43,7 @@ Milestones are ordered; each starts only after the previous one meets its exit c
 4. **MikroTik RouterOS interop.** All five protocols carry traffic against RouterOS
    7.24.8 ([report](reports/interop-routeros-2026-12.md)). The maintainer's decisions
    on legacy mechanisms are in [ADR 0013](adr/0013-secure-by-default-compatibility-by-opt-in.md).
-   Open: a merge to `main`, and an independent review of the new cryptographic code
+   Open: an independent review of the new cryptographic code
    ([scope](security-review-scope.md)).
 
 ## Legacy protocols
