@@ -3,9 +3,19 @@
 use super::*;
 
 /// A localhost UDP port with nothing bound: sends to it draw ICMP port unreachable.
+///
+/// It lies below the ports the system hands out for port 0. One of those could go to the
+/// server of another test before this one sends to it.
 pub(super) async fn closed_port() -> SocketAddr {
-    let s = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    s.local_addr().unwrap()
+    use std::sync::atomic::{AtomicU16, Ordering};
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    loop {
+        let port = 20_000 + NEXT.fetch_add(1, Ordering::Relaxed) % 10_000;
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        if tokio::net::UdpSocket::bind(addr).await.is_ok() {
+            return addr;
+        }
+    }
 }
 
 fn failover_engine(pki: &Pki, remotes: Vec<String>) -> OpenVpnEngine {
@@ -76,26 +86,14 @@ async fn an_unresolvable_first_remote_gives_way_to_the_second() {
 #[tokio::test]
 async fn eight_remotes_with_only_the_last_alive_connect_in_one_attempt() {
     let pki = Pki::new();
-    // Keep every port bound until the live server has its own address.
-    // Binding and immediately dropping each socket lets the kernel reuse
-    // one of those addresses for the server, making an earlier remote live.
-    let mut reserved = Vec::with_capacity(7);
+    let mut expected = Vec::with_capacity(8);
     for _ in 0..7 {
-        reserved.push(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        expected.push(closed_port().await);
     }
     let (addr, _) = spawn_server(&pki, PUSH_REPLY.into(), Behavior::default()).await;
-    let mut expected: Vec<_> = reserved.iter().map(|s| s.local_addr().unwrap()).collect();
     expected.push(addr);
-    assert_eq!(
-        expected
-            .iter()
-            .collect::<std::collections::HashSet<_>>()
-            .len(),
-        8
-    );
     let remotes = expected.iter().map(ToString::to_string).collect();
     let (ctx, cancel, mut events) = ctx(Duration::from_secs(15));
-    drop(reserved); // The first seven must be closed, not silent listeners.
     let started = std::time::Instant::now();
     let t = failover_engine(&pki, remotes).connect(ctx).await.unwrap();
     assert!(
