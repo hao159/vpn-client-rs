@@ -701,6 +701,26 @@ mod together {
     }
 
     /// Open files, threads and resident memory in KiB of this process.
+    #[cfg(target_os = "macos")]
+    fn resources() -> (usize, usize, usize) {
+        let files = std::fs::read_dir("/dev/fd").unwrap().count();
+        let ps = |args: &[&str]| {
+            let pid = std::process::id().to_string();
+            let out = std::process::Command::new("ps")
+                .args(args)
+                .args(["-p", &pid])
+                .output()
+                .expect("run ps");
+            assert!(out.status.success(), "ps failed");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        // `ps -M` prints a header and one line for each thread.
+        let threads = ps(&["-M"]).lines().count() - 1;
+        (files, threads, ps(&["-o", "rss="]).trim().parse().unwrap())
+    }
+
+    /// Open files, threads and resident memory in KiB of this process.
+    #[cfg(not(target_os = "macos"))]
     fn resources() -> (usize, usize, usize) {
         let status = std::fs::read_to_string("/proc/self/status").unwrap();
         let field = |name: &str| {

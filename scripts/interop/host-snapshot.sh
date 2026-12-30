@@ -8,6 +8,21 @@ if [ "$(id -u)" -eq 0 ]; then
 fi
 out="${1:?usage: host-snapshot.sh <outfile>}"
 
+# macOS: routes without the entries the system clones for each neighbour (flags L and W),
+# which come and go with ordinary traffic.
+if [ "$(uname -s)" = Darwin ]; then
+    {
+        for family in inet inet6; do
+            echo "## netstat -rn -f $family"
+            netstat -rn -f "$family" | awk 'NF >= 4 && $3 !~ /[LW]/ { print $1, $2, $3, $4 }'
+        done
+        echo "## ifconfig"
+        ifconfig | awk '/^[a-z]/ { print $1, $NF } /^\tinet/ { print "  ", $1, $2, $3, $4 }'
+        echo "## scutil --dns"; scutil --dns
+    } > "$out"
+    exit 0
+fi
+
 # Router-advertised routes count down their lifetime; the remaining time is not a change.
 {
     echo "## ip -4 route"; ip -4 route | sed -E 's/ expires [0-9]+sec//'

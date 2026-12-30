@@ -18,6 +18,7 @@ The current release is the beta [0.2.0-beta.3](https://github.com/hao159/vpn-cli
 - **Stock Debian servers**: strongSwan, Libreswan, OpenVPN, WireGuard, SoftEther, ocserv and xl2tpd, and RouterOS 6.49, in a [second live lab](docs/reports/interop-debian-lab-2026-12.md) with bad paths and many sessions at once.
 - **Windows Server 2022 (RRAS)**: [SSTP, IKEv2 and L2TP/IPsec](docs/reports/interop-windows-rras-2026-12.md), from a Linux client. IKEv2 and L2TP need a stronger policy on the server than its default.
 - **Windows as the client**: the live tests against RouterOS and the Debian servers [passed on Windows Server 2022](docs/reports/interop-windows-client-2026-12.md).
+- **macOS as the client**: the same live tests [passed on a MacBook Air M1 with macOS 27](docs/reports/interop-macos-client-2026-12.md).
 - **Secure by default**: an old mechanism is used only when that one connection's profile [allows it by name](docs/guide/profiles.md#legacy-compatibility). There is no automatic fallback, and the session reports each one it uses ([ADR 0013](docs/adr/0013-secure-by-default-compatibility-by-opt-in.md)).
 - **CLI**: WireGuard is always enabled; the default CLI build also enables OpenVPN (including `.ovpn` import) and IPsec.
 
