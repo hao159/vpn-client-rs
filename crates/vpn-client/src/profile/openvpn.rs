@@ -49,6 +49,9 @@ pub struct OpenVpnSection {
     /// Tunnel MTU when the server pushes none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mtu: Option<u16>,
+    /// Sends every IPv4 destination of the session through the tunnel.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub redirect_gateway: bool,
     /// Legacy mechanisms this connection may use, by name; none when absent.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allow_legacy: Vec<String>,
@@ -133,20 +136,18 @@ pub(super) fn connect_config(
         }
         None => None,
     };
-    let config = OpenVpnConfig {
-        security: files.security_policy(&section.allow_legacy)?,
-        remotes: section.remotes,
-        ca_pem,
-        client_cert,
-        user_auth,
-        verify_x509_name: section.verify_x509_name,
-        insecure_any_server_name: section.insecure_any_server_name,
-        mtu: section.mtu.unwrap_or(DEFAULT_MTU),
-        reneg_sec: section
-            .reneg_sec
-            .map_or(DEFAULT_RENEG_SEC, |s| Duration::from_secs(s.into())),
-        control_auth,
-    };
+    let mut config = OpenVpnConfig::new(section.remotes, ca_pem);
+    config.security = files.security_policy(&section.allow_legacy)?;
+    config.client_cert = client_cert;
+    config.user_auth = user_auth;
+    config.verify_x509_name = section.verify_x509_name;
+    config.insecure_any_server_name = section.insecure_any_server_name;
+    config.mtu = section.mtu.unwrap_or(DEFAULT_MTU);
+    config.reneg_sec = section
+        .reneg_sec
+        .map_or(DEFAULT_RENEG_SEC, |s| Duration::from_secs(s.into()));
+    config.control_auth = control_auth;
+    config.redirect_gateway = section.redirect_gateway;
     config
         .validate()
         .map_err(|e| files.invalid(profile_field_names(e)))?;

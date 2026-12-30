@@ -102,7 +102,10 @@ impl fmt::Debug for IkePresharedKey {
 /// defaults. [`Default`] alone is not a valid configuration: `gateway`, `ca_pem`,
 /// `gateway_id` and `eap_identity` have no usable default. Its `eap_password` of `None`
 /// is valid and means the password is prompted.
+///
+/// Start from [`IpsecConfig::default`] and set fields; later versions may add some.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct IpsecConfig {
     /// Gateway UDP endpoint as `host:port` (`[v6]:port` for an IPv6 literal), normally
     /// port 4500. A host name is resolved again on every connect attempt; its first IPv4

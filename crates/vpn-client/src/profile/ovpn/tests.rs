@@ -612,8 +612,12 @@ fn unsupported_directives_are_refused_by_name() {
         ("comp-lzo yes", "turns on compression"),
         ("compress lz4-v2", "turns on compression"),
         (
-            "redirect-gateway def1",
-            "`redirect-gateway` is not supported: routes and DNS servers",
+            "redirect-gateway ipv6 !ipv4",
+            "`redirect-gateway` with `!ipv4` is not supported",
+        ),
+        (
+            "redirect-gateway def2",
+            "`redirect-gateway` has an unknown flag",
         ),
         (
             "<connection>\nremote h 1\n</connection>",
@@ -680,9 +684,30 @@ fn ignore_unknown_option_and_setenv_opt_cover_only_unknown_harmless_directives()
 }
 
 #[test]
+fn redirect_gateway_becomes_a_full_tunnel() {
+    assert!(!ok(&with_pki("")).section.redirect_gateway);
+    for line in [
+        "redirect-gateway",
+        "redirect-gateway def1",
+        "redirect-gateway autolocal def1 bypass-dhcp bypass-dns block-local",
+        "setenv opt redirect-gateway def1",
+    ] {
+        let imported = ok(&with_pki(&format!("{line}\n")));
+        assert!(imported.section.redirect_gateway, "{line}");
+        assert!(imported.warnings.is_empty(), "{:?}", imported.warnings);
+    }
+    let imported = ok(&with_pki("redirect-gateway def1 ipv6\n"));
+    assert!(imported.section.redirect_gateway);
+    assert!(
+        imported.warnings[0].contains("only IPv4"),
+        "{:?}",
+        imported.warnings
+    );
+}
+
+#[test]
 fn routing_and_dns_directives_are_refused_whatever_covers_them() {
     for directive in [
-        "redirect-gateway def1 bypass-dhcp",
         "route 10.0.0.0 255.0.0.0",
         "route-ipv6 2001:db8::/32",
         "dhcp-option DNS 10.8.0.1",

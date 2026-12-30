@@ -13,7 +13,10 @@ const MIN_MTU: u16 = 1280;
 const MAX_MTU: u16 = 1500;
 
 /// The single remote peer of a tunnel.
+///
+/// Start from [`PeerConfig::new`] and set the other fields; later versions may add some.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct PeerConfig {
     /// Peer static public key.
     pub public_key: PublicKey,
@@ -27,8 +30,30 @@ pub struct PeerConfig {
     pub persistent_keepalive: Option<u16>,
 }
 
+impl PeerConfig {
+    /// A peer at `endpoint` (`host:port`) for the networks `allowed_ips`, without a
+    /// preshared key or keepalive.
+    pub fn new(
+        public_key: PublicKey,
+        endpoint: impl Into<String>,
+        allowed_ips: Vec<IpNet>,
+    ) -> Self {
+        Self {
+            public_key,
+            preshared_key: None,
+            endpoint: endpoint.into(),
+            allowed_ips,
+            persistent_keepalive: None,
+        }
+    }
+}
+
 /// Configuration of one userspace WireGuard tunnel.
+///
+/// Start from [`WireGuardConfig::new`] and set the other fields; later versions may add
+/// some.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct WireGuardConfig {
     /// Local static private key.
     pub private_key: PrivateKey,
@@ -45,6 +70,18 @@ pub struct WireGuardConfig {
 impl WireGuardConfig {
     /// Default tunnel MTU.
     pub const DEFAULT_MTU: u16 = 1420;
+
+    /// A tunnel to `peer` with the interface `addresses`, no DNS servers and
+    /// [`DEFAULT_MTU`](Self::DEFAULT_MTU).
+    pub fn new(private_key: PrivateKey, addresses: Vec<IpNet>, peer: PeerConfig) -> Self {
+        Self {
+            private_key,
+            addresses,
+            dns: Vec::new(),
+            mtu: Self::DEFAULT_MTU,
+            peer,
+        }
+    }
 
     /// Checks addresses, MTU, allowed IPs and the endpoint format.
     pub fn validate(&self) -> Result<(), VpnError> {

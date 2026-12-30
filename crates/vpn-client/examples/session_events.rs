@@ -7,9 +7,9 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use tokio_util::sync::CancellationToken;
-use vpn_client::{ConnectOptions, Profile, ReconnectPolicy, SessionEvent, VpnClient};
-use vpn_core::SessionOptions;
+use vpn_client::{
+    CancellationToken, ConnectOptions, Profile, ReconnectPolicy, SessionEvent, VpnClient,
+};
 
 type BoxError = Box<dyn std::error::Error>;
 
@@ -23,18 +23,11 @@ async fn main() -> Result<(), BoxError> {
 
     // Cancelling `cancel` ends the session, also while it is still connecting.
     let cancel = CancellationToken::new();
-    let options = ConnectOptions {
-        session: SessionOptions {
-            connect_timeout: Duration::from_secs(10),
-            reconnect: ReconnectPolicy {
-                max_attempts: 5,
-                initial_backoff: Duration::from_secs(1),
-                max_backoff: Duration::from_secs(16),
-            },
-            cancel: cancel.clone(),
-            ..SessionOptions::default()
-        },
-    };
+    let mut options = ConnectOptions::default();
+    options.session.connect_timeout = Duration::from_secs(10);
+    options.session.reconnect =
+        ReconnectPolicy::new(5, Duration::from_secs(1), Duration::from_secs(16));
+    options.session.cancel = cancel.clone();
     let ctrl_c = cancel.clone();
     tokio::spawn(async move {
         let _ = tokio::signal::ctrl_c().await;

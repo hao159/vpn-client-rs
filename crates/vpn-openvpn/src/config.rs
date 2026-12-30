@@ -125,7 +125,27 @@ impl fmt::Debug for UserAuth {
 /// authenticates with a certificate, a username and password, or both. Control packets
 /// can be protected with tls-auth or tls-crypt (version 1). Renegotiations started by
 /// either side keep the tunnel up past the server's `reneg-sec`.
+///
+/// Start from [`OpenVpnConfig::new`] and set the other fields; later versions may add some.
+///
+/// ```no_run
+/// use vpn_openvpn::{OpenVpnConfig, UserAuth};
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let ca = std::fs::read_to_string("ca.pem")?;
+/// let mut config = OpenVpnConfig::new(vec!["vpn.example.com:1194".into()], ca);
+/// config.verify_x509_name = Some("vpn.example.com".into());
+/// config.user_auth = Some(UserAuth {
+///     username: "alice".into(),
+///     password: None, // asked through the session's prompter
+/// });
+/// config.redirect_gateway = true;
+/// config.validate()?;
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct OpenVpnConfig {
     /// Server endpoints as `host:port` (`[v6]:port` for an IPv6 literal); 1 to
     /// [`MAX_REMOTES`]. `tcp://host:port` reaches the server over TCP; without a scheme,
@@ -179,9 +199,35 @@ pub struct OpenVpnConfig {
     /// [`LegacyMechanism::OpenVpnTls1PrfDataKeys`], which are independent: an old server
     /// may need either or both.
     pub security: SecurityPolicy,
+    /// Send every IPv4 destination of the session through the tunnel, also when the server
+    /// does not push `redirect-gateway` (openvpn `redirect-gateway` in a client
+    /// configuration). Default false: only the networks the server pushes. The server must
+    /// forward the traffic. The routes of the host never change, and IPv6 destinations stay
+    /// unreachable.
+    pub redirect_gateway: bool,
 }
 
 impl OpenVpnConfig {
+    /// A configuration for the servers `remotes`, whose certificates the CA in `ca_pem`
+    /// signed, with every other field at its default. It names no way to log in yet: set
+    /// [`client_cert`](Self::client_cert), or [`user_auth`](Self::user_auth) with
+    /// [`verify_x509_name`](Self::verify_x509_name), or both.
+    pub fn new(remotes: Vec<String>, ca_pem: impl Into<String>) -> Self {
+        Self {
+            remotes,
+            ca_pem: ca_pem.into(),
+            client_cert: None,
+            user_auth: None,
+            verify_x509_name: None,
+            insecure_any_server_name: false,
+            mtu: DEFAULT_MTU,
+            reneg_sec: DEFAULT_RENEG_SEC,
+            control_auth: ControlAuthConfig::None,
+            security: SecurityPolicy::STRICT,
+            redirect_gateway: false,
+        }
+    }
+
     /// Parses the certificates and key and checks every field; fails on anything
     /// unusable. A password never reaches the error.
     pub fn validate(&self) -> Result<(), VpnError> {
@@ -374,21 +420,12 @@ mod tests {
 
     /// A valid certificate-only configuration for `pki`.
     fn valid(pki: &crate::testing::Pki) -> OpenVpnConfig {
-        OpenVpnConfig {
-            remotes: vec!["127.0.0.1:1194".into()],
-            ca_pem: pki.ca.pem.clone(),
-            client_cert: Some(ClientCert {
-                cert_chain_pem: pki.client.pem.clone(),
-                key: ClientKey::from_pem(pki.client.key.serialize_pem().into_bytes()),
-            }),
-            user_auth: None,
-            verify_x509_name: None,
-            insecure_any_server_name: false,
-            mtu: DEFAULT_MTU,
-            reneg_sec: DEFAULT_RENEG_SEC,
-            control_auth: ControlAuthConfig::None,
-            security: vpn_core::SecurityPolicy::STRICT,
-        }
+        let mut cfg = OpenVpnConfig::new(vec!["127.0.0.1:1194".into()], &pki.ca.pem);
+        cfg.client_cert = Some(ClientCert {
+            cert_chain_pem: pki.client.pem.clone(),
+            key: ClientKey::from_pem(pki.client.key.serialize_pem().into_bytes()),
+        });
+        cfg
     }
 
     fn user(username: &str, password: Option<&str>) -> Option<UserAuth> {
@@ -414,23 +451,23 @@ mod tests {
         assert!(config_error(&cfg).contains("does not apply to OpenVPN"));
     }
 
+    /// `new` alone never connects to a server without a login, and allows nothing unsafe.
+    #[test]
+    fn a_new_configuration_is_strict_and_needs_a_login() {
+        let pki = crate::testing::Pki::new();
+        let cfg = OpenVpnConfig::new(vec!["127.0.0.1:1194".into()], &pki.ca.pem);
+        assert_eq!(cfg.security, SecurityPolicy::STRICT);
+        assert!(!cfg.insecure_any_server_name && !cfg.redirect_gateway);
+        config_error(&cfg);
+    }
+
     #[test]
     fn garbage_is_rejected() {
-        let cfg = OpenVpnConfig {
-            remotes: vec!["127.0.0.1:1194".into()],
-            ca_pem: "not pem".into(),
-            client_cert: Some(ClientCert {
-                cert_chain_pem: String::new(),
-                key: ClientKey::from_pem(Vec::new()),
-            }),
-            user_auth: None,
-            verify_x509_name: None,
-            insecure_any_server_name: false,
-            mtu: DEFAULT_MTU,
-            reneg_sec: DEFAULT_RENEG_SEC,
-            control_auth: ControlAuthConfig::None,
-            security: vpn_core::SecurityPolicy::STRICT,
-        };
+        let mut cfg = OpenVpnConfig::new(vec!["127.0.0.1:1194".into()], "not pem");
+        cfg.client_cert = Some(ClientCert {
+            cert_chain_pem: String::new(),
+            key: ClientKey::from_pem(Vec::new()),
+        });
         assert!(matches!(cfg.validate(), Err(VpnError::Config(_))));
     }
 

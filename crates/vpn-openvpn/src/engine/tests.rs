@@ -204,21 +204,13 @@ fn engine_with(
 
 /// Certificate authentication against `remotes`, pinned to the test server's name.
 fn config(pki: &Pki, remotes: Vec<String>) -> OpenVpnConfig {
-    OpenVpnConfig {
-        remotes,
-        ca_pem: pki.ca.pem.clone(),
-        client_cert: Some(crate::ClientCert {
-            cert_chain_pem: pki.client.pem.clone(),
-            key: ClientKey::from_pem(pki.client.key.serialize_pem().into_bytes()),
-        }),
-        user_auth: None,
-        verify_x509_name: Some("server".into()),
-        insecure_any_server_name: false,
-        mtu: crate::DEFAULT_MTU,
-        reneg_sec: crate::DEFAULT_RENEG_SEC,
-        control_auth: crate::ControlAuthConfig::None,
-        security: vpn_core::SecurityPolicy::STRICT,
-    }
+    let mut config = OpenVpnConfig::new(remotes, &pki.ca.pem);
+    config.client_cert = Some(crate::ClientCert {
+        cert_chain_pem: pki.client.pem.clone(),
+        key: ClientKey::from_pem(pki.client.key.serialize_pem().into_bytes()),
+    });
+    config.verify_x509_name = Some("server".into());
+    config
 }
 
 fn ctx(
@@ -447,7 +439,7 @@ fn tunnel_config_uses_pushed_values_and_default_mtu() {
         "192.168.9.0/24".parse().unwrap(),
         "10.208.0.0/24".parse().unwrap(),
     ];
-    let c = tunnel_config(&push, 1400).unwrap();
+    let c = tunnel_config(&push, 1400, false).unwrap();
     assert_eq!(c.mtu, 1400);
     assert_eq!(
         c.routes,
@@ -458,8 +450,26 @@ fn tunnel_config_uses_pushed_values_and_default_mtu() {
     );
 }
 
-/// After `redirect-gateway`, a destination that no route names is reached; without it, its
-/// packets never leave the client.
+/// The default route is in the configuration once, whoever asked for it.
+#[test]
+fn redirect_gateway_adds_the_default_route_once() {
+    let default_route = "0.0.0.0/0".parse::<IpNet>().unwrap();
+    for (pushed, local, expected) in [
+        ("", false, 0),
+        ("", true, 1),
+        (",redirect-gateway def1", false, 1),
+        (",redirect-gateway def1", true, 1),
+        (",redirect-gateway ipv6 !ipv4", true, 1),
+    ] {
+        let push = crate::push::parse(&format!("{PUSH_REPLY}{pushed}")).unwrap();
+        let c = tunnel_config(&push, 1400, local).unwrap();
+        let n = c.routes.iter().filter(|r| **r == default_route).count();
+        assert_eq!(n, expected, "{pushed:?} {local}");
+    }
+}
+
+/// With `redirect-gateway`, pushed or in the client's configuration, a destination that no
+/// route names is reached; without it, its packets never leave the client.
 #[tokio::test]
 async fn a_full_tunnel_carries_packets_to_any_ipv4_destination() {
     let packet = |last: u8| {
@@ -472,13 +482,17 @@ async fn a_full_tunnel_carries_packets_to_any_ipv4_destination() {
         p[16..20].copy_from_slice(&[198, 51, 100, last]);
         p
     };
-    for full in [true, false] {
+    for (pushed, local) in [(true, false), (false, true), (false, false)] {
+        let full = pushed || local;
         let pki = Pki::new();
-        let extra = if full { ",redirect-gateway def1" } else { "" };
+        let extra = if pushed { ",redirect-gateway def1" } else { "" };
         let (addr, obs) =
             spawn_server(&pki, format!("{PUSH_REPLY}{extra}"), Behavior::default()).await;
         let (ctx, cancel, _events) = ctx(Duration::from_secs(10));
-        let mut t = engine(&pki, addr).connect(ctx).await.unwrap();
+        let mut config = config(&pki, vec![addr.to_string()]);
+        config.redirect_gateway = local;
+        let engine = OpenVpnEngine::new(config).unwrap();
+        let mut t = engine.connect(ctx).await.unwrap();
         t.packets.tx.send(packet(9).into()).await.unwrap();
         let answer = tokio::time::timeout(Duration::from_millis(700), t.packets.rx.recv());
         // The server swaps the addresses, so the answer comes from the destination.

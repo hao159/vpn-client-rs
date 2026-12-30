@@ -143,10 +143,8 @@ async fn connect_then_disconnect() {
 async fn cancel_during_connect() {
     let (engine, _peers) = mock(0, Duration::from_secs(10));
     let cancel = CancellationToken::new();
-    let opts = SessionOptions {
-        cancel: cancel.clone(),
-        ..SessionOptions::default()
-    };
+    let mut opts = SessionOptions::default();
+    opts.cancel = cancel.clone();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(50)).await;
         cancel.cancel();
@@ -159,20 +157,18 @@ async fn cancel_during_connect() {
 }
 
 fn fast_policy(max_attempts: u32) -> ReconnectPolicy {
-    ReconnectPolicy {
+    ReconnectPolicy::new(
         max_attempts,
-        initial_backoff: Duration::from_millis(10),
-        max_backoff: Duration::from_millis(40),
-    }
+        Duration::from_millis(10),
+        Duration::from_millis(40),
+    )
 }
 
 #[tokio::test]
 async fn retries_then_succeeds() {
     let (engine, _peers) = mock(2, Duration::ZERO);
-    let opts = SessionOptions {
-        reconnect: fast_policy(3),
-        ..SessionOptions::default()
-    };
+    let mut opts = SessionOptions::default();
+    opts.reconnect = fast_policy(3);
     let mut session = connect(engine.clone(), opts).await.unwrap();
     assert_eq!(engine.attempts(), 3);
     let events = drain(&mut session.take_events().unwrap());
@@ -205,10 +201,8 @@ impl VpnEngine for RejectingEngine {
 #[tokio::test]
 async fn rejected_connect_is_not_retried() {
     let engine = Arc::new(RejectingEngine(Default::default()));
-    let opts = SessionOptions {
-        reconnect: fast_policy(5),
-        ..SessionOptions::default()
-    };
+    let mut opts = SessionOptions::default();
+    opts.reconnect = fast_policy(5);
     let result = connect(engine.clone(), opts).await;
     assert!(matches!(result, Err(VpnError::Rejected(_))));
     assert_eq!(engine.0.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -251,10 +245,8 @@ async fn a_refused_identity_is_reported_when_later_attempts_time_out() {
                 attempts: Default::default(),
                 then_silent,
             });
-            let opts = SessionOptions {
-                reconnect: fast_policy(3),
-                ..SessionOptions::default()
-            };
+            let mut opts = SessionOptions::default();
+            opts.reconnect = fast_policy(3);
             let error = if managed {
                 let handler = Arc::new(KeepPackets::default());
                 TunnelSession::connect_managed(engine.clone(), opts, handler).await
@@ -279,10 +271,8 @@ async fn a_refused_identity_is_reported_when_later_attempts_time_out() {
 #[tokio::test]
 async fn retries_exhausted() {
     let (engine, _peers) = mock(5, Duration::ZERO);
-    let opts = SessionOptions {
-        reconnect: fast_policy(3),
-        ..SessionOptions::default()
-    };
+    let mut opts = SessionOptions::default();
+    opts.reconnect = fast_policy(3);
     let result = connect(engine.clone(), opts).await;
     assert!(matches!(result, Err(VpnError::Handshake(_))));
     assert_eq!(engine.attempts(), 3);
@@ -291,11 +281,9 @@ async fn retries_exhausted() {
 #[tokio::test]
 async fn connect_timeout_applies() {
     let (engine, _peers) = mock(0, Duration::from_secs(2));
-    let opts = SessionOptions {
-        connect_timeout: Duration::from_millis(100),
-        reconnect: fast_policy(1),
-        ..SessionOptions::default()
-    };
+    let mut opts = SessionOptions::default();
+    opts.connect_timeout = Duration::from_millis(100);
+    opts.reconnect = fast_policy(1);
     let result = connect(engine, opts).await;
     assert!(matches!(
         result,
@@ -338,10 +326,8 @@ async fn driver_exit_marks_failed() {
 #[tokio::test]
 async fn packet_channel_is_bounded() {
     let (engine, mut peers) = mock(0, Duration::ZERO);
-    let opts = SessionOptions {
-        packet_capacity: 4,
-        ..SessionOptions::default()
-    };
+    let mut opts = SessionOptions::default();
+    opts.packet_capacity = 4;
     let mut session = connect(engine, opts).await.unwrap();
     let _peer = timeout(LIMIT, peers.rx.recv()).await.unwrap().unwrap();
     let packets = session.take_packets().unwrap();
@@ -397,10 +383,8 @@ async fn drop_cancels_driver() {
 async fn parent_cancel_marks_disconnected() {
     let (engine, _peers) = mock(0, Duration::ZERO);
     let cancel = CancellationToken::new();
-    let opts = SessionOptions {
-        cancel: cancel.clone(),
-        ..SessionOptions::default()
-    };
+    let mut opts = SessionOptions::default();
+    opts.cancel = cancel.clone();
     let mut session = connect(engine, opts).await.unwrap();
     let mut events = session.take_events().unwrap();
     let mut rx = session.watch_state();
@@ -443,10 +427,8 @@ async fn drop_marks_disconnected() {
 async fn shutdown_timeout_aborts_driver() {
     let engine = Arc::new(ProbeEngine::new(ProbeMode::IgnoreCancel));
     let last_driver = engine.last_driver.clone();
-    let opts = SessionOptions {
-        shutdown_timeout: Duration::from_millis(200),
-        ..SessionOptions::default()
-    };
+    let mut opts = SessionOptions::default();
+    opts.shutdown_timeout = Duration::from_millis(200);
     let session = connect(engine, opts).await.unwrap();
     let rx = session.watch_state();
     let start = Instant::now();
@@ -540,10 +522,8 @@ async fn managed_shutdown_cancels_pending_install_and_retires_candidate() {
     let (release_install, install_gate) = oneshot::channel();
     let handler = Arc::new(InstallProbe::new(engine.clone(), Some(install_gate)));
     let cancel = CancellationToken::new();
-    let opts = SessionOptions {
-        cancel: cancel.clone(),
-        ..SessionOptions::default()
-    };
+    let mut opts = SessionOptions::default();
+    opts.cancel = cancel.clone();
     let (result, ()) = timeout(LIMIT, async {
         tokio::join!(
             TunnelSession::connect_managed(engine.clone(), opts, handler.clone()),
@@ -676,11 +656,9 @@ fn otp() -> PromptRequest {
 }
 
 async fn connect_losing(engine: &Arc<LosingMock>, prompter: FirstOnlyPrompter) -> TunnelSession {
-    let opts = SessionOptions {
-        prompter: Some(Arc::new(prompter)),
-        reconnect: fast_policy(3),
-        ..SessionOptions::default()
-    };
+    let mut opts = SessionOptions::default();
+    opts.prompter = Some(Arc::new(prompter));
+    opts.reconnect = fast_policy(3);
     timeout(
         LIMIT,
         TunnelSession::connect_managed(
@@ -943,12 +921,10 @@ async fn a_shutdown_during_the_install_does_not_publish_the_new_address() {
         installs: Mutex::new(0),
         shutdown: shutdown.clone(),
     });
-    let opts = SessionOptions {
-        accept_new_tunnel_config: true,
-        reconnect: fast_policy(3),
-        cancel: shutdown,
-        ..SessionOptions::default()
-    };
+    let mut opts = SessionOptions::default();
+    opts.accept_new_tunnel_config = true;
+    opts.reconnect = fast_policy(3);
+    opts.cancel = shutdown;
     let mut session = TunnelSession::connect_managed(
         engine as Arc<dyn VpnEngine>,
         opts,
@@ -1004,10 +980,8 @@ async fn legacy_mechanisms_are_announced_per_attempt_and_kept_by_the_session() {
     assert_eq!(session.legacy_mechanisms(), used);
 
     let (engine, _peers) = engine(0);
-    let options = SessionOptions {
-        event_capacity: 1,
-        ..Default::default()
-    };
+    let mut options = SessionOptions::default();
+    options.event_capacity = 1;
     let session = TunnelSession::connect(engine, options).await.unwrap();
     assert_eq!(session.legacy_mechanisms(), used, "the queue had no room");
 

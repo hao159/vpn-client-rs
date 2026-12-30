@@ -372,14 +372,9 @@ async fn a_server_that_floods_the_handshake_starves_neither_the_deadline_nor_oth
         started.elapsed()
     });
     // One attempt: the server is gone afterwards, and Windows takes seconds to say so.
-    let opts = vpn_core::SessionOptions {
-        connect_timeout: Duration::from_secs(2),
-        reconnect: vpn_core::ReconnectPolicy {
-            max_attempts: 1,
-            ..Default::default()
-        },
-        ..vpn_core::SessionOptions::default()
-    };
+    let mut opts = vpn_core::SessionOptions::default();
+    opts.connect_timeout = Duration::from_secs(2);
+    opts.reconnect.max_attempts = 1;
     let engine = Arc::new(OpenVpnEngine::new(config).unwrap());
     let r = vpn_core::TunnelSession::connect(engine, opts).await;
     assert!(matches!(r, Err(VpnError::Timeout { .. })), "{:?}", r.err());

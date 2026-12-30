@@ -175,21 +175,20 @@ pub(super) fn connect_config(
             ));
         }
     };
-    let config = IpsecConfig {
-        gateway: section.gateway,
-        ca_pem: auth.ca_pem,
-        gateway_id: section.gateway_id,
-        eap_identity: section.eap_identity,
-        eap_password: auth.password,
-        eap_tls,
-        psk: auth.psk,
-        mtu: section.mtu.unwrap_or(DEFAULT_MTU),
-        dpd_interval: dpd_interval(section.dpd_interval_secs),
-        security: files.security_policy(&section.allow_legacy)?,
-        fortigate_compat: section.fortigate_compat,
-        otp,
-        push_wait: section.push_wait_secs.map(Duration::from_secs),
-    };
+    let mut config = IpsecConfig::default();
+    config.gateway = section.gateway;
+    config.ca_pem = auth.ca_pem;
+    config.gateway_id = section.gateway_id;
+    config.eap_identity = section.eap_identity;
+    config.eap_password = auth.password;
+    config.eap_tls = eap_tls;
+    config.psk = auth.psk;
+    config.mtu = section.mtu.unwrap_or(DEFAULT_MTU);
+    config.dpd_interval = dpd_interval(section.dpd_interval_secs);
+    config.security = files.security_policy(&section.allow_legacy)?;
+    config.fortigate_compat = section.fortigate_compat;
+    config.otp = otp;
+    config.push_wait = section.push_wait_secs.map(Duration::from_secs);
     config.validate().map_err(|e| files.invalid(e))?;
     Ok(ConnectConfig::Ipsec(config))
 }

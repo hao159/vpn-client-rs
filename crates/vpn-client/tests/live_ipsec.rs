@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::timeout;
 use vpn_client::{
-    ConnectConfig, ConnectOptions, EapPassword, IpsecConfig, ReconnectPolicy, Session,
-    SessionEvent, SessionState, VpnClient,
+    ConnectConfig, ConnectOptions, EapPassword, IpsecConfig, Session, SessionEvent, SessionState,
+    VpnClient,
 };
 
 #[path = "support/audit.rs"]
@@ -55,17 +55,16 @@ fn read_password(path: &str) -> EapPassword {
 
 /// The lab gateway's configuration for the fixture's current user.
 fn lab_config() -> IpsecConfig {
-    IpsecConfig {
-        gateway: env("VPNRS_IPSEC_GATEWAY"),
-        ca_pem: read(&env("VPNRS_IPSEC_CA")),
-        gateway_id: env("VPNRS_IPSEC_GATEWAY_ID"),
-        eap_identity: env("VPNRS_IPSEC_EAP_ID"),
-        eap_password: Some(read_password(&env("VPNRS_IPSEC_PASSWORD_FILE"))),
-        // The engine's default MTU, which leaves room for ESP-in-UDP overhead.
-        mtu: 1400,
-        dpd_interval: Duration::from_secs(30),
-        ..IpsecConfig::default()
-    }
+    let mut config = IpsecConfig::default();
+    config.gateway = env("VPNRS_IPSEC_GATEWAY");
+    config.ca_pem = read(&env("VPNRS_IPSEC_CA"));
+    config.gateway_id = env("VPNRS_IPSEC_GATEWAY_ID");
+    config.eap_identity = env("VPNRS_IPSEC_EAP_ID");
+    config.eap_password = Some(read_password(&env("VPNRS_IPSEC_PASSWORD_FILE")));
+    // The engine's default MTU, which leaves room for ESP-in-UDP overhead.
+    config.mtu = 1400;
+    config.dpd_interval = Duration::from_secs(30);
+    config
 }
 
 /// Sends `marker` and a newline to the TCP echo service through the tunnel and checks
@@ -173,10 +172,7 @@ async fn live_ipsec_echo() {
     engine_log();
     let config = lab_config();
     let mut options = ConnectOptions::default();
-    options.session.reconnect = ReconnectPolicy {
-        max_attempts: 1,
-        ..ReconnectPolicy::default()
-    };
+    options.session.reconnect.max_attempts = 1;
     options.session.connect_timeout = Duration::from_secs(15);
 
     audit(&format!("endpoint/{}", config.gateway));
@@ -305,10 +301,7 @@ async fn live_reauth_rebind() {
 async fn live_ipsec_udp_dns() {
     engine_log();
     let mut options = ConnectOptions::default();
-    options.session.reconnect = ReconnectPolicy {
-        max_attempts: 1,
-        ..ReconnectPolicy::default()
-    };
+    options.session.reconnect.max_attempts = 1;
     options.session.connect_timeout = Duration::from_secs(15);
     let client = VpnClient::new();
     let session = client

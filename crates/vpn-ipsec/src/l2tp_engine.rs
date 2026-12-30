@@ -60,6 +60,9 @@ pub enum IkeVersion {
 }
 
 /// Settings of one L2TP/IPsec connection.
+///
+/// Start from [`L2tpConfig::new`] and set the other fields; later versions may add some.
+#[non_exhaustive]
 pub struct L2tpConfig {
     /// The IKEv2 gateway and its EAP-MSCHAPv2 credentials, as for [`crate::IpsecEngine`].
     /// Its `mtu` is not used: the transport child is sized for the L2TP tunnel. Its

@@ -12,7 +12,6 @@ use vpn_client::{
     ConnectConfig, ConnectOptions, LegacyMechanism, Profile, ReconnectPolicy, Session,
     SessionEvent, SessionState, VpnClient,
 };
-use vpn_core::SessionOptions;
 
 use super::{TARGET, TARGET_BODY, TARGET_NAME};
 
@@ -33,17 +32,11 @@ pub fn config(name: &str) -> ConnectConfig {
 
 /// One attempt with a short limit, for the checks that must fail.
 pub fn one_attempt(limit: Duration) -> ConnectOptions {
-    ConnectOptions {
-        session: SessionOptions {
-            connect_timeout: limit,
-            reconnect: ReconnectPolicy {
-                max_attempts: 1,
-                initial_backoff: Duration::from_millis(100),
-                max_backoff: Duration::from_millis(100),
-            },
-            ..SessionOptions::default()
-        },
-    }
+    let mut options = ConnectOptions::default();
+    options.session.connect_timeout = limit;
+    options.session.reconnect =
+        ReconnectPolicy::new(1, Duration::from_millis(100), Duration::from_millis(100));
+    options
 }
 
 /// Engine logs on the test writer, filtered by `RUST_LOG` (default `warn`).

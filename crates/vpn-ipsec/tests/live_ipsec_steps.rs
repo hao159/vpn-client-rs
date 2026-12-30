@@ -30,20 +30,19 @@ fn read(path: &str) -> String {
 }
 
 fn config() -> IpsecConfig {
-    IpsecConfig {
-        gateway: env("VPNRS_IPSEC_GATEWAY"),
-        ca_pem: read(&env("VPNRS_IPSEC_CA")),
-        gateway_id: env("VPNRS_IPSEC_GATEWAY_ID"),
-        eap_identity: env("VPNRS_IPSEC_EAP_ID"),
-        eap_password: Some(EapPassword::new(
-            read(&env("VPNRS_IPSEC_PASSWORD_FILE"))
-                .trim_end()
-                .to_owned(),
-        )),
-        mtu: DEFAULT_MTU,
-        dpd_interval: DEFAULT_DPD_INTERVAL,
-        ..IpsecConfig::default()
-    }
+    let mut config = IpsecConfig::default();
+    config.gateway = env("VPNRS_IPSEC_GATEWAY");
+    config.ca_pem = read(&env("VPNRS_IPSEC_CA"));
+    config.gateway_id = env("VPNRS_IPSEC_GATEWAY_ID");
+    config.eap_identity = env("VPNRS_IPSEC_EAP_ID");
+    config.eap_password = Some(EapPassword::new(
+        read(&env("VPNRS_IPSEC_PASSWORD_FILE"))
+            .trim_end()
+            .to_owned(),
+    ));
+    config.mtu = DEFAULT_MTU;
+    config.dpd_interval = DEFAULT_DPD_INTERVAL;
+    config
 }
 
 fn expected_address() -> Ipv4Addr {

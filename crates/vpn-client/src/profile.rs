@@ -618,19 +618,12 @@ fn wireguard_config(
     };
     let public_key = PublicKey::from_base64(&wg.peer.public_key)
         .map_err(|_| files.invalid("peer.public_key is not a valid base64 32-byte key"))?;
-    let config = WireGuardConfig {
-        private_key,
-        addresses: wg.addresses,
-        dns: wg.dns,
-        mtu: wg.mtu.unwrap_or(WireGuardConfig::DEFAULT_MTU),
-        peer: PeerConfig {
-            public_key,
-            preshared_key,
-            endpoint: wg.peer.endpoint,
-            allowed_ips: wg.peer.allowed_ips,
-            persistent_keepalive: wg.peer.persistent_keepalive,
-        },
-    };
+    let mut peer = PeerConfig::new(public_key, wg.peer.endpoint, wg.peer.allowed_ips);
+    peer.preshared_key = preshared_key;
+    peer.persistent_keepalive = wg.peer.persistent_keepalive;
+    let mut config = WireGuardConfig::new(private_key, wg.addresses, peer);
+    config.dns = wg.dns;
+    config.mtu = wg.mtu.unwrap_or(WireGuardConfig::DEFAULT_MTU);
     config.validate().map_err(|e| files.invalid(e))?;
     Ok(ConnectConfig::WireGuard(config))
 }

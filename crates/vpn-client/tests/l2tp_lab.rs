@@ -17,11 +17,9 @@ async fn public_l2tp_refuses_ordinary_hosts() {
         chain: vec![],
         private_key: PrivateKeyDer::Pkcs8(vec![].into()),
     };
-    let config = IpsecConfig {
-        gateway: "192.0.2.5:4500".into(),
-        gateway_id: "gateway.lab.test".into(),
-        ..Default::default()
-    };
+    let mut config = IpsecConfig::default();
+    config.gateway = "192.0.2.5:4500".into();
+    config.gateway_id = "gateway.lab.test".into();
     let result = client
         .connect_l2tp_lab(config, auth, ConnectOptions::default())
         .await;
@@ -56,16 +54,14 @@ async fn public_l2tp_lab_session() {
     for f in ["/run/client/pass", "/run/client/key.der"] {
         assert_eq!(fs::metadata(f).unwrap().permissions().mode() & 0o777, 0o600);
     }
-    let config = IpsecConfig {
-        gateway: "192.0.2.5:4500".into(),
-        ca_pem: fs::read_to_string("/run/client/ca.crt").unwrap(),
-        gateway_id: "gateway.lab.test".into(),
-        eap_identity: "vpnrs@lab.test".into(),
-        eap_password: Some(EapPassword::new(
-            fs::read_to_string("/run/client/pass").unwrap(),
-        )),
-        ..Default::default()
-    };
+    let mut config = IpsecConfig::default();
+    config.gateway = "192.0.2.5:4500".into();
+    config.ca_pem = fs::read_to_string("/run/client/ca.crt").unwrap();
+    config.gateway_id = "gateway.lab.test".into();
+    config.eap_identity = "vpnrs@lab.test".into();
+    config.eap_password = Some(EapPassword::new(
+        fs::read_to_string("/run/client/pass").unwrap(),
+    ));
     let ppp = L2tpLabAuth {
         identity: "anonymous".into(),
         server: L2tpLabGateway {

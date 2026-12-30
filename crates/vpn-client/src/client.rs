@@ -279,7 +279,10 @@ fn check_prompter(config: &ConnectConfig, options: &ConnectOptions) -> Result<()
 }
 
 /// Options for [`VpnClient::connect`] and [`VpnClient::connect_rebinding`].
+///
+/// Start from [`ConnectOptions::default`] and set fields; later versions may add some.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct ConnectOptions {
     /// Timeouts, retry policy, channel capacities and parent cancellation of the tunnel.
     pub session: SessionOptions,
@@ -557,8 +560,8 @@ mod tests {
     use tokio_util::sync::CancellationToken;
     use vpn_core::{
         Capabilities, EngineContext, EstablishedTunnel, OperatingMode, ProtocolKind,
-        ReconnectPolicy, SessionEvent, SessionOptions, SessionState, TunnelConfig, VpnEngine,
-        VpnError, packet_channel,
+        ReconnectPolicy, SessionEvent, SessionState, TunnelConfig, VpnEngine, VpnError,
+        packet_channel,
     };
     use vpn_netstack::{NetStack, NetStackConfig, NetStackError};
 
@@ -577,18 +580,15 @@ mod tests {
     }
 
     fn fast_options(max_attempts: u32) -> ConnectOptions {
-        ConnectOptions {
-            session: SessionOptions {
-                connect_timeout: Duration::from_secs(2),
-                shutdown_timeout: Duration::from_millis(200),
-                reconnect: ReconnectPolicy {
-                    max_attempts,
-                    initial_backoff: Duration::from_millis(10),
-                    max_backoff: Duration::from_millis(30),
-                },
-                ..SessionOptions::default()
-            },
-        }
+        let mut options = ConnectOptions::default();
+        options.session.connect_timeout = Duration::from_secs(2);
+        options.session.shutdown_timeout = Duration::from_millis(200);
+        options.session.reconnect = ReconnectPolicy::new(
+            max_attempts,
+            Duration::from_millis(10),
+            Duration::from_millis(30),
+        );
+        options
     }
 
     struct GenerationControl {
