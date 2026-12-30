@@ -2328,6 +2328,7 @@ dependencies = [
  "ring",
  "rustix",
  "rustls",
+ "secrecy",
  "serde",
  "tempfile",
  "thiserror",

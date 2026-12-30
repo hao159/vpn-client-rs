@@ -547,7 +547,7 @@ fn a_fifo_is_refused_without_blocking() {
 fn routing_and_dns_directives_are_refused_even_when_marked_optional() {
     for extra in [
         "setenv opt block-outside-dns\n",
-        "ignore-unknown-option redirect-gateway\nredirect-gateway def1\n",
+        "ignore-unknown-option route\nroute 10.9.0.0 255.255.255.0\n",
         "dhcp-option DNS 10.8.0.1\n",
     ] {
         let (setup, first) = Setup::m2_with(extra);
@@ -561,6 +561,14 @@ fn routing_and_dns_directives_are_refused_even_when_marked_optional() {
         );
         assert!(!stderr(&out).contains("10.8.0.1"), "{}", stderr(&out));
     }
+}
+
+#[test]
+fn a_full_tunnel_file_imports() {
+    let (setup, _) = Setup::m2_with("redirect-gateway def1\n");
+    let out = setup.import("m2-client.ovpn", &[]);
+    assert_imported(&setup, &out);
+    assert!(setup.load().redirect_gateway);
 }
 
 #[test]

@@ -10,17 +10,11 @@ use super::*;
 const APP_PORT: u16 = 15971;
 
 fn options() -> ConnectOptions {
-    ConnectOptions {
-        session: vpn_core::SessionOptions {
-            connect_timeout: Duration::from_secs(4),
-            reconnect: ReconnectPolicy {
-                max_attempts: 3,
-                initial_backoff: Duration::from_millis(20),
-                max_backoff: Duration::from_millis(50),
-            },
-            ..Default::default()
-        },
-    }
+    let mut options = ConnectOptions::default();
+    options.session.connect_timeout = Duration::from_secs(4);
+    options.session.reconnect =
+        ReconnectPolicy::new(3, Duration::from_millis(20), Duration::from_millis(50));
+    options
 }
 
 async fn state(session: &Session, expected: SessionState) {

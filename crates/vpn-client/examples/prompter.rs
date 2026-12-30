@@ -11,7 +11,6 @@ use vpn_client::{
     ConnectConfig, ConnectOptions, MockBehavior, MockEngine, PromptAnswer, PromptRequest,
     TunnelConfig, VpnClient, prompt_channel,
 };
-use vpn_core::SessionOptions;
 
 type BoxError = Box<dyn std::error::Error>;
 
@@ -51,14 +50,10 @@ async fn main() -> Result<(), BoxError> {
         }
     });
 
-    let options = ConnectOptions {
-        session: SessionOptions {
-            prompter: Some(Arc::new(prompter)),
-            // Time the user may take; it does not count against `connect_timeout`.
-            interactive_timeout: Duration::from_secs(120),
-            ..SessionOptions::default()
-        },
-    };
+    let mut options = ConnectOptions::default();
+    options.session.prompter = Some(Arc::new(prompter));
+    // Time the user may take; it does not count against `connect_timeout`.
+    options.session.interactive_timeout = Duration::from_secs(120);
     let session = VpnClient::new().connect(config, options).await?;
     println!("connected {}", session.id());
     session.disconnect().await?;

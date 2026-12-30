@@ -30,7 +30,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use ipnet::IpNet;
+use ipnet::{IpNet, Ipv4Net};
 use secrecy::ExposeSecret;
 use tokio::net::UdpSocket;
 use tokio::time::Instant;
@@ -383,10 +383,12 @@ async fn connect_udp(remote: SocketAddr) -> Result<UdpSocket, VpnError> {
     Ok(socket)
 }
 
-/// Interface configuration from a validated push.
+/// Interface configuration from a validated push. `redirect_gateway` adds the default
+/// route that the server did not push.
 pub(crate) fn tunnel_config(
     push: &PushOptions,
     default_mtu: u16,
+    redirect_gateway: bool,
 ) -> Result<TunnelConfig, VpnError> {
     let subnet = IpNet::V4(push.address.trunc());
     let mut routes: Vec<IpNet> = vec![subnet];
@@ -397,6 +399,10 @@ pub(crate) fn tunnel_config(
             .map(IpNet::V4)
             .filter(|r| *r != subnet),
     );
+    let default_route = IpNet::V4(Ipv4Net::default());
+    if redirect_gateway && !routes.contains(&default_route) {
+        routes.push(default_route);
+    }
     let config = TunnelConfig {
         addresses: vec![IpNet::V4(push.address)],
         dns: push.dns.clone(),
@@ -422,7 +428,7 @@ impl VpnEngine for OpenVpnEngine {
         let deadline = ctx.deadline.with_margin(CONNECT_MARGIN);
         let (mut control, link, remote) = self.connect_any(&deadline, &ctx).await?;
         let est = control.take_established().expect("established once");
-        let config = tunnel_config(&est.push, self.config.mtu)?;
+        let config = tunnel_config(&est.push, self.config.mtu, self.config.redirect_gateway)?;
         let data = DataKeys::new(&est.keys, est.push.peer_id, true);
         drop(est.keys);
         tracing::debug!(

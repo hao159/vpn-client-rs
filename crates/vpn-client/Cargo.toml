@@ -24,7 +24,7 @@ name = "vpn_client"
 [features]
 default = ["wireguard"]
 wireguard = ["dep:vpn-wireguard"]
-# Experimental OpenVPN (UDP, certificate auth); not in `default`.
+# Experimental OpenVPN; not in `default`.
 openvpn = ["dep:vpn-openvpn"]
 # Experimental IKEv2/IPsec (EAP-MSCHAPv2, UDP-encapsulated ESP); not in `default`.
 ipsec = ["dep:vpn-ipsec", "dep:rustls", "dep:vpn-ppp-eap", "dep:vpn-trust"]
@@ -60,6 +60,7 @@ getrandom.workspace = true
 hickory-proto.workspace = true
 ipnet.workspace = true
 rustls = { workspace = true, optional = true }
+secrecy.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
@@ -108,6 +109,10 @@ required-features = ["mock"]
 
 [[example]]
 name = "wireguard_tcp"
+required-features = ["wireguard"]
+
+[[example]]
+name = "config_in_code"
 required-features = ["wireguard"]
 
 [[example]]

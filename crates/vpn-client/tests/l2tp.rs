@@ -17,14 +17,12 @@ mod profile;
 const PASSWORD: &str = "not-a-real-password";
 
 fn config() -> L2tpConfig {
-    let ipsec = IpsecConfig {
-        gateway: "192.0.2.1:4500".into(),
-        ca_pem: include_str!("../../vpn-ipsec/tests/fixtures/legacy-rsa/ca.pem").into(),
-        gateway_id: "gw.example.test".into(),
-        eap_identity: "user@example.test".into(),
-        eap_password: Some(EapPassword::new(PASSWORD.into())),
-        ..IpsecConfig::default()
-    };
+    let mut ipsec = IpsecConfig::default();
+    ipsec.gateway = "192.0.2.1:4500".into();
+    ipsec.ca_pem = include_str!("../../vpn-ipsec/tests/fixtures/legacy-rsa/ca.pem").into();
+    ipsec.gateway_id = "gw.example.test".into();
+    ipsec.eap_identity = "user@example.test".into();
+    ipsec.eap_password = Some(EapPassword::new(PASSWORD.into()));
     let (ppp, _) = eap_tls::identities(true);
     L2tpConfig::new(ipsec, ppp, vec!["198.51.100.0/24".parse().unwrap()])
 }
@@ -50,9 +48,10 @@ fn connect_config_is_redacted_rebinds_and_prompts_like_ipsec() {
 async fn an_invalid_configuration_fails_before_any_attempt() {
     let client = VpnClient::new();
     for rebinding in [false, true] {
-        let cfg = ConnectConfig::L2tp(L2tpConfig {
-            routes: vec![],
-            ..config()
+        let cfg = ConnectConfig::L2tp({
+            let mut config = config();
+            config.routes = vec![];
+            config
         });
         let result = if rebinding {
             client

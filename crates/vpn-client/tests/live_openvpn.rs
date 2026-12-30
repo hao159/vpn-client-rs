@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::timeout;
 use vpn_client::{
-    ClientCert, ClientKey, ConnectConfig, ConnectOptions, OpenVpnConfig, ReconnectPolicy,
-    RecoveryPolicy, SessionEvent, SessionState, UserAuth, VpnClient,
+    ClientCert, ClientKey, ConnectConfig, ConnectOptions, OpenVpnConfig, RecoveryPolicy,
+    SessionEvent, SessionState, UserAuth, VpnClient,
 };
 use zeroize::Zeroizing;
 
@@ -60,20 +60,14 @@ fn lab_server() -> (SocketAddr, OpenVpnConfig) {
     let remote: SocketAddr = env("VPNRS_OVPN_REMOTE")
         .parse()
         .expect("VPNRS_OVPN_REMOTE is ip:port");
-    let config = OpenVpnConfig {
-        security: vpn_core::SecurityPolicy::STRICT,
-        remotes: vec![remote.to_string()],
-        ca_pem: String::from_utf8(read(&env("VPNRS_OVPN_CA"))).unwrap(),
-        client_cert: None,
-        user_auth: None,
-        verify_x509_name: None,
-        insecure_any_server_name: false,
-        // Used only when the server pushes no tun-mtu.
-        mtu: 1400,
-        // openvpn's reneg-sec default.
-        reneg_sec: Duration::from_secs(3600),
-        control_auth: Default::default(),
-    };
+    let mut config = OpenVpnConfig::new(
+        vec![remote.to_string()],
+        String::from_utf8(read(&env("VPNRS_OVPN_CA"))).unwrap(),
+    );
+    // Used only when the server pushes no tun-mtu.
+    config.mtu = 1400;
+    // openvpn's reneg-sec default.
+    config.reneg_sec = Duration::from_secs(3600);
     (remote, config)
 }
 
@@ -88,10 +82,7 @@ fn lab_config() -> (SocketAddr, OpenVpnConfig) {
 
 fn lab_options() -> ConnectOptions {
     let mut options = ConnectOptions::default();
-    options.session.reconnect = ReconnectPolicy {
-        max_attempts: 1,
-        ..ReconnectPolicy::default()
-    };
+    options.session.reconnect.max_attempts = 1;
     options.session.connect_timeout = Duration::from_secs(15);
     options
 }
@@ -289,10 +280,7 @@ async fn live_openvpn_key_expiry_rebind() {
         .try_init();
     let (_, config) = lab_config();
     let mut options = lab_options();
-    options.session.reconnect = ReconnectPolicy {
-        max_attempts: 3,
-        ..ReconnectPolicy::default()
-    };
+    options.session.reconnect.max_attempts = 3;
     let mut session = VpnClient::new()
         .connect_rebinding(ConnectConfig::OpenVpn(config), options)
         .await

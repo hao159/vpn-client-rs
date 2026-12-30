@@ -190,6 +190,7 @@ password_file = "alice.pass"
         assert_eq!(config.verify_x509_name.as_deref(), Some("vpn.example.com"));
         assert_eq!(config.mtu, 1380);
         assert_eq!(config.reneg_sec, std::time::Duration::from_secs(600));
+        assert!(!config.redirect_gateway);
         assert!(matches!(
             config.control_auth,
             vpn_client::ControlAuthConfig::TlsCrypt(_)
@@ -768,6 +769,7 @@ mod writer {
 
     fn section() -> ProfileSection {
         ProfileSection::OpenVpn(OpenVpnSection {
+            redirect_gateway: true,
             allow_legacy: Vec::new(),
             remotes: vec!["vpn.example.com:1194".into()],
             ca_file: "imported-ca.pem".into(),
@@ -846,6 +848,7 @@ mod writer {
         };
         assert_eq!(config.ca_pem, ca_pem());
         assert_eq!(config.reneg_sec, std::time::Duration::ZERO);
+        assert!(config.redirect_gateway);
         assert!(config.needs_prompter());
         #[cfg(unix)]
         {
@@ -1104,6 +1107,7 @@ password_file = "alice.pass"
 
         let dir = tempfile::tempdir().expect("tempdir");
         let section = ProfileSection::OpenVpn(OpenVpnSection {
+            redirect_gateway: true,
             allow_legacy: Vec::new(),
             remotes: vec!["vpn.example.com:1194".into()],
             ca_file: "ca.pem".into(),

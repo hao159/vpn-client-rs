@@ -91,17 +91,15 @@ pub(super) fn connect_config(
         section.password_file.as_deref(),
         section.psk_file.as_deref(),
     )?;
-    let ipsec = IpsecConfig {
-        gateway: section.gateway,
-        ca_pem: auth.ca_pem,
-        gateway_id: section.gateway_id,
-        eap_identity: section.eap_identity,
-        eap_password: auth.password,
-        psk: auth.psk,
-        dpd_interval: dpd_interval(section.dpd_interval_secs),
-        security: files.security_policy(&section.allow_legacy)?,
-        ..IpsecConfig::default()
-    };
+    let mut ipsec = IpsecConfig::default();
+    ipsec.gateway = section.gateway;
+    ipsec.ca_pem = auth.ca_pem;
+    ipsec.gateway_id = section.gateway_id;
+    ipsec.eap_identity = section.eap_identity;
+    ipsec.eap_password = auth.password;
+    ipsec.psk = auth.psk;
+    ipsec.dpd_interval = dpd_interval(section.dpd_interval_secs);
+    ipsec.security = files.security_policy(&section.allow_legacy)?;
     let ppp = ppp_auth(
         &mut files,
         PppFields {

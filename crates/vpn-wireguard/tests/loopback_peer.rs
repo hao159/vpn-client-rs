@@ -11,9 +11,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
-use vpn_core::{
-    Direction, ReconnectPolicy, SessionEvent, SessionOptions, SessionState, TunnelSession, VpnError,
-};
+use vpn_core::{Direction, SessionEvent, SessionOptions, SessionState, TunnelSession, VpnError};
 use vpn_netstack::{NetStack, NetStackConfig, TcpStream};
 use vpn_wireguard::{PeerConfig, PrivateKey, PublicKey, WireGuardConfig, WireGuardEngine};
 
@@ -35,19 +33,15 @@ fn client_config(
     endpoint: SocketAddr,
     persistent_keepalive: Option<u16>,
 ) -> WireGuardConfig {
-    WireGuardConfig {
-        private_key,
-        addresses: vec!["10.99.0.2/32".parse().unwrap()],
-        dns: Vec::new(),
-        mtu: 1420,
-        peer: PeerConfig {
-            public_key: peer_public,
-            preshared_key: None,
-            endpoint: endpoint.to_string(),
-            allowed_ips: vec!["10.99.0.0/24".parse().unwrap()],
-            persistent_keepalive,
-        },
-    }
+    let mut peer = PeerConfig::new(
+        peer_public,
+        endpoint.to_string(),
+        vec!["10.99.0.0/24".parse().unwrap()],
+    );
+    peer.persistent_keepalive = persistent_keepalive;
+    let mut config = WireGuardConfig::new(private_key, vec!["10.99.0.2/32".parse().unwrap()], peer);
+    config.mtu = 1420;
+    config
 }
 
 async fn connect(
@@ -56,19 +50,11 @@ async fn connect(
     cancel: CancellationToken,
 ) -> vpn_core::Result<TunnelSession> {
     let engine = Arc::new(WireGuardEngine::new(config).expect("valid config"));
-    TunnelSession::connect(
-        engine,
-        SessionOptions {
-            connect_timeout,
-            reconnect: ReconnectPolicy {
-                max_attempts: 1,
-                ..ReconnectPolicy::default()
-            },
-            cancel,
-            ..SessionOptions::default()
-        },
-    )
-    .await
+    let mut options = SessionOptions::default();
+    options.connect_timeout = connect_timeout;
+    options.reconnect.max_attempts = 1;
+    options.cancel = cancel;
+    TunnelSession::connect(engine, options).await
 }
 
 /// Drains the session's events into a shared vector until the channel closes.
@@ -392,10 +378,8 @@ async fn peer_initiated_exchange_confirms_only_default_connect() {
             }
             .expect("valid config");
             let cancel = CancellationToken::new();
-            let opts = SessionOptions {
-                cancel: cancel.clone(),
-                ..SessionOptions::default()
-            };
+            let mut opts = SessionOptions::default();
+            opts.cancel = cancel.clone();
             let peer_exchange = async {
                 let mut peer_tunn = Tunn::new(
                     peer_secret,

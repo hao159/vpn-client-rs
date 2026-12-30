@@ -12,8 +12,8 @@ use secrecy::SecretString;
 use tokio_util::sync::CancellationToken;
 use vpn_core::{EngineContext, EstablishedTunnel, SessionEvent, VpnEngine, VpnError};
 use vpn_openvpn::{
-    ClientCert, ClientKey, ControlAuthConfig, DEFAULT_MTU, DEFAULT_RENEG_SEC, MAX_CREDENTIAL_LEN,
-    OpenVpnConfig, OpenVpnEngine, StaticKey, TlsAuthDigest, UserAuth,
+    ClientCert, ClientKey, ControlAuthConfig, MAX_CREDENTIAL_LEN, OpenVpnConfig, OpenVpnEngine,
+    StaticKey, TlsAuthDigest, UserAuth,
 };
 
 /// Longest silence between two echo replies a renegotiation may cause.
@@ -55,21 +55,15 @@ fn trace_engine() {
 
 /// The lab server's settings with the client certificate and the given remotes.
 fn lab_config(remotes: &[SocketAddr]) -> OpenVpnConfig {
-    OpenVpnConfig {
-        security: vpn_core::SecurityPolicy::STRICT,
-        remotes: remotes.iter().map(ToString::to_string).collect(),
-        ca_pem: String::from_utf8(read(&env("VPNRS_OVPN_CA"))).unwrap(),
-        client_cert: Some(ClientCert {
-            cert_chain_pem: String::from_utf8(read(&env("VPNRS_OVPN_CERT"))).unwrap(),
-            key: ClientKey::from_pem(read(&env("VPNRS_OVPN_KEY"))),
-        }),
-        user_auth: None,
-        verify_x509_name: None,
-        insecure_any_server_name: false,
-        mtu: DEFAULT_MTU,
-        reneg_sec: DEFAULT_RENEG_SEC,
-        control_auth: ControlAuthConfig::None,
-    }
+    let mut config = OpenVpnConfig::new(
+        remotes.iter().map(ToString::to_string).collect(),
+        String::from_utf8(read(&env("VPNRS_OVPN_CA"))).unwrap(),
+    );
+    config.client_cert = Some(ClientCert {
+        cert_chain_pem: String::from_utf8(read(&env("VPNRS_OVPN_CERT"))).unwrap(),
+        key: ClientKey::from_pem(read(&env("VPNRS_OVPN_KEY"))),
+    });
+    config
 }
 
 /// Username and password of the run, from `VPNRS_OVPN_AUTH_FILE`.
@@ -85,14 +79,13 @@ fn lab_credentials() -> (String, String) {
 /// pinning the server name, so the password only goes to the lab server.
 fn auth_config(password: &str) -> OpenVpnConfig {
     let (username, _) = lab_credentials();
-    OpenVpnConfig {
-        user_auth: Some(UserAuth {
-            username,
-            password: Some(SecretString::from(password.to_owned())),
-        }),
-        verify_x509_name: Some(env("VPNRS_OVPN_SERVER_NAME")),
-        ..lab_config(&[live_remote()])
-    }
+    let mut config = lab_config(&[live_remote()]);
+    config.user_auth = Some(UserAuth {
+        username,
+        password: Some(SecretString::from(password.to_owned())),
+    });
+    config.verify_x509_name = Some(env("VPNRS_OVPN_SERVER_NAME"));
+    config
 }
 
 struct Connected {
@@ -378,10 +371,8 @@ async fn live_reneg_soak() {
 #[ignore = "needs the lab OpenVPN server, reneg-client variant (scripts/interop/run-m2.sh reneg-client)"]
 async fn live_reneg_client() {
     trace_engine();
-    let config = OpenVpnConfig {
-        reneg_sec: Duration::from_secs(15),
-        ..lab_config(&[live_remote()])
-    };
+    let mut config = lab_config(&[live_remote()]);
+    config.reneg_sec = Duration::from_secs(15);
     let mut c = connect_config(config).await;
     let stats = echo_stream(&mut c.tunnel, soak_secs(50)).await;
     assert_no_long_gap(&stats);
@@ -443,21 +434,15 @@ async fn live_password_only_token() {
     assert!(std::env::var_os("VPNRS_OVPN_KEY").is_none());
     let remote = live_remote();
     let (username, password) = lab_credentials();
-    let config = OpenVpnConfig {
-        security: vpn_core::SecurityPolicy::STRICT,
-        remotes: vec![remote.to_string()],
-        ca_pem: String::from_utf8(read(&env("VPNRS_OVPN_CA"))).unwrap(),
-        client_cert: None,
-        user_auth: Some(UserAuth {
-            username,
-            password: Some(SecretString::from(password)),
-        }),
-        verify_x509_name: Some(env("VPNRS_OVPN_SERVER_NAME")),
-        insecure_any_server_name: false,
-        mtu: DEFAULT_MTU,
-        reneg_sec: DEFAULT_RENEG_SEC,
-        control_auth: ControlAuthConfig::None,
-    };
+    let mut config = OpenVpnConfig::new(
+        vec![remote.to_string()],
+        String::from_utf8(read(&env("VPNRS_OVPN_CA"))).unwrap(),
+    );
+    config.user_auth = Some(UserAuth {
+        username,
+        password: Some(SecretString::from(password)),
+    });
+    config.verify_x509_name = Some(env("VPNRS_OVPN_SERVER_NAME"));
 
     audit(&format!("endpoint/{remote}"));
     audit("session-begin");
@@ -480,10 +465,8 @@ fn static_key() -> StaticKey {
 /// variant's renegotiations.
 async fn control_auth_case(control_auth: ControlAuthConfig) {
     trace_engine();
-    let config = OpenVpnConfig {
-        control_auth,
-        ..lab_config(&[live_remote()])
-    };
+    let mut config = lab_config(&[live_remote()]);
+    config.control_auth = control_auth;
     let mut c = connect_config(config).await;
     let stats = echo_stream(&mut c.tunnel, soak_secs(25)).await;
     assert_no_long_gap(&stats);

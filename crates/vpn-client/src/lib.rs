@@ -34,8 +34,10 @@
 //!
 //! # Overview
 //!
-//! - [`Profile`] loads a WireGuard, OpenVPN, IPsec or SSTP profile and its checked files into a
-//!   [`ConnectConfig`]; other protocols build their `ConnectConfig` variant directly.
+//! - [`Profile`] loads a WireGuard, OpenVPN, IPsec, SSTP or L2TP profile and its checked
+//!   files into a [`ConnectConfig`]. An application can also build the configuration in
+//!   code, which Fortinet SSL VPN and CSTP always need: start from the type's `new` or
+//!   `default` and set its fields.
 //! - [`VpnClient::connect`] establishes the tunnel and returns a [`Session`];
 //!   [`VpnClient::connect_rebinding`] also replaces a lost WireGuard, OpenVPN, IPsec,
 //!   certificate-based SSTP, L2TP/IPsec or fresh-cookie-enabled CSTP
@@ -51,12 +53,12 @@
 //! | Feature | Default | Engine | Stability |
 //! | --- | --- | --- | --- |
 //! | `wireguard` | yes | WireGuard (boringtun) and TOML profiles | 0.x: patch releases do not break it |
-//! | `openvpn` | no | OpenVPN over UDP, client certificates | experimental |
-//! | `ipsec` | no | IKEv2/IPsec, EAP-MSCHAPv2, UDP-encapsulated ESP | experimental |
+//! | `openvpn` | no | OpenVPN over UDP or TCP, client certificates, passwords | experimental |
+//! | `ipsec` | no | IKEv2/IPsec, EAP-MSCHAPv2 or EAP-TLS, UDP-encapsulated ESP | experimental |
 //! | `fortissl` | no | Fortinet SSL VPN tunnel mode | experimental |
 //! | `anyconnect` | no | IPv4 or dual-stack split CSTP over TLS, caller-authorized cookie | experimental |
-//! | `sstp` | no | SSTP TOML profiles, verified TLS, EAP-TLS 1.3 and IPv4 split routes | experimental |
-//! | `l2tp` | no | L2TP/IPsec library engine: IKEv2 transport mode, PPP EAP-TLS, IPv4 split routes | experimental |
+//! | `sstp` | no | SSTP over verified TLS, EAP-TLS 1.3, IPv4 split routes, TOML profiles | experimental |
+//! | `l2tp` | no | L2TP/IPsec: IKEv2 transport mode, PPP EAP-TLS, IPv4 split routes, TOML profiles | experimental |
 //! | `mock` | no | In-process mock engine for tests | test surface, no promise |
 //!
 //! [`protocols`] lists the compiled-in engines. The stability classes come from ADR 0009
@@ -78,7 +80,7 @@
     feature = "mock"
 )))]
 compile_error!(
-    "enable at least one of the `wireguard`, `openvpn`, `ipsec`, `fortissl`, `anyconnect`, `sstp` or `mock` features"
+    "enable at least one of the `wireguard`, `openvpn`, `ipsec`, `fortissl`, `anyconnect`, `sstp`, `l2tp` or `mock` features"
 );
 
 mod client;
@@ -98,6 +100,8 @@ pub mod testing;
 pub use client::L2tpLabSession;
 pub use client::{ConnectConfig, ConnectOptions, VpnClient};
 pub use error::{DnsError, Error};
+/// Networks, for routes and tunnel addresses.
+pub use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 #[cfg(feature = "ipsec")]
 #[doc(hidden)]
 pub use profile::IpsecSection;
@@ -119,7 +123,14 @@ pub use profile::{OpenVpnSection, UserAuthSection};
 #[doc(hidden)]
 pub use profile::{PeerSection, WireGuardSection};
 pub use profile::{Profile, ProfileReconnect};
+/// DER certificates and keys, for the PPP and EAP-TLS configurations.
+#[cfg(any(feature = "ipsec", feature = "sstp"))]
+pub use rustls::pki_types;
+/// A password or answer that is wiped from memory and never printed.
+pub use secrecy::SecretString;
 pub use session::Session;
+/// Cancels a session from outside, for [`SessionOptions::cancel`].
+pub use tokio_util::sync::CancellationToken;
 #[cfg(feature = "anyconnect")]
 pub use vpn_anyconnect::AnyConnectConfig;
 #[cfg(feature = "mock")]
@@ -128,7 +139,7 @@ pub use vpn_core::{
     Capabilities, ChannelPrompter, Direction, LegacyMechanism, OperatingMode, OtpMode,
     PendingPrompt, PromptAnswer, PromptAnswers, PromptId, PromptRequest, Prompter, ProtocolKind,
     ReconnectPolicy, RecoveryPolicy, RecoveryStop, SecurityPolicy, SecurityWarning, SessionEvent,
-    SessionId, SessionState, TunnelConfig, prompt_channel, sanitize_text,
+    SessionId, SessionOptions, SessionState, TunnelConfig, VpnError, prompt_channel, sanitize_text,
 };
 #[cfg(feature = "fortissl")]
 pub use vpn_fortissl::{

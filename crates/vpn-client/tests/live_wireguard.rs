@@ -970,11 +970,7 @@ async fn live_session_rebind() {
         // Budget retries to cover the latch handoff + bounded VM wg0 restore.
         let mut rebind_opts = ConnectOptions::default();
         rebind_opts.session.connect_timeout = Duration::from_secs(10);
-        rebind_opts.session.reconnect = ReconnectPolicy {
-            max_attempts: 12,
-            initial_backoff: Duration::from_millis(500),
-            max_backoff: Duration::from_secs(3),
-        };
+        rebind_opts.session.reconnect = ReconnectPolicy::new(12, Duration::from_millis(500), Duration::from_secs(3));
 
         let session_a = client
             .connect_rebinding(load_live_config(&dir, "peer-a"), rebind_opts)

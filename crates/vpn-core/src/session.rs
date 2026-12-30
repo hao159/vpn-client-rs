@@ -47,7 +47,10 @@ impl fmt::Display for SessionId {
 /// short-lived tunnels in a row, so a peer that ends every tunnel right after it connects
 /// cannot drive handshakes faster than about one per `max_backoff`. A tunnel that stayed
 /// up at least `max_backoff` reconnects at once and resets the count.
+///
+/// Later versions may add fields; [`ReconnectPolicy::new`] sets the present ones.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ReconnectPolicy {
     /// Total number of connect attempts.
     pub max_attempts: u32,
@@ -68,6 +71,16 @@ impl Default for ReconnectPolicy {
 }
 
 impl ReconnectPolicy {
+    /// At most `max_attempts` attempts, `initial_backoff` after the first failed one,
+    /// doubling up to `max_backoff`.
+    pub fn new(max_attempts: u32, initial_backoff: Duration, max_backoff: Duration) -> Self {
+        Self {
+            max_attempts,
+            initial_backoff,
+            max_backoff,
+        }
+    }
+
     /// Delay after failed attempt `attempt` (1-based): initial, doubling, capped at max.
     pub fn backoff(&self, attempt: u32) -> Duration {
         let shift = attempt.saturating_sub(1).min(31);
@@ -78,7 +91,10 @@ impl ReconnectPolicy {
 }
 
 /// Options for [`TunnelSession::connect`] and [`TunnelSession::connect_managed`].
+///
+/// Start from [`SessionOptions::default`] and set fields; later versions may add some.
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct SessionOptions {
     /// Time limit for each connect attempt, not counting time spent waiting on the user.
     pub connect_timeout: Duration,

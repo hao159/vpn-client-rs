@@ -69,15 +69,11 @@ fn prompter(delay: Duration) -> Arc<ScriptedPrompter> {
 }
 
 fn options(p: &Arc<ScriptedPrompter>) -> SessionOptions {
-    SessionOptions {
-        prompter: Some(Arc::clone(p) as Arc<dyn Prompter>),
-        reconnect: ReconnectPolicy {
-            max_attempts: 3,
-            initial_backoff: Duration::from_millis(10),
-            max_backoff: Duration::from_millis(10),
-        },
-        ..SessionOptions::default()
-    }
+    let mut options = SessionOptions::default();
+    options.prompter = Some(Arc::clone(p) as Arc<dyn Prompter>);
+    options.reconnect =
+        ReconnectPolicy::new(3, Duration::from_millis(10), Duration::from_millis(10));
+    options
 }
 
 #[tokio::test(start_paused = true)]
@@ -181,10 +177,8 @@ async fn a_retry_prompts_again_with_a_new_id() {
 async fn a_dismissed_prompt_cancels_the_attempt_without_retry() {
     let (prompter, mut app) = prompt_channel(4);
     let (engine, _peers) = mock(0, Duration::ZERO, vec![otp()]);
-    let opts = SessionOptions {
-        prompter: Some(Arc::new(prompter)),
-        ..SessionOptions::default()
-    };
+    let mut opts = SessionOptions::default();
+    opts.prompter = Some(Arc::new(prompter));
     let user = tokio::spawn(async move {
         let pending = app.requests.recv().await.unwrap();
         assert_eq!(pending.request, otp());
@@ -200,16 +194,10 @@ async fn a_dismissed_prompt_cancels_the_attempt_without_retry() {
 async fn a_late_answer_for_an_old_prompt_is_discarded() {
     let (prompter, mut app) = prompt_channel(4);
     let (engine, _peers) = mock(0, Duration::ZERO, vec![otp()]);
-    let opts = SessionOptions {
-        prompter: Some(Arc::new(prompter)),
-        interactive_timeout: Duration::from_secs(10),
-        reconnect: ReconnectPolicy {
-            max_attempts: 2,
-            initial_backoff: Duration::from_millis(10),
-            max_backoff: Duration::from_millis(10),
-        },
-        ..SessionOptions::default()
-    };
+    let mut opts = SessionOptions::default();
+    opts.prompter = Some(Arc::new(prompter));
+    opts.interactive_timeout = Duration::from_secs(10);
+    opts.reconnect = ReconnectPolicy::new(2, Duration::from_millis(10), Duration::from_millis(10));
     let connect = tokio::spawn(TunnelSession::connect(engine.clone(), opts));
     // The first prompt goes unanswered until its attempt has timed out.
     let first = app.requests.recv().await.unwrap();

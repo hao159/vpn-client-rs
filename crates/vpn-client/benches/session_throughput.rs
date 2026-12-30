@@ -36,19 +36,16 @@ fn runtime() -> Runtime {
 async fn wireguard() -> (TestPeer, ConnectConfig) {
     let private_key = PrivateKey::generate();
     let peer = TestPeer::start(private_key.public_key()).await;
-    let config = WireGuardConfig {
+    let mut config = WireGuardConfig::new(
         private_key,
-        addresses: vec!["10.99.0.2/32".parse().expect("address")],
-        dns: Vec::new(),
-        mtu: 1420,
-        peer: PeerConfig {
-            public_key: peer.public_key,
-            preshared_key: None,
-            endpoint: peer.addr.to_string(),
-            allowed_ips: vec!["10.99.0.0/24".parse().expect("network")],
-            persistent_keepalive: None,
-        },
-    };
+        vec!["10.99.0.2/32".parse().expect("address")],
+        PeerConfig::new(
+            peer.public_key,
+            peer.addr.to_string(),
+            vec!["10.99.0.0/24".parse().expect("network")],
+        ),
+    );
+    config.mtu = 1420;
     (peer, ConnectConfig::WireGuard(config))
 }
 

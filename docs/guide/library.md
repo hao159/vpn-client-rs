@@ -2,7 +2,7 @@
 
 The `vpn_client` crate (package `vpn-client-rs`) opens VPN sessions inside your process. Each [`Session`](../../crates/vpn-client/src/session.rs) owns one tunnel and one userspace TCP/IP stack (smoltcp), so two sessions with the same tunnel addresses never share routes, sockets or ports, and nothing on the host changes: no TUN device, route or resolver setting ([ARCHITECTURE](../ARCHITECTURE.md)). Only connections you open through a session use its tunnel.
 
-Add the dependency as in [install.md](install.md#use-the-library). The API is async and runs on Tokio. Every snippet on this page is cut from an example under [`crates/vpn-client/examples/`](../../crates/vpn-client/examples/), which CI compiles (`cargo clippy --all-targets`); the run command is under each one. For the full API, build the rustdoc ([install.md](install.md#api-documentation)).
+Add the dependency as in [install.md](install.md#use-the-library). The API is async and runs on Tokio. This page describes the current source; for a release, read the page at its tag. `v0.2.0-beta.2` does not have the constructors yet ([what changed](#moving-from-020-beta2)). Unless noted, a snippet is cut from an example under [`crates/vpn-client/examples/`](../../crates/vpn-client/examples/), which CI compiles (`cargo clippy --all-targets`); the run command is under each one. For the full API, build the rustdoc ([install.md](install.md#api-documentation)).
 
 ## Connect and open a TCP stream
 
@@ -36,6 +36,69 @@ Run it: `cargo run -p vpn-client-rs --example wireguard_tcp -- <profiles-dir> <p
 
 `disconnect` shuts down the network stack, then the tunnel. Dropping a `Session` also ends it, without waiting. `VpnClient::sessions()` lists the ids of the live sessions.
 
+## Build the configuration in code
+
+A profile is one way to a `ConnectConfig`. An application that keeps its settings elsewhere builds the configuration itself. From [`config_in_code.rs`](../../crates/vpn-client/examples/config_in_code.rs):
+
+```rust
+// The constructor takes what every tunnel needs; the other fields have defaults.
+let mut peer = PeerConfig::new(
+    PublicKey::from_base64(peer_key)?,
+    endpoint,
+    vec!["0.0.0.0/0".parse()?],
+);
+peer.persistent_keepalive = Some(25);
+let mut config = WireGuardConfig::new(private_key, vec![address.parse()?], peer);
+config.dns = vec!["10.99.0.1".parse()?];
+
+let mut options = ConnectOptions::default();
+options.session.connect_timeout = Duration::from_secs(10);
+let session = VpnClient::new()
+    .connect(ConnectConfig::WireGuard(config), options)
+    .await?;
+```
+
+Run it: `cargo run -p vpn-client-rs --example config_in_code -- <private-key-file> <tunnel-address> <peer-public-key> <endpoint> <remote-addr>`.
+
+| `ConnectConfig` | Start from |
+| --- | --- |
+| `WireGuard` | `WireGuardConfig::new(private_key, addresses, PeerConfig::new(public_key, endpoint, allowed_ips))` |
+| `OpenVpn` | `OpenVpnConfig::new(remotes, ca_pem)`, then `client_cert`, or `user_auth` with `verify_x509_name`, or both |
+| `Ipsec` | `IpsecConfig::default()`, then `gateway`, `gateway_id`, `ca_pem`, `eap_identity` |
+| `L2tp` | `L2tpConfig::new(ipsec, ppp, routes)`, see [below](#l2tpipsec) |
+| `Sstp`, `AnyConnect` | their `new`, see [below](#experimental-library-adapters) |
+| `FortiSsl` | `FortiSslConfig::default()`, then `gateway`, `server_name`, `ca_pem`, `auth` |
+
+Defaults are the strict choice, and `connect` checks the whole configuration before it sends anything. Most of these types have a `validate` to check earlier. They are `#[non_exhaustive]`: a struct literal does not compile outside the library, so a later version can add a field without breaking your code.
+
+With OpenVPN, `config.redirect_gateway = true` sends every IPv4 destination of the session through the tunnel, also when the server pushes only some routes. It changes nothing for the rest of your process or the host.
+
+### Moving from 0.2.0-beta.2
+
+Struct literals of the settings types no longer compile. Create the value, then set what differs:
+
+```rust
+// Before
+let options = ConnectOptions {
+    session: SessionOptions {
+        connect_timeout: Duration::from_secs(10),
+        ..SessionOptions::default()
+    },
+};
+// After
+let mut options = ConnectOptions::default();
+options.session.connect_timeout = Duration::from_secs(10);
+```
+
+| Type | Replace the literal with |
+| --- | --- |
+| `ConnectOptions`, `SessionOptions`, `IpsecConfig`, `FortiSslConfig` | `default()`, then set the fields |
+| `ReconnectPolicy` | `ReconnectPolicy::new(max_attempts, initial_backoff, max_backoff)`, or `default()` |
+| `WireGuardConfig`, `PeerConfig`, `OpenVpnConfig` | `new(...)`, then set the fields that are not at their default |
+| `L2tpConfig` | `L2tpConfig::new(ipsec, ppp, routes)`, as before, then set `ike_version` or `local_port` |
+
+Import `SessionOptions`, `VpnError`, `CancellationToken`, `SecretString`, `IpNet`, `Ipv4Net`, `Ipv6Net` and `pki_types` from `vpn_client`, and drop the dependencies on `vpn-core`, `tokio-util`, `secrecy`, `ipnet` and `rustls-pki-types` if they were only for these.
+
 ## UDP and DNS through the tunnel
 
 From [`udp_dns.rs`](../../crates/vpn-client/examples/udp_dns.rs):
@@ -66,7 +129,7 @@ UDP and tunnel DNS are verified live for WireGuard on Linux ([PROTOCOL_MATRIX](.
 
 ## Timeouts, retries and cancellation
 
-`ConnectOptions::session` is a `vpn_core::SessionOptions` ([`session.rs`](../../crates/vpn-core/src/session.rs)):
+`ConnectOptions::session` is a `SessionOptions` ([`session.rs`](../../crates/vpn-core/src/session.rs)):
 
 | Field | Default | Meaning |
 | --- | --- | --- |
@@ -84,18 +147,11 @@ From [`session_events.rs`](../../crates/vpn-client/examples/session_events.rs):
 ```rust
 // Cancelling `cancel` ends the session, also while it is still connecting.
 let cancel = CancellationToken::new();
-let options = ConnectOptions {
-    session: SessionOptions {
-        connect_timeout: Duration::from_secs(10),
-        reconnect: ReconnectPolicy {
-            max_attempts: 5,
-            initial_backoff: Duration::from_secs(1),
-            max_backoff: Duration::from_secs(16),
-        },
-        cancel: cancel.clone(),
-        ..SessionOptions::default()
-    },
-};
+let mut options = ConnectOptions::default();
+options.session.connect_timeout = Duration::from_secs(10);
+options.session.reconnect =
+    ReconnectPolicy::new(5, Duration::from_secs(1), Duration::from_secs(16));
+options.session.cancel = cancel.clone();
 let ctrl_c = cancel.clone();
 tokio::spawn(async move {
     let _ = tokio::signal::ctrl_c().await;
@@ -213,14 +269,10 @@ tokio::spawn(async move {
     }
 });
 
-let options = ConnectOptions {
-    session: SessionOptions {
-        prompter: Some(Arc::new(prompter)),
-        // Time the user may take; it does not count against `connect_timeout`.
-        interactive_timeout: Duration::from_secs(120),
-        ..SessionOptions::default()
-    },
-};
+let mut options = ConnectOptions::default();
+options.session.prompter = Some(Arc::new(prompter));
+// Time the user may take; it does not count against `connect_timeout`.
+options.session.interactive_timeout = Duration::from_secs(120);
 let session = VpnClient::new().connect(config, options).await?;
 println!("connected {}", session.id());
 session.disconnect().await?;
@@ -290,7 +342,10 @@ advance "to be safe": a hostile server could then choose them.
 `ConnectConfig::L2tp` (feature `l2tp`) takes an `L2tpConfig`:
 
 ```rust
-let mut ipsec = IpsecConfig { gateway, gateway_id, psk: Some(IkePresharedKey::new(key)), ..Default::default() };
+let mut ipsec = IpsecConfig::default();
+ipsec.gateway = gateway;
+ipsec.gateway_id = gateway_id;
+ipsec.psk = Some(IkePresharedKey::new(key));
 ipsec.security = SecurityPolicy::STRICT
     .allow(LegacyMechanism::IkeV1)
     .allow(LegacyMechanism::IkePresharedKey)
@@ -305,7 +360,7 @@ With IKEv2 and EAP-TLS, the default, no opt-in is needed.
 
 ## Other protocols
 
-`ConnectConfig` also has `OpenVpn`, `Ipsec` and `FortiSsl` variants behind the non-default features of the same names. They are experimental and may change in any release. OpenVPN (UDP) and IKEv2/IPsec (EAP-MSCHAPv2 or EAP-TLS, UDP-encapsulated ESP) have [profile](profiles.md) and [CLI](cli.md) support and evidence against [stock Linux servers](../reports/interop-openvpn-ipsec-m7-2026-12.md) and [MikroTik RouterOS](../reports/interop-routeros-2026-12.md). The Fortinet SSL engine is library-only and has not been verified against a FortiGate. OpenVPN accepts a username and password (`UserAuth`, with or without a `ClientCert`) and tries up to eight remotes in turn. Password-only login, echo and token renewal without a client certificate passed against [stock OpenVPN 2.6.14 on Linux](../PROTOCOL_MATRIX.md#feature-matrix-openvpn). An OpenVPN configuration whose `UserAuth` has no password asks for it through `SessionOptions::prompter` on each connect attempt (`ConnectConfig::needs_prompter` says so). Read [PROTOCOL_MATRIX](../PROTOCOL_MATRIX.md) before you use them, and the rustdoc of `OpenVpnConfig`, `IpsecConfig` and `FortiSslConfig` for their fields. `vpn_client::protocols()` lists the capabilities of the compiled-in engines.
+`ConnectConfig` also has `OpenVpn`, `Ipsec` and `FortiSsl` variants behind the non-default features of the same names. They are experimental and may change in any release. OpenVPN (UDP or TCP) and IKEv2/IPsec (EAP-MSCHAPv2 or EAP-TLS, UDP-encapsulated ESP) have [profile](profiles.md) and [CLI](cli.md) support and evidence against [stock Linux servers](../reports/interop-openvpn-ipsec-m7-2026-12.md) and [MikroTik RouterOS](../reports/interop-routeros-2026-12.md). The Fortinet SSL engine is library-only and has not been verified against a FortiGate. OpenVPN accepts a username and password (`UserAuth`, with or without a `ClientCert`) and tries up to eight remotes in turn. Password-only login, echo and token renewal without a client certificate passed against [stock OpenVPN 2.6.14 on Linux](../PROTOCOL_MATRIX.md#feature-matrix-openvpn). An OpenVPN configuration whose `UserAuth` has no password asks for it through `SessionOptions::prompter` on each connect attempt (`ConnectConfig::needs_prompter` says so). Read [PROTOCOL_MATRIX](../PROTOCOL_MATRIX.md) before you use them, and the rustdoc of `OpenVpnConfig`, `IpsecConfig` and `FortiSslConfig` for their fields. `vpn_client::protocols()` lists the capabilities of the compiled-in engines.
 
 ### Certificate revocation
 
@@ -344,8 +399,9 @@ explicit trust anchors and an IPv4 route allowlist.
   to its DNS servers. An AAAA result does not change that.
   [Synthetic client fixture](../../crates/vpn-client/tests/sstp.rs).
 
-[Verified scope and omissions](../PROTOCOL_MATRIX.md#scripted-adapters-and-protected-setup).
-Neither scripted peer establishes compatibility with a real gateway.
+[PROTOCOL_MATRIX](../PROTOCOL_MATRIX.md) names the servers each adapter was tested with, and
+[what is still missing](../PROTOCOL_MATRIX.md#scripted-adapters-and-protected-setup). The synthetic fixtures above do not show compatibility
+with a real gateway.
 
 ## Errors
 
@@ -353,4 +409,4 @@ Every call returns `vpn_client::Error` ([`error.rs`](../../crates/vpn-client/src
 
 ---
 
-Checked on Linux at commit `ff62b37`: `wireguard_tcp`, `session_events` and the UDP half of `udp_dns` were run against the in-process loopback WireGuard test peer (`TestPeer`), which serves TCP and UDP echo but no DNS, so `udp_dns` was checked up to `Error: Dns(NoServers)` without a `dns` entry and `Dns(Timeout)` with one; `prompter` and `multi_session` ran offline. The DNS timings above describe the resolver as changed in a separate pull request, not this commit.
+Checked on Linux at commit `ff62b37`: `wireguard_tcp`, `session_events` and the UDP half of `udp_dns` were run against the in-process loopback WireGuard test peer (`TestPeer`), which serves TCP and UDP echo but no DNS, so `udp_dns` was checked up to `Error: Dns(NoServers)` without a `dns` entry and `Dns(Timeout)` with one; `prompter` and `multi_session` ran offline. `config_in_code` ran against the same peer at commit `86a55d8`. The DNS timings above describe the resolver as changed in a separate pull request, not this commit.

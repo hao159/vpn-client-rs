@@ -329,6 +329,7 @@ struct Importer {
     auth_user_pass: Option<(usize, Option<Source>)>,
     reneg_sec: Option<u32>,
     mtu: Option<u16>,
+    redirect_gateway: bool,
     /// Names listed by `ignore-unknown-option`.
     ignore_unknown: HashSet<String>,
     warnings: Vec<String>,
@@ -379,8 +380,8 @@ fn refusal(name: &str) -> Option<&'static str> {
         }
         "ifconfig" | "ifconfig-ipv6" | "route-gateway" | "peer-id" | "auth-token"
         | "auth-token-user" | "ifconfig-push" => "may only be pushed by the server",
-        "redirect-gateway" | "route" | "route-ipv6" | "dhcp-option" | "pull-filter"
-        | "route-nopull" | "block-outside-dns" => {
+        "route" | "route-ipv6" | "dhcp-option" | "pull-filter" | "route-nopull"
+        | "block-outside-dns" => {
             "is not supported: routes and DNS servers come only from the server's push and the profile, and the client never changes the host's"
         }
         _ => return None,
@@ -667,6 +668,30 @@ impl Importer {
                         "needs a number of bytes from 576 to 9000",
                     )),
                 }
+            }
+            "redirect-gateway" => {
+                // Only the session's own traffic is concerned: `def1`, `local`, the
+                // `bypass-` flags and `block-local` are about routes of a host.
+                for flag in &args {
+                    match flag.as_str() {
+                        "def1" | "local" | "autolocal" | "bypass-dhcp" | "bypass-dns"
+                        | "block-local" => {}
+                        "ipv6" => self.warn(
+                            line,
+                            "`redirect-gateway ipv6`: the tunnel carries only IPv4; IPv6 destinations stay unreachable",
+                        ),
+                        "!ipv4" => {
+                            return Err(refused(
+                                line,
+                                name,
+                                "with `!ipv4` is not supported: the tunnel carries only IPv4",
+                            ));
+                        }
+                        _ => return Err(refused(line, name, "has an unknown flag")),
+                    }
+                }
+                self.redirect_gateway = true;
+                Ok(())
             }
             "tls-version-min" => {
                 // The client negotiates TLS 1.2 or 1.3, never below.
@@ -958,6 +983,7 @@ impl Importer {
             tls_auth_digest,
             reneg_sec: self.reneg_sec,
             mtu: self.mtu,
+            redirect_gateway: self.redirect_gateway,
             allow_legacy: Vec::new(),
             user_auth,
         };

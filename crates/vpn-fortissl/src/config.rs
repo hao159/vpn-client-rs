@@ -139,7 +139,10 @@ impl ClientCertificate {
 ///
 /// Experimental: IPv4 only, TLS only (no DTLS), and tested only against an in-repo
 /// fixture; see ADR 0008.
+///
+/// Start from [`FortiSslConfig::default`] and set fields; later versions may add some.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct FortiSslConfig {
     /// Portal address.
     pub gateway: Gateway,
