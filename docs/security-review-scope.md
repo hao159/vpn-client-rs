@@ -1,6 +1,6 @@
 # Security review scope
 
-This is the starting packet for a human security reviewer of the current beta, 0.2.0-beta.2. Each area below was reviewed by AI agents on 2026-12-09, with the areas from E on added on the dates in their headings; no human has reviewed it yet. The agents verified every finding against the source or a test, and the fixes listed here landed with regression tests. Mitigations, their tests and the known limits are in [SECURITY_MODEL.md](SECURITY_MODEL.md); this file does not repeat them.
+This is the starting packet for a human security reviewer of the current beta, 0.2.0-beta.3. Each area below was reviewed by AI agents on 2026-12-09, with the areas from E on added on the dates in their headings; no human has reviewed it yet. The agents verified every finding against the source or a test, and the fixes listed here landed with regression tests. Mitigations, their tests and the known limits are in [SECURITY_MODEL.md](SECURITY_MODEL.md); this file does not repeat them.
 
 ## Threat model in brief
 

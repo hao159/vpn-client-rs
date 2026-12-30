@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.0-beta.3] - 2026-12-30
+
+Configuration types can now grow without breaking an application. This needs one change in code that builds them in a struct literal: see "Changed".
+
 ### Added
 
 - `vpn-client` connects SSTP and L2TP/IPsec profiles. Its cargo features `sstp` and `l2tp` are on by default.
@@ -206,7 +210,8 @@ First release. WireGuard is the default feature of `vpn-client-rs` and carries t
 - `vpn-cli`: an import refusal never quotes an unrecognized directive made only of hex digits, which could be a line of a static key pasted without its header.
 - `vpn-cli`: `profiles import` checks an existing profiles directory's owner and mode with the rule and message the profile loader uses, and refuses before writing, instead of reporting success for a profile that `connect` then refuses.
 
-[Unreleased]: https://github.com/hao159/vpn-client-rs/compare/v0.2.0-beta.2...HEAD
+[Unreleased]: https://github.com/hao159/vpn-client-rs/compare/v0.2.0-beta.3...HEAD
+[0.2.0-beta.3]: https://github.com/hao159/vpn-client-rs/compare/v0.2.0-beta.2...v0.2.0-beta.3
 [0.2.0-beta.2]: https://github.com/hao159/vpn-client-rs/compare/v0.2.0-beta.1...v0.2.0-beta.2
 [0.2.0-beta.1]: https://github.com/hao159/vpn-client-rs/compare/v0.1.0...v0.2.0-beta.1
 [0.1.0]: https://github.com/hao159/vpn-client-rs/releases/tag/v0.1.0
