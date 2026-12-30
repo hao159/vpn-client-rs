@@ -10,7 +10,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - `vpn-client` connects SSTP and L2TP/IPsec profiles. Its cargo features `sstp` and `l2tp` are on by default.
 - `SstpConfig::endpoint`.
+- OpenVPN: `redirect_gateway`, in `OpenVpnConfig` and as a profile field, sends every IPv4 destination of the session through the tunnel also when the server does not push it. `profiles import` accepts `redirect-gateway` in a `.ovpn` file, which it refused before.
+- Constructors: `OpenVpnConfig::new`, `WireGuardConfig::new`, `PeerConfig::new` and `ReconnectPolicy::new`.
+- `vpn_client` re-exports every type its configuration and session calls need: `SessionOptions`, `VpnError`, `CancellationToken`, `SecretString`, `IpNet`, `Ipv4Net`, `Ipv6Net` and, with `ipsec` or `sstp`, `pki_types`. An application no longer adds `vpn-core`, `tokio-util`, `secrecy`, `ipnet` or `rustls-pki-types` for them.
 - OpenVPN: a full tunnel. When the server pushes `redirect-gateway`, every IPv4 destination of the session goes through the tunnel; before, the connect was refused. The host's routes do not change, and IPv6 destinations stay unreachable ([ADR 0006 amendment](docs/adr/0006-openvpn-rust-native.md#amendment-2026-12-28-full-tunnel)).
+
+### Changed
+
+- **Breaking** for code that builds these in a struct literal: `ConnectOptions`, `SessionOptions`, `ReconnectPolicy`, `WireGuardConfig`, `PeerConfig`, `OpenVpnConfig`, `IpsecConfig`, `L2tpConfig` and `FortiSslConfig` are `#[non_exhaustive]`. Start from `new` or `default` and set the fields; `..Default::default()` no longer compiles either. Later versions can then add a setting without breaking anyone. The [library guide](docs/guide/library.md#moving-from-020-beta2) shows the change for each type. Profiles and the CLI are not affected.
 
 ### Fixed
 

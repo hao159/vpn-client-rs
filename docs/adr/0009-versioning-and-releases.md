@@ -97,3 +97,11 @@ The table now classifies the features added after this ADR. `sstp` and `anyconne
 `0.2.0-beta.1` is the first pre-release. A version `X.Y.Z-beta.N` carries no API promise for any feature: anything may change before `X.Y.Z`. It follows the same release process, and its GitHub Release is marked as a pre-release. It names on its first line that no independent audit has taken place, for as long as that is so.
 
 The `l2tp` feature, added after `0.1.0`, belongs to the experimental row of the table.
+
+## Amendment, 2026-12-30: configuration types can grow
+
+The project is mainly a library, and each new setting broke code that built the configuration in a struct literal. Before 0.2.0 the types that carry settings became `#[non_exhaustive]`: `ConnectOptions`, `SessionOptions`, `ReconnectPolicy`, `RecoveryPolicy` (already), `WireGuardConfig`, `PeerConfig`, `OpenVpnConfig`, `IpsecConfig`, `L2tpConfig` and `FortiSslConfig`.
+
+- Such a type has a `Default`, or a `new` that takes what has no sensible default. Its fields stay public, and a caller sets them after that. A builder would repeat every field for no gain.
+- A new field has a default that keeps the old behaviour. Adding one is then not a breaking change.
+- Small types with a fixed meaning stay plain structs, such as `UserAuth`, `ClientCert` and the gateway names. So do `TunnelConfig` and `Capabilities`, which the library hands out and an application only reads; an application should not take them apart with an exhaustive pattern.

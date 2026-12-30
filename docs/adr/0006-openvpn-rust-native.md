@@ -102,7 +102,15 @@ Data keys are renegotiated at 7/8 of 2^36 AES blocks and packets and never used 
 
 A pushed `redirect-gateway` was refused, because only pushed routes reached the tunnel and all other traffic would have been lost without an error. It now adds the route `0.0.0.0/0` to the session.
 
-- It needs no opt-in. The server could already push any route, also `route 0.0.0.0 0.0.0.0`, and only traffic that the application sends through the session is concerned. The host's routes, DNS and other programs are not.
+- When the server pushes it, it needs no opt-in. The server could already push any route, also `route 0.0.0.0 0.0.0.0`, and only traffic that the application sends through the session is concerned. The host's routes, DNS and other programs are not.
 - Nothing goes around the tunnel. The flags about a host (`def1`, `local`, `bypass-dhcp`, `block-local` and so on) mean nothing here, and a `route ... net_gateway` that a stock client sends outside goes through the tunnel.
 - `!ipv4` leaves the default route out. `ipv6` is ignored, because the tunnel carries only IPv4; an IPv6 destination fails.
 - As with other routes, a reconnect that changes between split and full ends the session unless it accepts a new configuration.
+
+## Amendment, 2026-12-30: full tunnel asked for by the client
+
+A `.ovpn` file with `redirect-gateway` was refused, although many files have the line. `OpenVpnConfig::redirect_gateway`, the profile field of the same name and the importer now accept it.
+
+- It adds the same route `0.0.0.0/0` as the pushed option, once, whoever asks for it. It is off by default.
+- The client's own setting wins over a pushed `redirect-gateway !ipv4`. In a file, `!ipv4` is refused, because the tunnel carries only IPv4, and an unknown flag is refused too. `ipv6` is ignored with a warning.
+- A file from someone else can turn it on. That gives the server nothing new: it could push the same route.

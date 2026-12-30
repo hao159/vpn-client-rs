@@ -1,13 +1,13 @@
 # vpn-client-rs guide
 
-How to build, configure and run vpn-client-rs, and how to use it as a library. The project is experimental and unreleased; what is verified, and against which servers, is in [PROTOCOL_MATRIX](../PROTOCOL_MATRIX.md).
+How to build, configure and run vpn-client-rs, and how to use it as a library. The project is experimental, and its current release is a beta; what is verified, and against which servers, is in [PROTOCOL_MATRIX](../PROTOCOL_MATRIX.md).
 
 | Page | For |
 | --- | --- |
 | [install.md](install.md) | Toolchain, building the CLI, the library as a git dependency, feature flags and their stability |
 | [profiles.md](profiles.md) | The WireGuard, OpenVPN, IPsec and SSTP profile formats, file-permission rules on each OS, refusal messages |
 | [cli.md](cli.md) | Every `vpn-client` subcommand and flag, exit codes, `status --json`, the per-user daemon, `proxy` safety |
-| [library.md](library.md) | Connecting from Rust: TCP, UDP, DNS, events, rebinding, interactive authentication, timeouts, many sessions |
+| [library.md](library.md) | Connecting from Rust: a configuration from a profile or in code, TCP, UDP, DNS, events, rebinding, interactive authentication, timeouts, many sessions |
 | [troubleshooting.md](troubleshooting.md) | Handshake timeouts, permission refusals, DNS, MTU, daemon problems, collecting logs safely |
 
 To try a real macOS, Windows or Linux machine, with network changes and sleep: [test-on-a-real-machine.md](test-on-a-real-machine.md).
