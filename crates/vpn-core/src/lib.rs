@@ -29,8 +29,8 @@ pub use error::{Result, VpnError};
 pub use mock::{MockBehavior, MockEngine, MockPeers};
 pub use packet::{
     DEFAULT_PACKET_CAPACITY, EnginePackets, MAX_IP_PACKET, NetstackPackets, REPLAY_WINDOW,
-    ReplayWindow, inbound_allowed, ipv4_destination, ipv4_source, is_plausible_ip_packet,
-    is_transient_udp_error, outbound_allowed, packet_channel, sanitize_text,
+    ReplayWindow, inbound_allowed, ip_destination, ip_source, is_plausible_ip_packet,
+    is_transient_udp_error, is_tunnel_unicast_v6, outbound_allowed, packet_channel, sanitize_text,
 };
 pub use prompt::{
     ChannelPrompter, OtpMode, PendingPrompt, PromptAnswer, PromptAnswers, PromptId, PromptRequest,

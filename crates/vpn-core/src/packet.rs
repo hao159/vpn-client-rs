@@ -1,6 +1,6 @@
 //! Bounded packet channel between an engine and a network stack.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -121,38 +121,65 @@ impl ReplayWindow {
     }
 }
 
-/// IPv4 source address of an inner packet; `None` for anything but IPv4. IPv6 inner
-/// traffic is not carried by the userspace engines.
-pub fn ipv4_source(packet: &[u8]) -> Option<IpAddr> {
-    ipv4_field(packet, 12)
+/// Source address of an IPv4 or IPv6 packet; `None` when the header is cut short.
+pub fn ip_source(packet: &[u8]) -> Option<IpAddr> {
+    address(packet, 12, 8)
 }
 
-/// IPv4 destination address of an inner packet; `None` for anything but IPv4.
-pub fn ipv4_destination(packet: &[u8]) -> Option<IpAddr> {
-    ipv4_field(packet, 16)
+/// Destination address of an IPv4 or IPv6 packet; `None` when the header is cut short.
+pub fn ip_destination(packet: &[u8]) -> Option<IpAddr> {
+    address(packet, 16, 24)
 }
 
-fn ipv4_field(packet: &[u8], at: usize) -> Option<IpAddr> {
-    if packet.first()? >> 4 != 4 || packet.len() < 20 {
-        return None;
+/// The IPv4 address at `v4` or the IPv6 address at `v6`, by the packet's version.
+fn address(packet: &[u8], v4: usize, v6: usize) -> Option<IpAddr> {
+    match packet.first()? >> 4 {
+        4 if packet.len() >= 20 => {
+            let b: [u8; 4] = packet[v4..v4 + 4].try_into().ok()?;
+            Some(IpAddr::from(b))
+        }
+        6 if packet.len() >= 40 => {
+            let b: [u8; 16] = packet[v6..v6 + 16].try_into().ok()?;
+            Some(IpAddr::from(b))
+        }
+        _ => None,
     }
-    let b: [u8; 4] = packet[at..at + 4].try_into().ok()?;
-    Some(IpAddr::from(b))
+}
+
+/// Whether `ip` can name one host inside a tunnel. Refused: the unspecified and loopback
+/// addresses, multicast, link-local addresses (a tunnel has no neighbours) and
+/// IPv4-mapped ones, which would carry an IPv4 address past the IPv4 routes.
+pub fn is_tunnel_unicast_v6(ip: Ipv6Addr) -> bool {
+    !(ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_multicast()
+        || ip.is_unicast_link_local()
+        || ip.to_ipv4_mapped().is_some())
+}
+
+/// The other end of an inner packet: routed into the tunnel and, for IPv6, a host.
+fn remote_allowed(remote: IpAddr, routes: &[IpNet]) -> bool {
+    let host = match remote {
+        IpAddr::V4(_) => true,
+        IpAddr::V6(ip) => is_tunnel_unicast_v6(ip),
+    };
+    host && routes.iter().any(|n| n.contains(&remote))
 }
 
 /// An inner packet from the tunnel may reach the netstack: plausible, from a routed
-/// source, addressed to `local`.
-pub fn inbound_allowed(packet: &[u8], mtu: usize, routes: &[IpNet], local: IpAddr) -> bool {
+/// source, addressed to one of the tunnel's own addresses `local`.
+pub fn inbound_allowed(packet: &[u8], mtu: usize, routes: &[IpNet], local: &[IpAddr]) -> bool {
     is_plausible_ip_packet(packet, mtu)
-        && ipv4_source(packet).is_some_and(|src| routes.iter().any(|n| n.contains(&src)))
-        && ipv4_destination(packet) == Some(local)
+        && ip_source(packet).is_some_and(|src| remote_allowed(src, routes))
+        && ip_destination(packet).is_some_and(|dst| local.contains(&dst))
 }
 
-/// A netstack packet may enter the tunnel: plausible and routed into it. Anything else is
-/// never encrypted.
-pub fn outbound_allowed(packet: &[u8], mtu: usize, routes: &[IpNet]) -> bool {
+/// A netstack packet may enter the tunnel: plausible, from one of the tunnel's own
+/// addresses `local` and routed into it. Anything else is never encrypted.
+pub fn outbound_allowed(packet: &[u8], mtu: usize, routes: &[IpNet], local: &[IpAddr]) -> bool {
     is_plausible_ip_packet(packet, mtu)
-        && ipv4_destination(packet).is_some_and(|dst| routes.iter().any(|n| n.contains(&dst)))
+        && ip_destination(packet).is_some_and(|dst| remote_allowed(dst, routes))
+        && ip_source(packet).is_some_and(|src| local.contains(&src))
 }
 
 /// Whether a UDP socket error is one that ICMP or a passing local condition can cause. A
@@ -298,36 +325,120 @@ mod tests {
         assert!(unbounded.check(9, t + Duration::from_secs(3600)));
     }
 
+    fn ip_packet(src: &str, dst: &str) -> Vec<u8> {
+        let (src, dst): (IpAddr, IpAddr) = (src.parse().unwrap(), dst.parse().unwrap());
+        match (src, dst) {
+            (IpAddr::V4(s), IpAddr::V4(d)) => {
+                let mut p = packet(4, 28);
+                p[12..16].copy_from_slice(&s.octets());
+                p[16..20].copy_from_slice(&d.octets());
+                p
+            }
+            (IpAddr::V6(s), IpAddr::V6(d)) => {
+                let mut p = packet(6, 48);
+                p[8..24].copy_from_slice(&s.octets());
+                p[24..40].copy_from_slice(&d.octets());
+                p
+            }
+            _ => unreachable!("one family per packet"),
+        }
+    }
+
     #[test]
-    fn inner_addresses_and_filters() {
-        let mut p = vec![0x45u8; 28];
-        p[12..16].copy_from_slice(&[10, 209, 0, 1]);
-        p[16..20].copy_from_slice(&[10, 209, 0, 2]);
-        assert_eq!(ipv4_source(&p), Some(IpAddr::from([10, 209, 0, 1])));
-        assert_eq!(ipv4_destination(&p), Some(IpAddr::from([10, 209, 0, 2])));
-        assert_eq!(ipv4_destination(&p[..19]), None);
-        let mut v6 = vec![0u8; 40];
-        v6[0] = 0x60;
-        assert_eq!(ipv4_destination(&v6), None);
-        let routes: Vec<IpNet> = vec!["10.209.0.1/32".parse().unwrap()];
-        let local = IpAddr::from([10, 209, 0, 2]);
-        assert!(inbound_allowed(&p, 1400, &routes, local));
-        assert!(!inbound_allowed(
-            &p,
-            1400,
-            &routes,
-            IpAddr::from([10, 209, 0, 3])
-        ));
-        assert!(
-            !inbound_allowed(&p, 20, &routes, local),
-            "longer than the MTU"
-        );
-        assert!(
-            !outbound_allowed(&p, 1400, &routes),
-            "destination not routed"
-        );
-        p.swap(15, 19);
-        assert!(outbound_allowed(&p, 1400, &routes));
+    fn inner_addresses_need_a_whole_header() {
+        for (src, dst, header) in [("10.209.0.1", "10.209.0.2", 20), ("fd00::1", "fd00::2", 40)] {
+            let p = ip_packet(src, dst);
+            assert_eq!(ip_source(&p), Some(src.parse().unwrap()));
+            assert_eq!(ip_destination(&p), Some(dst.parse().unwrap()));
+            assert_eq!(ip_source(&p[..header - 1]), None);
+            assert_eq!(ip_destination(&p[..header - 1]), None);
+        }
+        assert_eq!(ip_source(&[]), None);
+        assert_eq!(ip_destination(&packet(5, 60)), None);
+    }
+
+    #[test]
+    fn filters_hold_for_both_families_in_both_directions() {
+        let routes: Vec<IpNet> = ["10.209.0.1/32", "fd00:1::/64"]
+            .map(|n| n.parse().unwrap())
+            .to_vec();
+        let local: Vec<IpAddr> = ["10.209.0.2", "fd00:2::2"]
+            .map(|a| a.parse().unwrap())
+            .to_vec();
+        for (remote, own, allowed) in [
+            ("10.209.0.1", "10.209.0.2", true),
+            ("10.209.0.9", "10.209.0.2", false),
+            ("10.209.0.1", "10.209.0.3", false),
+            ("fd00:1::1", "fd00:2::2", true),
+            ("fd00:3::1", "fd00:2::2", false),
+            ("fd00:1::1", "fd00:2::3", false),
+        ] {
+            let inbound = ip_packet(remote, own);
+            let outbound = ip_packet(own, remote);
+            assert_eq!(
+                inbound_allowed(&inbound, 1400, &routes, &local),
+                allowed,
+                "{remote} to {own}"
+            );
+            assert_eq!(
+                outbound_allowed(&outbound, 1400, &routes, &local),
+                allowed,
+                "{own} to {remote}"
+            );
+            let short = inbound.len() - 1;
+            assert!(!inbound_allowed(&inbound, short, &routes, &local), "MTU");
+            assert!(!outbound_allowed(&outbound, short, &routes, &local), "MTU");
+        }
+    }
+
+    #[test]
+    fn a_full_ipv6_route_admits_only_hosts() {
+        let routes: Vec<IpNet> = vec!["::/0".parse().unwrap()];
+        let local: Vec<IpAddr> = vec!["fd00:2::2".parse().unwrap()];
+        for (remote, allowed) in [
+            ("2001:db8::1", true),
+            ("::", false),
+            ("::1", false),
+            ("ff02::1", false),
+            ("fe80::1", false),
+            ("::ffff:10.0.0.1", false),
+        ] {
+            let inbound = ip_packet(remote, "fd00:2::2");
+            let outbound = ip_packet("fd00:2::2", remote);
+            assert_eq!(
+                inbound_allowed(&inbound, 1400, &routes, &local),
+                allowed,
+                "{remote}"
+            );
+            assert_eq!(
+                outbound_allowed(&outbound, 1400, &routes, &local),
+                allowed,
+                "{remote}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_tunnel_with_only_ipv4_refuses_ipv6() {
+        let routes: Vec<IpNet> = vec!["0.0.0.0/0".parse().unwrap()];
+        let local = [IpAddr::from([10, 209, 0, 2])];
+        for (src, dst) in [
+            ("2001:db8::1", "fd00:2::2"),
+            ("::ffff:10.0.0.1", "::ffff:10.209.0.2"),
+        ] {
+            assert!(!inbound_allowed(
+                &ip_packet(src, dst),
+                1400,
+                &routes,
+                &local
+            ));
+            assert!(!outbound_allowed(
+                &ip_packet(dst, src),
+                1400,
+                &routes,
+                &local
+            ));
+        }
     }
 
     #[test]

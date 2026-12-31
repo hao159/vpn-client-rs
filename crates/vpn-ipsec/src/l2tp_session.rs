@@ -42,7 +42,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use vpn_core::{
     EnginePackets, LegacyMechanism, LegacyReporter, NetstackPackets, TunnelConfig, VpnError,
-    inbound_allowed, ipv4_source, outbound_allowed,
+    inbound_allowed, outbound_allowed,
 };
 use vpn_l2tp::{
     EapTlsPolicy, EspTransport, Ids, Incoming, Phase, PppAuth, PppError, PppFrame, PppLink,
@@ -688,7 +688,7 @@ impl Data {
     /// Hands one inbound IPv4 packet to the netstack, if the policy admits it. A full
     /// channel drops it; a closed one ends the session.
     fn deliver(&mut self, ip: &[u8], netstack: &EnginePackets) -> Option<Stop> {
-        if !inbound_allowed(ip, self.mtu, &self.routes, self.local) {
+        if !inbound_allowed(ip, self.mtu, &self.routes, &[self.local]) {
             self.dropped_in += 1;
             return None;
         }
@@ -704,7 +704,7 @@ impl Data {
 
     /// Frames one netstack packet as PPP, if the policy admits it.
     fn outbound(&mut self, ip: &[u8]) -> Result<(), VpnError> {
-        if !outbound_allowed(ip, self.mtu, &self.routes) || ipv4_source(ip) != Some(self.local) {
+        if !outbound_allowed(ip, self.mtu, &self.routes, &[self.local]) {
             self.dropped_out += 1;
             return Ok(());
         }

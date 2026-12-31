@@ -35,6 +35,8 @@ struct Behavior {
     silent_after_push: bool,
     /// Never answer at all.
     mute: bool,
+    /// Before each echo, send it with a destination that is not the client's address.
+    misaddress: bool,
     /// Send a second PUSH_REPLY after the first data packet.
     repeat_push: bool,
     /// Start a renegotiation after the first data packet, and send on its key as soon
@@ -140,6 +142,12 @@ async fn spawn_test_server_at(
                             o.data_key_ids.push(crate::wire::split_header(d[0]).1);
                         }
                         swap_addresses(&mut p);
+                        if behavior.misaddress {
+                            let mut other = p.clone();
+                            other[19] ^= 5;
+                            dc.seal(&other, &mut out).unwrap();
+                            socket.send_to(&out, from).await.unwrap();
+                        }
                         dc.seal(&p, &mut out).unwrap();
                         socket.send_to(&out, from).await.unwrap();
                         if behavior.repeat_push && !repeated {
@@ -543,23 +551,28 @@ async fn a_lost_tunnel_notifies_the_server() {
 }
 
 /// Inbound packets need a routed source and our address as destination; outbound
-/// packets need a routed destination. Others are dropped, never delivered or sent.
+/// packets need a routed destination and our address as source. Others are dropped, never
+/// delivered or sent.
 #[tokio::test]
 async fn inbound_and_outbound_filters() {
     let pki = Pki::new();
-    let (addr, obs) = spawn_server(&pki, PUSH_REPLY.into(), Behavior::default()).await;
+    let behavior = Behavior {
+        misaddress: true,
+        ..Behavior::default()
+    };
+    let (addr, obs) = spawn_server(&pki, PUSH_REPLY.into(), behavior).await;
     let (ctx, cancel, _events) = ctx(Duration::from_secs(10));
     let mut t = engine(&pki, addr).connect(ctx).await.unwrap();
-    // The server echoes with swapped addresses. ME -> .9 comes back as .9 -> ME
-    // (accepted); .7 -> SERVER comes back as SERVER -> .7, not addressed to us (dropped).
+    // A source that is not ours never leaves. ME -> .9 comes back twice: from .9 to .7
+    // (dropped) and from .9 to ME (accepted).
     t.packets
         .tx
-        .send(ip(ME, [10, 208, 0, 9], 40).into())
+        .send(ip([10, 208, 0, 7], SERVER, 40).into())
         .await
         .unwrap();
     t.packets
         .tx
-        .send(ip([10, 208, 0, 7], SERVER, 40).into())
+        .send(ip(ME, [10, 208, 0, 9], 40).into())
         .await
         .unwrap();
     let first = tokio::time::timeout(Duration::from_secs(5), t.packets.rx.recv())
@@ -573,7 +586,10 @@ async fn inbound_and_outbound_filters() {
             .is_err(),
         "packet not addressed to us was delivered"
     );
-    assert_eq!(obs.lock().unwrap().data_packets.len(), 2);
+    assert_eq!(
+        obs.lock().unwrap().data_packets,
+        [ip(ME, [10, 208, 0, 9], 40)]
+    );
     cancel.cancel();
     t.driver.await.unwrap().unwrap();
 }

@@ -345,7 +345,7 @@ async fn run(
                 }
                 packet = packets.from_netstack.recv() => {
                     let Some(packet) = packet else { break 'active };
-                    if check_ip(&packet, mtu, local, 12).is_err() || !outbound_allowed(&packet, mtu, &config.routes) {
+                    if check_ip(&packet, mtu, local, 12).is_err() || !outbound_allowed(&packet, mtu, &config.routes, &[local.into()]) {
                         drops.add(Direction::Outbound);
                         continue;
                     }
@@ -366,7 +366,7 @@ async fn run(
             }
             Inbound::Data(IP, ip) => {
                 if check_ip(ip, mtu, local, 16).is_err()
-                    || !inbound_allowed(ip, mtu, &config.routes, local.into())
+                    || !inbound_allowed(ip, mtu, &config.routes, &[local.into()])
                 {
                     drops.add(Direction::Inbound);
                     continue;

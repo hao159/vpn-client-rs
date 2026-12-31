@@ -1,38 +1,15 @@
 //! Crypto-key routing checks on inner IP packets.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
 
 use ipnet::IpNet;
 
-/// Reads the IPv4 address at `v4` or the IPv6 address at `v6` after a length check.
-fn addr_at(
-    packet: &[u8],
-    v4: std::ops::Range<usize>,
-    v6: std::ops::Range<usize>,
-) -> Option<IpAddr> {
-    match packet.first()? >> 4 {
-        4 if packet.len() >= 20 => {
-            let b: [u8; 4] = packet[v4].try_into().ok()?;
-            Some(IpAddr::V4(Ipv4Addr::from(b)))
-        }
-        6 if packet.len() >= 40 => {
-            let b: [u8; 16] = packet[v6].try_into().ok()?;
-            Some(IpAddr::V6(Ipv6Addr::from(b)))
-        }
-        _ => None,
-    }
-}
-
 /// Source address of an IPv4 or IPv6 packet.
 #[cfg(any(test, feature = "testing"))]
-pub(crate) fn inner_src(packet: &[u8]) -> Option<IpAddr> {
-    addr_at(packet, 12..16, 8..24)
-}
+pub(crate) use vpn_core::ip_source as inner_src;
 
 /// Destination address of an IPv4 or IPv6 packet.
-pub(crate) fn inner_dst(packet: &[u8]) -> Option<IpAddr> {
-    addr_at(packet, 16..20, 24..40)
-}
+pub(crate) use vpn_core::ip_destination as inner_dst;
 
 /// True when `ip` is inside one of `nets`.
 pub(crate) fn allowed(nets: &[IpNet], ip: IpAddr) -> bool {
@@ -54,6 +31,8 @@ pub(crate) fn outbound_allowed(nets: &[IpNet], mtu: usize, packet: &[u8]) -> boo
 
 #[cfg(test)]
 mod tests {
+    use std::net::Ipv6Addr;
+
     use super::*;
 
     fn v4_packet() -> Vec<u8> {

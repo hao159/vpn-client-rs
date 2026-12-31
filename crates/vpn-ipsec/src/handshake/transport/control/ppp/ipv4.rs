@@ -8,7 +8,7 @@ use smoltcp::wire::{IpAddress, IpProtocol, Ipv4Packet, TcpPacket, UdpPacket};
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 use tokio::time::Instant;
-use vpn_core::{VpnError, inbound_allowed, ipv4_source, outbound_allowed};
+use vpn_core::{VpnError, inbound_allowed, outbound_allowed};
 use vpn_l2tp::{Incoming, Phase, ProtectedError};
 use zeroize::Zeroizing;
 
@@ -107,10 +107,7 @@ impl PointToPoint<'_> {
         if self.control.phase() != Phase::Ppp {
             return Err(VpnError::SessionClosed);
         }
-        if !outbound_allowed(ip, self.mtu, &self.route)
-            || ipv4_source(ip) != Some(self.local)
-            || !valid(ip)
-        {
+        if !outbound_allowed(ip, self.mtu, &self.route, &[self.local]) || !valid(ip) {
             return Ok(None);
         }
         self.charge()?;
@@ -140,7 +137,7 @@ impl PointToPoint<'_> {
                     self.cancel();
                     return Err(VpnError::Unsupported("non-IPv4 PPP after IPCP"));
                 };
-                if !inbound_allowed(ip, self.mtu, &self.route, self.local) || !valid(ip) {
+                if !inbound_allowed(ip, self.mtu, &self.route, &[self.local]) || !valid(ip) {
                     return Ok(Received::Dropped);
                 }
                 self.charge()?;

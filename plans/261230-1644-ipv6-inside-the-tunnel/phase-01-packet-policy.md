@@ -1,7 +1,7 @@
 ---
 phase: 1
 title: "Packet policy for two address families"
-status: pending
+status: completed
 priority: P1
 dependencies: []
 ---
@@ -39,3 +39,9 @@ The checks every engine shares let an IPv6 packet pass under the same rules as a
 ## Risk
 
 This code decides what leaves the tunnel in seven engines. Land it alone, as its own PR, with no behaviour change for users.
+
+## Outcome
+
+- `outbound_allowed` checks the source as well, so a packet with a foreign source is dropped in both directions. One OpenVPN test sent such a packet to provoke a wrong answer; its test server now sends the wrong answer itself.
+- The IPv4-only engines hold their routes as `Ipv4Net`, so the type rules an IPv6 route out; one shared test covers the refusal instead of one per engine.
+- Moved to phase 2, where they are first used: the minimum-MTU rule and the test that a reconnect with another IPv6 address ends the session. The reconnect compares the whole `TunnelConfig`, so it needs no code.

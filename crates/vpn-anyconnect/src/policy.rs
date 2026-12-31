@@ -1,6 +1,6 @@
 //! Dual-stack split tunnel policy. No routes are installed on the host.
 
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::IpAddr;
 
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use vpn_core::{Direction, TunnelConfig, VpnError};
@@ -110,31 +110,23 @@ pub(crate) fn tunnel(
     })
 }
 
-// The shared vpn-core filters currently read IPv4 only. An IPv6 record
-// must use the exact negotiated address and an authorized unicast peer.
+/// An IPv6 record must hold one whole packet between two different hosts and pass the
+/// filters every engine shares.
 pub(crate) fn allowed6(packet: &[u8], cfg: &TunnelConfig, direction: Direction) -> bool {
-    if packet.len() > usize::from(cfg.mtu) || crate::check_ipv6(packet).is_err() {
-        return false;
-    }
-    let (local, remote) = match direction {
-        Direction::Inbound => (24, 8),
-        Direction::Outbound => (8, 24),
+    let filter = match direction {
+        Direction::Inbound => vpn_core::inbound_allowed,
+        Direction::Outbound => vpn_core::outbound_allowed,
     };
-    let addr = |start: usize| {
-        let mut octets = [0; 16];
-        octets.copy_from_slice(&packet[start..start + 16]);
-        Ipv6Addr::from(octets)
-    };
-    let local = addr(local);
-    let remote = addr(remote);
-    local != remote
-        && crate::metadata::usable6(remote)
-        && cfg.addresses.iter().any(|n| n.addr() == local)
-        && cfg.routes.iter().any(|n| n.contains(&IpAddr::V6(remote)))
+    let local: Vec<IpAddr> = cfg.addresses.iter().map(IpNet::addr).collect();
+    crate::check_ipv6(packet).is_ok()
+        && vpn_core::ip_source(packet) != vpn_core::ip_destination(packet)
+        && filter(packet, usize::from(cfg.mtu), &cfg.routes, &local)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::net::Ipv6Addr;
+
     use super::*;
 
     fn lease() -> Parameters {

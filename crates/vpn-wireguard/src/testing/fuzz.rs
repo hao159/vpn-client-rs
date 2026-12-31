@@ -31,12 +31,16 @@ fn routes() -> &'static [IpNet] {
         vec![
             IpNet::new(IpAddr::V4(Ipv4Addr::new(10, 209, 0, 1)), 32).expect("valid prefix"),
             IpNet::new(IpAddr::V4(Ipv4Addr::new(10, 99, 0, 0)), 24).expect("valid prefix"),
+            IpNet::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0).expect("valid prefix"),
         ]
     })
 }
 
-/// Local tunnel address for the shared inbound check.
-const LOCAL: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 209, 0, 2));
+/// Local tunnel addresses for the shared packet checks.
+const LOCAL: [IpAddr; 2] = [
+    IpAddr::V4(Ipv4Addr::new(10, 209, 0, 2)),
+    IpAddr::V6(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1)),
+];
 /// MTU for the shared packet checks.
 const SHARED_MTU: usize = 1400;
 
@@ -56,8 +60,8 @@ pub fn wireguard_filter(data: &[u8]) {
 /// the inbound and outbound route filters with a fixed tunnel.
 pub fn ip_packet_filters(data: &[u8]) {
     let _ = vpn_core::is_plausible_ip_packet(data, SHARED_MTU);
-    let _ = vpn_core::inbound_allowed(data, SHARED_MTU, routes(), LOCAL);
-    let _ = vpn_core::outbound_allowed(data, SHARED_MTU, routes());
+    let _ = vpn_core::inbound_allowed(data, SHARED_MTU, routes(), &LOCAL);
+    let _ = vpn_core::outbound_allowed(data, SHARED_MTU, routes(), &LOCAL);
 }
 
 /// Seed inputs per target, built from the unit-test packets and the loopback peer's
@@ -75,7 +79,8 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
     routed[12..16].copy_from_slice(&[10, 209, 0, 1]);
     routed[16..20].copy_from_slice(&[10, 209, 0, 2]);
     let mut outbound = routed.clone();
-    outbound.swap(15, 19);
+    outbound[12..16].copy_from_slice(&[10, 209, 0, 2]);
+    outbound[16..20].copy_from_slice(&[10, 209, 0, 1]);
 
     let packets = [v4, v6, flood_packet(), routed, outbound];
     let mut out = Vec::new();
@@ -128,9 +133,15 @@ mod tests {
             routed,
             SHARED_MTU,
             routes(),
-            LOCAL
+            &LOCAL
         ));
         let outbound = &all[8].1;
-        assert!(vpn_core::outbound_allowed(outbound, SHARED_MTU, routes()));
+        assert!(vpn_core::outbound_allowed(
+            outbound,
+            SHARED_MTU,
+            routes(),
+            &LOCAL
+        ));
+        assert!(vpn_core::inbound_allowed(v6, SHARED_MTU, routes(), &LOCAL));
     }
 }

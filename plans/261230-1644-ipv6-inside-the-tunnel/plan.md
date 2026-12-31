@@ -1,7 +1,7 @@
 ---
 title: "IPv6 inside the tunnel for OpenVPN and IKEv2"
 description: "Carry IPv6 beside IPv4 in OpenVPN and IKEv2 sessions"
-status: pending
+status: in-progress
 priority: P1
 tags: [openvpn, ikev2, ipv6]
 created: 2026-12-30
@@ -30,7 +30,7 @@ WireGuard and AnyConnect sessions carry IPv6; OpenVPN and IKEv2 drop it. The net
 
 | # | Phase | Status |
 |---|-------|--------|
-| 1 | [Packet policy for two address families](./phase-01-packet-policy.md) | Pending |
+| 1 | [Packet policy for two address families](./phase-01-packet-policy.md) | Completed |
 | 2 | [OpenVPN](./phase-02-openvpn.md) | Pending |
 | 3 | [IKEv2](./phase-03-ikev2.md) | Pending |
 | 4 | [Live lab](./phase-04-live-lab.md) | Pending |
@@ -38,10 +38,12 @@ WireGuard and AnyConnect sessions carry IPv6; OpenVPN and IKEv2 drop it. The net
 
 Phases 2 and 3 touch different crates and can run side by side. Each phase is one PR.
 
-## Decisions for the user
+## Decisions
 
-1. **OpenVPN takes IPv6 by itself when the server pushes it** (recommended, as the stock client does), or only with a setting.
-2. **IKEv2 asks for IPv6 only with `ipv6 = true`** (recommended: the request changes on the wire, and some gateways may refuse it), or always.
+The user chose both on 2026-12-30:
+
+1. OpenVPN takes IPv6 by itself when the server pushes it, as the stock client does.
+2. IKEv2 asks for IPv6 only with `ipv6 = true`: the request changes on the wire, and some gateways may refuse it.
 
 ## Success criteria
 

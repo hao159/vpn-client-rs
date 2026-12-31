@@ -240,7 +240,7 @@ impl State {
                 self.dropped_in += 1;
             }
             if let Some(ip) = out.ip {
-                let allowed = vpn_core::inbound_allowed(&ip, self.mtu, &self.routes, self.local);
+                let allowed = vpn_core::inbound_allowed(&ip, self.mtu, &self.routes, &[self.local]);
                 if allowed {
                     self.last_user = Instant::now();
                 }
@@ -261,7 +261,7 @@ impl State {
         packet: Bytes,
     ) -> Result<(), VpnError> {
         let fits = packet.len() <= usize::from(self.link.send_mtu());
-        if !fits || !vpn_core::outbound_allowed(&packet, self.mtu, &self.routes) {
+        if !fits || !vpn_core::outbound_allowed(&packet, self.mtu, &self.routes, &[self.local]) {
             self.dropped_out += 1;
             return Ok(());
         }
