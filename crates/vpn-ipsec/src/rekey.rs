@@ -97,6 +97,8 @@ pub(crate) enum Refusal {
     TemporaryFailure,
     /// `NO_ADDITIONAL_SAS`: this client keeps one CHILD SA.
     NoAdditionalSas,
+    /// `TS_UNACCEPTABLE`: the selectors leave out an address family the tunnel carries.
+    Selectors,
 }
 
 impl Refusal {
@@ -118,6 +120,7 @@ impl Refusal {
             }),
             Refusal::TemporaryFailure => kind(notify::TEMPORARY_FAILURE),
             Refusal::NoAdditionalSas => kind(notify::NO_ADDITIONAL_SAS),
+            Refusal::Selectors => kind(notify::TS_UNACCEPTABLE),
         }
     }
 }

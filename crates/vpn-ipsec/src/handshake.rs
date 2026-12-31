@@ -188,6 +188,7 @@ fn notify_name(kind: u16) -> String {
         notify::INVALID_KE_PAYLOAD => "INVALID_KE_PAYLOAD".into(),
         notify::AUTHENTICATION_FAILED => "AUTHENTICATION_FAILED".into(),
         notify::TS_UNACCEPTABLE => "TS_UNACCEPTABLE".into(),
+        notify::SINGLE_PAIR_REQUIRED => "SINGLE_PAIR_REQUIRED".into(),
         notify::FAILED_CP_REQUIRED => "FAILED_CP_REQUIRED".into(),
         notify::INTERNAL_ADDRESS_FAILURE => "INTERNAL_ADDRESS_FAILURE".into(),
         notify::INVALID_SYNTAX => "INVALID_SYNTAX".into(),
@@ -216,10 +217,28 @@ pub(crate) fn inbound_spi(rng: &dyn SecureRandom) -> Result<[u8; 4], VpnError> {
     }
 }
 
+/// Why the gateway refused IKE_AUTH. Some gateways refuse the whole tunnel over the IPv6
+/// part of our request instead of leaving it out, so the text names the setting.
+fn refusal(kind: u16, asked_ipv6: bool) -> String {
+    let why = format!("IKE_AUTH refused: {}", notify_name(kind));
+    let about_addresses = matches!(
+        kind,
+        notify::TS_UNACCEPTABLE
+            | notify::SINGLE_PAIR_REQUIRED
+            | notify::FAILED_CP_REQUIRED
+            | notify::INTERNAL_ADDRESS_FAILURE
+    );
+    if asked_ipv6 && about_addresses {
+        format!("{why} (the request asked for IPv6 too: try it without the ipv6 setting)")
+    } else {
+        why
+    }
+}
+
 /// A refusal of IKE_AUTH before the gateway authenticated. A state of the gateway that
 /// passes is no failed authentication, so it stays retryable.
-fn refused_unauthenticated(kind: u16) -> Failure {
-    let why = format!("IKE_AUTH refused: {}", notify_name(kind));
+fn refused_unauthenticated(kind: u16, asked_ipv6: bool) -> Failure {
+    let why = refusal(kind, asked_ipv6);
     Failure::Unauthenticated(match kind {
         notify::TEMPORARY_FAILURE
         | notify::INTERNAL_ADDRESS_FAILURE
@@ -945,21 +964,6 @@ impl AuthSession {
         }
     }
 
-    /// Why the authenticated gateway refused. Some gateways refuse the whole tunnel over
-    /// the IPv6 part of our request instead of leaving it out, so the text names the setting.
-    fn refusal(&self, kind: u16) -> String {
-        let why = format!("IKE_AUTH refused: {}", notify_name(kind));
-        let about_addresses = matches!(
-            kind,
-            notify::TS_UNACCEPTABLE | notify::FAILED_CP_REQUIRED | notify::INTERNAL_ADDRESS_FAILURE
-        );
-        if self.ipv6 && about_addresses {
-            format!("{why} (the request asked for IPv6 too: try it without the ipv6 setting)")
-        } else {
-            why
-        }
-    }
-
     fn error_notify(payloads: &[Payload]) -> Option<u16> {
         payloads.iter().find_map(|p| match p {
             Payload::Notify(n) if n.is_error() => Some(n.kind),
@@ -983,7 +987,7 @@ impl AuthSession {
     fn on_gateway_auth(&mut self, payloads: &[Payload]) -> Result<AuthStep, Failure> {
         let pre = |e: VpnError| Failure::Unauthenticated(e);
         if let Some(kind) = Self::error_notify(payloads) {
-            return Err(refused_unauthenticated(kind));
+            return Err(refused_unauthenticated(kind, self.ipv6));
         }
         let mut certs = Vec::new();
         let (mut idr, mut auth, mut eap) = (None, None, None);
@@ -1060,7 +1064,7 @@ impl AuthSession {
 
     fn on_eap(&mut self, payloads: &[Payload]) -> Result<AuthStep, Failure> {
         if let Some(kind) = Self::error_notify(payloads) {
-            return Err(Failure::Final(rejected(self.refusal(kind))));
+            return Err(Failure::Final(rejected(refusal(kind, self.ipv6))));
         }
         match payloads.iter().find_map(|p| {
             if let Payload::Eap(e) = p {
@@ -1097,7 +1101,7 @@ impl AuthSession {
         }
         let (Some(idr), Some(received)) = (idr, received) else {
             return Err(match Self::error_notify(&payloads) {
-                Some(kind) => refused_unauthenticated(kind),
+                Some(kind) => refused_unauthenticated(kind, self.ipv6),
                 None => pre("gateway did not authenticate with the pre-shared key".into()),
             });
         };
@@ -1123,7 +1127,7 @@ impl AuthSession {
     fn on_final(&mut self, payloads: Vec<Payload>) -> Result<AuthStep, Failure> {
         let fail = |what: String| Failure::Final(rejected(what));
         if let Some(kind) = Self::error_notify(&payloads) {
-            return Err(fail(self.refusal(kind)));
+            return Err(fail(refusal(kind, self.ipv6)));
         }
         let (Some(msk), Some(idr)) = (&self.msk, &self.idr) else {
             return Err(Failure::Final(VpnError::Engine(
@@ -1153,7 +1157,7 @@ impl AuthSession {
     fn accept_child(&mut self, payloads: Vec<Payload>) -> Result<AuthStep, Failure> {
         let fail = |what: String| Failure::Final(rejected(what));
         if let Some(kind) = Self::error_notify(&payloads) {
-            return Err(fail(self.refusal(kind)));
+            return Err(fail(refusal(kind, self.ipv6)));
         }
         #[cfg(feature = "l2tp")]
         if let Some(offer) = &self.transport {

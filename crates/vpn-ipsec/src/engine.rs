@@ -36,7 +36,8 @@ use secrecy::ExposeSecret;
 use tokio::time::Instant;
 use vpn_core::{
     Capabilities, ConnectDeadline, EngineContext, EstablishedTunnel, OperatingMode, OtpMode,
-    PromptRequest, ProtocolKind, SessionEvent, TunnelConfig, VpnEngine, VpnError, packet_channel,
+    PromptRequest, ProtocolKind, SessionEvent, TunnelConfig, VpnEngine, VpnError,
+    is_tunnel_unicast_v6, packet_channel,
 };
 
 use crate::config::{IpsecConfig, SHORT_PSK_WARNING};
@@ -189,7 +190,11 @@ pub(crate) fn tunnel_config(
         .flat_map(selector_networks)
         .partition(|net| net.addr().is_ipv4());
     let subnets: Vec<IpNet> = tunnel.subnets.iter().copied().map(IpNet::V4).collect();
+    // One IPv6 range can split into hundreds of networks: without duplicates and overlaps
+    // a gateway cannot multiply the work by repeating itself.
+    let selected6 = IpNet::aggregate(&selected6);
     let subnets6: Vec<IpNet> = tunnel.subnets6.iter().copied().map(IpNet::V6).collect();
+    let subnets6 = IpNet::aggregate(&subnets6);
     let mut routes = narrowed(&selected, &subnets);
     if routes.is_empty() {
         return Err(VpnError::Rejected(if subnets.is_empty() {
@@ -215,6 +220,12 @@ pub(crate) fn tunnel_config(
     let mut dns = Vec::new();
     for server in &tunnel.dns {
         if server.is_ipv6() && address6.is_none() {
+            continue;
+        }
+        if matches!(server, IpAddr::V6(ip) if !is_tunnel_unicast_v6(*ip)) {
+            warnings.push(format!(
+                "DNS server {server} is no address inside a tunnel and is not used"
+            ));
             continue;
         }
         if routes.iter().any(|r| r.contains(server)) {

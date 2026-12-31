@@ -39,6 +39,16 @@ fn a_pushed_ipv6_address_brings_its_routes_and_dns_servers() {
     assert_eq!(routes, ["fd00:8::/64", "fd00:9::/64"]);
     assert_eq!(dns, ["fd00:9::53"]);
     assert!(warnings.is_empty(), "{warnings:?}");
+    // Addresses that the packet filter never lets into a tunnel are no DNS servers.
+    for server in ["fe80::53", "::ffff:10.0.0.53"] {
+        let pushed = format!("{PUSH_IPV6},dhcp-option DNS {server}");
+        let (_, _, dns, warnings) = ipv6_of(&pushed, &client(true));
+        assert!(dns.is_empty(), "{server}");
+        assert!(
+            matches!(&warnings[..], [w] if w.contains("no address inside a tunnel")),
+            "{warnings:?}"
+        );
+    }
     // The default route is there once, whoever asked for it.
     for (extra, local) in [
         ("", true),

@@ -170,6 +170,8 @@ struct Peer {
     rekeys: u8,
     /// The negotiated selectors, the same for both sides, which its rekeys repeat.
     selectors: Vec<TrafficSelector>,
+    /// Answers the client's CHILD SA rekeys with these selectors instead of its own.
+    answer_selectors: Option<Vec<TrafficSelector>>,
 }
 
 fn flags_for(initiator: bool, response: bool) -> u8 {
@@ -439,8 +441,9 @@ impl Peer {
         } else {
             None
         };
-        reply.push(Payload::TsI(req.tsi.clone()));
-        reply.push(Payload::TsR(req.tsr.clone()));
+        let chosen = |asked: &Vec<_>| self.answer_selectors.as_ref().unwrap_or(asked).clone();
+        reply.push(Payload::TsI(chosen(&req.tsi)));
+        reply.push(Payload::TsR(chosen(&req.tsr)));
         let keys = keys::derive_child_keys(
             SUITE.prf,
             SUITE.cipher,
@@ -795,6 +798,7 @@ async fn rig_with(dpd_interval: Duration, setup: Setup) -> Rig {
         last_esp_spi: [0; 4],
         rekeys: 0,
         selectors,
+        answer_selectors: None,
     };
     let (netstack, engine) = vpn_core::packet_channel(64);
     let (events_tx, events) = mpsc::channel(64);
@@ -1348,6 +1352,66 @@ async fn both_families_survive_rekeys_from_either_side() {
     r.peer.install_child(esp);
     assert_eq!(both_families_cross(&mut r).await, [spi; 2]);
     assert!(!r.driver.is_finished());
+}
+
+/// A rekey that keeps one family would leave the tunnel up with the other going nowhere.
+/// The client refuses it from either side, and both families stay on the SA they are on.
+#[tokio::test(start_paused = true)]
+async fn a_rekey_that_loses_a_family_is_refused_from_either_side() {
+    let short = Duration::from_secs(10);
+    for kept in [any_ipv4(), any_ipv6()] {
+        let setup = Setup {
+            ipv6: true,
+            ..child_lifetime(short)
+        };
+        let mut r = rig_with(IDLE, setup).await;
+        for ours in [true, false] {
+            let mut request = child_rekey_request(
+                r.peer.esp.inbound_spi(),
+                [0xd0, 0, 0, 9],
+                &[0x61; 32],
+                None,
+                SUITE.cipher,
+            );
+            // One side alone is enough to lose the family.
+            for payload in &mut request {
+                match payload {
+                    Payload::TsR(ts) if ours => *ts = vec![kept],
+                    Payload::TsI(ts) if !ours => *ts = vec![kept],
+                    Payload::TsI(ts) | Payload::TsR(ts) => ts.clone_from(&r.peer.selectors),
+                    _ => {}
+                }
+            }
+            let answer = r.peer.ask(exchange::CREATE_CHILD_SA, &request).await;
+            assert!(
+                matches!(&answer.payloads[..], [Payload::Notify(n)] if n.kind == notify::TS_UNACCEPTABLE),
+                "{:?}",
+                answer.payloads
+            );
+        }
+        assert_eq!(both_families_cross(&mut r).await, [GATEWAY_SPI; 2]);
+
+        r.peer.answer_selectors = Some(vec![kept]);
+        let (h, payloads) = r
+            .peer
+            .client_request(short + Duration::from_secs(1), None)
+            .await
+            .expect("a CHILD SA rekey");
+        let (_, client_spi) = r
+            .peer
+            .answer_child_rekey(&h, &payloads, true, [0x42; 32])
+            .await;
+        // The gateway holds an SA that the client does not use: it is deleted.
+        let (h, payloads) = r
+            .peer
+            .client_request(Duration::from_secs(1), None)
+            .await
+            .expect("a DELETE");
+        assert!(deletes_esp(&payloads, client_spi), "{payloads:?}");
+        r.peer.respond(&h, &[]).await;
+        assert_eq!(both_families_cross(&mut r).await, [GATEWAY_SPI; 2]);
+        assert!(!r.driver.is_finished());
+    }
 }
 
 #[tokio::test(start_paused = true)]

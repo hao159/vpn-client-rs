@@ -1956,22 +1956,33 @@ fn the_request_changes_only_when_ipv6_is_asked_for() {
 
 #[tokio::test(start_paused = true)]
 async fn a_refusal_names_the_ipv6_setting_only_when_it_was_asked_for() {
-    for ipv6 in [false, true] {
-        let b = Behaviour {
-            final_notify: Some(notify::TS_UNACCEPTABLE),
-            ..Default::default()
-        };
-        let o = run_as(b, |cfg| {
-            cfg.eap_password = Some(crate::config::EapPassword::new(PASSWORD.into()));
-            cfg.ipv6 = ipv6;
-        })
-        .await;
-        rejected_with(&o, "TS_UNACCEPTABLE");
-        let Err(VpnError::Rejected(why)) = &o.result else {
-            unreachable!("checked above")
-        };
-        assert_eq!(why.contains("ipv6 setting"), ipv6, "{why}");
-        assert_eq!(o.gateway.init_count, 1, "no second try without IPv6");
+    let refusals = [
+        (notify::TS_UNACCEPTABLE, "TS_UNACCEPTABLE"),
+        (notify::SINGLE_PAIR_REQUIRED, "SINGLE_PAIR_REQUIRED"),
+    ];
+    for (kind, name) in refusals {
+        for (authenticated, ipv6) in [(true, false), (true, true), (false, false), (false, true)] {
+            let b = Behaviour {
+                final_notify: authenticated.then_some(kind),
+                first_auth_notify: (!authenticated).then_some(kind),
+                ..Default::default()
+            };
+            let o = run_as(b, |cfg| {
+                cfg.eap_password = Some(crate::config::EapPassword::new(PASSWORD.into()));
+                cfg.ipv6 = ipv6;
+            })
+            .await;
+            let why = match (&o.result, authenticated) {
+                (Err(VpnError::Rejected(why)), true)
+                | (Err(VpnError::AuthenticationFailed(why)), false) => why,
+                (other, _) => panic!("{name}: {:?}", other.as_ref().err()),
+            };
+            assert!(why.contains(name), "{why}");
+            assert_eq!(why.contains("ipv6 setting"), ipv6, "{why}");
+            if authenticated {
+                assert_eq!(o.gateway.init_count, 1, "no second try without IPv6");
+            }
+        }
     }
 }
 

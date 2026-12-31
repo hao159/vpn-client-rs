@@ -15,6 +15,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Changed
 
 - OpenVPN, IKEv2 and Fortinet drop an outbound packet whose source is not the tunnel's own address, as SSTP, L2TP and AnyConnect already did. The library's own TCP and UDP sockets never send one.
+- IKEv2: a CHILD SA rekey whose traffic selectors no longer carry one of the tunnel's addresses is refused, from either side, and the tunnel stays on the SA it has. It was accepted before, and the traffic that the new SA left out was lost without a word.
 - A malformed `ifconfig-ipv6`, `route-ipv6` or `dhcp-option DNS6` from an OpenVPN server refuses the connect, as malformed IPv4 options do. They were ignored before.
 
 ## [0.2.0-beta.3] - 2026-12-30

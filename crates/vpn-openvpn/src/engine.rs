@@ -36,7 +36,8 @@ use tokio::net::UdpSocket;
 use tokio::time::Instant;
 use vpn_core::{
     Capabilities, ConnectDeadline, EngineContext, EstablishedTunnel, MIN_IPV6_MTU, OperatingMode,
-    PromptRequest, ProtocolKind, SessionEvent, TunnelConfig, VpnEngine, VpnError, packet_channel,
+    PromptRequest, ProtocolKind, SessionEvent, TunnelConfig, VpnEngine, VpnError,
+    is_tunnel_unicast_v6, packet_channel,
 };
 use zeroize::Zeroizing;
 
@@ -438,14 +439,19 @@ pub(crate) fn tunnel_config(
             false
         }
     };
+    let mut dns = Vec::new();
+    for server in &push.dns {
+        match server {
+            IpAddr::V6(_) if !has_ipv6 => {}
+            IpAddr::V6(ip) if !is_tunnel_unicast_v6(*ip) => warnings.push(format!(
+                "DNS server {server} is no address inside a tunnel and is not used"
+            )),
+            _ => dns.push(*server),
+        }
+    }
     let config = TunnelConfig {
         addresses,
-        dns: push
-            .dns
-            .iter()
-            .copied()
-            .filter(|server| has_ipv6 || server.is_ipv4())
-            .collect(),
+        dns,
         mtu,
         routes,
     };

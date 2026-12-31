@@ -662,6 +662,32 @@ fn each_family_has_its_own_routes() {
         "{warnings:?}"
     );
 
+    // Repeated and overlapping selectors and subnets give each network once.
+    let (config, _) = tunnel_config(
+        &params(
+            &[all[0], range, range, range],
+            &["::/0", "::/0", "fd00:d1::/64"],
+            &[],
+        ),
+        1400,
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        routes_of(&config),
+        ["0.0.0.0/0", "fd00:d1::/63", "fd00:d1:0:2::/64"]
+    );
+
+    // Addresses that the packet filter never lets into a tunnel are no DNS servers.
+    for server in ["fe80::53", "::ffff:10.0.0.53", "::1", "ff02::fb"] {
+        let (config, warnings) = tunnel_config(&params(&all, &[], &[server]), 1400, true).unwrap();
+        assert!(config.dns.is_empty(), "{server}");
+        assert!(
+            matches!(&warnings[..], [w] if w.contains("no address inside a tunnel")),
+            "{warnings:?}"
+        );
+    }
+
     // An IPv6 address without an IPv6 network, or subnets outside the selectors, leaves
     // IPv4 alone and says so.
     let outside = params(&[all[0], range], &["fd00:ff::/64"], &["fd00:d1::53"]);
