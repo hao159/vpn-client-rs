@@ -160,7 +160,7 @@ impl Lifetimes {
 /// What the CHILD SA carries. The handshake negotiated it; every rekey keeps it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ChildKind {
-    /// Tunnel mode: inner IPv4 packets to and from the netstack.
+    /// Tunnel mode: inner IP packets to and from the netstack.
     Tunnel,
     /// Transport mode on one UDP flow between these two endpoints (RFC 3193): the
     /// packet channel carries the UDP payloads, never IP packets.
@@ -277,8 +277,8 @@ pub(crate) struct DriverParams {
     pub(crate) packets: EnginePackets,
     /// The gateway's traffic selectors.
     pub(crate) routes: Vec<IpNet>,
-    /// The assigned address.
-    pub(crate) local: IpAddr,
+    /// The assigned addresses; IPv6 is carried when one of them is IPv6.
+    pub(crate) local: Vec<IpAddr>,
     pub(crate) mtu: usize,
     /// Check liveness after this long without authenticated inbound traffic.
     pub(crate) dpd_interval: Duration,
@@ -548,7 +548,7 @@ struct State {
     pending: Option<Pending>,
     to_netstack: mpsc::Sender<Bytes>,
     routes: Vec<IpNet>,
-    local: IpAddr,
+    local: Vec<IpAddr>,
     mtu: usize,
     dpd_interval: Duration,
     last_tx: Instant,
@@ -947,7 +947,11 @@ impl State {
             },
         };
         let opened = match self.kind {
-            ChildKind::Tunnel => sa.open(datagram, Instant::now().into_std()).map(Some),
+            ChildKind::Tunnel => {
+                let ipv6 = self.local.iter().any(IpAddr::is_ipv6);
+                sa.open_tunnel(ipv6, datagram, Instant::now().into_std())
+                    .map(Some)
+            }
             #[cfg(feature = "l2tp")]
             ChildKind::Transport { local, remote, nat } => crate::esp::transport::open_udp(
                 sa,
@@ -975,7 +979,7 @@ impl State {
                 }
                 let allowed = |p: &[u8]| match self.kind {
                     ChildKind::Tunnel => {
-                        vpn_core::inbound_allowed(p, self.mtu, &self.routes, &[self.local])
+                        vpn_core::inbound_allowed(p, self.mtu, &self.routes, &self.local)
                     }
                     #[cfg(feature = "l2tp")]
                     ChildKind::Transport { .. } => true,
@@ -1592,14 +1596,12 @@ impl State {
         }
     }
 
-    /// Whether `p` from the netstack may be sealed: an IPv4 packet inside the routes for
+    /// Whether `p` from the netstack may be sealed: a packet inside the routes for
     /// a tunnel; for a transport child an opaque UDP payload (the session above filters
     /// what it sends) whose IPv4 and UDP headers fit the MTU.
     fn outbound_ok(&self, p: &[u8]) -> bool {
         match self.kind {
-            ChildKind::Tunnel => {
-                vpn_core::outbound_allowed(p, self.mtu, &self.routes, &[self.local])
-            }
+            ChildKind::Tunnel => vpn_core::outbound_allowed(p, self.mtu, &self.routes, &self.local),
             #[cfg(feature = "l2tp")]
             ChildKind::Transport { .. } => p.len() + 28 <= self.mtu,
         }

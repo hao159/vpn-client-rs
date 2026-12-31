@@ -139,3 +139,14 @@ Decided in [ADR 0013](0013-secure-by-default-compatibility-by-opt-in.md):
 - AES-CBC with HMAC-SHA2 joins the default IKE and ESP offers after AES-GCM.
 - The client may authenticate with EAP-TLS (TLS 1.2 or 1.3) instead of EAP-MSCHAPv2. The authentication server has its own name and CA, separate from the gateway's.
 - Pre-shared keys are available as the opt-in `ike-preshared-key`.
+
+## Amendment, 2026-12-30: IPv6 inside the tunnel
+
+`IpsecConfig::ipv6` asks the gateway for IPv6 beside IPv4, in the same CHILD SA.
+
+- It is off by default, unlike OpenVPN, where the server pushes IPv6 without being asked. Here the client has to ask first, and a gateway may answer an offer of both families with `TS_UNACCEPTABLE` instead of narrowing it (RFC 7296 §2.9). Without the setting the request is byte for byte what it was.
+- There is no second try without IPv6. A refusal that can come from the IPv6 part names the setting.
+- A gateway that narrows the offer to IPv4, or gives no IPv6 address or network, leaves the session with IPv4 and a warning. An IPv4 address stays required.
+- The rules for IPv4 hold for each family: the assigned address must be a host inside TSi, and the selectors are narrowed by `INTERNAL_IP6_SUBNET`.
+- ESP names IPv6 with next header 41. A packet whose version differs from its next header is dropped, and so is every IPv6 packet when none was negotiated. L2TP transport mode still takes only UDP.
+- `fortigate_compat` and L2TP/IPsec refuse the setting: IPv6 was never tested with a FortiGate, and L2TP here carries only IPv4.

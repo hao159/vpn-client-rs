@@ -21,6 +21,7 @@ use crate::esp::EspSa;
 use crate::keys::{Prf, derive_child_keys, derive_ike_keys, skeyseed};
 use crate::proposal::{ENCR_AES_GCM_16, ESN_NONE};
 use crate::testing::in_flight::Link;
+use crate::testing::{any_ipv4, any_ipv6, hex};
 use crate::verifier::tests::{GATEWAY, Leaf, TestCa};
 use crate::wire::{Proposal, Transform, payload_type, protocol, transform_type};
 
@@ -34,6 +35,9 @@ mod transport_review;
 pub(crate) const IDENTITY: &str = "user@example.test";
 pub(crate) const PASSWORD: &str = "not-a-real-password";
 pub(crate) const ASSIGNED: Ipv4Addr = Ipv4Addr::new(10, 209, 0, 2);
+
+/// The IPv6 address a dual-stack gateway assigns.
+pub(crate) const ASSIGNED6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0xd1, 0, 0, 0, 0, 0, 2);
 
 /// Builds a replacement EAP request from the identifier of the response it answers.
 type MakeEap = fn(u8) -> Vec<u8>;
@@ -177,6 +181,8 @@ pub(crate) struct Behaviour {
     /// Send this `AUTH_LIFETIME`, in seconds, in the final IKE_AUTH response of the first
     /// IKE SA.
     pub(crate) auth_lifetime_first_sa: Option<u32>,
+    /// Assign [`ASSIGNED6`], a DNS server and `fd00:d1::/64` beside IPv4.
+    pub(crate) dual_stack: bool,
 }
 
 struct Sa {
@@ -205,6 +211,34 @@ impl Behaviour {
             None => Cipher::Gcm { key_len: 32 },
         }
     }
+}
+
+/// Adds the IPv6 side of [`Behaviour::dual_stack`] to the configuration and selectors.
+fn add_ipv6(reply: &mut [Payload]) {
+    let selector = |start: Ipv6Addr, end: Ipv6Addr| TrafficSelector {
+        start: start.into(),
+        end: end.into(),
+        ..any_ipv6()
+    };
+    let net: ipnet::Ipv6Net = "fd00:d1::/64".parse().unwrap();
+    let dns: Ipv6Addr = "fd00:d1::1".parse().unwrap();
+    for payload in reply {
+        match payload {
+            Payload::Cp(c) => c.attributes.extend([
+                (cfg::INTERNAL_IP6_ADDRESS, with_prefix(ASSIGNED6, 64)),
+                (cfg::INTERNAL_IP6_DNS, dns.octets().to_vec()),
+                (cfg::INTERNAL_IP6_SUBNET, with_prefix(net.network(), 64)),
+            ]),
+            Payload::TsI(ts) => ts.push(selector(ASSIGNED6, ASSIGNED6)),
+            Payload::TsR(ts) => ts.push(selector(net.network(), net.broadcast())),
+            _ => {}
+        }
+    }
+}
+
+/// An IPv6 address and prefix length as the configuration payload carries them.
+fn with_prefix(address: Ipv6Addr, len: u8) -> Vec<u8> {
+    [&address.octets()[..], &[len]].concat()
 }
 
 /// The proposal number our offer gives `cipher`.
@@ -776,6 +810,7 @@ impl Gateway {
                         data: ours,
                     });
                 }
+                let first_child = reply.len();
                 reply.extend([
                     Payload::Cp(Configuration {
                         cfg_type: cfg::REPLY,
@@ -810,6 +845,9 @@ impl Gateway {
                         host(Ipv4Addr::new(10, 209, 0, 1))
                     }]),
                 ]);
+                if self.b.dual_stack {
+                    add_ipv6(&mut reply[first_child..]);
+                }
                 if let Some(profile) = self.b.transport {
                     profile.select(&mut reply);
                 }
@@ -870,9 +908,10 @@ impl Gateway {
         else {
             return None;
         };
-        let (src, dst) = (p[12..16].to_vec(), p[16..20].to_vec());
-        p[12..16].copy_from_slice(&dst);
-        p[16..20].copy_from_slice(&src);
+        // The source address, then the destination, by the packet's version.
+        let addresses = if p[0] >> 4 == 6 { 8..40 } else { 12..20 };
+        let half = addresses.len() / 2;
+        p[addresses].rotate_left(half);
         let mut out = Vec::new();
         esp.seal(&p, &mut out).ok()?;
         Some(out)
@@ -1748,7 +1787,7 @@ fn unusable_assigned_addresses_are_refused() {
             cfg_type: cfg::REPLY,
             attributes: vec![(cfg::INTERNAL_IP4_ADDRESS, address.octets().to_vec())],
         };
-        let r = tunnel_params(Some(cp), Some(vec![any]), Some(vec![any]));
+        let r = tunnel_params(Some(cp), Some(vec![any]), Some(vec![any]), false);
         assert_eq!(r.is_ok(), ok, "{address}: {r:?}");
     }
 }
@@ -1774,7 +1813,7 @@ fn configuration_subnets_and_netmask_are_parsed() {
             (cfg::INTERNAL_IP4_SUBNET, vec![10, 40, 0, 0]),
         ],
     };
-    let params = tunnel_params(Some(cp), Some(vec![any]), Some(vec![any])).unwrap();
+    let params = tunnel_params(Some(cp), Some(vec![any]), Some(vec![any]), false).unwrap();
     let got: Vec<String> = params.subnets.iter().map(ToString::to_string).collect();
     // The netmask names the address pool, which never narrows the routes.
     assert_eq!(got, ["10.20.0.0/16".to_string()]);
@@ -1786,8 +1825,154 @@ fn configuration_subnets_and_netmask_are_parsed() {
             (cfg::INTERNAL_IP4_NETMASK, vec![255, 255, 255, 0]),
         ],
     };
-    let params = tunnel_params(Some(cp), Some(vec![any]), Some(vec![any])).unwrap();
+    let params = tunnel_params(Some(cp), Some(vec![any]), Some(vec![any]), false).unwrap();
     assert!(params.subnets.is_empty());
+}
+
+fn reply_params(
+    attributes: Vec<(u16, Vec<u8>)>,
+    tsi: Vec<TrafficSelector>,
+    ipv6: bool,
+) -> Result<TunnelParams, String> {
+    let cp = Configuration {
+        cfg_type: cfg::REPLY,
+        attributes,
+    };
+    tunnel_params(
+        Some(cp),
+        Some(tsi),
+        Some(vec![any_ipv4(), any_ipv6()]),
+        ipv6,
+    )
+}
+
+fn both_addresses(ipv6: Vec<u8>) -> Vec<(u16, Vec<u8>)> {
+    vec![
+        (cfg::INTERNAL_IP4_ADDRESS, ASSIGNED.octets().to_vec()),
+        (cfg::INTERNAL_IP6_ADDRESS, ipv6),
+    ]
+}
+
+#[test]
+fn an_ipv6_reply_is_read_only_when_asked_for() {
+    let dns: Ipv6Addr = "fd00:d1::53".parse().unwrap();
+    let inside: Ipv6Addr = "fd00:d1::9".parse().unwrap();
+    let mut attributes = both_addresses(with_prefix(ASSIGNED6, 64));
+    attributes.extend([
+        // The second address is not ours to use.
+        (cfg::INTERNAL_IP6_ADDRESS, with_prefix(inside, 64)),
+        (cfg::INTERNAL_IP6_DNS, dns.octets().to_vec()),
+        (cfg::INTERNAL_IP6_SUBNET, with_prefix(inside, 64)),
+        // Wrong lengths and an impossible prefix: skipped.
+        (cfg::INTERNAL_IP6_DNS, vec![0; 15]),
+        (cfg::INTERNAL_IP6_SUBNET, dns.octets().to_vec()),
+        (cfg::INTERNAL_IP6_SUBNET, with_prefix(dns, 129)),
+    ]);
+    let tsi = vec![any_ipv4(), any_ipv6()];
+    let params = reply_params(attributes.clone(), tsi.clone(), true).unwrap();
+    assert_eq!(params.address, ASSIGNED);
+    assert_eq!(params.address6, Some(ASSIGNED6));
+    assert_eq!(params.dns, [IpAddr::V6(dns)]);
+    assert_eq!(params.subnets6, ["fd00:d1::/64".parse().unwrap()]);
+
+    let params = reply_params(attributes, tsi.clone(), false).unwrap();
+    assert_eq!(params.address6, None);
+    assert!(params.dns.is_empty() && params.subnets6.is_empty());
+
+    // An address without its prefix length is none.
+    let short = both_addresses(ASSIGNED6.octets().to_vec());
+    assert_eq!(reply_params(short, tsi, true).unwrap().address6, None);
+}
+
+#[test]
+fn an_ipv6_address_must_be_a_host_inside_tsi() {
+    let any = vec![any_ipv4(), any_ipv6()];
+    for bad in ["::", "::1", "ff02::1", "fe80::1", "::ffff:10.0.0.1"] {
+        let r = reply_params(
+            both_addresses(with_prefix(bad.parse().unwrap(), 64)),
+            any.clone(),
+            true,
+        );
+        assert!(
+            matches!(&r, Err(e) if e.contains("unusable address")),
+            "{bad}: {r:?}"
+        );
+    }
+    let assigned = both_addresses(with_prefix(ASSIGNED6, 64));
+    let other = TrafficSelector {
+        start: "fd00:d1::3".parse().unwrap(),
+        ..any_ipv6()
+    };
+    let r = reply_params(assigned.clone(), vec![any_ipv4(), other], true);
+    assert!(
+        matches!(&r, Err(e) if e.contains("TSi does not contain")),
+        "{r:?}"
+    );
+    // The gateway narrowed the offer to IPv4: its IPv6 address is of no use.
+    let narrowed = reply_params(assigned.clone(), vec![any_ipv4()], true).unwrap();
+    assert_eq!(narrowed.address6, None);
+    // IPv4 stays required.
+    let only6 = assigned[1..].to_vec();
+    assert!(reply_params(only6, any.clone(), true).is_err());
+    assert!(reply_params(assigned, vec![any_ipv6()], true).is_err());
+}
+
+/// What a gateway saw before this client knew IPv6, written out from RFC 7296 §3.13 and
+/// §3.15: a client that does not ask for IPv6 sends exactly that.
+#[test]
+fn the_request_changes_only_when_ipv6_is_asked_for() {
+    let bytes = |ipv6: bool| {
+        let request = child_request([1, 2, 3, 4], ipv6);
+        assert!(matches!(request[1], Payload::Sa(_)));
+        let without_sa: Vec<Payload> = request
+            .into_iter()
+            .filter(|p| !matches!(p, Payload::Sa(_)))
+            .collect();
+        wire::encode_payloads(&without_sa).1
+    };
+    let any4 = "07000010 0000ffff 00000000 ffffffff";
+    let any6 = format!("08000028 0000ffff {} {}", "00".repeat(16), "ff".repeat(16));
+    let v4_request = [
+        "2c000018 01000000 00010000 00020000 00030000 000d0000",
+        "2d000018 01000000",
+        any4,
+        "00000018 01000000",
+        any4,
+    ]
+    .concat();
+    assert_eq!(bytes(false), hex(&v4_request));
+    let dual_request = [
+        "2c000024 01000000 00010000 00020000 00030000 000d0000 00080000 000a0000 000f0000",
+        "2d000040 02000000",
+        any4,
+        &any6,
+        "00000040 02000000",
+        any4,
+        &any6,
+    ]
+    .concat();
+    assert_eq!(bytes(true), hex(&dual_request));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refusal_names_the_ipv6_setting_only_when_it_was_asked_for() {
+    for ipv6 in [false, true] {
+        let b = Behaviour {
+            final_notify: Some(notify::TS_UNACCEPTABLE),
+            ..Default::default()
+        };
+        let o = run_as(b, |cfg| {
+            cfg.eap_password = Some(crate::config::EapPassword::new(PASSWORD.into()));
+            cfg.ipv6 = ipv6;
+        })
+        .await;
+        rejected_with(&o, "TS_UNACCEPTABLE");
+        let Err(VpnError::Rejected(why)) = &o.result else {
+            unreachable!("checked above")
+        };
+        assert_eq!(why.contains("ipv6 setting"), ipv6, "{why}");
+        assert_eq!(o.gateway.init_count, 1, "no second try without IPv6");
+    }
 }
 
 #[tokio::test(start_paused = true)]

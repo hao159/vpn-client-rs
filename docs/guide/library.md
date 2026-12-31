@@ -73,6 +73,8 @@ Defaults are the strict choice, and `connect` checks the whole configuration bef
 
 With OpenVPN, `config.redirect_gateway = true` sends every IPv4 destination of the session through the tunnel, also when the server pushes only some routes; `config.redirect_gateway_ipv6` does the same for IPv6 when the server assigns an IPv6 address. It changes nothing for the rest of your process or the host.
 
+With IKEv2, `config.ipv6 = true` asks the gateway for IPv6 beside IPv4. It is off by default because some gateways refuse a tunnel that asks for both.
+
 ### Moving from 0.2.0-beta.2
 
 Struct literals of the settings types no longer compile. Create the value, then set what differs:

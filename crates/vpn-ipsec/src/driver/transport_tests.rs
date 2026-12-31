@@ -852,10 +852,12 @@ async fn rig_over(nat: Nat, dpd_interval: Duration, lifetimes: Lifetimes) -> Rig
         // As the handshake hands over a transport child.
         tunnel: TunnelParams {
             address: *CLIENT.ip(),
+            address6: None,
             dns: vec![],
             routes: vec![selector(GATEWAY)],
             local_selectors: vec![selector(CLIENT)],
             subnets: vec![],
+            subnets6: vec![],
         },
         auth_lifetime: None,
         #[cfg(feature = "l2tp")]
@@ -889,7 +891,7 @@ async fn rig_over(nat: Nat, dpd_interval: Duration, lifetimes: Lifetimes) -> Rig
             esp,
             packets: engine,
             routes: vec![IpNet::from(IpAddr::V4(*GATEWAY.ip()))],
-            local: IpAddr::V4(*CLIENT.ip()),
+            local: vec![IpAddr::V4(*CLIENT.ip())],
             mtu: crate::l2tp_session::DRIVER_MTU,
             dpd_interval,
             lifetimes,

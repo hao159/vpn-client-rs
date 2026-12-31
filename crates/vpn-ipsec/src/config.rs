@@ -4,7 +4,7 @@ use std::fmt;
 use std::time::Duration;
 
 use secrecy::{ExposeSecret, SecretString};
-use vpn_core::{LegacyMechanism, OtpMode, SecurityPolicy, VpnError};
+use vpn_core::{LegacyMechanism, MIN_IPV6_MTU, OtpMode, SecurityPolicy, VpnError};
 
 use vpn_ppp_eap::{EapTls, EapTlsPolicy, PeerFactory};
 
@@ -138,6 +138,12 @@ pub struct IpsecConfig {
     pub psk: Option<IkePresharedKey>,
     /// Tunnel MTU; default [`DEFAULT_MTU`].
     pub mtu: u16,
+    /// Ask the gateway for an IPv6 address and IPv6 networks beside the IPv4 ones; default
+    /// false. A gateway that gives none leaves the session with IPv4 and a warning. Some
+    /// gateways refuse the whole tunnel when asked for both (`TS_UNACCEPTABLE`). Needs an
+    /// MTU of 1280 or more, and excludes [`fortigate_compat`](Self::fortigate_compat),
+    /// with which it was never tested.
+    pub ipv6: bool,
     /// After this long without traffic from the gateway, the client checks that it is
     /// alive; default [`DEFAULT_DPD_INTERVAL`], allowed 10 s to 3600 s.
     pub dpd_interval: Duration,
@@ -170,6 +176,7 @@ impl Default for IpsecConfig {
             eap_tls: None,
             psk: None,
             mtu: DEFAULT_MTU,
+            ipv6: false,
             dpd_interval: DEFAULT_DPD_INTERVAL,
             security: SecurityPolicy::STRICT,
             fortigate_compat: false,
@@ -221,6 +228,19 @@ impl IpsecConfig {
                 "mtu {} outside 576..=9000",
                 self.mtu
             )));
+        }
+        if self.ipv6 && self.mtu < MIN_IPV6_MTU {
+            return Err(VpnError::Config(format!(
+                "ipv6 needs an mtu of {MIN_IPV6_MTU} or more, not {}",
+                self.mtu
+            )));
+        }
+        if self.ipv6 && self.fortigate_compat {
+            return Err(VpnError::Config(
+                "ipv6 and fortigate_compat exclude each other: IPv6 was never tested with a \
+                 FortiGate"
+                    .into(),
+            ));
         }
         if !(MIN_DPD_INTERVAL..=MAX_DPD_INTERVAL).contains(&self.dpd_interval) {
             return Err(VpnError::Config(format!(
@@ -396,6 +416,22 @@ pub(crate) mod tests {
         }
         c.otp = OtpMode::Append;
         assert!(c.needs_prompter());
+    }
+
+    #[test]
+    fn ipv6_needs_its_minimum_mtu_and_excludes_fortigate() {
+        let ca = crate::verifier::tests::TestCa::new("ca");
+        let mut c = config("192.0.2.1:4500".parse().unwrap(), ca.pem.clone());
+        c.gateway_id = crate::verifier::tests::GATEWAY.into();
+        assert!(!c.ipv6, "off by default");
+        c.mtu = 1279;
+        c.validate().unwrap();
+        c.ipv6 = true;
+        assert!(matches!(c.validate(), Err(VpnError::Config(m)) if m.contains("1280")));
+        c.mtu = 1280;
+        c.validate().unwrap();
+        c.fortigate_compat = true;
+        assert!(matches!(c.validate(), Err(VpnError::Config(m)) if m.contains("fortigate_compat")));
     }
 
     #[test]

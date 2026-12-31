@@ -31,7 +31,7 @@
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
-use ipnet::{IpNet, Ipv4Net, Ipv4Subnets};
+use ipnet::{IpNet, Ipv4Subnets, Ipv6Subnets};
 use secrecy::ExposeSecret;
 use tokio::time::Instant;
 use vpn_core::{
@@ -103,15 +103,15 @@ impl IpsecEngine {
             protocol: ProtocolKind::Ipsec,
             modes: vec![OperatingMode::Userspace],
             ipv4: true,
-            ipv6: false,
+            ipv6: true,
             interactive_auth: true,
         }
     }
 }
 
 /// Resolves the configured `host:port` gateway by `until` to its first IPv4 address, or
-/// its first address when it has none: the tunnel carries IPv4 only, and gateways are
-/// reached over IPv4 far more often than over IPv6.
+/// its first address when it has none: gateways are reached over IPv4 far more often than
+/// over IPv6.
 pub(crate) async fn resolve(gateway: &str, until: Instant) -> Result<SocketAddr, VpnError> {
     let addrs: Vec<SocketAddr> = tokio::select! {
         biased;
@@ -130,18 +130,21 @@ pub(crate) async fn resolve(gateway: &str, until: Instant) -> Result<SocketAddr,
         .ok_or_else(|| VpnError::Handshake(format!("gateway {gateway}: no address")))
 }
 
-/// The IPv4 networks a traffic selector range covers, as few CIDRs as possible.
+/// The networks a traffic selector range covers, as few CIDRs as possible.
 fn selector_networks(ts: &TrafficSelector) -> Vec<IpNet> {
     match (ts.start, ts.end) {
         (IpAddr::V4(start), IpAddr::V4(end)) if start <= end => {
             Ipv4Subnets::new(start, end, 0).map(IpNet::V4).collect()
+        }
+        (IpAddr::V6(start), IpAddr::V6(end)) if start <= end => {
+            Ipv6Subnets::new(start, end, 0).map(IpNet::V6).collect()
         }
         _ => Vec::new(),
     }
 }
 
 /// The networks both `a` and `b` contain: the smaller one when one holds the other.
-fn intersect(a: Ipv4Net, b: Ipv4Net) -> Option<Ipv4Net> {
+fn intersect(a: IpNet, b: IpNet) -> Option<IpNet> {
     if a.contains(&b) {
         Some(b)
     } else if b.contains(&a) {
@@ -151,67 +154,85 @@ fn intersect(a: Ipv4Net, b: Ipv4Net) -> Option<Ipv4Net> {
     }
 }
 
+/// `selected` narrowed to `subnets`, or all of it when the gateway named none.
+fn narrowed(selected: &[IpNet], subnets: &[IpNet]) -> Vec<IpNet> {
+    if subnets.is_empty() {
+        return selected.to_vec();
+    }
+    let mut routes = Vec::new();
+    for subnet in subnets {
+        for net in selected.iter().filter_map(|s| intersect(*s, *subnet)) {
+            if !routes.contains(&net) {
+                routes.push(net);
+            }
+        }
+    }
+    routes
+}
+
 /// Interface configuration from the gateway's assignment, and warnings for the user.
 ///
-/// Routes are the traffic selectors, narrowed to the configuration reply's subnets when
-/// it names any: a subnet outside every selector is dropped, since ESP could not carry
-/// it. A DNS server outside the routes but inside a selector gets a host route; one
-/// outside every selector is dropped with a warning.
+/// Routes are the traffic selectors, narrowed to the configuration reply's subnets of the
+/// same family when it names any: a subnet outside every selector is dropped, since ESP
+/// could not carry it. A DNS server outside the routes but inside a selector gets a host
+/// route; one outside every selector is dropped with a warning. IPv4 networks are
+/// required; without an IPv6 address and network the tunnel carries only IPv4, with a
+/// warning when `asked_ipv6`.
 pub(crate) fn tunnel_config(
     tunnel: &TunnelParams,
     mtu: u16,
+    asked_ipv6: bool,
 ) -> Result<(TunnelConfig, Vec<String>), VpnError> {
-    let selected: Vec<Ipv4Net> = tunnel
+    let (mut selected, selected6): (Vec<IpNet>, Vec<IpNet>) = tunnel
         .routes
         .iter()
         .flat_map(selector_networks)
-        .filter_map(|n| match n {
-            IpNet::V4(n) => Some(n),
-            IpNet::V6(_) => None,
-        })
-        .collect();
-    let mut routes: Vec<Ipv4Net> = if tunnel.subnets.is_empty() {
-        selected.clone()
-    } else {
-        let mut narrowed = Vec::new();
-        for subnet in &tunnel.subnets {
-            for net in selected.iter().filter_map(|s| intersect(*s, *subnet)) {
-                if !narrowed.contains(&net) {
-                    narrowed.push(net);
-                }
-            }
-        }
-        narrowed
-    };
+        .partition(|net| net.addr().is_ipv4());
+    let subnets: Vec<IpNet> = tunnel.subnets.iter().copied().map(IpNet::V4).collect();
+    let subnets6: Vec<IpNet> = tunnel.subnets6.iter().copied().map(IpNet::V6).collect();
+    let mut routes = narrowed(&selected, &subnets);
     if routes.is_empty() {
-        return Err(VpnError::Rejected(if tunnel.subnets.is_empty() {
+        return Err(VpnError::Rejected(if subnets.is_empty() {
             "gateway traffic selectors contain no IPv4 network".into()
         } else {
             "gateway subnets lie outside its traffic selectors".into()
         }));
     }
-    let mut dns = Vec::new();
+    let mut addresses = vec![IpNet::from(IpAddr::V4(tunnel.address))];
     let mut warnings = Vec::new();
+    let routes6 = narrowed(&selected6, &subnets6);
+    let address6 = tunnel.address6.filter(|_| !routes6.is_empty());
+    if let Some(address) = address6 {
+        addresses.push(IpNet::from(IpAddr::V6(address)));
+        selected.extend(selected6);
+        routes.extend(routes6);
+    } else if asked_ipv6 {
+        warnings.push(
+            "the gateway gave no IPv6 address or no IPv6 network; the tunnel carries only IPv4"
+                .into(),
+        );
+    }
+    let mut dns = Vec::new();
     for server in &tunnel.dns {
-        let IpAddr::V4(v4) = *server else { continue };
-        if routes.iter().any(|r| r.contains(&v4)) {
+        if server.is_ipv6() && address6.is_none() {
+            continue;
+        }
+        if routes.iter().any(|r| r.contains(server)) {
             dns.push(*server);
-        } else if selected.iter().any(|s| s.contains(&v4)) {
-            routes.push(Ipv4Net::new(v4, 32).expect("prefix 32 is valid"));
+        } else if selected.iter().any(|s| s.contains(server)) {
+            routes.push(IpNet::from(*server));
             dns.push(*server);
         } else {
             warnings.push(format!(
-                "DNS server {v4} lies outside the tunnel's traffic selectors and is not used"
+                "DNS server {server} lies outside the tunnel's traffic selectors and is not used"
             ));
         }
     }
     let config = TunnelConfig {
-        addresses: vec![IpNet::V4(
-            Ipv4Net::new(tunnel.address, 32).expect("prefix 32 is valid"),
-        )],
+        addresses,
         dns,
         mtu,
-        routes: routes.into_iter().map(IpNet::V4).collect(),
+        routes,
     };
     config.validate()?;
     Ok((config, warnings))
@@ -307,11 +328,12 @@ impl VpnEngine for IpsecEngine {
             ) => r?,
         };
         let mut ike = ike;
-        let ready = tunnel_config(&ike.tunnel, self.config.mtu).and_then(|config| {
-            let esp =
-                EspSa::new(&ike.child).map_err(|e| VpnError::Engine(format!("esp keys: {e}")))?;
-            Ok((config, esp))
-        });
+        let ready =
+            tunnel_config(&ike.tunnel, self.config.mtu, self.config.ipv6).and_then(|config| {
+                let esp = EspSa::new(&ike.child)
+                    .map_err(|e| VpnError::Engine(format!("esp keys: {e}")))?;
+                Ok((config, esp))
+            });
         let ((config, warnings), esp) = match ready {
             Ok(r) => r,
             Err(e) => {
@@ -339,7 +361,7 @@ impl VpnEngine for IpsecEngine {
         }
         let (packets, engine_packets) = packet_channel(ctx.packet_capacity);
         debug_assert!(usize::from(config.mtu) + ESP_OVERHEAD < BUF_SIZE);
-        let local = IpAddr::V4(ike.tunnel.address);
+        let local = config.addresses.iter().map(IpNet::addr).collect();
         let driver = tokio::spawn(driver::run(DriverParams {
             exchanger: ex,
             ike,

@@ -442,6 +442,8 @@ pub(crate) mod cfg {
     pub(crate) const INTERNAL_IP4_SUBNET: u16 = 13;
     /// `INTERNAL_IP6_DNS`.
     pub(crate) const INTERNAL_IP6_DNS: u16 = 10;
+    /// `INTERNAL_IP6_SUBNET`: an address and a prefix length, 17 bytes.
+    pub(crate) const INTERNAL_IP6_SUBNET: u16 = 15;
 }
 
 /// One payload of a message.

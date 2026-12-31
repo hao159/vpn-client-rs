@@ -83,6 +83,13 @@ pub(crate) fn ipv4(len: usize) -> Vec<u8> {
     p
 }
 
+/// A `len`-byte IPv6 packet of zeros, from 40 bytes on.
+pub(crate) fn ipv6(len: usize) -> Vec<u8> {
+    let mut p = vec![0u8; len];
+    p[0] = 0x60;
+    p
+}
+
 /// An AES-128-CBC/HMAC child SA whose keys derive from the bytes `seal` and `open`.
 pub(crate) fn esp_cbc_child(
     inbound: [u8; 4],
@@ -277,6 +284,15 @@ pub(crate) fn any_ipv4() -> TrafficSelector {
         end_port: 65535,
         start: v4("0.0.0.0"),
         end: v4("255.255.255.255"),
+    }
+}
+
+/// A traffic selector for every IPv6 address, port and protocol.
+pub(crate) fn any_ipv6() -> TrafficSelector {
+    TrafficSelector {
+        start: "::".parse().expect("a literal address"),
+        end: std::net::Ipv6Addr::from(u128::MAX).into(),
+        ..any_ipv4()
     }
 }
 

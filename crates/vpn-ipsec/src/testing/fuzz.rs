@@ -20,7 +20,7 @@ use rustls_pki_types::UnixTime;
 
 use super::{
     ESP_CLIENT_SPI, ESP_GATEWAY_SPI, RFC_PASSWORD, RFC_USER, child_rekey_request, config,
-    esp_cbc_child, esp_pair, every_payload, ike_rekey_request, ipv4, rfc_peer, rfc_server,
+    esp_cbc_child, esp_pair, every_payload, ike_rekey_request, ipv4, ipv6, rfc_peer, rfc_server,
     sk_cbc_pair, sk_pair, wire_header,
 };
 use crate::IkePresharedKey;
@@ -174,7 +174,9 @@ const AUTH_INIT_REPLY: u8 = 0b100;
 
 /// Mode bit of [`ike_auth_reply`]: both sides use a pre-shared key.
 const AUTH_PSK: u8 = 0b1000;
-/// That key.
+/// Mode bit of [`ike_auth_reply`]: ask for IPv6 beside IPv4.
+const AUTH_IPV6: u8 = 0b1_0000;
+/// The pre-shared key.
 const PSK: &str = "not-a-real-pre-shared-key";
 
 /// Trust anchors from the capture CAs, parsed once.
@@ -188,7 +190,7 @@ fn capture_trust() -> &'static GatewayTrust {
 /// An `IKE_AUTH` session after its first request, on a pinned `IKE_SA_INIT` with
 /// fragmentation negotiated, trusting the capture CAs at the capture time, and the SK
 /// protection the gateway answers it with.
-fn auth_session(compat: bool, psk: bool) -> (AuthSession, IkeSaCrypto) {
+fn auth_session(compat: bool, psk: bool, ipv6: bool) -> (AuthSession, IkeSaCrypto) {
     let cipher = if compat {
         Cipher::Cbc {
             key_len: 32,
@@ -212,6 +214,7 @@ fn auth_session(compat: bool, psk: bool) -> (AuthSession, IkeSaCrypto) {
     let mut profile = config(gateway_addr(), String::new());
     profile.gateway_id = CAPTURE_GATEWAY_ID.into();
     profile.fortigate_compat = compat;
+    profile.ipv6 = ipv6;
     let mut session = AuthSession::new(
         init,
         &profile,
@@ -279,7 +282,8 @@ fn init_replies(data: &[u8]) {
 /// parser of a fresh exchange (`InitExchange::on_message`, then `complete`), with our SPI
 /// written over each record's first eight bytes.
 ///
-/// Mode bit 3 authenticates both sides with a fixed pre-shared key instead.
+/// Mode bit 3 authenticates both sides with a fixed pre-shared key instead, and mode bit 4
+/// asks for IPv6 beside IPv4. An accepted reply becomes the tunnel's addresses and routes.
 ///
 /// A certificate gateway's AUTH signs values only the real gateway knows, so the EAP and
 /// final phases behind it stay unreachable; [`eap_mschapv2`] covers the EAP parser. The
@@ -290,11 +294,12 @@ pub fn ike_auth_reply(data: &[u8]) {
         return;
     };
     let compat = mode & AUTH_COMPAT != 0;
+    let ipv6 = mode & AUTH_IPV6 != 0;
     if mode & AUTH_INIT_REPLY != 0 {
         init_replies(rest);
         return;
     }
-    let (mut session, mut gateway) = auth_session(compat, mode & AUTH_PSK != 0);
+    let (mut session, mut gateway) = auth_session(compat, mode & AUTH_PSK != 0, ipv6);
     let (spi_i, spi_r) = PINNED_SPIS;
     let mut header = Header {
         spi_i,
@@ -315,7 +320,11 @@ pub fn ike_auth_reply(data: &[u8]) {
             AuthStep::Ignore => {}
             // The session sent its next request; answer that one.
             AuthStep::Send(_) => header.message_id += 1,
-            AuthStep::Done(_) | AuthStep::Failed(_) => return,
+            AuthStep::Done(sa) => {
+                let _ = crate::engine::tunnel_config(&sa.tunnel, 1400, ipv6);
+                return;
+            }
+            AuthStep::Failed(_) => return,
         }
     }
 }
@@ -739,7 +748,7 @@ fn eap_conversation(mut server: EapServer) -> Vec<Vec<u8>> {
 
 /// Answers of a gateway that knows [`PSK`]: complete, without a CHILD SA, and a refusal.
 fn psk_replies(compat: bool) -> [Vec<Payload>; 3] {
-    let (session, _) = auth_session(compat, true);
+    let (session, _) = auth_session(compat, true, false);
     let idr = GatewayId::parse(CAPTURE_GATEWAY_ID)
         .expect("the capture gateway name parses")
         .idr();
@@ -841,7 +850,7 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
     // ike_auth_reply: the captured gateway authentications, sealed by us or as received,
     // and the captured IKE_SA_INIT replies.
     for compat in [0u8, AUTH_COMPAT] {
-        let (_, mut gateway) = auth_session(compat != 0, false);
+        let (_, mut gateway) = auth_session(compat != 0, false, false);
         let (spi_i, spi_r) = PINNED_SPIS;
         let header = Header {
             spi_i,
@@ -875,6 +884,38 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
             ));
         }
     }
+
+    // The same address, DNS and route attributes with their IPv6 counterparts.
+    let [mut dual, _, _] = psk_replies(false);
+    let address = |last: u8| {
+        let mut a = [0u8; 16];
+        (a[0], a[15]) = (0xfd, last);
+        a
+    };
+    for payload in &mut dual {
+        let selector = |start: [u8; 16], end: [u8; 16]| TrafficSelector {
+            ip_protocol: 0,
+            start_port: 0,
+            end_port: 65535,
+            start: IpAddr::from(start),
+            end: IpAddr::from(end),
+        };
+        match payload {
+            Payload::Cp(c) => c.attributes.extend([
+                (cfg::INTERNAL_IP6_ADDRESS, [&address(2)[..], &[64]].concat()),
+                (cfg::INTERNAL_IP6_DNS, address(1).to_vec()),
+                (cfg::INTERNAL_IP6_SUBNET, [&address(0)[..], &[64]].concat()),
+            ]),
+            Payload::TsI(ts) => ts.push(selector(address(2), address(2))),
+            Payload::TsR(ts) => ts.push(selector(address(0), address(255))),
+            _ => {}
+        }
+    }
+    let (whole, _) = plaintext_records(&dual, 1);
+    out.push((
+        "ike_auth_reply",
+        framed(SEAL_FIRST | AUTH_PSK | AUTH_IPV6, &[whole]),
+    ));
 
     // ike_gateway_id: the captured name, the configuration builder's, addresses, and a
     // wildcard that is refused.
@@ -932,6 +973,17 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
         };
         out.push(("esp_open", framed(suite | SEAL_FIRST, &sealed_records)));
     }
+
+    // esp_open: IPv6 inside, with the right next header and with the one of IPv4.
+    let mut plain = Vec::new();
+    push_plaintext(&mut plain, &ipv6(40), 4);
+    let mut mislabelled = plain.clone();
+    *mislabelled.last_mut().expect("a trailer") = 4;
+    let sealed_records = [
+        [&1u32.to_be_bytes()[..], &plain].concat(),
+        [&2u32.to_be_bytes()[..], &mislabelled].concat(),
+    ];
+    out.push(("esp_open", framed(SEAL_FIRST, &sealed_records)));
 
     // esp_transport_open: sealed L2TP frames as received (then a replay), and seal-first
     // frames and raw UDP datagrams.
@@ -1032,7 +1084,7 @@ mod tests {
     #[test]
     fn a_pre_shared_key_seed_completes_the_exchange() {
         for compat in [false, true] {
-            let (mut session, mut gateway) = auth_session(compat, true);
+            let (mut session, mut gateway) = auth_session(compat, true, false);
             let (spi_i, spi_r) = PINNED_SPIS;
             let header = Header {
                 spi_i,
@@ -1045,6 +1097,34 @@ mod tests {
             let message = gateway.seal(&header, &complete).expect("seals");
             assert!(matches!(session.on_response(&message), AuthStep::Done(_)));
         }
+    }
+
+    /// The dual-stack seed reaches the IPv6 routes, or the fuzzer never sees them.
+    #[test]
+    fn a_dual_stack_seed_becomes_ipv6_routes() {
+        let (_, input) = seeds()
+            .into_iter()
+            .find(|(name, input)| *name == "ike_auth_reply" && input[0] & AUTH_IPV6 != 0)
+            .expect("a dual-stack seed");
+        let (mut session, mut gateway) = auth_session(false, true, true);
+        let (spi_i, spi_r) = PINNED_SPIS;
+        let header = Header {
+            spi_i,
+            spi_r,
+            exchange: exchange::IKE_AUTH,
+            flags: flags::RESPONSE,
+            message_id: 1,
+        };
+        let record = records(&input[1..]).next().expect("a record");
+        let message = seal_record(&mut gateway, &header, record).expect("seals");
+        let AuthStep::Done(sa) = session.on_response(&message) else {
+            panic!("the seed is refused");
+        };
+        let (config, _) = crate::engine::tunnel_config(&sa.tunnel, 1400, true).expect("routes");
+        assert!(
+            config.routes.iter().any(|r| r.addr().is_ipv6()),
+            "{config:?}"
+        );
     }
 
     #[test]
@@ -1060,7 +1140,7 @@ mod tests {
 
     #[test]
     fn esp_open_survives_seeds_and_garbage() {
-        assert_eq!(run("esp_open", esp_open), 4);
+        assert_eq!(run("esp_open", esp_open), 5);
     }
 
     #[cfg(feature = "l2tp-transport")]
@@ -1131,7 +1211,7 @@ mod tests {
     #[test]
     fn captured_gateway_authentication_reaches_the_auth_check() {
         for compat in [false, true] {
-            let (mut session, mut gateway) = auth_session(compat, false);
+            let (mut session, mut gateway) = auth_session(compat, false, false);
             let (spi_i, spi_r) = PINNED_SPIS;
             let header = Header {
                 spi_i,

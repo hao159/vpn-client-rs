@@ -4,7 +4,7 @@ use super::*;
 use crate::cbc_hmac::Integ;
 use crate::testing::{
     ESP_CLIENT_SPI as CLIENT_SPI, ESP_GATEWAY_SPI as GATEWAY_SPI, esp_cbc_child as cbc_child,
-    esp_pair as pair, ipv4,
+    esp_pair as pair, ipv4, ipv6,
 };
 
 #[test]
@@ -204,5 +204,56 @@ fn a_responder_child_seals_with_the_responder_keys() {
             wrong.seal(&ipv4(40), &mut out).unwrap();
         }
         assert_eq!(gateway.open(&out, now), Err(EspDrop::Authentication));
+    }
+}
+
+#[test]
+fn an_ipv6_packet_is_sealed_with_next_header_41() {
+    let now = Instant::now();
+    let suites = std::iter::once(None).chain(Integ::ALL.map(Some));
+    for integ in suites {
+        let (mut client, mut gateway) = match integ {
+            None => pair(),
+            Some(integ) => (
+                EspSa::new(&cbc_child(CLIENT_SPI, GATEWAY_SPI, 1, 2, integ)).unwrap(),
+                EspSa::new(&cbc_child(GATEWAY_SPI, CLIENT_SPI, 2, 1, integ)).unwrap(),
+            ),
+        };
+        let mut out = Vec::new();
+        for (inner, next_header) in [(ipv4(40), 4), (ipv6(40), 41), (ipv6(57), 41)] {
+            client.seal(&inner, &mut out).unwrap();
+            assert!(out.len() <= inner.len() + ESP_OVERHEAD);
+            assert_eq!(gateway.open_any(&out, now), Ok((next_header, inner)));
+        }
+    }
+}
+
+#[test]
+fn ipv6_needs_to_be_negotiated_and_the_next_header_to_match() {
+    let (mut client, mut gateway) = pair();
+    let now = Instant::now();
+    let packet = |inner: &[u8], next_header| [inner, &[1, 2, 2, next_header]].concat();
+    let cases = [
+        (ipv4(20), 4, false, true),
+        (ipv4(20), 4, true, true),
+        (ipv6(40), 41, true, true),
+        (ipv6(40), 41, false, false),
+        (ipv6(40), 4, true, false),
+        (ipv4(20), 41, true, false),
+        (Vec::new(), 4, true, false),
+        (Vec::new(), 41, true, false),
+    ];
+    for (seq, (inner, next_header, negotiated, ok)) in (1..).zip(cases) {
+        let sealed = seal_raw(&mut client, seq, &packet(&inner, next_header));
+        let expected = if ok {
+            Ok(EspInbound::Packet(inner))
+        } else {
+            Err(EspDrop::NextHeader(next_header))
+        };
+        assert_eq!(
+            gateway.open_tunnel(negotiated, &sealed, now),
+            expected,
+            "packet {seq}"
+        );
     }
 }

@@ -5,7 +5,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::*;
 use crate::config::tests::config;
-use crate::handshake::tests::{ASSIGNED, Behaviour, Gateway, IDENTITY, PASSWORD, serve};
+use crate::handshake::tests::{ASSIGNED, ASSIGNED6, Behaviour, Gateway, IDENTITY, PASSWORD, serve};
 use crate::verifier::tests::{GATEWAY, TestCa};
 
 fn selector(start: Ipv4Addr, end: Ipv4Addr) -> TrafficSelector {
@@ -130,22 +130,24 @@ async fn cancelled_before_the_handshake() {
 fn traffic_selectors_become_routes() {
     let tunnel = |routes| TunnelParams {
         address: ASSIGNED,
+        address6: None,
         dns: vec![],
         routes,
         local_selectors: vec![],
         subnets: vec![],
+        subnets6: vec![],
     };
     let one = selector(Ipv4Addr::new(10, 209, 0, 1), Ipv4Addr::new(10, 209, 0, 1));
     let range = selector(Ipv4Addr::new(10, 0, 0, 0), Ipv4Addr::new(10, 0, 2, 255));
     let all = selector(Ipv4Addr::UNSPECIFIED, Ipv4Addr::BROADCAST);
-    let (config, _) = tunnel_config(&tunnel(vec![one, range]), 1400).unwrap();
+    let (config, _) = tunnel_config(&tunnel(vec![one, range]), 1400, false).unwrap();
     let nets: Vec<String> = config.routes.iter().map(ToString::to_string).collect();
     assert_eq!(nets, ["10.209.0.1/32", "10.0.0.0/23", "10.0.2.0/24"]);
     assert_eq!(
         config.addresses,
         vec!["10.209.0.2/32".parse::<IpNet>().unwrap()]
     );
-    let (full, _) = tunnel_config(&tunnel(vec![all]), 1400).unwrap();
+    let (full, _) = tunnel_config(&tunnel(vec![all]), 1400, false).unwrap();
     assert_eq!(full.routes, vec!["0.0.0.0/0".parse::<IpNet>().unwrap()]);
     let v6 = TrafficSelector {
         start: "::".parse().unwrap(),
@@ -153,7 +155,7 @@ fn traffic_selectors_become_routes() {
         ..one
     };
     assert!(matches!(
-        tunnel_config(&tunnel(vec![v6]), 1400),
+        tunnel_config(&tunnel(vec![v6]), 1400, false),
         Err(VpnError::Rejected(_))
     ));
 }
@@ -498,7 +500,7 @@ async fn an_unanswered_password_alone_may_be_tried_again() {
     assert_eq!(gw.deletes, 1, "the authenticated SA was deleted");
 }
 
-fn net(s: &str) -> Ipv4Net {
+fn net(s: &str) -> ipnet::Ipv4Net {
     s.parse().unwrap()
 }
 
@@ -511,15 +513,18 @@ fn configuration_subnets_narrow_the_traffic_selectors() {
     let all = selector(Ipv4Addr::UNSPECIFIED, Ipv4Addr::BROADCAST);
     let params = |routes, subnets, dns: Vec<[u8; 4]>| TunnelParams {
         address: ASSIGNED,
+        address6: None,
         dns: dns.into_iter().map(|d| IpAddr::V4(d.into())).collect(),
         routes,
         local_selectors: vec![],
         subnets,
+        subnets6: vec![],
     };
     // Full tunnel: a FortiGate offering 0.0.0.0/0 both ways.
     let (full, warnings) = tunnel_config(
         &params(vec![all], vec![net("0.0.0.0/0")], vec![[8, 8, 8, 8]]),
         1400,
+        false,
     )
     .unwrap();
     assert_eq!(routes_of(&full), ["0.0.0.0/0"]);
@@ -535,6 +540,7 @@ fn configuration_subnets_narrow_the_traffic_selectors() {
             vec![[10, 20, 0, 53], [192, 0, 2, 53]],
         ),
         1400,
+        false,
     )
     .unwrap();
     assert_eq!(
@@ -554,6 +560,7 @@ fn configuration_subnets_narrow_the_traffic_selectors() {
             vec![[10, 20, 0, 53], [192, 0, 2, 53]],
         ),
         1400,
+        false,
     )
     .unwrap();
     assert_eq!(routes_of(&narrow), ["10.20.0.0/16"]);
@@ -563,7 +570,7 @@ fn configuration_subnets_narrow_the_traffic_selectors() {
 
     // Every subnet outside TSr fails closed instead of falling back to TSr.
     assert!(matches!(
-        tunnel_config(&params(vec![tsr], vec![net("192.168.1.0/24")], vec![]), 1400),
+        tunnel_config(&params(vec![tsr], vec![net("192.168.1.0/24")], vec![]), 1400, false),
         Err(VpnError::Rejected(ref why)) if why.contains("outside its traffic selectors")
     ));
 }
@@ -575,16 +582,148 @@ fn a_kept_dns_server_is_reachable_through_the_routes() {
     let (config, _) = tunnel_config(
         &TunnelParams {
             address: ASSIGNED,
+            address6: None,
             dns: vec![IpAddr::V4(Ipv4Addr::new(10, 20, 9, 9))],
             routes: vec![tsr],
             local_selectors: vec![],
             subnets: vec![net("10.20.1.0/24")],
+            subnets6: vec![],
         },
         1400,
+        false,
     )
     .unwrap();
     for server in &config.dns {
         assert!(config.routes.iter().any(|r| r.contains(server)), "{server}");
+    }
+}
+
+#[test]
+fn each_family_has_its_own_routes() {
+    let selector6 = |start: &str, end: &str| TrafficSelector {
+        start: start.parse().unwrap(),
+        end: end.parse().unwrap(),
+        ..crate::testing::any_ipv6()
+    };
+    let all = [crate::testing::any_ipv4(), crate::testing::any_ipv6()];
+    let params = |routes: &[TrafficSelector], subnets6: &[&str], dns: &[&str]| TunnelParams {
+        address: ASSIGNED,
+        address6: Some(ASSIGNED6),
+        dns: dns.iter().map(|d| d.parse().unwrap()).collect(),
+        routes: routes.to_vec(),
+        local_selectors: vec![],
+        subnets: vec![],
+        subnets6: subnets6.iter().map(|s| s.parse().unwrap()).collect(),
+    };
+    let (full, warnings) = tunnel_config(&params(&all, &[], &["fd00:d1::53"]), 1400, true).unwrap();
+    assert_eq!(routes_of(&full), ["0.0.0.0/0", "::/0"]);
+    assert_eq!(
+        full.addresses,
+        [
+            "10.209.0.2/32".parse().unwrap(),
+            "fd00:d1::2/128".parse().unwrap()
+        ]
+    );
+    assert_eq!(full.dns.len(), 1);
+    assert!(warnings.is_empty(), "{warnings:?}");
+
+    // IPv6 subnets narrow IPv6 only, and an inside DNS server gets a host route.
+    let (split, warnings) = tunnel_config(
+        &params(
+            &all,
+            &["fd00:a::/64", "fd00:b::/48"],
+            &["fd00:a::53", "fd00:c::53"],
+        ),
+        1400,
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        routes_of(&split),
+        ["0.0.0.0/0", "fd00:a::/64", "fd00:b::/48", "fd00:c::53/128"]
+    );
+    assert!(warnings.is_empty(), "{warnings:?}");
+
+    // A range that is no single network, and a DNS server outside every selector.
+    let range = selector6("fd00:d1::", "fd00:d1:0:2:ffff:ffff:ffff:ffff");
+    let (config, warnings) = tunnel_config(
+        &params(&[all[0], range], &[], &["2001:db8::53"]),
+        1400,
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        routes_of(&config),
+        ["0.0.0.0/0", "fd00:d1::/63", "fd00:d1:0:2::/64"]
+    );
+    assert!(config.dns.is_empty());
+    assert!(
+        matches!(&warnings[..], [w] if w.contains("2001:db8::53")),
+        "{warnings:?}"
+    );
+
+    // An IPv6 address without an IPv6 network, or subnets outside the selectors, leaves
+    // IPv4 alone and says so.
+    let outside = params(&[all[0], range], &["fd00:ff::/64"], &["fd00:d1::53"]);
+    for tunnel in [params(&all[..1], &[], &["fd00:d1::53"]), outside] {
+        let (config, warnings) = tunnel_config(&tunnel, 1400, true).unwrap();
+        assert_eq!(routes_of(&config), ["0.0.0.0/0"]);
+        assert_eq!(config.addresses.len(), 1);
+        assert!(config.dns.is_empty());
+        assert!(
+            matches!(&warnings[..], [w] if w.contains("only IPv4")),
+            "{warnings:?}"
+        );
+    }
+}
+
+/// An IPv6 packet from `source` to `destination` with an empty UDP datagram.
+fn udp6(source: &str, destination: &str) -> Vec<u8> {
+    let mut packet = vec![0u8; 48];
+    packet[0] = 0x60;
+    packet[5] = 8;
+    packet[6] = 17;
+    packet[7] = 64;
+    let octets = |a: &str| a.parse::<std::net::Ipv6Addr>().unwrap().octets();
+    packet[8..24].copy_from_slice(&octets(source));
+    packet[24..40].copy_from_slice(&octets(destination));
+    packet
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dual_stack_gateway_gives_ipv6_only_when_asked() {
+    for (ipv6, dual_stack) in [(true, true), (true, false), (false, true)] {
+        let ca = TestCa::new("engine ca");
+        let mut behaviour = Behaviour::default();
+        behaviour.dual_stack = dual_stack;
+        let (addr, gateway, stop) = serve(Gateway::new(behaviour, &ca)).await;
+        let mut cfg = mfa_config(addr, &ca, PASSWORD);
+        cfg.ipv6 = ipv6;
+        let cancel = CancellationToken::new();
+        let (ctx, mut events) = context(&cancel);
+        let mut tunnel = IpsecEngine::new(cfg).unwrap().connect(ctx).await.unwrap();
+        let both = ipv6 && dual_stack;
+        assert_eq!(tunnel.config.addresses.len(), 1 + usize::from(both));
+        assert_eq!(
+            tunnel.config.routes.iter().any(|r| r.addr().is_ipv6()),
+            both
+        );
+        let mut warned = false;
+        while let Ok(event) = events.try_recv() {
+            warned |= matches!(event, SessionEvent::Warning(w) if w.contains("only IPv4"));
+        }
+        assert_eq!(warned, ipv6 && !dual_stack);
+        if both {
+            let packet = Bytes::from(udp6("fd00:d1::2", "fd00:d1::1"));
+            tunnel.packets.tx.send(packet.clone()).await.unwrap();
+            let echo = tunnel.packets.rx.recv().await.unwrap();
+            assert_eq!(echo[8..24], packet[24..40]);
+            assert_eq!(echo[24..40], packet[8..24]);
+        }
+        cancel.cancel();
+        assert!(tunnel.driver.await.unwrap().is_ok());
+        stop.send(()).unwrap();
+        gateway.await.unwrap();
     }
 }
 
