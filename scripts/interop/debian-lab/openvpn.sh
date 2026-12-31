@@ -6,6 +6,9 @@
 #   tcp           TCP 1194  as cert, on IPv4 and IPv6
 #   tcp-password  TCP 1195  as password
 #   tcp-rekey     TCP 1196  as rekey
+#   dual          UDP 1199  as rekey, with IPv6 beside IPv4
+#   tcp-dual      TCP 1197  as dual
+#   full6         UDP 1200  as cert, with IPv6 and the IPv6 default route
 . "$(dirname "$0")/base.sh"
 TUNNELS='"vo-*"'
 install_packages openvpn
@@ -46,7 +49,7 @@ tls-version-min 1.2
 data-ciphers AES-256-GCM
 keepalive 10 60
 push "${push_route:-route 172.30.54.0 255.255.255.0}"
-push "dhcp-option DNS 172.30.54.10"
+push "dhcp-option ${push_dns:-DNS 172.30.54.10}"
 verb 3
 CONF
         # Over TCP the closed connection says the same.
@@ -102,8 +105,30 @@ remote-cert-tls client
 tls-version-min 1.3
 reneg-sec 60
 CONF
+# Only an IPv6 DNS server, in both spellings, so that names prove the IPv6 path.
+push_dns='DNS fd54:240:54::10' server dual udp4 1199 10.240.18.0 <<'CONF'
+remote-cert-tls client
+tls-version-min 1.3
+reneg-sec 60
+server-ipv6 fd54:240:11::1:0/112
+push "route-ipv6 fd54:240:54::/64"
+CONF
+push_dns='DNS6 fd54:240:54::10' server tcp-dual tcp4-server 1197 10.240.18.32 <<'CONF'
+remote-cert-tls client
+tls-version-min 1.3
+reneg-sec 60
+server-ipv6 fd54:240:11::2:0/112
+push "route-ipv6 fd54:240:54::/64"
+CONF
+# Names no IPv6 network of the lab: only the IPv6 default route leads there.
+server full6 udp4 1200 10.240.18.64 <<'CONF'
+remote-cert-tls client
+tls-version-min 1.3
+server-ipv6 fd54:240:11::3:0/112
+push "redirect-gateway ipv6 !ipv4"
+CONF
 sleep 2
-for name in cert password tls12 rekey full tcp tcp-password tcp-rekey; do
+for name in cert password tls12 rekey full tcp tcp-password tcp-rekey dual tcp-dual full6; do
     systemctl is-active -q "openvpn-server@vpnrs-$name"
     ip -br addr show "vo-$name" >/dev/null
 done

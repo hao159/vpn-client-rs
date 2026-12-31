@@ -66,6 +66,12 @@ async fn ikev2_with_eap_mschapv2() {
     assert_eq!(legacy_warnings("v6-ike-eap").await, []);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the RouterOS 6 lab"]
+async fn ikev2_asked_for_ipv6_narrows_the_request() {
+    ipv6_request_is_narrowed("ipsec-psk").await;
+}
+
 /// RouterOS 6 protects OpenVPN data with AES-CBC and HMAC-SHA1 at best and speaks TCP
 /// only. This client offers AES-GCM alone, and has no setting that would change that.
 #[tokio::test(flavor = "multi_thread")]

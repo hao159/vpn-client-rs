@@ -291,6 +291,12 @@ mod ipsec {
 
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs the RouterOS lab"]
+    async fn a_request_for_ipv6_is_narrowed() {
+        ipv6_request_is_narrowed("ipsec-split").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the RouterOS lab"]
     async fn wrong_password_and_untrusted_gateway_are_refused() {
         refused(&["ipsec-wrong-password", "ipsec-rogue-ca", "ipsec-wrong-id"]).await;
     }

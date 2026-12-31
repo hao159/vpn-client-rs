@@ -1,5 +1,6 @@
 # strongSwan IKEv2 gateway (charon-systemd, swanctl). The client's identity selects the
-# login: bob and soak-NN EAP-MSCHAPv2, alice EAP-TLS, psk a pre-shared key.
+# login: bob and soak-NN EAP-MSCHAPv2, alice EAP-TLS, psk a pre-shared key, and dual
+# EAP-MSCHAPv2 with IPv6 beside IPv4. The others have no IPv6.
 . "$(dirname "$0")/base.sh"
 TUNNELS=
 install_packages charon-systemd strongswan-swanctl libcharon-extra-plugins \
@@ -12,14 +13,14 @@ install -m 644 pki/ca.pem "$etc/x509ca/vpnrs-ca.pem"
 install -m 644 pki/server.pem "$etc/x509/vpnrs-server.pem"
 install -m 600 pki/server.key "$etc/private/vpnrs-server.key"
 
-connection() { # connection NAME LOCAL_AUTH REMOTE_AUTH IDENTITY
+connection() { # connection NAME LOCAL_AUTH REMOTE_AUTH IDENTITY [POOL6 NETWORK6]
     cat <<CONF
     vpnrs-$1 {
         version = 2
         proposals = default
         send_cert = always
         dpd_delay = 30s
-        pools = vpnrs-$1
+        pools = vpnrs-$1${5:+, $5}
         local {
             auth = $2
             id = vpn.vpnrs.test
@@ -32,7 +33,7 @@ $([ "$3" = psk ] || echo "            eap_id = $4")
         }
         children {
             net {
-                local_ts = 172.30.54.0/24
+                local_ts = 172.30.54.0/24${6:+, $6}
                 esp_proposals = default
             }
         }
@@ -45,6 +46,7 @@ CONF
     connection tls pubkey eap-tls alice@vpnrs.test
     connection psk psk psk psk@vpnrs.test
     connection soak pubkey eap-mschapv2 '*@soak.vpnrs.test'
+    connection dual pubkey eap-mschapv2 dual@vpnrs.test vpnrs-dual6 fd54:240:54::/64
     cat <<CONF
 }
 pools {
@@ -64,10 +66,20 @@ pools {
         addrs = 10.240.10.96/27
         dns = 172.30.54.10
     }
+    # Only an IPv6 DNS server, so that names prove the IPv6 path.
+    vpnrs-dual {
+        addrs = 10.240.10.128/27
+    }
+    vpnrs-dual6 {
+        addrs = fd54:240:10::100/120
+        dns = fd54:240:54::10
+        subnet = fd54:240:54::/64
+    }
 }
 secrets {
     eap-bob {
-        id = bob@vpnrs.test
+        id-bob = bob@vpnrs.test
+        id-dual = dual@vpnrs.test
         secret = "$(cat secrets/EAP_PASSWORD)"
     }
     eap-soak {
@@ -94,5 +106,5 @@ CONF
 systemctl enable -q strongswan
 systemctl restart strongswan
 swanctl --load-all >/dev/null
-[ "$(swanctl --list-conns | grep -c '^vpnrs-')" = 4 ]
+[ "$(swanctl --list-conns | grep -c '^vpnrs-')" = 5 ]
 report_versions charon-systemd strongswan-swanctl

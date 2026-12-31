@@ -30,9 +30,9 @@ ALL=(strongswan openvpn wireguard softether ocserv libreswan l2tp)
 # server: last octet of its private address, client pool, and the files it needs.
 describe() {
     case "$1" in
-        strongswan) octet=110 pool=10.240.10.0/24
+        strongswan) octet=110 pool=10.240.10.0/24 pool6=fd54:240:10::/64
             files=(pki/ca.pem pki/server.pem pki/server.key secrets/EAP_PASSWORD secrets/IKE_PSK) ;;
-        openvpn) octet=111 pool=10.240.11.0/24
+        openvpn) octet=111 pool='{ 10.240.11.0/24, 10.240.18.0/24 }' pool6=fd54:240:11::/64
             files=(pki/ca.pem pki/server.pem pki/server.key secrets/OVPN_PASSWORD
                 secrets/OVPN_TLS_CRYPT secrets/OVPN_TLS_AUTH) ;;
         wireguard) octet=112 pool=10.240.12.0/24 pool6=fd54:240:12::/64
@@ -60,7 +60,7 @@ static_key() {
 units() { # the services that make a server work
     case "$1" in
         strongswan) echo strongswan ;;
-        openvpn) echo openvpn-server@vpnrs-{cert,password,tls12,rekey,full,tcp,tcp-password,tcp-rekey} ;;
+        openvpn) echo openvpn-server@vpnrs-{cert,password,tls12,rekey,full,tcp,tcp-password,tcp-rekey,dual,tcp-dual,full6} ;;
         wireguard) echo wg-quick@wg-vpnrs ;;
         softether) echo vpnrs-softether vpnrs-softether-dhcp ;;
         ocserv) echo ocserv ;;
@@ -76,6 +76,7 @@ health() {
         [ \"\$(cat /proc/sys/net/ipv4/ip_forward)\" = 1 ] || fail 'no forwarding'
         ip -4 -o address | grep -qF ' $PRIVATE_NET.$octet/24 ' || fail 'no private address'
         curl -s -m 5 -o /dev/null http://$PRIVATE_NET.10/ || fail 'the target does not answer'
+        [ -z '$pool6' ] || curl -s -g -m 5 -o /dev/null 'http://[$PRIVATE_NET6:10]/' || fail 'the target does not answer over IPv6'
         [ \"\$(df --output=pcent / | tr -dc 0-9)\" -lt 90 ] || fail 'disk nearly full'
         [ \$rc = 0 ] && echo '$1: healthy'; exit \$rc"
 }
@@ -109,7 +110,7 @@ provision() {
     backup "$name" >/dev/null
     tar -cf - -C "$LAB_DIR" "${files[@]}" -C "$here" base.sh "$name.sh" \
         | on "$name" "sudo sh -c 'rm -rf $dir && install -d -m 700 $dir && tar -xf - --no-same-owner -C $dir'"
-    on "$name" "cd / && sudo env PRIVATE_ADDR=$PRIVATE_NET.$octet/24 POOL=$pool ${pool6:+PRIVATE_ADDR6=$PRIVATE_NET6:$octet/64 POOL6=$pool6} sh -c 'cd $dir && bash $dir/$name.sh'" || rc=$?
+    on "$name" "cd / && sudo env PRIVATE_ADDR=$PRIVATE_NET.$octet/24 POOL='$pool' ${pool6:+PRIVATE_ADDR6=$PRIVATE_NET6:$octet/64 POOL6=$pool6} sh -c 'cd $dir && bash $dir/$name.sh'" || rc=$?
     on "$name" "sudo rm -rf $dir"
     [ "$rc" = 0 ] || { echo "$name: provisioning failed" >&2; return "$rc"; }
     echo "$name: ready"
@@ -255,6 +256,10 @@ profiles() {
     openvpn_profile ovpn-tls12 1196 ca $id alice OVPN_PASSWORD "$auth" "$digest"
     openvpn_profile ovpn-rekey 1197 ca $id alice -
     openvpn_profile ovpn-full 1198 ca $id alice -
+    # These servers assign IPv6 too.
+    openvpn_profile ovpn-dual 1199 ca $id alice -
+    openvpn_profile ovpn-tcp-dual tcp:1197 ca $id alice -
+    openvpn_profile ovpn-full6 1200 ca $id alice -
     openvpn_profile ovpn-tcp tcp:1194 ca $id alice -
     openvpn_profile ovpn-tcp6 tcp6:1194 ca $id alice -
     openvpn_profile ovpn-tcp-password tcp:1195 ca $id - OVPN_PASSWORD "$crypt"
@@ -270,6 +275,8 @@ profiles() {
     local bob='eap_identity = "bob@vpnrs.test"' psk='eap_identity = "psk@vpnrs.test"'
     local eap_ca='eap_ca_file = "ca.pem"' opt_in='allow_legacy = ["ike-preshared-key"]'
     ipsec_profile ike-mschapv2 $id "$ca" "$bob" 'password_file = "EAP_PASSWORD"'
+    # The one login with an IPv6 pool.
+    ipsec_profile ike-dual $id "$ca" 'eap_identity = "dual@vpnrs.test"' 'password_file = "EAP_PASSWORD"' 'ipv6 = true'
     ipsec_profile ike-wrong-password $id "$ca" "$bob" 'password_file = "WRONG_PASSWORD"'
     ipsec_profile ike-rogue-ca $id 'ca_file = "rogue-ca.pem"' "$bob" 'password_file = "EAP_PASSWORD"'
     ipsec_profile ike-wrong-id other.vpnrs.test "$ca" "$bob" 'password_file = "EAP_PASSWORD"'
