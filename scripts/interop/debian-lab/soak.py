@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Long run of rising numbers of sessions against the Debian lab, with planned faults.
 
-    soak.py --binary TEST_BINARY --output DIR [--stages 11:10800,16:10800,...] [--every 1200]
+    soak.py --binary TEST_BINARY --output DIR [--stages 13:10800,16:10800,...] [--every 1200]
 
 TEST_BINARY is the compiled test crates/vpn-client/tests/lab_soak.rs. It runs in a container
 with a network namespace of its own behind path.sh, so the network faults touch no interface
@@ -114,7 +114,7 @@ class Run:
         self.inside(f"{WRITABLE}; cat /tmp/a > {key}; cat /tmp/b > {key}_stream")
 
     def rekey(self):
-        on("strongswan", "for c in mschapv2 soak; do swanctl --rekey --ike vpnrs-$c; done >/dev/null 2>&1; true")
+        on("strongswan", "for c in mschapv2 soak dual; do swanctl --rekey --ike vpnrs-$c; done >/dev/null 2>&1; true")
 
     def plan(self):
         everyone = ("",)
@@ -271,7 +271,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--binary", required=True)
     parser.add_argument("--output", required=True)
-    parser.add_argument("--stages", default="11:10800,16:10800,32:21600,64:43500", help="SESSIONS:SECONDS,...")
+    parser.add_argument("--stages", default="13:10800,16:10800,32:21600,64:43500", help="SESSIONS:SECONDS,...")
     parser.add_argument("--every", type=float, default=1200, help="seconds between two faults")
     parser.add_argument("--only", default="", help="only faults with this text in the name")
     parser.add_argument("--settle", type=float, default=150, help="seconds before the servers are asked")
