@@ -139,6 +139,7 @@ password_file = "alice.pass"           # secret; omit to be prompted
 otp = "append"                         # optional: "none" (default) or "append"
 dpd_interval_secs = 30                 # optional
 mtu = 1400                             # optional
+ipv6 = false                           # optional; ask for IPv6 beside IPv4
 ```
 
 Field rules come from [`profile/ipsec.rs`](../../crates/vpn-client/src/profile/ipsec.rs) and `IpsecConfig::validate` in [`crates/vpn-ipsec/src/config.rs`](../../crates/vpn-ipsec/src/config.rs).
@@ -153,6 +154,7 @@ Field rules come from [`profile/ipsec.rs`](../../crates/vpn-client/src/profile/i
 | `otp` | no | `"append"` asks for a one-time code on each attempt and appends it to the password; default `"none"`. |
 | `dpd_interval_secs` | no | Seconds without traffic from the gateway before the client checks it is alive, 10 to 3600; default 30. |
 | `mtu` | no | Tunnel MTU, 576 to 9000; default 1400. |
+| `ipv6` | no | `true` asks the gateway for an IPv6 address and networks beside IPv4. A gateway that gives none leaves the session with IPv4 and a warning. Some gateways refuse the whole tunnel instead; the error then names this setting, and the client does not try again without it. Needs an `mtu` of 1280 or more and excludes `fortigate_compat`. Default `false`. |
 | `eap_server_name`, `eap_ca_file`, `cert_file`, `key_file` | together | EAP-TLS instead of a password: the name and single CA certificate of the authentication (RADIUS) server, optionally with [revocation lists](#certificate-revocation-lists), and the client certificate chain and key (secret). |
 | `psk_file` | no | A pre-shared key (secret, one line) that authenticates both sides, instead of `ca_file` and EAP. Needs `ike-preshared-key` in `allow_legacy`. |
 | `allow_legacy` | no | `ike-rsa-sha1-auth`, `ike-preshared-key`. See [Legacy compatibility](#legacy-compatibility). |

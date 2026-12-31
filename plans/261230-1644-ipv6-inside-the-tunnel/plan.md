@@ -32,7 +32,7 @@ WireGuard and AnyConnect sessions carry IPv6; OpenVPN and IKEv2 drop it. The net
 |---|-------|--------|
 | 1 | [Packet policy for two address families](./phase-01-packet-policy.md) | Completed |
 | 2 | [OpenVPN](./phase-02-openvpn.md) | Completed |
-| 3 | [IKEv2](./phase-03-ikev2.md) | Pending |
+| 3 | [IKEv2](./phase-03-ikev2.md) | Completed |
 | 4 | [Live lab](./phase-04-live-lab.md) | Pending |
 | 5 | [Documentation and stability](./phase-05-documentation-and-stability.md) | Pending |
 

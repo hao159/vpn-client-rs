@@ -3,7 +3,7 @@
 //! client's own rekeys. Time is paused, so liveness intervals, lifetimes, retransmits and
 //! retired SAs run in virtual time.
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
 use ring::rand::SystemRandom;
@@ -15,7 +15,7 @@ use super::*;
 use crate::handshake::{ChildSa, HandshakeStats, TunnelParams};
 use crate::keys::{self, ChildKeys, DhGroup, KeyShare, Prf};
 use crate::testing::in_flight::Link;
-use crate::testing::{any_ipv4, child_rekey_request, ike_rekey_request};
+use crate::testing::{any_ipv4, any_ipv6, child_rekey_request, ike_rekey_request};
 use crate::wire::{Notify, Proposal, transform_type};
 
 /// A rekey time long enough for a test to answer late, and the expiry after it.
@@ -43,6 +43,8 @@ const CLIENT_SPI: [u8; 4] = [0xc0, 0, 0, 1];
 const GATEWAY_SPI: [u8; 4] = [0xc1, 0xc2, 0xc3, 0xc4];
 const LOCAL: Ipv4Addr = Ipv4Addr::new(10, 209, 0, 2);
 const GATEWAY_INNER: Ipv4Addr = Ipv4Addr::new(10, 209, 0, 1);
+const LOCAL6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0xd1, 0, 0, 0, 0, 0, 2);
+const GATEWAY_INNER6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0xd1, 0, 0, 0, 0, 0, 1);
 const SPI_I: [u8; 8] = [1; 8];
 const SPI_R: [u8; 8] = [2; 8];
 /// The handshake used message ids 0..=4.
@@ -60,6 +62,17 @@ fn ipv4(src: Ipv4Addr, dst: Ipv4Addr, len: usize) -> Vec<u8> {
     p[0] = 0x45;
     p[12..16].copy_from_slice(&src.octets());
     p[16..20].copy_from_slice(&dst.octets());
+    p
+}
+
+/// An IPv6 packet of `len` bytes with nothing after its header.
+fn ipv6(src: Ipv6Addr, dst: Ipv6Addr, len: usize) -> Vec<u8> {
+    let mut p = vec![0u8; len];
+    p[0] = 0x60;
+    p[4..6].copy_from_slice(&u16::try_from(len - 40).unwrap().to_be_bytes());
+    p[6] = 59;
+    p[8..24].copy_from_slice(&src.octets());
+    p[24..40].copy_from_slice(&dst.octets());
     p
 }
 
@@ -155,6 +168,10 @@ struct Peer {
     last_esp_spi: [u8; 4],
     /// Distinguishes the gateway's new SPIs.
     rekeys: u8,
+    /// The negotiated selectors, the same for both sides, which its rekeys repeat.
+    selectors: Vec<TrafficSelector>,
+    /// Answers the client's CHILD SA rekeys with these selectors instead of its own.
+    answer_selectors: Option<Vec<TrafficSelector>>,
 }
 
 fn flags_for(initiator: bool, response: bool) -> u8 {
@@ -424,8 +441,9 @@ impl Peer {
         } else {
             None
         };
-        reply.push(Payload::TsI(req.tsi.clone()));
-        reply.push(Payload::TsR(req.tsr.clone()));
+        let chosen = |asked: &Vec<_>| self.answer_selectors.as_ref().unwrap_or(asked).clone();
+        reply.push(Payload::TsI(chosen(&req.tsi)));
+        reply.push(Payload::TsR(chosen(&req.tsr)));
         let keys = keys::derive_child_keys(
             SUITE.prf,
             SUITE.cipher,
@@ -548,7 +566,13 @@ impl Peer {
         let ni = self.next_ni.take().unwrap_or([0x60 + self.rekeys; 32]);
         let share = group.map(|g| KeyShare::generate(g, &rng).unwrap());
         let ke = share.as_ref().map(|s| (s.group(), s.public_value()));
-        let request = child_rekey_request(self.esp.inbound_spi(), new_spi, &ni, ke, SUITE.cipher);
+        let mut request =
+            child_rekey_request(self.esp.inbound_spi(), new_spi, &ni, ke, SUITE.cipher);
+        for payload in &mut request {
+            if let Payload::TsI(ts) | Payload::TsR(ts) = payload {
+                ts.clone_from(&self.selectors);
+            }
+        }
         let answer = self.ask(exchange::CREATE_CHILD_SA, &request).await;
         let (proposal, nr, ker) = reply_parts(&answer.payloads);
         assert_eq!(proposal.protocol, protocol::ESP);
@@ -704,6 +728,8 @@ struct Setup {
     auth_lifetime: Option<Duration>,
     /// The next outbound sequence number of the first CHILD SA.
     next_seq: Option<u64>,
+    /// Carry IPv6 between [`LOCAL6`] and [`GATEWAY_INNER6`] too.
+    ipv6: bool,
 }
 
 async fn rig(dpd_interval: Duration) -> Rig {
@@ -720,6 +746,14 @@ async fn rig_with(dpd_interval: Duration, setup: Setup) -> Rig {
     .unwrap();
     peer_socket.connect(ex.local_addr().unwrap()).await.unwrap();
     let (sk_ei, sk_er) = ([3u8; 36], [4u8; 36]);
+    let mut selectors = vec![any_ipv4()];
+    let mut routes = vec![IpNet::from(IpAddr::V4(GATEWAY_INNER))];
+    let mut local = vec![IpAddr::V4(LOCAL)];
+    if setup.ipv6 {
+        selectors.push(any_ipv6());
+        routes.push(IpNet::from(IpAddr::V6(GATEWAY_INNER6)));
+        local.push(IpAddr::V6(LOCAL6));
+    }
     let ike = IkeSa {
         spi_i: SPI_I,
         spi_r: SPI_R,
@@ -732,10 +766,12 @@ async fn rig_with(dpd_interval: Duration, setup: Setup) -> Rig {
         child: child(CLIENT_SPI, GATEWAY_SPI, 1, 2),
         tunnel: TunnelParams {
             address: LOCAL,
+            address6: setup.ipv6.then_some(LOCAL6),
             dns: vec![],
-            routes: vec![any_ipv4()],
-            local_selectors: vec![any_ipv4()],
+            routes: selectors.clone(),
+            local_selectors: selectors.clone(),
             subnets: vec![],
+            subnets6: vec![],
         },
         auth_lifetime: setup.auth_lifetime,
         #[cfg(feature = "l2tp")]
@@ -761,6 +797,8 @@ async fn rig_with(dpd_interval: Duration, setup: Setup) -> Rig {
         old_esp: None,
         last_esp_spi: [0; 4],
         rekeys: 0,
+        selectors,
+        answer_selectors: None,
     };
     let (netstack, engine) = vpn_core::packet_channel(64);
     let (events_tx, events) = mpsc::channel(64);
@@ -770,8 +808,8 @@ async fn rig_with(dpd_interval: Duration, setup: Setup) -> Rig {
         ike,
         esp,
         packets: engine,
-        routes: vec![IpNet::from(IpAddr::V4(GATEWAY_INNER))],
-        local: IpAddr::V4(LOCAL),
+        routes,
+        local,
         mtu: 1400,
         dpd_interval,
         lifetimes: setup.lifetimes.unwrap_or_default(),
@@ -1245,6 +1283,148 @@ async fn gateway_child_rekey_with_and_without_pfs_moves_traffic_to_the_new_sa() 
         assert_eq!(outbound_spi(&mut r).await, new_gateway_spi);
         assert!(!r.driver.is_finished());
     }
+}
+
+/// One packet of each family crosses in each direction; returns the gateway SPIs the
+/// client sealed them with.
+async fn both_families_cross(r: &mut Rig) -> [[u8; 4]; 2] {
+    let mut spis = [[0; 4]; 2];
+    let pairs = [
+        (
+            ipv4(LOCAL, GATEWAY_INNER, 60),
+            ipv4(GATEWAY_INNER, LOCAL, 61),
+        ),
+        (
+            ipv6(LOCAL6, GATEWAY_INNER6, 60),
+            ipv6(GATEWAY_INNER6, LOCAL6, 61),
+        ),
+    ];
+    for (spi, (out, back)) in spis.iter_mut().zip(pairs) {
+        r.peer.send_esp(&back).await;
+        assert_eq!(r.rx.recv().await.unwrap().as_ref(), back.as_slice());
+        let tx = r.tx.as_ref().unwrap();
+        tx.send(Bytes::from(out.clone())).await.unwrap();
+        loop {
+            match r.peer.recv(Duration::from_secs(1)).await {
+                Some(Sent::Esp(p)) => {
+                    assert_eq!(p, out);
+                    break;
+                }
+                Some(_) => continue,
+                None => panic!("no ESP from the client"),
+            }
+        }
+        *spi = r.peer.last_esp_spi;
+    }
+    spis
+}
+
+#[tokio::test(start_paused = true)]
+async fn both_families_survive_rekeys_from_either_side() {
+    let short = Duration::from_secs(10);
+    let setup = Setup {
+        ipv6: true,
+        ..child_lifetime(short)
+    };
+    let both = vec![any_ipv4(), any_ipv6()];
+    let mut r = rig_with(IDLE, setup).await;
+    assert_eq!(both_families_cross(&mut r).await, [GATEWAY_SPI; 2]);
+
+    let answer = r.peer.rekey_child(Some(DhGroup::Ecp256)).await;
+    assert!(answer.payloads.contains(&Payload::TsI(both.clone())));
+    assert!(answer.payloads.contains(&Payload::TsR(both.clone())));
+    let spi = r.peer.esp.inbound_spi();
+    assert_eq!(both_families_cross(&mut r).await, [spi; 2]);
+    r.peer.delete_old_child().await;
+
+    let (h, payloads) = r
+        .peer
+        .client_request(short + Duration::from_secs(1), None)
+        .await
+        .expect("a CHILD SA rekey");
+    assert!(payloads.contains(&Payload::TsI(both.clone())));
+    assert!(payloads.contains(&Payload::TsR(both)));
+    let (esp, _) = r
+        .peer
+        .answer_child_rekey(&h, &payloads, true, [0x42; 32])
+        .await;
+    let spi = esp.inbound_spi();
+    r.peer.install_child(esp);
+    assert_eq!(both_families_cross(&mut r).await, [spi; 2]);
+    assert!(!r.driver.is_finished());
+}
+
+/// A rekey that keeps one family would leave the tunnel up with the other going nowhere.
+/// The client refuses it from either side, and both families stay on the SA they are on.
+#[tokio::test(start_paused = true)]
+async fn a_rekey_that_loses_a_family_is_refused_from_either_side() {
+    let short = Duration::from_secs(10);
+    for kept in [any_ipv4(), any_ipv6()] {
+        let setup = Setup {
+            ipv6: true,
+            ..child_lifetime(short)
+        };
+        let mut r = rig_with(IDLE, setup).await;
+        for ours in [true, false] {
+            let mut request = child_rekey_request(
+                r.peer.esp.inbound_spi(),
+                [0xd0, 0, 0, 9],
+                &[0x61; 32],
+                None,
+                SUITE.cipher,
+            );
+            // One side alone is enough to lose the family.
+            for payload in &mut request {
+                match payload {
+                    Payload::TsR(ts) if ours => *ts = vec![kept],
+                    Payload::TsI(ts) if !ours => *ts = vec![kept],
+                    Payload::TsI(ts) | Payload::TsR(ts) => ts.clone_from(&r.peer.selectors),
+                    _ => {}
+                }
+            }
+            let answer = r.peer.ask(exchange::CREATE_CHILD_SA, &request).await;
+            assert!(
+                matches!(&answer.payloads[..], [Payload::Notify(n)] if n.kind == notify::TS_UNACCEPTABLE),
+                "{:?}",
+                answer.payloads
+            );
+        }
+        assert_eq!(both_families_cross(&mut r).await, [GATEWAY_SPI; 2]);
+
+        r.peer.answer_selectors = Some(vec![kept]);
+        let (h, payloads) = r
+            .peer
+            .client_request(short + Duration::from_secs(1), None)
+            .await
+            .expect("a CHILD SA rekey");
+        let (_, client_spi) = r
+            .peer
+            .answer_child_rekey(&h, &payloads, true, [0x42; 32])
+            .await;
+        // The gateway holds an SA that the client does not use: it is deleted.
+        let (h, payloads) = r
+            .peer
+            .client_request(Duration::from_secs(1), None)
+            .await
+            .expect("a DELETE");
+        assert!(deletes_esp(&payloads, client_spi), "{payloads:?}");
+        r.peer.respond(&h, &[]).await;
+        assert_eq!(both_families_cross(&mut r).await, [GATEWAY_SPI; 2]);
+        assert!(!r.driver.is_finished());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn ipv6_is_dropped_both_ways_when_it_was_not_negotiated() {
+    let mut r = rig(IDLE).await;
+    r.peer.send_esp(&ipv6(GATEWAY_INNER6, LOCAL6, 60)).await;
+    assert!(!delivered(&mut r, 60).await);
+    let tx = r.tx.as_ref().unwrap();
+    tx.send(Bytes::from(ipv6(LOCAL6, GATEWAY_INNER6, 60)))
+        .await
+        .unwrap();
+    // The next packet the gateway sees is the IPv4 one.
+    assert_eq!(outbound_spi(&mut r).await, GATEWAY_SPI);
 }
 
 #[tokio::test(start_paused = true)]

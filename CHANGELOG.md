@@ -10,10 +10,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - OpenVPN: IPv6 inside the tunnel. When the server pushes `ifconfig-ipv6`, the session carries IPv6 beside IPv4, with the pushed `route-ipv6` networks and IPv6 DNS servers; before, all of these were ignored. A server that already pushes them makes more destinations reachable inside the session without a change by you; the host's routes do not change. The tunnel needs an MTU of 1280 or more for it, and goes on with IPv4 alone and a warning otherwise ([ADR 0006 amendment](docs/adr/0006-openvpn-rust-native.md#amendment-2026-12-30-ipv6-inside-the-tunnel)).
 - OpenVPN: `redirect_gateway_ipv6`, in `OpenVpnConfig` and as a profile field, sends every IPv6 destination of the session through the tunnel. `profiles import` sets it for `redirect-gateway ipv6` and accepts `!ipv4`.
+- IKEv2: IPv6 inside the tunnel, with `ipv6 = true` in `IpsecConfig` or the profile. The client then asks for an IPv6 address, networks and DNS servers beside the IPv4 ones. It is off by default, because some gateways refuse a tunnel that asks for both ([ADR 0007 amendment](docs/adr/0007-ipsec-rust-native.md#amendment-2026-12-30-ipv6-inside-the-tunnel)).
 
 ### Changed
 
 - OpenVPN, IKEv2 and Fortinet drop an outbound packet whose source is not the tunnel's own address, as SSTP, L2TP and AnyConnect already did. The library's own TCP and UDP sockets never send one.
+- IKEv2: a CHILD SA rekey whose traffic selectors no longer carry one of the tunnel's addresses is refused, from either side, and the tunnel stays on the SA it has. It was accepted before, and the traffic that the new SA left out was lost without a word.
 - A malformed `ifconfig-ipv6`, `route-ipv6` or `dhcp-option DNS6` from an OpenVPN server refuses the connect, as malformed IPv4 options do. They were ignored before.
 
 ## [0.2.0-beta.3] - 2026-12-30

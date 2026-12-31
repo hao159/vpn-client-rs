@@ -57,6 +57,9 @@ pub struct IpsecSection {
     /// Tunnel MTU.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mtu: Option<u16>,
+    /// Ask the gateway for IPv6 beside IPv4.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ipv6: bool,
     /// Legacy mechanisms this connection may use, by name; none when absent.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allow_legacy: Vec<String>,
@@ -184,6 +187,7 @@ pub(super) fn connect_config(
     config.eap_tls = eap_tls;
     config.psk = auth.psk;
     config.mtu = section.mtu.unwrap_or(DEFAULT_MTU);
+    config.ipv6 = section.ipv6;
     config.dpd_interval = dpd_interval(section.dpd_interval_secs);
     config.security = files.security_policy(&section.allow_legacy)?;
     config.fortigate_compat = section.fortigate_compat;

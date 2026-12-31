@@ -32,9 +32,21 @@ const HEADER_LEN: usize = 8;
 #[repr(u8)]
 enum Payload {
     TunnelIpv4 = 4,
+    TunnelIpv6 = 41,
     #[cfg(any(test, feature = "l2tp"))]
     TransportUdp = 17,
 }
+
+impl Payload {
+    /// The tunnel mode payload `packet` is, by its version.
+    fn of(packet: &[u8]) -> Self {
+        match packet.first() {
+            Some(b) if b >> 4 == 6 => Self::TunnelIpv6,
+            _ => Self::TunnelIpv4,
+        }
+    }
+}
+
 /// Next header value of a dummy packet (RFC 4303 §2.6), discarded silently.
 const NEXT_HEADER_NONE: u8 = 59;
 /// Most bytes ESP adds to an inner packet, over every suite: header, a 16-byte CBC IV,
@@ -173,9 +185,10 @@ impl EspSa {
         self.next_seq = next_seq;
     }
 
-    /// Encapsulates `inner` into `out` (cleared first).
+    /// Encapsulates the IP packet `inner` into `out` (cleared first). The caller seals an
+    /// IPv6 packet only in a tunnel that negotiated IPv6.
     pub(crate) fn seal(&mut self, inner: &[u8], out: &mut Vec<u8>) -> Result<(), SealError> {
-        self.seal_as(Payload::TunnelIpv4, inner, out)
+        self.seal_as(Payload::of(inner), inner, out)
     }
 
     fn seal_as(
@@ -220,18 +233,48 @@ impl EspSa {
         Ok(())
     }
 
-    /// Checks the SPI and replay window, authenticates, checks the padding, and only then
-    /// records the sequence number.
+    /// [`Self::open_tunnel`] for either family.
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn open(&mut self, packet: &[u8], now: Instant) -> Result<EspInbound, EspDrop> {
-        self.open_as(Payload::TunnelIpv4, packet, now)
+        self.open_tunnel(true, packet, now)
     }
 
+    /// Opens a tunnel mode packet: IPv4, or IPv6 when `ipv6` was negotiated. The next
+    /// header must name the version of the inner packet.
+    pub(crate) fn open_tunnel(
+        &mut self,
+        ipv6: bool,
+        packet: &[u8],
+        now: Instant,
+    ) -> Result<EspInbound, EspDrop> {
+        let (next_header, plaintext) = self.open_any(packet, now)?;
+        match next_header {
+            4 if plaintext.first().is_some_and(|b| b >> 4 == 4) => {}
+            41 if ipv6 && plaintext.first().is_some_and(|b| b >> 4 == 6) => {}
+            NEXT_HEADER_NONE => return Ok(EspInbound::Dummy),
+            other => return Err(EspDrop::NextHeader(other)),
+        }
+        Ok(EspInbound::Packet(plaintext))
+    }
+
+    /// Opens a transport mode packet that carries `expected`.
+    #[cfg(any(test, feature = "l2tp"))]
     fn open_as(
         &mut self,
         expected: Payload,
         packet: &[u8],
         now: Instant,
     ) -> Result<EspInbound, EspDrop> {
+        match self.open_any(packet, now)? {
+            (value, payload) if value == expected as u8 => Ok(EspInbound::Packet(payload)),
+            (NEXT_HEADER_NONE, _) => Ok(EspInbound::Dummy),
+            (other, _) => Err(EspDrop::NextHeader(other)),
+        }
+    }
+
+    /// Checks the SPI and replay window, authenticates, checks the padding, and only then
+    /// records the sequence number. Returns the next header and the payload.
+    fn open_any(&mut self, packet: &[u8], now: Instant) -> Result<(u8, Vec<u8>), EspDrop> {
         let (iv_len, icv_len) = match &self.protection {
             Protection::Gcm(_) => (IV_LEN, ICV_LEN),
             Protection::Cbc(keys) => (BLOCK_LEN, keys.open.tag_len()),
@@ -294,14 +337,8 @@ impl EspSa {
             return Err(EspDrop::Padding);
         }
         self.replay.commit(seq, now);
-        match next_header {
-            value if value == expected as u8 => {
-                plaintext.truncate(inner_len);
-                Ok(EspInbound::Packet(plaintext))
-            }
-            NEXT_HEADER_NONE => Ok(EspInbound::Dummy),
-            other => Err(EspDrop::NextHeader(other)),
-        }
+        plaintext.truncate(inner_len);
+        Ok((next_header, plaintext))
     }
 }
 
@@ -331,7 +368,7 @@ pub(crate) fn seal_raw(sa: &mut EspSa, seq: u32, plaintext: &[u8]) -> Vec<u8> {
 /// trailer, the pad length and the next header.
 #[cfg(any(test, feature = "testing"))]
 pub(crate) fn push_plaintext(out: &mut Vec<u8>, inner: &[u8], block: usize) {
-    append_payload(out, inner, block, Payload::TunnelIpv4);
+    append_payload(out, inner, block, Payload::of(inner));
 }
 
 fn append_payload(out: &mut Vec<u8>, inner: &[u8], block: usize, payload: Payload) {

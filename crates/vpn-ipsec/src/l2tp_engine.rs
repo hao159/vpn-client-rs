@@ -105,6 +105,11 @@ impl L2tpConfig {
             ],
             "an L2TP/IPsec tunnel",
         )?;
+        if self.ipsec.ipv6 {
+            return Err(VpnError::Config(
+                "ipv6 applies to an IKEv2 tunnel only: L2TP carries IPv4".into(),
+            ));
+        }
         if self.ike_version == IkeVersion::V1 {
             self.ipsec
                 .security
@@ -421,7 +426,7 @@ impl L2tpEngine {
                 esp,
                 packets: transport.packets,
                 routes: vec![IpNet::from(IpAddr::V4(*remote.ip()))],
-                local: IpAddr::V4(*local.ip()),
+                local: vec![IpAddr::V4(*local.ip())],
                 mtu: DRIVER_MTU,
                 dpd_interval: ipsec.dpd_interval,
                 lifetimes: self.lifetimes,

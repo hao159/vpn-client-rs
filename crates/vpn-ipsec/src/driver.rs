@@ -160,7 +160,7 @@ impl Lifetimes {
 /// What the CHILD SA carries. The handshake negotiated it; every rekey keeps it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ChildKind {
-    /// Tunnel mode: inner IPv4 packets to and from the netstack.
+    /// Tunnel mode: inner IP packets to and from the netstack.
     Tunnel,
     /// Transport mode on one UDP flow between these two endpoints (RFC 3193): the
     /// packet channel carries the UDP payloads, never IP packets.
@@ -201,9 +201,15 @@ impl ChildKind {
 
     /// Narrows the selectors of the gateway's CHILD SA rekey `req`, whose TSi is its own
     /// side, to the ones this child keeps; the answer repeats them. A tunnel takes them as
-    /// offered. A transport child takes only its UDP flow: false when `payloads` do not
-    /// ask for transport mode or do not cover that flow.
-    fn narrow(self, payloads: &[Payload], req: &mut rekey::ChildRekey) -> bool {
+    /// offered if they still carry each of its `addresses`. A transport child takes only
+    /// its UDP flow, and refuses when `payloads` do not ask for transport mode or do not
+    /// cover that flow.
+    fn narrow(
+        self,
+        payloads: &[Payload],
+        req: &mut rekey::ChildRekey,
+        addresses: &[IpAddr],
+    ) -> Result<(), Refusal> {
         #[cfg(feature = "l2tp")]
         if let ChildKind::Transport { local, remote, nat } = self {
             use crate::l2tp_policy::narrow;
@@ -211,20 +217,28 @@ impl ChildKind {
                 narrow(&req.tsi, remote, nat.peer),
                 narrow(&req.tsr, local, nat.local),
             ) else {
-                return false;
+                return Err(Refusal::NoProposal);
             };
             req.tsi = vec![tsi];
             req.tsr = vec![tsr];
-            return asks_transport_once(payloads);
+            return if asks_transport_once(payloads) {
+                Ok(())
+            } else {
+                Err(Refusal::NoProposal)
+            };
         }
-        let _ = (payloads, req);
-        true
+        let _ = payloads;
+        if carries(&req.tsr, &req.tsi, addresses) {
+            Ok(())
+        } else {
+            Err(Refusal::Selectors)
+        }
     }
 
     /// Whether the answer to our CHILD SA rekey keeps the child's mode and selectors:
-    /// always for a tunnel, whose selectors a rekey may narrow; for a transport child,
-    /// one `USE_TRANSPORT_MODE` and exactly its UDP flow, with our side as TSi.
-    fn kept(self, payloads: &[Payload]) -> bool {
+    /// for a tunnel, selectors that still carry each of its `addresses`; for a transport
+    /// child, one `USE_TRANSPORT_MODE` and exactly its UDP flow, with our side as TSi.
+    fn kept(self, payloads: &[Payload], addresses: &[IpAddr]) -> bool {
         #[cfg(feature = "l2tp")]
         if let ChildKind::Transport { local, remote, nat } = self {
             let selectors = |endpoint, translated, tsi: bool| {
@@ -241,9 +255,30 @@ impl ChildKind {
                 && selectors(local, nat.local, true)
                 && selectors(remote, nat.peer, false);
         }
-        let _ = payloads;
-        true
+        let (mut ours, mut theirs) = (&[][..], &[][..]);
+        for payload in payloads {
+            match payload {
+                Payload::TsI(ts) => ours = ts,
+                Payload::TsR(ts) => theirs = ts,
+                _ => {}
+            }
+        }
+        carries(ours, theirs, addresses)
     }
+}
+
+/// Whether a CHILD SA with the selectors `ours` and `theirs` carries traffic of each of
+/// the tunnel's `addresses`: `ours` contains it and `theirs` has a range of its family. A
+/// rekey should not narrow the selectors (RFC 7296 §2.9.2); one that drops a family would
+/// leave the tunnel up while the peer discards everything of that family.
+fn carries(ours: &[TrafficSelector], theirs: &[TrafficSelector], addresses: &[IpAddr]) -> bool {
+    addresses.iter().all(|address| {
+        let family = |ts: &&TrafficSelector| ts.start.is_ipv4() == address.is_ipv4();
+        ours.iter()
+            .filter(family)
+            .any(|ts| ts.start <= *address && *address <= ts.end)
+            && theirs.iter().any(|ts| family(&ts))
+    })
 }
 
 /// The empty `USE_TRANSPORT_MODE` status notify.
@@ -277,8 +312,8 @@ pub(crate) struct DriverParams {
     pub(crate) packets: EnginePackets,
     /// The gateway's traffic selectors.
     pub(crate) routes: Vec<IpNet>,
-    /// The assigned address.
-    pub(crate) local: IpAddr,
+    /// The assigned addresses; IPv6 is carried when one of them is IPv6.
+    pub(crate) local: Vec<IpAddr>,
     pub(crate) mtu: usize,
     /// Check liveness after this long without authenticated inbound traffic.
     pub(crate) dpd_interval: Duration,
@@ -548,7 +583,7 @@ struct State {
     pending: Option<Pending>,
     to_netstack: mpsc::Sender<Bytes>,
     routes: Vec<IpNet>,
-    local: IpAddr,
+    local: Vec<IpAddr>,
     mtu: usize,
     dpd_interval: Duration,
     last_tx: Instant,
@@ -947,7 +982,11 @@ impl State {
             },
         };
         let opened = match self.kind {
-            ChildKind::Tunnel => sa.open(datagram, Instant::now().into_std()).map(Some),
+            ChildKind::Tunnel => {
+                let ipv6 = self.local.iter().any(IpAddr::is_ipv6);
+                sa.open_tunnel(ipv6, datagram, Instant::now().into_std())
+                    .map(Some)
+            }
             #[cfg(feature = "l2tp")]
             ChildKind::Transport { local, remote, nat } => crate::esp::transport::open_udp(
                 sa,
@@ -975,7 +1014,7 @@ impl State {
                 }
                 let allowed = |p: &[u8]| match self.kind {
                     ChildKind::Tunnel => {
-                        vpn_core::inbound_allowed(p, self.mtu, &self.routes, &[self.local])
+                        vpn_core::inbound_allowed(p, self.mtu, &self.routes, &self.local)
                     }
                     #[cfg(feature = "l2tp")]
                     ChildKind::Transport { .. } => true,
@@ -1219,10 +1258,11 @@ impl State {
                         Refusal::ChildNotFound(req.spi)
                     });
                 }
-                if !self.kind.narrow(payloads, &mut req) {
-                    tracing::debug!("gateway CHILD SA rekey changes the transport child; refused");
-                    return Err(Refusal::NoProposal);
-                }
+                self.kind
+                    .narrow(payloads, &mut req, &self.local)
+                    .inspect_err(|why| {
+                        tracing::debug!(?why, "gateway CHILD SA rekey changes the child; refused");
+                    })?;
                 let (mut reply, child) = rekey::answer_child(
                     &req,
                     ctx,
@@ -1370,7 +1410,7 @@ impl State {
         let target = offer.rekeyed;
         let result =
             rekey::complete_child(&mut offer, self.context(slot), payloads).and_then(|done| {
-                if self.kind.kept(payloads) {
+                if self.kind.kept(payloads, &self.local) {
                     Ok(done)
                 } else {
                     Err(Declined::Malformed("transport mode or selectors not kept"))
@@ -1592,14 +1632,12 @@ impl State {
         }
     }
 
-    /// Whether `p` from the netstack may be sealed: an IPv4 packet inside the routes for
+    /// Whether `p` from the netstack may be sealed: a packet inside the routes for
     /// a tunnel; for a transport child an opaque UDP payload (the session above filters
     /// what it sends) whose IPv4 and UDP headers fit the MTU.
     fn outbound_ok(&self, p: &[u8]) -> bool {
         match self.kind {
-            ChildKind::Tunnel => {
-                vpn_core::outbound_allowed(p, self.mtu, &self.routes, &[self.local])
-            }
+            ChildKind::Tunnel => vpn_core::outbound_allowed(p, self.mtu, &self.routes, &self.local),
             #[cfg(feature = "l2tp")]
             ChildKind::Transport { .. } => p.len() + 28 <= self.mtu,
         }

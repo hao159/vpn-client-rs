@@ -551,7 +551,7 @@ mtu = 1380
         assert_eq!(config.otp, vpn_client::OtpMode::Append);
         assert_eq!(config.dpd_interval, std::time::Duration::from_secs(45));
         assert_eq!(config.mtu, 1380);
-        assert!(!config.fortigate_compat);
+        assert!(!config.ipv6 && !config.fortigate_compat);
         assert_eq!(config.security, vpn_client::SecurityPolicy::STRICT);
         assert!(config.needs_prompter(), "the one-time code is prompted");
         let shown = format!("{:?}", ConnectConfig::Ipsec(config));
@@ -685,10 +685,13 @@ mtu = 1380
                 "dpd_interval",
             ),
             ("mtu = 1380", "mtu = 70000", "parse error"),
+            ("mtu = 1380", "mtu = 1279\nipv6 = true", "ipv6 needs"),
         ] {
             let text = fixture(&PROFILE.replace(from, to)).error();
             assert!(text.contains(needle), "{needle}: {text}");
         }
+        let with_ipv6 = PROFILE.replace("mtu = 1380", "mtu = 1380\nipv6 = true");
+        assert!(ipsec(fixture(&with_ipv6).convert().expect("convert")).ipv6);
         let text = fixture(&format!("{PROFILE}eap_password = \"hunter2-SECRET\"\n")).error();
         assert!(text.contains("parse error at byte"), "{text}");
     }
@@ -891,6 +894,7 @@ mod writer {
             otp: Some("append".into()),
             dpd_interval_secs: Some(30),
             mtu: Some(1400),
+            ipv6: false,
             allow_legacy: vec!["ike-rsa-sha1-auth".into()],
             fortigate_compat: true,
             push_wait_secs: None,

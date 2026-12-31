@@ -11,7 +11,7 @@ fn protocols_lists_compiled_engines_in_order() {
         #[cfg(feature = "openvpn")]
         (ProtocolKind::OpenVpn, true, true),
         #[cfg(feature = "ipsec")]
-        (ProtocolKind::Ipsec, false, true),
+        (ProtocolKind::Ipsec, true, true),
         #[cfg(feature = "fortissl")]
         (ProtocolKind::FortiSsl, false, true),
         #[cfg(feature = "anyconnect")]

@@ -22,10 +22,10 @@
 //! it is kept, and a partial set is dropped with the request it answers. The client's own
 //! requests stay unfragmented, and messages after the handshake are not reassembled.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
-use ipnet::Ipv4Net;
+use ipnet::{Ipv4Net, Ipv6Net};
 use ring::digest;
 use ring::rand::{SecureRandom, SystemRandom};
 use rustls_pki_types::UnixTime;
@@ -33,7 +33,8 @@ use secrecy::{ExposeSecret, SecretString};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 use vpn_core::{
-    LegacyMechanism, LegacyReporter, SecurityPolicy, SessionEvent, VpnError, sanitize_text,
+    LegacyMechanism, LegacyReporter, SecurityPolicy, SessionEvent, VpnError, is_tunnel_unicast_v6,
+    sanitize_text,
 };
 use vpn_ppp_eap::{Action, Peer, PeerFactory};
 
@@ -150,6 +151,8 @@ pub(crate) struct ChildSa {
 pub(crate) struct TunnelParams {
     /// The virtual IPv4 address.
     pub(crate) address: Ipv4Addr,
+    /// The virtual IPv6 address, if we asked for one and the gateway's TSi covers it.
+    pub(crate) address6: Option<Ipv6Addr>,
     /// DNS servers, possibly none.
     pub(crate) dns: Vec<IpAddr>,
     /// The gateway's traffic selectors: networks reached through the tunnel.
@@ -161,6 +164,8 @@ pub(crate) struct TunnelParams {
     /// of `INTERNAL_IP4_NETMASK`), in order, possibly none. They narrow `routes`, never
     /// widen them.
     pub(crate) subnets: Vec<Ipv4Net>,
+    /// The same for IPv6 (`INTERNAL_IP6_SUBNET`).
+    pub(crate) subnets6: Vec<Ipv6Net>,
 }
 
 /// A failure in one handshake attempt.
@@ -183,6 +188,7 @@ fn notify_name(kind: u16) -> String {
         notify::INVALID_KE_PAYLOAD => "INVALID_KE_PAYLOAD".into(),
         notify::AUTHENTICATION_FAILED => "AUTHENTICATION_FAILED".into(),
         notify::TS_UNACCEPTABLE => "TS_UNACCEPTABLE".into(),
+        notify::SINGLE_PAIR_REQUIRED => "SINGLE_PAIR_REQUIRED".into(),
         notify::FAILED_CP_REQUIRED => "FAILED_CP_REQUIRED".into(),
         notify::INTERNAL_ADDRESS_FAILURE => "INTERNAL_ADDRESS_FAILURE".into(),
         notify::INVALID_SYNTAX => "INVALID_SYNTAX".into(),
@@ -211,10 +217,28 @@ pub(crate) fn inbound_spi(rng: &dyn SecureRandom) -> Result<[u8; 4], VpnError> {
     }
 }
 
+/// Why the gateway refused IKE_AUTH. Some gateways refuse the whole tunnel over the IPv6
+/// part of our request instead of leaving it out, so the text names the setting.
+fn refusal(kind: u16, asked_ipv6: bool) -> String {
+    let why = format!("IKE_AUTH refused: {}", notify_name(kind));
+    let about_addresses = matches!(
+        kind,
+        notify::TS_UNACCEPTABLE
+            | notify::SINGLE_PAIR_REQUIRED
+            | notify::FAILED_CP_REQUIRED
+            | notify::INTERNAL_ADDRESS_FAILURE
+    );
+    if asked_ipv6 && about_addresses {
+        format!("{why} (the request asked for IPv6 too: try it without the ipv6 setting)")
+    } else {
+        why
+    }
+}
+
 /// A refusal of IKE_AUTH before the gateway authenticated. A state of the gateway that
 /// passes is no failed authentication, so it stays retryable.
-fn refused_unauthenticated(kind: u16) -> Failure {
-    let why = format!("IKE_AUTH refused: {}", notify_name(kind));
+fn refused_unauthenticated(kind: u16, asked_ipv6: bool) -> Failure {
+    let why = refusal(kind, asked_ipv6);
     Failure::Unauthenticated(match kind {
         notify::TEMPORARY_FAILURE
         | notify::INTERNAL_ADDRESS_FAILURE
@@ -690,6 +714,8 @@ pub(crate) struct AuthSession {
     /// Told about each legacy mechanism when it is used.
     legacy: Option<LegacyReporter>,
     inbound_spi: [u8; 4],
+    /// Ask for IPv6 beside IPv4.
+    ipv6: bool,
     phase: Phase,
     idr: Option<Identification>,
     msk: Option<Msk>,
@@ -739,6 +765,7 @@ impl AuthSession {
             policy: config.policy(),
             legacy: None,
             inbound_spi: inbound_spi(rng)?,
+            ipv6: config.ipv6,
             phase: Phase::GatewayAuth,
             idr: None,
             msk: None,
@@ -854,28 +881,8 @@ impl AuthSession {
             payloads.extend(offer.payloads());
             return self.seal(&payloads);
         }
-        let any = TrafficSelector {
-            ip_protocol: 0,
-            start_port: 0,
-            end_port: 65535,
-            start: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-            end: IpAddr::V4(Ipv4Addr::BROADCAST),
-        };
         let mut payloads = self.identity_payloads();
-        payloads.extend([
-            Payload::Cp(Configuration {
-                cfg_type: cfg::REQUEST,
-                attributes: vec![
-                    (cfg::INTERNAL_IP4_ADDRESS, Vec::new()),
-                    (cfg::INTERNAL_IP4_NETMASK, Vec::new()),
-                    (cfg::INTERNAL_IP4_DNS, Vec::new()),
-                    (cfg::INTERNAL_IP4_SUBNET, Vec::new()),
-                ],
-            }),
-            Payload::Sa(proposal::esp_offer(self.inbound_spi)),
-            Payload::TsI(vec![any]),
-            Payload::TsR(vec![any]),
-        ]);
+        payloads.extend(child_request(self.inbound_spi, self.ipv6));
         self.seal(&payloads)
     }
 
@@ -980,7 +987,7 @@ impl AuthSession {
     fn on_gateway_auth(&mut self, payloads: &[Payload]) -> Result<AuthStep, Failure> {
         let pre = |e: VpnError| Failure::Unauthenticated(e);
         if let Some(kind) = Self::error_notify(payloads) {
-            return Err(refused_unauthenticated(kind));
+            return Err(refused_unauthenticated(kind, self.ipv6));
         }
         let mut certs = Vec::new();
         let (mut idr, mut auth, mut eap) = (None, None, None);
@@ -1057,10 +1064,7 @@ impl AuthSession {
 
     fn on_eap(&mut self, payloads: &[Payload]) -> Result<AuthStep, Failure> {
         if let Some(kind) = Self::error_notify(payloads) {
-            return Err(Failure::Final(rejected(format!(
-                "IKE_AUTH refused: {}",
-                notify_name(kind)
-            ))));
+            return Err(Failure::Final(rejected(refusal(kind, self.ipv6))));
         }
         match payloads.iter().find_map(|p| {
             if let Payload::Eap(e) = p {
@@ -1097,7 +1101,7 @@ impl AuthSession {
         }
         let (Some(idr), Some(received)) = (idr, received) else {
             return Err(match Self::error_notify(&payloads) {
-                Some(kind) => refused_unauthenticated(kind),
+                Some(kind) => refused_unauthenticated(kind, self.ipv6),
                 None => pre("gateway did not authenticate with the pre-shared key".into()),
             });
         };
@@ -1123,7 +1127,7 @@ impl AuthSession {
     fn on_final(&mut self, payloads: Vec<Payload>) -> Result<AuthStep, Failure> {
         let fail = |what: String| Failure::Final(rejected(what));
         if let Some(kind) = Self::error_notify(&payloads) {
-            return Err(fail(format!("IKE_AUTH refused: {}", notify_name(kind))));
+            return Err(fail(refusal(kind, self.ipv6)));
         }
         let (Some(msk), Some(idr)) = (&self.msk, &self.idr) else {
             return Err(Failure::Final(VpnError::Engine(
@@ -1153,7 +1157,7 @@ impl AuthSession {
     fn accept_child(&mut self, payloads: Vec<Payload>) -> Result<AuthStep, Failure> {
         let fail = |what: String| Failure::Final(rejected(what));
         if let Some(kind) = Self::error_notify(&payloads) {
-            return Err(fail(format!("IKE_AUTH refused: {}", notify_name(kind))));
+            return Err(fail(refusal(kind, self.ipv6)));
         }
         #[cfg(feature = "l2tp")]
         if let Some(offer) = &self.transport {
@@ -1168,10 +1172,12 @@ impl AuthSession {
             });
             let tunnel = TunnelParams {
                 address: *agreed.local.ip(),
+                address6: None,
                 dns: Vec::new(),
                 routes: vec![crate::l2tp_policy::selector(agreed.peer)],
                 local_selectors: vec![crate::l2tp_policy::selector(agreed.local)],
                 subnets: Vec::new(),
+                subnets6: Vec::new(),
             };
             return self.finish(agreed.esp, tunnel, auth_lifetime);
         }
@@ -1189,7 +1195,7 @@ impl AuthSession {
                 _ => {}
             }
         }
-        let tunnel = tunnel_params(cp, tsi, tsr).map_err(fail)?;
+        let tunnel = tunnel_params(cp, tsi, tsr, self.ipv6).map_err(fail)?;
         let esp = proposal::select_esp(sa.as_deref().unwrap_or_default())
             .map_err(|e| fail(format!("child SA: {e}")))?;
         self.finish(esp, tunnel, auth_lifetime)
@@ -1263,17 +1269,63 @@ fn tls_round(peer: &mut Peer, eap: &[u8]) -> Result<EapStep, EapError> {
     }
 }
 
+/// The configuration request and the CHILD SA offer of a tunnel: every IPv4 address, port
+/// and protocol, and with `ipv6` every IPv6 one beside them (RFC 7296 §2.9, §3.15.1).
+fn child_request(inbound_spi: [u8; 4], ipv6: bool) -> [Payload; 4] {
+    let any = |start: IpAddr, end: IpAddr| TrafficSelector {
+        ip_protocol: 0,
+        start_port: 0,
+        end_port: 65535,
+        start,
+        end,
+    };
+    let mut attributes = vec![
+        cfg::INTERNAL_IP4_ADDRESS,
+        cfg::INTERNAL_IP4_NETMASK,
+        cfg::INTERNAL_IP4_DNS,
+        cfg::INTERNAL_IP4_SUBNET,
+    ];
+    let mut selectors = vec![any(
+        Ipv4Addr::UNSPECIFIED.into(),
+        Ipv4Addr::BROADCAST.into(),
+    )];
+    if ipv6 {
+        attributes.extend([
+            cfg::INTERNAL_IP6_ADDRESS,
+            cfg::INTERNAL_IP6_DNS,
+            cfg::INTERNAL_IP6_SUBNET,
+        ]);
+        let last = Ipv6Addr::from(u128::MAX);
+        selectors.push(any(Ipv6Addr::UNSPECIFIED.into(), last.into()));
+    }
+    [
+        Payload::Cp(Configuration {
+            cfg_type: cfg::REQUEST,
+            attributes: attributes.into_iter().map(|a| (a, Vec::new())).collect(),
+        }),
+        Payload::Sa(proposal::esp_offer(inbound_spi)),
+        Payload::TsI(selectors.clone()),
+        Payload::TsR(selectors),
+    ]
+}
+
 /// Address (required), DNS and routes from the final response; TSi must cover the address.
+/// With `ipv6` also an IPv6 address, if the gateway assigned one and did not narrow TSi to
+/// IPv4 only; without it, everything about IPv6 is ignored.
 fn tunnel_params(
     cp: Option<Configuration>,
     tsi: Option<Vec<TrafficSelector>>,
     tsr: Option<Vec<TrafficSelector>>,
+    ipv6: bool,
 ) -> Result<TunnelParams, String> {
     let cp = cp.ok_or("gateway sent no configuration reply")?;
     let mut address = None;
+    let mut address6 = None;
     let mut netmask = None;
     let mut dns = Vec::new();
     let mut subnets = Vec::new();
+    let mut subnets6 = Vec::new();
+    let v6 = |b: &[u8]| Ipv6Addr::from(<[u8; 16]>::try_from(&b[..16]).expect("16 bytes"));
     let v4 = |b: &[u8]| Ipv4Addr::new(b[0], b[1], b[2], b[3]);
     for (kind, value) in &cp.attributes {
         match (*kind, value.len()) {
@@ -1284,6 +1336,16 @@ fn tunnel_params(
             (cfg::INTERNAL_IP4_SUBNET, 8) => {
                 if let Ok(net) = Ipv4Net::with_netmask(v4(&value[..4]), v4(&value[4..])) {
                     subnets.push(net.trunc());
+                }
+            }
+            // An address and the prefix length of its network, which nothing here needs.
+            (cfg::INTERNAL_IP6_ADDRESS, 17) if ipv6 && address6.is_none() => {
+                address6 = Some(v6(value));
+            }
+            (cfg::INTERNAL_IP6_DNS, 16) if ipv6 => dns.push(IpAddr::V6(v6(value))),
+            (cfg::INTERNAL_IP6_SUBNET, 17) if ipv6 => {
+                if let Ok(net) = Ipv6Net::new(v6(value), value[16]) {
+                    subnets6.push(net.trunc());
                 }
             }
             _ => {}
@@ -1297,15 +1359,27 @@ fn tunnel_params(
     {
         return Err(format!("gateway assigned an unusable address {address}"));
     }
+    if let Some(address) = address6.filter(|a| !is_tunnel_unicast_v6(*a)) {
+        return Err(format!("gateway assigned an unusable address {address}"));
+    }
     let tsi = tsi.ok_or("gateway sent no TSi")?;
-    let covers = tsi.iter().any(|ts| match (ts.start, ts.end) {
-        (IpAddr::V4(s), IpAddr::V4(e)) => s <= address && address <= e,
-        _ => false,
-    });
-    if !covers {
-        return Err(format!(
-            "TSi does not contain the assigned address {address}"
-        ));
+    // RFC 7296 §2.9: the gateway may narrow the offer to one family.
+    if tsi.iter().all(|ts| ts.start.is_ipv4()) {
+        address6 = None;
+    }
+    for assigned in [Some(IpAddr::V4(address)), address6.map(IpAddr::V6)]
+        .into_iter()
+        .flatten()
+    {
+        // Addresses of one family compare by value; the two of a selector share theirs.
+        let covers = tsi.iter().any(|ts| {
+            ts.start.is_ipv4() == assigned.is_ipv4() && ts.start <= assigned && assigned <= ts.end
+        });
+        if !covers {
+            return Err(format!(
+                "TSi does not contain the assigned address {assigned}"
+            ));
+        }
     }
     let routes = tsr.ok_or("gateway sent no TSr")?;
     let local_selectors = tsi;
@@ -1315,10 +1389,12 @@ fn tunnel_params(
     let _ = netmask;
     Ok(TunnelParams {
         address,
+        address6,
         dns,
         routes,
         local_selectors,
         subnets,
+        subnets6,
     })
 }
 

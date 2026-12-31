@@ -83,6 +83,9 @@ fn config_needs_split_routes_a_port_and_usable_ppp_identities() {
     let mut config = l2tp_config();
     config.ipsec.gateway_id.clear();
     assert!(L2tpEngine::new(config).is_err(), "the IPsec section too");
+    let mut config = l2tp_config();
+    config.ipsec.ipv6 = true;
+    assert!(matches!(config.validate(), Err(VpnError::Config(m)) if m.contains("IKEv2")));
 }
 
 #[test]
@@ -102,6 +105,7 @@ fn a_one_shot_engine_hands_out_its_configuration_once() {
         L2tpEngine::static_capabilities(),
         Capabilities {
             protocol: ProtocolKind::L2tp,
+            ipv6: false,
             ..ipsec
         },
         "IPv4 only, userspace, interactive as for IPsec"
