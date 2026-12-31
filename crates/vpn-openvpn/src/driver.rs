@@ -221,12 +221,12 @@ impl State {
 
     /// Plausible, from a routed source, addressed to us.
     fn inbound_allowed(&self, p: &[u8]) -> bool {
-        vpn_core::inbound_allowed(p, self.mtu, &self.routes, self.local)
+        vpn_core::inbound_allowed(p, self.mtu, &self.routes, &[self.local])
     }
 
     /// Plausible and routed into the tunnel; anything else is never encrypted.
     fn outbound_allowed(&self, p: &[u8]) -> bool {
-        vpn_core::outbound_allowed(p, self.mtu, &self.routes)
+        vpn_core::outbound_allowed(p, self.mtu, &self.routes, &[self.local])
     }
 
     /// Best-effort OCC exit notification so the server frees the client slot at once

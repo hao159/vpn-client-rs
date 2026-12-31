@@ -7,6 +7,8 @@ use std::{
 
 use ipnet::{Ipv4Net, Ipv6Net};
 
+use vpn_core::is_tunnel_unicast_v6;
+
 use crate::Error;
 
 /// Server-provided values, not a routing policy. In particular, never treat
@@ -42,14 +44,6 @@ pub struct Ipv6Parameters {
     pub includes: Vec<Ipv6Net>,
     /// Advertised IPv6 split exclusions.
     pub excludes: Vec<Ipv6Net>,
-}
-
-pub(crate) fn usable6(ip: Ipv6Addr) -> bool {
-    !ip.is_unspecified()
-        && !ip.is_loopback()
-        && !ip.is_multicast()
-        && !ip.is_unicast_link_local()
-        && ip.to_ipv4_mapped().is_none()
 }
 
 fn route6(value: &str) -> Result<Ipv6Net, Error> {
@@ -131,7 +125,7 @@ pub(crate) fn parse(bytes: &[u8], dual_stack: bool) -> Result<Parameters, Error>
             "x-cstp-netmask" => once(&mut mask, value.parse().map_err(|_| Error::Metadata)?)?,
             "x-cstp-address-ip6" if dual_stack => {
                 let net: Ipv6Net = value.parse().map_err(|_| Error::Metadata)?;
-                if !usable6(net.addr()) || net.prefix_len() == 0 {
+                if !is_tunnel_unicast_v6(net.addr()) || net.prefix_len() == 0 {
                     return Err(Error::Metadata);
                 }
                 once(&mut address6, net)?;
@@ -141,7 +135,7 @@ pub(crate) fn parse(bytes: &[u8], dual_stack: bool) -> Result<Parameters, Error>
             "x-cstp-dns" if !value.contains(':') => dns.push(unicast(value)?),
             "x-cstp-dns" | "x-cstp-dns-ip6" if dual_stack => {
                 let ip = value.parse().map_err(|_| Error::Metadata)?;
-                if !usable6(ip) {
+                if !is_tunnel_unicast_v6(ip) {
                     return Err(Error::Metadata);
                 }
                 dns6.push(ip);

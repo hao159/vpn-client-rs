@@ -975,7 +975,7 @@ impl State {
                 }
                 let allowed = |p: &[u8]| match self.kind {
                     ChildKind::Tunnel => {
-                        vpn_core::inbound_allowed(p, self.mtu, &self.routes, self.local)
+                        vpn_core::inbound_allowed(p, self.mtu, &self.routes, &[self.local])
                     }
                     #[cfg(feature = "l2tp")]
                     ChildKind::Transport { .. } => true,
@@ -1597,7 +1597,9 @@ impl State {
     /// what it sends) whose IPv4 and UDP headers fit the MTU.
     fn outbound_ok(&self, p: &[u8]) -> bool {
         match self.kind {
-            ChildKind::Tunnel => vpn_core::outbound_allowed(p, self.mtu, &self.routes),
+            ChildKind::Tunnel => {
+                vpn_core::outbound_allowed(p, self.mtu, &self.routes, &[self.local])
+            }
             #[cfg(feature = "l2tp")]
             ChildKind::Transport { .. } => p.len() + 28 <= self.mtu,
         }

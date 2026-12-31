@@ -18,7 +18,7 @@ use tokio::{
 use vpn_core::{
     Capabilities, Direction, DropReport, EngineContext, EnginePackets, EstablishedTunnel,
     OperatingMode, ProtocolKind, SessionEvent, TunnelConfig, VpnEngine, VpnError, inbound_allowed,
-    ipv4_source, outbound_allowed, packet_channel,
+    outbound_allowed, packet_channel,
 };
 use vpn_trust::{TrustStore, append_crls};
 use zeroize::Zeroizing;
@@ -387,7 +387,7 @@ async fn pump(
                         let allowed = if ip[0] >> 4 == 6 {
                             policy::allowed6(&ip, config, Direction::Inbound)
                         } else {
-                            inbound_allowed(&ip, mtu, &config.routes, local)
+                            inbound_allowed(&ip, mtu, &config.routes, &[local])
                         };
                         if !allowed {
                             drops.add(Direction::Inbound);
@@ -407,7 +407,7 @@ async fn pump(
             }
             packet = packets.from_netstack.recv() => {
                 let Some(packet) = packet else { return Ok(()) };
-                let record = if ipv4_source(&packet) == Some(local) && outbound_allowed(&packet, mtu, &config.routes) {
+                let record = if outbound_allowed(&packet, mtu, &config.routes, &[local]) {
                     Outbound::Ipv4(&packet)
                 } else if policy::allowed6(&packet, config, Direction::Outbound) {
                     Outbound::Ipv6(&packet)
