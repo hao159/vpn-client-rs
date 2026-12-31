@@ -18,6 +18,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - IKEv2: a CHILD SA rekey whose traffic selectors no longer carry one of the tunnel's addresses is refused, from either side, and the tunnel stays on the SA it has. It was accepted before, and the traffic that the new SA left out was lost without a word.
 - A malformed `ifconfig-ipv6`, `route-ipv6` or `dhcp-option DNS6` from an OpenVPN server refuses the connect, as malformed IPv4 options do. They were ignored before.
 
+### Fixed
+
+- IKEv2 and L2TP/IPsec: a connect to RouterOS 7 no longer goes unanswered once in about 256 times. RouterOS 7 silently drops an IKE request on port 4500 whose initiator SPI starts with a zero byte, so the client no longer picks such an SPI, or IKEv1 cookie, for a connect or a rekey. L2TP timed out after about 14 s; IKEv2 connected on its second attempt, also after about 14 s.
+
 ## [0.2.0-beta.3] - 2026-12-30
 
 Configuration types can now grow without breaking an application. This needs one change in code that builds them in a struct literal: see "Changed".

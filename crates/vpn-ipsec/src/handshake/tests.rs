@@ -1688,6 +1688,19 @@ async fn fragments_without_negotiated_fragmentation_are_ignored() {
     assert_eq!(o.gateway.eap_seen_unauthenticated, 0);
 }
 
+/// RouterOS 7 never answers a request on port 4500 whose initiator SPI starts with a zero
+/// byte. An unfiltered random SPI passes all of these draws once in about 2500 runs.
+#[test]
+fn our_ike_spi_never_starts_with_a_zero_byte() {
+    let rng = SystemRandom::new();
+    let gw: SocketAddr = "192.0.2.1:4500".parse().unwrap();
+    for _ in 0..2000 {
+        let init = InitExchange::new(gw, &rng).unwrap();
+        assert_ne!(init.request()[0], 0);
+        assert_ne!(ike_spi(&rng).unwrap()[0], 0);
+    }
+}
+
 #[test]
 fn init_exchange_ignores_other_messages() {
     let rng = SystemRandom::new();

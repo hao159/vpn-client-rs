@@ -206,6 +206,19 @@ pub(crate) fn random<const N: usize>(rng: &dyn SecureRandom) -> Result<[u8; N], 
     Ok(out)
 }
 
+/// A random SPI for our side of an IKE SA, or an IKEv1 cookie. Its first byte is never 0:
+/// RouterOS 7 silently drops a request on port 4500 whose initiator SPI starts with one,
+/// right after the four zero bytes of the non-ESP marker. This also rules out the zero SPI,
+/// which RFC 7296 §3.1 forbids.
+pub(crate) fn ike_spi(rng: &dyn SecureRandom) -> Result<[u8; 8], VpnError> {
+    loop {
+        let spi = random::<8>(rng)?;
+        if spi[0] != 0 {
+            return Ok(spi);
+        }
+    }
+}
+
 /// A random inbound ESP SPI outside 0..=255: 0 would read as the non-ESP marker on port
 /// 4500 and 1..=255 are reserved (RFC 4303 §2.1).
 pub(crate) fn inbound_spi(rng: &dyn SecureRandom) -> Result<[u8; 4], VpnError> {
@@ -334,7 +347,7 @@ pub(crate) struct InitDone {
 impl InitExchange {
     /// A fresh exchange: new SPI, nonce and key share for the first offered group.
     pub(crate) fn new(gateway: SocketAddr, rng: &dyn SecureRandom) -> Result<Self, VpnError> {
-        let spi_i = random::<8>(rng)?;
+        let spi_i = ike_spi(rng)?;
         let share =
             KeyShare::generate(GROUPS[0], rng).map_err(|e| VpnError::Engine(e.to_string()))?;
         let mut init = Self {

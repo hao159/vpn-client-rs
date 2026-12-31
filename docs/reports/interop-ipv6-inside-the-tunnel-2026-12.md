@@ -59,23 +59,27 @@ Two tests failed in the first run:
 `together::download_rate` and `together::one_session_over_the_given_path` measure a shaped
 path and were not part of this run.
 
-## Open: rare L2TP connect failures
+## Rare L2TP connect failures
 
-Repeated connects showed two rare failures of L2TP. Neither involves IPv6.
+Repeated connects showed two rare failures of L2TP. Neither involves IPv6, and both causes
+are known since 2026-12-31.
 
-- **RouterOS 7:** 1 of 150 connects in a row timed out, then none of 219. With a trace, in a
-  run with three clients at once, the first IKE message went out four times and got no
-  answer. Whether the router did not answer or the answer was lost on the way is not known.
-  The next connect worked. The test passed 12 times in a row when it was repeated.
-- **xl2tpd:** 1 of 4789 connects ended with `L2TP control refused: Format`. The message that
-  caused it was not captured.
+- **RouterOS 7:** 1 of 150 connects in a row timed out: the first IKE message went out four
+  times and got no answer. RouterOS 7 drops an IKE request on port 4500 whose initiator SPI
+  starts with a zero byte, which a random SPI does once in 256 times. The client now avoids
+  such SPIs: see [the RouterOS report](interop-routeros-2026-12.md#an-ike-spi-that-starts-with-a-zero-byte).
+- **xl2tpd 1.3.18:** 1 of 4789 connects ended with `L2TP control refused: Format`. xl2tpd
+  takes a random tunnel ID from 0 to 65535, and its log shows that it had given this
+  connection the ID 0. RFC 2661 reserves 0 for "not assigned yet", so no client can use such
+  a tunnel, and refusing it is right. The next connect gets another ID.
 
-IKEv2 without L2TP had no failure in 17 585 connects: 1531 to RouterOS 7, 3982 to
-RouterOS 6, 9949 to strongSwan and 2123 to Libreswan.
+IKEv2 without L2TP had no failed connect in 17 585: 1531 to RouterOS 7, 3982 to RouterOS 6,
+9949 to strongSwan and 2123 to Libreswan. The SPI affected it with RouterOS 7 as well, but
+its second attempt, after about 14 s, used a new SPI and worked.
 
 ## Not covered
 
 - A client on Windows, IPv6 as the only family, and a FortiGate.
 - A live gateway that refuses the request for both families, and a live rekey that loses a
   family. Both have offline tests.
-- A long soak with IPv6 sessions.
+- A long soak with IPv6 sessions; the soak test has two of them since 2026-12-31.
