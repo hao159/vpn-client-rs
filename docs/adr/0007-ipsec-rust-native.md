@@ -148,5 +148,6 @@ Decided in [ADR 0013](0013-secure-by-default-compatibility-by-opt-in.md):
 - There is no second try without IPv6. A refusal that can come from the IPv6 part names the setting.
 - A gateway that narrows the offer to IPv4, or gives no IPv6 address or network, leaves the session with IPv4 and a warning. An IPv4 address stays required.
 - The rules for IPv4 hold for each family: the assigned address must be a host inside TSi, and the selectors are narrowed by `INTERNAL_IP6_SUBNET`.
+- A rekey must still carry each address of the tunnel. One that loses a family is refused with `TS_UNACCEPTABLE`, or our own is dropped and the new SA deleted: otherwise the tunnel would look up while one family goes nowhere.
 - ESP names IPv6 with next header 41. A packet whose version differs from its next header is dropped, and so is every IPv6 packet when none was negotiated. L2TP transport mode still takes only UDP.
 - `fortigate_compat` and L2TP/IPsec refuse the setting: IPv6 was never tested with a FortiGate, and L2TP here carries only IPv4.
