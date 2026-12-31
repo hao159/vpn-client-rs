@@ -9,7 +9,7 @@ fn protocols_lists_compiled_engines_in_order() {
         #[cfg(feature = "wireguard")]
         (ProtocolKind::WireGuard, true, false),
         #[cfg(feature = "openvpn")]
-        (ProtocolKind::OpenVpn, false, true),
+        (ProtocolKind::OpenVpn, true, true),
         #[cfg(feature = "ipsec")]
         (ProtocolKind::Ipsec, false, true),
         #[cfg(feature = "fortissl")]

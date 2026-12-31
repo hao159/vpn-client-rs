@@ -40,4 +40,4 @@ pub use recovery::{RecoveryPolicy, RecoveryStop};
 pub use security::{LegacyMechanism, LegacyReporter, SecurityPolicy, SecurityWarning};
 pub use session::{GenerationHandler, ReconnectPolicy, SessionId, SessionOptions, TunnelSession};
 pub use state::{Direction, SessionEvent, SessionState};
-pub use tunnel::TunnelConfig;
+pub use tunnel::{MIN_IPV6_MTU, TunnelConfig};

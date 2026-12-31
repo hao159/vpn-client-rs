@@ -52,6 +52,9 @@ pub struct OpenVpnSection {
     /// Sends every IPv4 destination of the session through the tunnel.
     #[serde(default, skip_serializing_if = "is_false")]
     pub redirect_gateway: bool,
+    /// Sends every IPv6 destination of the session through the tunnel.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub redirect_gateway_ipv6: bool,
     /// Legacy mechanisms this connection may use, by name; none when absent.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allow_legacy: Vec<String>,
@@ -148,6 +151,7 @@ pub(super) fn connect_config(
         .map_or(DEFAULT_RENEG_SEC, |s| Duration::from_secs(s.into()));
     config.control_auth = control_auth;
     config.redirect_gateway = section.redirect_gateway;
+    config.redirect_gateway_ipv6 = section.redirect_gateway_ipv6;
     config
         .validate()
         .map_err(|e| files.invalid(profile_field_names(e)))?;

@@ -70,6 +70,7 @@ tls_crypt_key_file = "office-tc.key"   # secret; or tls_auth_key_file + tls_auth
 reneg_sec = 3600                       # optional
 mtu = 1400                             # optional
 redirect_gateway = false               # optional; true sends all IPv4 through the tunnel
+redirect_gateway_ipv6 = false          # optional; the same for IPv6
 
 [openvpn.user_auth]                    # optional
 username = "alice"
@@ -90,7 +91,8 @@ Field rules come from [`profile/openvpn.rs`](../../crates/vpn-client/src/profile
 | `tls_auth_digest` | no | The server's `auth` digest for tls-auth: `SHA1` (default), `SHA256` or `SHA512`. Only with `tls_auth_key_file`. |
 | `reneg_sec` | no | Seconds between client-started renegotiations; default 3600, `0` leaves them to the server. |
 | `mtu` | no | Tunnel MTU when the server pushes none, 576 to 9000; default 1400. |
-| `redirect_gateway` | no | `true` sends every IPv4 destination of the session through the tunnel, also when the server does not push `redirect-gateway`; the server must forward the traffic. Default `false`: only the networks the server pushes. The host's routes never change, and IPv6 destinations stay unreachable. |
+| `redirect_gateway` | no | `true` sends every IPv4 destination of the session through the tunnel, also when the server does not push `redirect-gateway`; the server must forward the traffic. Default `false`: only the networks the server pushes. The host's routes never change. |
+| `redirect_gateway_ipv6` | no | The same for every IPv6 destination. It needs a server that assigns an IPv6 address; without one the session carries only IPv4 and reports a warning. Default `false`. The IPv6 networks the server pushes need no setting. |
 | `allow_legacy` | no | Legacy mechanisms this profile may use: `openvpn-tls12-without-ems`, `openvpn-tls1-prf-data-keys`. See [Legacy compatibility](#legacy-compatibility). |
 | `[openvpn.user_auth]` | no | `username` (1 to 127 bytes, no control characters) and `password_file` (secret). Without `password_file`, the password is asked through the prompter on each connect attempt. |
 
@@ -112,7 +114,7 @@ Field rules come from [`profile/openvpn.rs`](../../crates/vpn-client/src/profile
 | `auth-nocache`, `reneg-sec`, `tun-mtu` | Accepted; `reneg_sec` and `mtu`. |
 | `keepalive`, `explicit-exit-notify`, `persist-*`, `resolv-retry`, `verb`, `mute`, `mute-replay-warnings`, `sndbuf`, `rcvbuf`, `allow-compression`, `comp-lzo no`, `compress` [`stub`/`stub-v2`], `setenv` (other than `setenv opt`); scripts and hooks: `script-security`, `up`, `down`, `down-pre`, `up-delay`, `up-restart`, `route-up`, `route-pre-down`, `ipchange`, `plugin` | Ignored with a warning: they have no effect on an in-process client, which runs no scripts. A server that uses compression framing is refused at connect. |
 | `proto tcp-server`, `dev tap`, `tls-crypt-v2`, `secret`, `<connection>`, `http-proxy*`, `socks-proxy*`, `pkcs11-*`, `pkcs12`, `cryptoapicert`, `static-challenge`, compression with an algorithm, `verify-x509-name` with the type `subject` (the default) or `name-prefix`, push-only options (`ifconfig`, `route-gateway`, `peer-id`, `auth-token`, ...) | Refused by name. |
-| `redirect-gateway` | `redirect_gateway = true`. The flags `def1`, `local`, `autolocal`, `bypass-dhcp`, `bypass-dns` and `block-local` are about a host's routes and change nothing; `ipv6` is ignored with a warning; `!ipv4` and unknown flags are refused. |
+| `redirect-gateway` | `redirect_gateway = true`. The flags `def1`, `local`, `autolocal`, `bypass-dhcp`, `bypass-dns` and `block-local` are about a host's routes and change nothing; `ipv6` sets `redirect_gateway_ipv6 = true`; `!ipv4` leaves `redirect_gateway` out; unknown flags are refused. |
 | `route`, `route-ipv6`, `dhcp-option`, `pull-filter`, `route-nopull`, `block-outside-dns` | Refused by name, even under `setenv opt` or `ignore-unknown-option`: routes and DNS servers come only from the server's push and the profile, and the client never changes the host's. |
 | Anything else | Refused, unless `ignore-unknown-option <directive>` or `setenv opt <directive>` covers it; then ignored with a warning. Neither covers a security setting (`verify-*`, `remote-cert-*`, `tls-*`, `auth-user-pass`, `cipher`, `data-ciphers*`, `ca`, `cert`, `key`, `auth`, `key-direction`, ...), which stays refused. |
 

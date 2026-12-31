@@ -56,8 +56,8 @@ pub(crate) struct DriverParams {
     pub(crate) packets: EnginePackets,
     /// Pushed routes plus the tunnel subnet.
     pub(crate) routes: Vec<IpNet>,
-    /// Pushed local address.
-    pub(crate) local: IpAddr,
+    /// Pushed local addresses.
+    pub(crate) local: Vec<IpAddr>,
     pub(crate) mtu: usize,
     /// Send a ping after this long without outbound traffic.
     pub(crate) ping: Option<Duration>,
@@ -77,7 +77,7 @@ struct State {
     data: DataKeys,
     to_netstack: mpsc::Sender<Bytes>,
     routes: Vec<IpNet>,
-    local: IpAddr,
+    local: Vec<IpAddr>,
     mtu: usize,
     ping: Option<Duration>,
     ping_restart: Option<Duration>,
@@ -221,12 +221,12 @@ impl State {
 
     /// Plausible, from a routed source, addressed to us.
     fn inbound_allowed(&self, p: &[u8]) -> bool {
-        vpn_core::inbound_allowed(p, self.mtu, &self.routes, &[self.local])
+        vpn_core::inbound_allowed(p, self.mtu, &self.routes, &self.local)
     }
 
     /// Plausible and routed into the tunnel; anything else is never encrypted.
     fn outbound_allowed(&self, p: &[u8]) -> bool {
-        vpn_core::outbound_allowed(p, self.mtu, &self.routes, &[self.local])
+        vpn_core::outbound_allowed(p, self.mtu, &self.routes, &self.local)
     }
 
     /// Best-effort OCC exit notification so the server frees the client slot at once

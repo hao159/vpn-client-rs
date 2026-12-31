@@ -448,6 +448,8 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
         format!("{lab},route 1.2.3.0 255.255.255.0 net_gateway,dhcp-option DNS fd00::53"),
         format!("{lab},push-continuation 1"),
         format!("{lab},redirect-gateway def1"),
+        format!("{lab},ifconfig-ipv6 fd00:8::1000/64 fd00:8::1,route-ipv6 fd00:9::/48"),
+        format!("{lab},redirect-gateway ipv6 !ipv4,dhcp-option DNS6 fd00::53"),
         format!("{lab},auth-token SESS_ID_AT_c2VjcmV0,auth-token-user dXNlcg=="),
         "PUSH_REPLY,auth-token SESS_ID_AT_bmV4dA==,peer-id 0".to_owned(),
         "PUSH_REPLY,auth-token-user !!,route 10.0.0.0 255.0.0.0".to_owned(),

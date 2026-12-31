@@ -612,10 +612,6 @@ fn unsupported_directives_are_refused_by_name() {
         ("comp-lzo yes", "turns on compression"),
         ("compress lz4-v2", "turns on compression"),
         (
-            "redirect-gateway ipv6 !ipv4",
-            "`redirect-gateway` with `!ipv4` is not supported",
-        ),
-        (
             "redirect-gateway def2",
             "`redirect-gateway` has an unknown flag",
         ),
@@ -694,15 +690,18 @@ fn redirect_gateway_becomes_a_full_tunnel() {
     ] {
         let imported = ok(&with_pki(&format!("{line}\n")));
         assert!(imported.section.redirect_gateway, "{line}");
+        assert!(!imported.section.redirect_gateway_ipv6, "{line}");
         assert!(imported.warnings.is_empty(), "{:?}", imported.warnings);
     }
-    let imported = ok(&with_pki("redirect-gateway def1 ipv6\n"));
-    assert!(imported.section.redirect_gateway);
-    assert!(
-        imported.warnings[0].contains("only IPv4"),
-        "{:?}",
-        imported.warnings
-    );
+    for (line, ipv4) in [
+        ("redirect-gateway def1 ipv6", true),
+        ("redirect-gateway ipv6 !ipv4", false),
+    ] {
+        let imported = ok(&with_pki(&format!("{line}\n")));
+        assert_eq!(imported.section.redirect_gateway, ipv4, "{line}");
+        assert!(imported.section.redirect_gateway_ipv6, "{line}");
+        assert!(imported.warnings.is_empty(), "{:?}", imported.warnings);
+    }
 }
 
 #[test]

@@ -330,6 +330,7 @@ struct Importer {
     reneg_sec: Option<u32>,
     mtu: Option<u16>,
     redirect_gateway: bool,
+    redirect_gateway_ipv6: bool,
     /// Names listed by `ignore-unknown-option`.
     ignore_unknown: HashSet<String>,
     warnings: Vec<String>,
@@ -672,25 +673,17 @@ impl Importer {
             "redirect-gateway" => {
                 // Only the session's own traffic is concerned: `def1`, `local`, the
                 // `bypass-` flags and `block-local` are about routes of a host.
+                let mut ipv4 = true;
                 for flag in &args {
                     match flag.as_str() {
                         "def1" | "local" | "autolocal" | "bypass-dhcp" | "bypass-dns"
                         | "block-local" => {}
-                        "ipv6" => self.warn(
-                            line,
-                            "`redirect-gateway ipv6`: the tunnel carries only IPv4; IPv6 destinations stay unreachable",
-                        ),
-                        "!ipv4" => {
-                            return Err(refused(
-                                line,
-                                name,
-                                "with `!ipv4` is not supported: the tunnel carries only IPv4",
-                            ));
-                        }
+                        "ipv6" => self.redirect_gateway_ipv6 = true,
+                        "!ipv4" => ipv4 = false,
                         _ => return Err(refused(line, name, "has an unknown flag")),
                     }
                 }
-                self.redirect_gateway = true;
+                self.redirect_gateway |= ipv4;
                 Ok(())
             }
             "tls-version-min" => {
@@ -984,6 +977,7 @@ impl Importer {
             reneg_sec: self.reneg_sec,
             mtu: self.mtu,
             redirect_gateway: self.redirect_gateway,
+            redirect_gateway_ipv6: self.redirect_gateway_ipv6,
             allow_legacy: Vec::new(),
             user_auth,
         };
