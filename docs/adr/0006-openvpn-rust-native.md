@@ -114,3 +114,14 @@ A `.ovpn` file with `redirect-gateway` was refused, although many files have the
 - It adds the same route `0.0.0.0/0` as the pushed option, once, whoever asks for it. It is off by default.
 - The client's own setting wins over a pushed `redirect-gateway !ipv4`. In a file, `!ipv4` is refused, because the tunnel carries only IPv4, and an unknown flag is refused too. `ipv6` is ignored with a warning.
 - A file from someone else can turn it on. That gives the server nothing new: it could push the same route.
+
+## Amendment, 2026-12-30: IPv6 inside the tunnel
+
+The tunnel ignored every IPv6 option of the push. It now carries IPv6 beside IPv4 when the server assigns an address with `ifconfig-ipv6`.
+
+- It needs no setting, like the stock client. The server decides the routes for IPv4 too, and only traffic that the application sends through the session is concerned.
+- `route-ipv6`, `dhcp-option DNS` with an IPv6 address, `dhcp-option DNS6` and `redirect-gateway ipv6` are taken. Without an assigned IPv6 address they are left out with a warning.
+- Malformed values refuse the connect. So does an assigned address that is not a host: unspecified, loopback, multicast, link-local or IPv4-mapped.
+- Below an MTU of 1280 (RFC 8200) IPv6 is left out with a warning, and IPv4 goes on.
+- `redirect_gateway` still means IPv4 only, as it was documented. `redirect_gateway_ipv6` is the setting for IPv6, off by default. The importer sets it for the flag `ipv6`, and accepts `!ipv4`.
+- An IPv4 address stays required. A server that assigns only IPv6 is refused.

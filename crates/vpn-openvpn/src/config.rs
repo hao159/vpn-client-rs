@@ -202,9 +202,13 @@ pub struct OpenVpnConfig {
     /// Send every IPv4 destination of the session through the tunnel, also when the server
     /// does not push `redirect-gateway` (openvpn `redirect-gateway` in a client
     /// configuration). Default false: only the networks the server pushes. The server must
-    /// forward the traffic. The routes of the host never change, and IPv6 destinations stay
-    /// unreachable.
+    /// forward the traffic. The routes of the host never change. IPv6 destinations have
+    /// their own setting, [`redirect_gateway_ipv6`](Self::redirect_gateway_ipv6).
     pub redirect_gateway: bool,
+    /// The same for every IPv6 destination (openvpn `redirect-gateway ipv6`). Default
+    /// false. It needs a server that assigns an IPv6 address; without one the session
+    /// carries only IPv4 and reports a warning.
+    pub redirect_gateway_ipv6: bool,
 }
 
 impl OpenVpnConfig {
@@ -225,6 +229,7 @@ impl OpenVpnConfig {
             control_auth: ControlAuthConfig::None,
             security: SecurityPolicy::STRICT,
             redirect_gateway: false,
+            redirect_gateway_ipv6: false,
         }
     }
 
@@ -457,7 +462,8 @@ mod tests {
         let pki = crate::testing::Pki::new();
         let cfg = OpenVpnConfig::new(vec!["127.0.0.1:1194".into()], &pki.ca.pem);
         assert_eq!(cfg.security, SecurityPolicy::STRICT);
-        assert!(!cfg.insecure_any_server_name && !cfg.redirect_gateway);
+        assert!(!cfg.insecure_any_server_name);
+        assert!(!cfg.redirect_gateway && !cfg.redirect_gateway_ipv6);
         config_error(&cfg);
     }
 

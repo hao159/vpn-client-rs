@@ -10,6 +10,8 @@ use crate::error::{Result, VpnError};
 const MIN_MTU: u16 = 576;
 /// Largest MTU accepted by [`TunnelConfig::validate`].
 const MAX_MTU: u16 = 9000;
+/// Smallest MTU of a tunnel that carries IPv6 (RFC 8200 §5).
+pub const MIN_IPV6_MTU: u16 = 1280;
 
 /// Addresses, DNS servers, MTU and routes of an established tunnel.
 #[derive(Debug, Clone, PartialEq, Eq)]

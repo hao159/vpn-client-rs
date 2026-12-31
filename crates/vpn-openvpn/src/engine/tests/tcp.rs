@@ -135,7 +135,8 @@ async fn tunnels_over_tcp_carry_traffic_however_the_stream_is_cut() {
         ("127.0.0.1:0", Writes::Collected),
         ("[::1]:0", Writes::Collected),
     ] {
-        let (server, obs) = spawn_server(&pki, PUSH_REPLY.into(), Behavior::default()).await;
+        let push = format!("{PUSH_REPLY}{PUSH_IPV6}");
+        let (server, obs) = spawn_server(&pki, push, Behavior::default()).await;
         let (addr, _cut) = front(server, bind, writes).await;
         let (ctx, cancel, mut events) = ctx(Duration::from_secs(10));
         let engine = OpenVpnEngine::new(tcp_config(&pki, addr)).unwrap();
@@ -145,6 +146,7 @@ async fn tunnels_over_tcp_carry_traffic_however_the_stream_is_cut() {
             Some(SessionEvent::RemoteSelected { remote: addr })
         );
         assert_echoes(&mut t, 20, 1500).await;
+        echo6(&mut t.packets, "fd00:9::1", 1500).await;
         cancel.cancel();
         t.driver.await.unwrap().unwrap();
         // The end of the stream says it all.

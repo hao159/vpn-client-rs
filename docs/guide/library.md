@@ -71,7 +71,7 @@ Run it: `cargo run -p vpn-client-rs --example config_in_code -- <private-key-fil
 
 Defaults are the strict choice, and `connect` checks the whole configuration before it sends anything. Most of these types have a `validate` to check earlier. They are `#[non_exhaustive]`: a struct literal does not compile outside the library, so a later version can add a field without breaking your code.
 
-With OpenVPN, `config.redirect_gateway = true` sends every IPv4 destination of the session through the tunnel, also when the server pushes only some routes. It changes nothing for the rest of your process or the host.
+With OpenVPN, `config.redirect_gateway = true` sends every IPv4 destination of the session through the tunnel, also when the server pushes only some routes; `config.redirect_gateway_ipv6` does the same for IPv6 when the server assigns an IPv6 address. It changes nothing for the rest of your process or the host.
 
 ### Moving from 0.2.0-beta.2
 

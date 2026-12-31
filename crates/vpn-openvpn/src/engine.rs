@@ -25,18 +25,18 @@
 //! attempt, and the next attempt starts over with the configured password or a new
 //! prompt. One constructor serves both kinds of session.
 
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use ipnet::{IpNet, Ipv4Net};
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use secrecy::ExposeSecret;
 use tokio::net::UdpSocket;
 use tokio::time::Instant;
 use vpn_core::{
-    Capabilities, ConnectDeadline, EngineContext, EstablishedTunnel, OperatingMode, PromptRequest,
-    ProtocolKind, SessionEvent, TunnelConfig, VpnEngine, VpnError, packet_channel,
+    Capabilities, ConnectDeadline, EngineContext, EstablishedTunnel, MIN_IPV6_MTU, OperatingMode,
+    PromptRequest, ProtocolKind, SessionEvent, TunnelConfig, VpnEngine, VpnError, packet_channel,
 };
 use zeroize::Zeroizing;
 
@@ -110,7 +110,7 @@ impl OpenVpnEngine {
             protocol: ProtocolKind::OpenVpn,
             modes: vec![OperatingMode::Userspace],
             ipv4: true,
-            ipv6: false,
+            ipv6: true,
             interactive_auth: true,
         }
     }
@@ -383,34 +383,74 @@ async fn connect_udp(remote: SocketAddr) -> Result<UdpSocket, VpnError> {
     Ok(socket)
 }
 
-/// Interface configuration from a validated push. `redirect_gateway` adds the default
-/// route that the server did not push.
+/// Interface configuration from a validated push, and warnings for the user. The
+/// `redirect_gateway` settings of `client` add the default routes that the server did not
+/// push. IPv6 is left out when the server assigns no address or the MTU is too small for
+/// it; IPv4 goes on then.
 pub(crate) fn tunnel_config(
     push: &PushOptions,
-    default_mtu: u16,
-    redirect_gateway: bool,
-) -> Result<TunnelConfig, VpnError> {
-    let subnet = IpNet::V4(push.address.trunc());
-    let mut routes: Vec<IpNet> = vec![subnet];
-    routes.extend(
-        push.routes
+    client: &OpenVpnConfig,
+) -> Result<(TunnelConfig, Vec<String>), VpnError> {
+    let mtu = push.tun_mtu.unwrap_or(client.mtu);
+    let mut addresses = vec![IpNet::V4(push.address)];
+    let mut routes = vec![IpNet::V4(push.address.trunc())];
+    let mut add = |route: IpNet| {
+        if !routes.contains(&route) {
+            routes.push(route);
+        }
+    };
+    push.routes.iter().for_each(|r| add(IpNet::V4(*r)));
+    if client.redirect_gateway {
+        add(IpNet::V4(Ipv4Net::default()));
+    }
+    let mut warnings = Vec::new();
+    let has_ipv6 = match push.address6 {
+        Some(_) if mtu < MIN_IPV6_MTU => {
+            warnings.push(format!(
+                "the tunnel MTU {mtu} is below {MIN_IPV6_MTU}, which IPv6 needs; \
+                 the tunnel carries only IPv4"
+            ));
+            false
+        }
+        Some(address) => {
+            addresses.push(IpNet::V6(address));
+            add(IpNet::V6(address.trunc()));
+            push.routes6.iter().for_each(|r| add(IpNet::V6(*r)));
+            if client.redirect_gateway_ipv6 {
+                add(IpNet::V6(Ipv6Net::default()));
+            }
+            true
+        }
+        None => {
+            if client.redirect_gateway_ipv6 {
+                warnings.push(
+                    "redirect_gateway_ipv6 has no effect: the server assigned no IPv6 address"
+                        .into(),
+                );
+            }
+            if !push.routes6.is_empty() || push.dns.iter().any(IpAddr::is_ipv6) {
+                warnings.push(
+                    "the server pushed IPv6 routes or DNS servers but no IPv6 address; \
+                     they are not used"
+                        .into(),
+                );
+            }
+            false
+        }
+    };
+    let config = TunnelConfig {
+        addresses,
+        dns: push
+            .dns
             .iter()
             .copied()
-            .map(IpNet::V4)
-            .filter(|r| *r != subnet),
-    );
-    let default_route = IpNet::V4(Ipv4Net::default());
-    if redirect_gateway && !routes.contains(&default_route) {
-        routes.push(default_route);
-    }
-    let config = TunnelConfig {
-        addresses: vec![IpNet::V4(push.address)],
-        dns: push.dns.clone(),
-        mtu: push.tun_mtu.unwrap_or(default_mtu),
+            .filter(|server| has_ipv6 || server.is_ipv4())
+            .collect(),
+        mtu,
         routes,
     };
     config.validate()?;
-    Ok(config)
+    Ok((config, warnings))
 }
 
 #[async_trait::async_trait]
@@ -428,7 +468,7 @@ impl VpnEngine for OpenVpnEngine {
         let deadline = ctx.deadline.with_margin(CONNECT_MARGIN);
         let (mut control, link, remote) = self.connect_any(&deadline, &ctx).await?;
         let est = control.take_established().expect("established once");
-        let config = tunnel_config(&est.push, self.config.mtu, self.config.redirect_gateway)?;
+        let (config, warnings) = tunnel_config(&est.push, &self.config)?;
         let data = DataKeys::new(&est.keys, est.push.peer_id, true);
         drop(est.keys);
         tracing::debug!(
@@ -441,6 +481,9 @@ impl VpnEngine for OpenVpnEngine {
             "openvpn handshake completed"
         );
         let _ = ctx.events.try_send(SessionEvent::HandshakeCompleted);
+        for warning in warnings {
+            let _ = ctx.events.try_send(SessionEvent::Warning(warning));
+        }
         let (packets, engine_packets) = packet_channel(ctx.packet_capacity);
         let driver = tokio::spawn(driver::run(DriverParams {
             control,
@@ -448,7 +491,7 @@ impl VpnEngine for OpenVpnEngine {
             link,
             packets: engine_packets,
             routes: config.routes.clone(),
-            local: est.push.address.addr().into(),
+            local: config.addresses.iter().map(IpNet::addr).collect(),
             mtu: usize::from(config.mtu),
             ping: est.push.ping.map(|s| Duration::from_secs(u64::from(s))),
             ping_restart: est

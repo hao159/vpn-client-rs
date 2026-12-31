@@ -9,12 +9,12 @@
 //! the session token and never changes the tunnel.
 
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use ipnet::Ipv4Net;
-use vpn_core::VpnError;
+use ipnet::{Ipv4Net, Ipv6Net};
+use vpn_core::{VpnError, is_tunnel_unicast_v6};
 use zeroize::Zeroizing;
 
 use crate::config::MAX_CREDENTIAL_LEN;
@@ -93,9 +93,14 @@ pub(crate) struct PushOptions {
     /// Pushed routes (`route`), excluding routes via `net_gateway`; `0.0.0.0/0` for a
     /// full tunnel (`redirect-gateway`).
     pub(crate) routes: Vec<Ipv4Net>,
+    /// Local IPv6 tunnel address and its subnet (`ifconfig-ipv6`), if pushed.
+    pub(crate) address6: Option<Ipv6Net>,
+    /// Pushed IPv6 routes (`route-ipv6`), excluding routes via the host's own gateway;
+    /// `::/0` for a full tunnel (`redirect-gateway ipv6`).
+    pub(crate) routes6: Vec<Ipv6Net>,
     /// `route-gateway`, if pushed.
     pub(crate) route_gateway: Option<Ipv4Addr>,
-    /// `dhcp-option DNS` servers.
+    /// `dhcp-option DNS` and `DNS6` servers of both families, in order.
     pub(crate) dns: Vec<IpAddr>,
     /// Data-channel peer id. Without one, the data channel uses `DATA_V1` packets.
     pub(crate) peer_id: Option<u32>,
@@ -158,6 +163,16 @@ fn ipv4(s: Option<&str>, what: &str) -> Result<Ipv4Addr, PushError> {
         .ok_or_else(|| invalid(format!("{what}: bad IPv4 address")))
 }
 
+/// `addr[/bits]`; without the length, one host.
+fn ipv6_net(s: Option<&str>, what: &str) -> Result<Ipv6Net, PushError> {
+    s.and_then(|s| {
+        s.parse()
+            .ok()
+            .or_else(|| s.parse::<Ipv6Addr>().ok().map(Ipv6Net::from))
+    })
+    .ok_or_else(|| invalid(format!("{what}: bad IPv6 network")))
+}
+
 /// Prefix length of a contiguous netmask.
 fn prefix(mask: Ipv4Addr, what: &str) -> Result<u8, PushError> {
     let m = u32::from(mask);
@@ -196,6 +211,9 @@ pub(crate) fn parse(message: &str) -> Result<PushOptions, PushError> {
     let mut ekm = false;
     let mut routes = Vec::new();
     let mut full_tunnel = false;
+    let mut ifconfig6: Option<Ipv6Net> = None;
+    let mut routes6 = Vec::new();
+    let mut full_tunnel6 = false;
     let mut dns = Vec::new();
     let mut auth_token = AuthTokenPush::default();
 
@@ -207,10 +225,13 @@ pub(crate) fn parse(message: &str) -> Result<PushOptions, PushError> {
             continue;
         }
         match name {
-            // Every IPv4 destination of this session goes through the tunnel. The other
-            // flags are about routes and DHCP of a host, which this client never touches,
-            // and about IPv6, which the tunnel does not carry.
-            "redirect-gateway" => full_tunnel = !words.any(|flag| flag == "!ipv4"),
+            // Every IPv4 destination of this session goes through the tunnel, and every
+            // IPv6 one with `ipv6`. The other flags are about routes and DHCP of a host,
+            // which this client never touches.
+            "redirect-gateway" => {
+                full_tunnel = !words.clone().any(|flag| flag == "!ipv4");
+                full_tunnel6 = words.any(|flag| flag == "ipv6");
+            }
             "comp-lzo" | "compress" => {
                 return Err(refused(format!(
                     "server pushed `{name}`; compression is refused"
@@ -225,6 +246,24 @@ pub(crate) fn parse(message: &str) -> Result<PushOptions, PushError> {
                 let local = ipv4(words.next(), "ifconfig")?;
                 let mask = ipv4(words.next(), "ifconfig")?;
                 set_once(&mut ifconfig, (local, mask), "ifconfig")?;
+            }
+            "ifconfig-ipv6" => {
+                let local = words.next().filter(|s| s.contains('/'));
+                let local = ipv6_net(local, "ifconfig-ipv6")?;
+                if !is_tunnel_unicast_v6(local.addr()) || local.prefix_len() == 0 {
+                    return Err(invalid("ifconfig-ipv6: not a host address"));
+                }
+                // The server's end; a tunnel without neighbours has no use for it.
+                if words.next().is_none_or(|r| r.parse::<Ipv6Addr>().is_err()) {
+                    return Err(invalid("ifconfig-ipv6: bad remote address"));
+                }
+                set_once(&mut ifconfig6, local, "ifconfig-ipv6")?;
+            }
+            "route-ipv6" => {
+                let net = ipv6_net(words.next(), "route-ipv6")?.trunc();
+                if !matches!(words.next(), Some("net_gateway" | "net_gateway_ipv6")) {
+                    routes6.push(net);
+                }
             }
             "topology" => {
                 let t = words.next().unwrap_or_default().to_owned();
@@ -250,17 +289,13 @@ pub(crate) fn parse(message: &str) -> Result<PushOptions, PushError> {
                 set_once(&mut route_gateway, gw, "route-gateway")?;
             }
             "dhcp-option" => {
-                if words.next() == Some("DNS") {
+                if let Some(kind @ ("DNS" | "DNS6")) = words.next() {
                     let addr = words
                         .next()
                         .and_then(|a| a.parse::<IpAddr>().ok())
-                        .ok_or_else(|| invalid("dhcp-option DNS: bad address"))?;
-                    // Inner traffic is IPv4 only; an IPv6 server would be unreachable.
-                    if addr.is_ipv4() {
-                        dns.push(addr);
-                    } else {
-                        tracing::debug!("ignoring pushed IPv6 DNS server");
-                    }
+                        .filter(|a| kind == "DNS" || a.is_ipv6())
+                        .ok_or_else(|| invalid(format!("dhcp-option {kind}: bad address")))?;
+                    dns.push(addr);
                 }
             }
             "peer-id" => {
@@ -325,9 +360,14 @@ pub(crate) fn parse(message: &str) -> Result<PushOptions, PushError> {
     if full_tunnel {
         routes.push(Ipv4Net::default());
     }
+    if full_tunnel6 {
+        routes6.push(Ipv6Net::default());
+    }
     Ok(PushOptions {
         address,
         routes,
+        address6: ifconfig6,
+        routes6,
         route_gateway,
         dns,
         peer_id,
@@ -413,9 +453,54 @@ mod tests {
     }
 
     #[test]
-    fn ipv6_dns_servers_are_skipped() {
-        let p = parse(&with("dhcp-option DNS fd00::53")).unwrap();
-        assert_eq!(p.dns, vec!["10.208.0.1".parse::<IpAddr>().unwrap()]);
+    fn ipv6_options_are_parsed() {
+        let p = parse(BASE).unwrap();
+        assert_eq!((p.address6, p.routes6.len()), (None, 0));
+        let p = parse(&with(
+            "ifconfig-ipv6 fd00:8::1000/64 fd00:8::1,route-ipv6 fd00:9::1/48,\
+             route-ipv6 fd00:a::5 fd00:8::1 200,route-ipv6 2001:db8::/32 net_gateway,\
+             route-ipv6 2001:db8::/32 net_gateway_ipv6,dhcp-option DNS fd00::53,\
+             dhcp-option DNS6 fd00::54",
+        ))
+        .unwrap();
+        assert_eq!(p.address6, Some("fd00:8::1000/64".parse().unwrap()));
+        assert_eq!(
+            p.routes6,
+            ["fd00:9::/48", "fd00:a::5/128"].map(|n| n.parse::<Ipv6Net>().unwrap())
+        );
+        assert_eq!(
+            p.dns,
+            ["10.208.0.1", "fd00::53", "fd00::54"].map(|a| a.parse::<IpAddr>().unwrap())
+        );
+    }
+
+    #[test]
+    fn malformed_ipv6_options_are_invalid() {
+        for option in [
+            "ifconfig-ipv6",
+            "ifconfig-ipv6 fd00:8::2 fd00:8::1",
+            "ifconfig-ipv6 fd00:8::2/129 fd00:8::1",
+            "ifconfig-ipv6 fd00:8::2/0 fd00:8::1",
+            "ifconfig-ipv6 fd00:8::2/64",
+            "ifconfig-ipv6 fd00:8::2/64 10.0.0.1",
+            "ifconfig-ipv6 10.0.0.2/24 fd00:8::1",
+            "ifconfig-ipv6 ::/64 fd00:8::1",
+            "ifconfig-ipv6 ::1/128 fd00:8::1",
+            "ifconfig-ipv6 ff02::1/64 fd00:8::1",
+            "ifconfig-ipv6 fe80::2/64 fe80::1",
+            "ifconfig-ipv6 ::ffff:10.0.0.2/120 fd00:8::1",
+            "ifconfig-ipv6 fd00:8::2/64 fd00:8::1,ifconfig-ipv6 fd00:8::3/64 fd00:8::1",
+            "route-ipv6",
+            "route-ipv6 10.0.0.0/8",
+            "route-ipv6 fd00::/129",
+            "dhcp-option DNS6 10.0.0.1",
+            "dhcp-option DNS6",
+        ] {
+            assert!(
+                matches!(parse(&with(option)), Err(PushError::Invalid(_))),
+                "{option}"
+            );
+        }
     }
 
     #[test]
@@ -520,7 +605,7 @@ mod tests {
     }
 
     #[test]
-    fn redirect_gateway_routes_every_ipv4_destination() {
+    fn redirect_gateway_routes_every_destination_of_the_named_families() {
         let all: Ipv4Net = "0.0.0.0/0".parse().unwrap();
         for push in [
             "redirect-gateway",
@@ -529,6 +614,15 @@ mod tests {
             "redirect-gateway def1,route 192.0.2.0 255.255.255.0 net_gateway",
         ] {
             assert_eq!(parse(&with(push)).unwrap().routes, [all], "{push}");
+        }
+        let all6: Ipv6Net = "::/0".parse().unwrap();
+        for (push, routes6) in [
+            ("redirect-gateway def1", &[][..]),
+            ("redirect-gateway def1 ipv6", &[all6]),
+            ("redirect-gateway ipv6 !ipv4", &[all6]),
+            ("redirect-private def1 ipv6", &[]),
+        ] {
+            assert_eq!(parse(&with(push)).unwrap().routes6, routes6, "{push}");
         }
         // Not for IPv4, or only the flags without the default route.
         for push in ["redirect-gateway ipv6 !ipv4", "redirect-private def1"] {

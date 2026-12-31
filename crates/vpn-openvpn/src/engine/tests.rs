@@ -48,9 +48,9 @@ struct Behavior {
 }
 
 fn swap_addresses(p: &mut [u8]) {
-    let (src, dst) = (p[12..16].to_vec(), p[16..20].to_vec());
-    p[12..16].copy_from_slice(&dst);
-    p[16..20].copy_from_slice(&src);
+    let (at, len) = if p[0] >> 4 == 6 { (8, 16) } else { (12, 4) };
+    let (src, dst) = p[at..at + 2 * len].split_at_mut(len);
+    src.swap_with_slice(dst);
 }
 
 async fn spawn_server(
@@ -253,6 +253,31 @@ fn ip(src: [u8; 4], dst: [u8; 4], len: usize) -> Vec<u8> {
     p
 }
 
+/// Pushed options that give [`ME6`] a tunnel address beside the IPv4 one.
+const PUSH_IPV6: &str = ",ifconfig-ipv6 fd00:8::2/64 fd00:8::1,route-ipv6 fd00:9::/64";
+const ME6: &str = "fd00:8::2";
+
+/// An IPv6 packet of `len` bytes with next header 59 (none).
+fn ip6(src: &str, dst: &str, len: usize) -> Vec<u8> {
+    let mut p = vec![0u8; len];
+    p[0] = 0x60;
+    p[4..6].copy_from_slice(&(len as u16 - 40).to_be_bytes());
+    p[6] = 59;
+    p[8..24].copy_from_slice(&src.parse::<Ipv6Addr>().unwrap().octets());
+    p[24..40].copy_from_slice(&dst.parse::<Ipv6Addr>().unwrap().octets());
+    p
+}
+
+/// Sends an IPv6 packet to `server` and expects it back.
+async fn echo6(packets: &mut vpn_core::NetstackPackets, server: &str, len: usize) {
+    packets.tx.send(ip6(ME6, server, len).into()).await.unwrap();
+    let back = tokio::time::timeout(Duration::from_secs(5), packets.rx.recv())
+        .await
+        .expect("no IPv6 answer")
+        .expect("tunnel up");
+    assert_eq!(back, ip6(server, ME6, len));
+}
+
 /// Leak-audit marker. `scripts/leak/audit.sh` traces this test with strace and applies
 /// its rules between the `session-begin` and `session-end` opens; `endpoint/<ip:port>`
 /// names the only outside destination the session may send to. The opens fail
@@ -443,11 +468,14 @@ async fn pushed_compression_is_rejected() {
 fn tunnel_config_uses_pushed_values_and_default_mtu() {
     let mut push = crate::push::parse(PUSH_REPLY).unwrap();
     push.tun_mtu = None;
+    let mut client = OpenVpnConfig::new(Vec::new(), "");
+    client.mtu = 1400;
     push.routes = vec![
         "192.168.9.0/24".parse().unwrap(),
         "10.208.0.0/24".parse().unwrap(),
     ];
-    let c = tunnel_config(&push, 1400, false).unwrap();
+    let (c, warnings) = tunnel_config(&push, &client).unwrap();
+    assert!(warnings.is_empty());
     assert_eq!(c.mtu, 1400);
     assert_eq!(
         c.routes,
@@ -470,7 +498,9 @@ fn redirect_gateway_adds_the_default_route_once() {
         (",redirect-gateway ipv6 !ipv4", true, 1),
     ] {
         let push = crate::push::parse(&format!("{PUSH_REPLY}{pushed}")).unwrap();
-        let c = tunnel_config(&push, 1400, local).unwrap();
+        let mut client = OpenVpnConfig::new(Vec::new(), "");
+        client.redirect_gateway = local;
+        let (c, _) = tunnel_config(&push, &client).unwrap();
         let n = c.routes.iter().filter(|r| **r == default_route).count();
         assert_eq!(n, expected, "{pushed:?} {local}");
     }
@@ -823,10 +853,22 @@ async fn a_lost_tunnel_rebinds_with_a_new_generation() {
 
 #[tokio::test]
 async fn a_rebind_with_another_address_fails_the_session() {
+    let both = format!("{PUSH_REPLY}{PUSH_IPV6}");
+    for (first, second) in [
+        (
+            PUSH_REPLY.to_owned(),
+            PUSH_REPLY.replace("ifconfig 10.208.0.2", "ifconfig 10.208.0.3"),
+        ),
+        (both.clone(), both.replace("fd00:8::2/64", "fd00:8::3/64")),
+        (both, PUSH_REPLY.to_owned()),
+    ] {
+        rebind_fails(first, second).await;
+    }
+}
+
+async fn rebind_fails(first: String, second: String) {
     let pki = Pki::new();
-    let moved = PUSH_REPLY.replace("ifconfig 10.208.0.2", "ifconfig 10.208.0.3");
-    let (addr, exit, accepted) =
-        spawn_reconnecting_server(&pki, vec![PUSH_REPLY.into(), moved]).await;
+    let (addr, exit, accepted) = spawn_reconnecting_server(&pki, vec![first, second]).await;
     let (mut session, mut generations) = connect_managed(&pki, addr).await;
     let mut events = session.take_events().unwrap();
     let _first = generations.recv().await.unwrap();
@@ -1098,6 +1140,7 @@ async fn wrong_tls_auth_key_direction_times_out_the_connect() {
 }
 
 mod failover;
+mod ipv6;
 mod revocation;
 mod tcp;
 mod user_auth;
