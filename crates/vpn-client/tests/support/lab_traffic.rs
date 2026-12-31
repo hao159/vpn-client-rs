@@ -56,6 +56,29 @@ pub async fn connect(name: &str) -> Session {
         .unwrap_or_else(|e| panic!("connect {name}: {e}"))
 }
 
+/// The gateway of `profile` has no IPv6 and is asked for it: the session goes on with IPv4
+/// and says so.
+#[cfg(feature = "ipsec")]
+pub async fn ipv6_request_is_narrowed(profile: &str) {
+    let ConnectConfig::Ipsec(mut asking) = config(profile) else {
+        panic!("{profile} is no IPsec profile")
+    };
+    asking.ipv6 = true;
+    let mut session = VpnClient::new()
+        .connect(ConnectConfig::Ipsec(asking), ConnectOptions::default())
+        .await
+        .unwrap_or_else(|e| panic!("{profile} with ipv6: {e}"));
+    let mut events = session.take_events().expect("events");
+    let mut warned = false;
+    while let Ok(event) = events.try_recv() {
+        warned |= matches!(event, SessionEvent::Warning(w) if w.contains("only IPv4"));
+    }
+    assert!(warned, "{profile}: no warning");
+    assert_eq!(session.tunnel_config().addresses.len(), 1, "{profile}");
+    assert_lan_traffic(&session, profile).await;
+    session.disconnect().await.expect("disconnect");
+}
+
 /// Prints the session's warnings and state changes as they happen, for a failing test.
 pub fn print_events(session: &mut Session) {
     let mut events = session.take_events().expect("events");

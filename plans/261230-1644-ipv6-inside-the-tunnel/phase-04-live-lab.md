@@ -1,7 +1,7 @@
 ---
 phase: 4
 title: "Live lab"
-status: pending
+status: completed
 priority: P1
 dependencies: [2, 3]
 ---

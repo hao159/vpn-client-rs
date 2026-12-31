@@ -11,8 +11,10 @@
 # no certificate login without EAP: it takes the gateway from libreswan-psk. ocserv has none
 # either, because its tests take a cookie: name its address in VPNRS_OCSERV.
 set -eu
-name="$1" p="/p/$1.toml" target="${VPNRS_LAB_TARGET:-172.30.54.10}"
+name="$1" p="/p/$1.toml" target6="" target="${VPNRS_LAB_TARGET:-172.30.54.10}"
 [ "$name" != libreswan-cert ] || p=/p/libreswan-psk.toml
+# These carry IPv6 too, which needs --sysctl net.ipv6.conf.all.disable_ipv6=0.
+case "$name" in *-dual | ovpn-full6) target6=fd54:240:54::10 ;; esac
 field() { sed -n "s/^$1 = \"\([^\"]*\)\"$/\1/p" "$p" | head -1; }
 case "$target" in # the target's name on the LAN of the server
     172.30.50.*) target_name="target.vpnrs.test" ;;
@@ -167,7 +169,7 @@ connections { vpnrs {
     version = 2
     remote_addrs = ${gw%:*}
     $ports
-    vips = 0.0.0.0
+    vips = 0.0.0.0${target6:+, ::}
     local {
         $client
     }
@@ -177,7 +179,7 @@ connections { vpnrs {
     }
     dpd_delay = 10s
     children { vpnrs {
-        remote_ts = ${target%.*}.0/24
+        remote_ts = ${target%.*}.0/24${target6:+, ${target6%10}/64}
         close_action = start
         dpd_action = restart
     } }
@@ -211,6 +213,12 @@ check() { if [ "$3" = "$2" ]; then echo "$1: ok"; else echo "$1: FAIL got '$3'";
 check tcp ref-tcp "$(echo ref-tcp | timeout 5 socat - "TCP:$target:7" || true)"
 check udp ref-udp "$(echo ref-udp | timeout 5 socat -T3 - "UDP:$target:7" || true)"
 check http "vpnrs-lab-target 172.30.50.10" "$(curl -s -m 5 "http://$target/" || true)"
+if [ -n "$target6" ]; then
+    check tcp6 ref-tcp "$(echo ref-tcp | timeout 5 socat - "TCP6:[$target6]:7" || true)"
+    check udp6 ref-udp "$(echo ref-udp | timeout 5 socat -T3 - "UDP6:[$target6]:7" || true)"
+    check http6 "vpnrs-lab-target 172.30.50.10" "$(curl -s -g -m 5 "http://[$target6]/" || true)"
+    check dns6 "$target" "$(dig +short +time=2 +tries=2 "@$target6" "$target_name" || true)"
+fi
 # A 64 MiB download, for comparison with the library's download_rate test.
 if [ -n "${VPNRS_RATE:-}" ]; then
     curl -s -m 60 -o /dev/null -w '%{speed_download}\n' "http://$target/vpnrs-64m" |

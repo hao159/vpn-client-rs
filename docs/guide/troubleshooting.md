@@ -67,6 +67,13 @@ The CLI does not resolve names: `proxy --remote` needs an IP address. In the lib
 
 Host DNS is never used or changed, so `/etc/resolv.conf` and the system resolver are not involved.
 
+## No IPv6 inside the tunnel
+
+- OpenVPN: the session carries IPv6 only when the server assigns an address (`server-ipv6` or `ifconfig-ipv6-push` there). No setting on the client asks for one.
+- IKEv2: set `ipv6 = true`. A warning that the tunnel carries only IPv4 means that the gateway has no IPv6 pool or no IPv6 network for this login. `TS_UNACCEPTABLE` with this setting usually means that the gateway refuses a request for both families: remove it.
+- Both need a tunnel MTU of 1280 or more.
+- L2TP and SSTP carry only IPv4.
+
 ## MTU
 
 Symptoms of an MTU too large for the path: the handshake and small requests work, but large transfers stall. The default tunnel MTU is 1420; the profile's `mtu` accepts 1280 to 1500. Lower it, for example `mtu = 1280`, when the path to the peer has a smaller MTU (PPPoE, mobile networks, another VPN underneath). The userspace stack does no path-MTU discovery ([ARCHITECTURE](../ARCHITECTURE.md#known-limitations)). UDP datagrams larger than the tunnel MTU allows are refused with an error, not fragmented. Bulk transfers were verified live at MTU 1420 and 1280 ([PROTOCOL_MATRIX](../PROTOCOL_MATRIX.md#feature-matrix-wireguard)).

@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 
 use tokio::time::{sleep, timeout};
 use vpn_client::{
-    ConnectOptions, RecoveryPolicy, RecoveryStop, Session, SessionEvent, SessionState, VpnClient,
+    ConnectConfig, ConnectOptions, RecoveryPolicy, RecoveryStop, Session, SessionEvent,
+    SessionState, VpnClient,
 };
 
 #[path = "support/lab_traffic.rs"]
@@ -669,6 +670,184 @@ mod ipv6 {
         let session = connect("wg6").await;
         assert_dual_stack(&session, "wg6").await;
         session.disconnect().await.expect("disconnect");
+    }
+
+    /// Several tries, because the path may lose a datagram.
+    #[cfg(any(feature = "openvpn", feature = "ipsec"))]
+    async fn echo6(session: &Session) -> bool {
+        let echo = SocketAddr::new(TARGET6.into(), 7);
+        for _ in 0..3 {
+            if udp_echo_once(session, echo, b"six", Duration::from_secs(2)).await {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The target's DNS server sees a query from the tunnel's IPv6 address.
+    #[cfg(any(feature = "openvpn", feature = "ipsec"))]
+    async fn assert_dns_over_ipv6(session: &Session) {
+        let config = session.current_tunnel_config();
+        assert_eq!(config.dns, [IpAddr::V6(TARGET6)]);
+        let name = format!("six-{}.vpnrs.test", nonce());
+        let _ = session.resolve(&name).await; // NXDOMAIN is the expected answer.
+        let own = config
+            .addresses
+            .iter()
+            .find(|a| a.addr().is_ipv6())
+            .expect("an IPv6 address")
+            .addr();
+        let log = lab(
+            "lab-target",
+            &format!("journalctl -u dnsmasq --since -2min --no-pager | grep -F '{name}' || true"),
+        );
+        assert!(log.contains(&format!("from {own}")), "{own}: {log:?}");
+    }
+
+    /// Both families, DNS over IPv6, and nothing changed on this host.
+    #[cfg(any(feature = "openvpn", feature = "ipsec"))]
+    async fn dual_stack_suite(profile: &str) {
+        let before = host_snapshot();
+        let session = connect(profile).await;
+        assert_dual_stack(&session, profile).await;
+        assert_dns_over_ipv6(&session).await;
+        assert_eq!(before, host_snapshot(), "the host's network changed");
+        session.disconnect().await.expect("disconnect");
+        assert_eq!(before, host_snapshot(), "the host's network changed");
+    }
+
+    /// Echoes of both families for `seconds`; every one has to come back.
+    #[cfg(feature = "openvpn")]
+    async fn both_families_for(profile: &str, seconds: u64) {
+        let session = connect(profile).await;
+        let end = Instant::now() + Duration::from_secs(seconds);
+        let mut rounds = 0;
+        while Instant::now() < end {
+            assert!(echo6(&session).await, "{profile}: IPv6 round {rounds}");
+            tcp_echo(&session, &[7; 20_000])
+                .await
+                .unwrap_or_else(|e| panic!("{profile}: IPv4 round {rounds}: {e}"));
+            rounds += 1;
+            sleep(Duration::from_millis(200)).await;
+        }
+        println!("{profile}: {rounds} rounds");
+        assert_dual_stack(&session, profile).await;
+        assert_eq!(session.state(), SessionState::Connected);
+        session.disconnect().await.expect("disconnect");
+    }
+
+    #[cfg(feature = "openvpn")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the Debian lab"]
+    async fn openvpn_carries_both_families_over_either_transport() {
+        dual_stack_suite("ovpn-dual").await;
+        dual_stack_suite("ovpn-tcp-dual").await;
+    }
+
+    /// The server names no IPv6 network, so the default route alone leads to the target.
+    #[cfg(feature = "openvpn")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the Debian lab"]
+    async fn openvpn_takes_a_pushed_ipv6_default_route() {
+        let session = connect("ovpn-full6").await;
+        let routes = &session.tunnel_config().routes;
+        let has = |net: &str| routes.contains(&net.parse().unwrap());
+        assert!(has("::/0") && !has("0.0.0.0/0"), "{routes:?}");
+        assert_dual_stack(&session, "ovpn-full6").await;
+        session.disconnect().await.expect("disconnect");
+    }
+
+    /// The servers renegotiate every minute.
+    #[cfg(feature = "openvpn")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the Debian lab; takes more than two minutes"]
+    async fn openvpn_renegotiations_keep_both_families() {
+        tokio::join!(
+            both_families_for("ovpn-dual", 130),
+            both_families_for("ovpn-tcp-dual", 130)
+        );
+    }
+
+    #[cfg(feature = "openvpn")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the Debian lab; restarts its server"]
+    async fn openvpn_brings_both_families_back_after_a_server_restart() {
+        let mut session = rebinding("ovpn-dual").await;
+        lab(
+            "vpn-openvpn",
+            "sudo systemctl restart openvpn-server@vpnrs-dual",
+        );
+        assert_recovers(&mut session, Duration::from_secs(120)).await;
+        assert_dual_stack(&session, "ovpn-dual").await;
+        session.disconnect().await.expect("disconnect");
+    }
+
+    #[cfg(feature = "ipsec")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the Debian lab"]
+    async fn ikev2_carries_both_families() {
+        dual_stack_suite("ike-dual").await;
+        // Without the setting the same login stays IPv4 only.
+        let ConnectConfig::Ipsec(mut only4) = config("ike-dual") else {
+            panic!("an IPsec profile")
+        };
+        only4.ipv6 = false;
+        let session = VpnClient::new()
+            .connect(
+                ConnectConfig::Ipsec(only4),
+                one_attempt(Duration::from_secs(20)),
+            )
+            .await
+            .expect("connect without ipv6");
+        assert_eq!(session.tunnel_config().addresses.len(), 1);
+        tcp_echo(&session, b"four\n").await.expect("IPv4 echo");
+        assert!(!echo6(&session).await, "IPv6 without asking for it");
+        session.disconnect().await.expect("disconnect");
+    }
+
+    /// The gateway replaces the ESP and then the IKE SA while echoes of both families run.
+    #[cfg(feature = "ipsec")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the Debian lab"]
+    async fn ikev2_rekeys_keep_both_families() {
+        let session = connect("ike-dual").await;
+        for what in ["--child net", "--ike vpnrs-dual", "--child net"] {
+            lab(
+                "vpn-strongswan",
+                &format!("sudo swanctl --rekey {what} 2>/dev/null"),
+            );
+            for i in 0..10 {
+                assert!(echo6(&session).await, "IPv6 echo {i} after {what}");
+                tcp_echo(&session, b"during a rekey\n")
+                    .await
+                    .unwrap_or_else(|e| panic!("IPv4 echo {i} after {what}: {e}"));
+                sleep(Duration::from_millis(300)).await;
+            }
+        }
+        assert_dual_stack(&session, "rekeyed").await;
+        session.disconnect().await.expect("disconnect");
+        let left = lab("vpn-strongswan", "sudo swanctl --list-sas 2>/dev/null");
+        assert!(!left.contains("dual@vpnrs.test"), "the SA stayed: {left}");
+    }
+
+    #[cfg(feature = "ipsec")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the Debian lab; restarts its server"]
+    async fn ikev2_brings_both_families_back_after_a_gateway_restart() {
+        let mut session = rebinding("ike-dual").await;
+        lab("vpn-strongswan", "sudo systemctl restart strongswan");
+        assert_recovers(&mut session, Duration::from_secs(120)).await;
+        assert_dual_stack(&session, "ike-dual").await;
+        session.disconnect().await.expect("disconnect");
+    }
+
+    #[cfg(feature = "ipsec")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the Debian lab"]
+    async fn gateways_without_ipv6_narrow_the_request() {
+        for profile in ["ike-mschapv2", "libreswan-psk"] {
+            ipv6_request_is_narrowed(profile).await;
+        }
     }
 }
 
