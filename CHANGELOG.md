@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.0-beta.4] - 2027-01-01
+
+OpenVPN and IKEv2 tunnels can now carry IPv6 beside IPv4. For OpenVPN this happens without a change by you when the server pushes it: read "Added" and "Changed" before you update.
+
 ### Added
 
 - OpenVPN: IPv6 inside the tunnel. When the server pushes `ifconfig-ipv6`, the session carries IPv6 beside IPv4, with the pushed `route-ipv6` networks and IPv6 DNS servers; before, all of these were ignored. A server that already pushes them makes more destinations reachable inside the session without a change by you; the host's routes do not change. The tunnel needs an MTU of 1280 or more for it, and goes on with IPv4 alone and a warning otherwise ([ADR 0006 amendment](docs/adr/0006-openvpn-rust-native.md#amendment-2026-12-30-ipv6-inside-the-tunnel)).
@@ -226,7 +230,8 @@ First release. WireGuard is the default feature of `vpn-client-rs` and carries t
 - `vpn-cli`: an import refusal never quotes an unrecognized directive made only of hex digits, which could be a line of a static key pasted without its header.
 - `vpn-cli`: `profiles import` checks an existing profiles directory's owner and mode with the rule and message the profile loader uses, and refuses before writing, instead of reporting success for a profile that `connect` then refuses.
 
-[Unreleased]: https://github.com/hao159/vpn-client-rs/compare/v0.2.0-beta.3...HEAD
+[Unreleased]: https://github.com/hao159/vpn-client-rs/compare/v0.2.0-beta.4...HEAD
+[0.2.0-beta.4]: https://github.com/hao159/vpn-client-rs/compare/v0.2.0-beta.3...v0.2.0-beta.4
 [0.2.0-beta.3]: https://github.com/hao159/vpn-client-rs/compare/v0.2.0-beta.2...v0.2.0-beta.3
 [0.2.0-beta.2]: https://github.com/hao159/vpn-client-rs/compare/v0.2.0-beta.1...v0.2.0-beta.2
 [0.2.0-beta.1]: https://github.com/hao159/vpn-client-rs/compare/v0.1.0...v0.2.0-beta.1
