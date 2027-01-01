@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.0-beta.4] - 2027-01-01
+
+OpenVPN and IKEv2 tunnels can now carry IPv6 beside IPv4. For OpenVPN this happens without a change by you when the server pushes it: read "Added" and "Changed" before you update.
+
 ### Added
 
 - OpenVPN: IPv6 inside the tunnel. When the server pushes `ifconfig-ipv6`, the session carries IPv6 beside IPv4, with the pushed `route-ipv6` networks and IPv6 DNS servers; before, all of these were ignored. A server that already pushes them makes more destinations reachable inside the session without a change by you; the host's routes do not change. The tunnel needs an MTU of 1280 or more for it, and goes on with IPv4 alone and a warning otherwise ([ADR 0006 amendment](docs/adr/0006-openvpn-rust-native.md#amendment-2026-12-30-ipv6-inside-the-tunnel)).
@@ -17,6 +21,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - OpenVPN, IKEv2 and Fortinet drop an outbound packet whose source is not the tunnel's own address, as SSTP, L2TP and AnyConnect already did. The library's own TCP and UDP sockets never send one.
 - IKEv2: a CHILD SA rekey whose traffic selectors no longer carry one of the tunnel's addresses is refused, from either side, and the tunnel stays on the SA it has. It was accepted before, and the traffic that the new SA left out was lost without a word.
 - A malformed `ifconfig-ipv6`, `route-ipv6` or `dhcp-option DNS6` from an OpenVPN server refuses the connect, as malformed IPv4 options do. They were ignored before.
+- OpenVPN: a server that pushes another IPv6 address, network or DNS server after a reconnect ends the session with "negotiated tunnel configuration changed", as a changed IPv4 address does. Set `SessionOptions::accept_new_tunnel_config`, or `accept_new_address` in a profile, to go on with the new ones.
+- `Capabilities::ipv6` is now true for OpenVPN and IKEv2. It says that the protocol supports IPv6; `TunnelConfig::addresses` shows whether a session has it.
 
 ### Fixed
 
@@ -226,7 +232,8 @@ First release. WireGuard is the default feature of `vpn-client-rs` and carries t
 - `vpn-cli`: an import refusal never quotes an unrecognized directive made only of hex digits, which could be a line of a static key pasted without its header.
 - `vpn-cli`: `profiles import` checks an existing profiles directory's owner and mode with the rule and message the profile loader uses, and refuses before writing, instead of reporting success for a profile that `connect` then refuses.
 
-[Unreleased]: https://github.com/hao159/vpn-client-rs/compare/v0.2.0-beta.3...HEAD
+[Unreleased]: https://github.com/hao159/vpn-client-rs/compare/v0.2.0-beta.4...HEAD
+[0.2.0-beta.4]: https://github.com/hao159/vpn-client-rs/compare/v0.2.0-beta.3...v0.2.0-beta.4
 [0.2.0-beta.3]: https://github.com/hao159/vpn-client-rs/compare/v0.2.0-beta.2...v0.2.0-beta.3
 [0.2.0-beta.2]: https://github.com/hao159/vpn-client-rs/compare/v0.2.0-beta.1...v0.2.0-beta.2
 [0.2.0-beta.1]: https://github.com/hao159/vpn-client-rs/compare/v0.1.0...v0.2.0-beta.1
