@@ -20,7 +20,7 @@
 
 use ring::rand::SecureRandom;
 
-use crate::handshake::{ChildSa, NONCE_LEN, inbound_spi, random};
+use crate::handshake::{ChildSa, NONCE_LEN, ike_spi, inbound_spi, random};
 use crate::keys::{self, DhGroup, IkeKeys, KeyShare, Role, Secret};
 use crate::proposal::{self, Cipher, IkeSuite, RekeyRefusal};
 use crate::sk::IkeSaCrypto;
@@ -366,12 +366,7 @@ pub(crate) fn answer_ike(
     let choice = proposal::select_ike_rekey(&req.proposals, ctx.suite, req.ke.group)?;
     let nr = random::<NONCE_LEN>(rng).map_err(|_| Refusal::TemporaryFailure)?;
     let (public, shared) = exchange(choice.suite.group, &req.ke, rng)?;
-    let our_spi = loop {
-        let spi = random::<8>(rng).map_err(|_| Refusal::TemporaryFailure)?;
-        if spi != [0; 8] {
-            break spi;
-        }
-    };
+    let our_spi = ike_spi(rng).map_err(|_| Refusal::TemporaryFailure)?;
     let keys = rekeyed_ike_keys(
         ctx,
         choice.suite.cipher,
@@ -636,12 +631,7 @@ pub(crate) fn offer_ike(
     group: DhGroup,
     rng: &dyn SecureRandom,
 ) -> Result<(Vec<Payload>, IkeOffer), keys::KeyError> {
-    let spi = loop {
-        let spi = random::<8>(rng).map_err(|_| keys::KeyError::Rng)?;
-        if spi != [0; 8] {
-            break spi;
-        }
-    };
+    let spi = ike_spi(rng).map_err(|_| keys::KeyError::Rng)?;
     let suite = IkeSuite { group, ..ctx.suite };
     let (ni, share) = nonce_and_share(group, rng)?;
     let payloads = vec![
@@ -1220,6 +1210,17 @@ mod tests {
                 .iter()
                 .any(|p| matches!(p, Payload::Ke { group: 31, data } if data.len() == 32))
         );
+    }
+
+    /// The new SA's requests start with this SPI, and RouterOS 7 drops those whose first
+    /// byte is 0.
+    #[test]
+    fn our_ike_rekey_never_offers_a_spi_with_a_zero_first_byte() {
+        let rng = SystemRandom::new();
+        for _ in 0..2000 {
+            let (_, offer) = offer_ike(ctx(), DhGroup::Ecp256, &rng).unwrap();
+            assert_ne!(offer.spi[0], 0);
+        }
     }
 
     /// Our IKE SA rekey against the responder logic as a gateway: both sides hold the same

@@ -2,12 +2,12 @@
 //! which causes the faults and judges the output. Every line starting with `SOAK ` is one
 //! JSON object with the seconds since the epoch in `t`.
 //!
-//! It runs stages of rising size (`VPNRS_SOAK_STAGES`, e.g. `11:7200,16:14400`), each with
+//! It runs stages of rising size (`VPNRS_SOAK_STAGES`, e.g. `13:7200,16:14400`), each with
 //! new sessions. After each one it closes them and reports what is left.
 #![allow(unsafe_code, reason = "a counting allocator cannot do without")]
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
@@ -20,7 +20,7 @@ use vpn_client::{
 #[path = "support/lab_traffic.rs"]
 #[allow(dead_code, reason = "each lab uses its own part")]
 mod lab_traffic;
-use lab_traffic::{nonce, tcp_echo, udp_echo_once};
+use lab_traffic::{http_get, nonce, tcp_echo, udp_echo_once};
 
 /// Counts the bytes in use. The resident size cannot tell a leak from memory that the
 /// system's allocator keeps for later.
@@ -50,11 +50,12 @@ static ALLOCATOR: Counting = Counting;
 const PROFILES_ENV: &str = "VPNRS_DEBIAN_PROFILES";
 const SSH_CONFIG_ENV: &str = "VPNRS_DEBIAN_SSH_CONFIG";
 const TARGET: Ipv4Addr = Ipv4Addr::new(172, 30, 54, 10);
+const TARGET6: Ipv6Addr = Ipv6Addr::new(0xfd54, 0x240, 0x54, 0, 0, 0, 0, 0x10);
 const TARGET_NAME: &str = "target-eth2.vpnrs.test";
 const TARGET_BODY: &str = "vpnrs-lab-target";
 
 /// One client per login that allows only one.
-const BASE: [&str; 11] = [
+const BASE: [&str; 13] = [
     "wg",
     "wg-psk",
     "ovpn-cert",
@@ -66,6 +67,8 @@ const BASE: [&str; 11] = [
     "l2tp-ike2",
     "softether-sstp",
     "softether-ovpn",
+    "ovpn-dual",
+    "ike-dual",
 ];
 /// `lab.sh profiles` writes these with `-01` to `-10`.
 const MORE: [&str; 4] = ["soak-wg", "soak-ovpn", "soak-ovpn-tcp", "soak-ike"];
@@ -228,10 +231,22 @@ fn watch(session: &mut Session, label: String, counts: Arc<Counts>) {
     });
 }
 
+/// One page over TCP through the IPv6 side of a tunnel.
+async fn page6(session: &Session) -> Result<(), String> {
+    let web = SocketAddr::new(TARGET6.into(), 80);
+    let page = http_get(session, web, "[fd54:240:54::10]", "/").await?;
+    if page.contains(TARGET_BODY) {
+        Ok(())
+    } else {
+        Err("another page over IPv6".to_owned())
+    }
+}
+
 /// Keeps one session with traffic until `stop`. A session that gave up is opened again.
 async fn client(index: usize, profile: String, stop: Arc<AtomicBool>, counts: Arc<Counts>) {
     let label = format!("{index:02}-{profile}");
     let target = SocketAddr::new(IpAddr::V4(TARGET), 7);
+    let dual = profile.ends_with("-dual");
     let name = quoted(&label);
     while !stop.load(Relaxed) {
         let started = Instant::now();
@@ -271,7 +286,10 @@ async fn client(index: usize, profile: String, stop: Arc<AtomicBool>, counts: Ar
                 let mut data = format!("{label} {} ", nonce()).into_bytes();
                 data.resize(size, b'.');
                 let at = counts.lost.load(Relaxed);
-                let ok = tcp_echo(&session, &data).await;
+                let mut ok = tcp_echo(&session, &data).await;
+                if dual && ok.is_ok() {
+                    ok = page6(&session).await.map_err(|e| format!("IPv6: {e}"));
+                }
                 match ok {
                     Ok(()) => _ = counts.tcp_ok.fetch_add(1, Relaxed),
                     Err(e) => {
@@ -288,6 +306,13 @@ async fn client(index: usize, profile: String, stop: Arc<AtomicBool>, counts: Ar
                 counts.udp.fetch_add(1, Relaxed);
                 if !udp_echo_once(&session, target, &data[..64], Duration::from_secs(2)).await {
                     counts.udp_lost.fetch_add(1, Relaxed);
+                }
+                if dual {
+                    counts.udp.fetch_add(1, Relaxed);
+                    let echo = SocketAddr::new(TARGET6.into(), 7);
+                    if !udp_echo_once(&session, echo, &data[..64], Duration::from_secs(2)).await {
+                        counts.udp_lost.fetch_add(1, Relaxed);
+                    }
                 }
             }
             sleep(Duration::from_millis(4500 + (index as u64 * 37) % 1000)).await;

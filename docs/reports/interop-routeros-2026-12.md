@@ -170,14 +170,29 @@ show it. No data leaves the tunnel. Set `mtu` in the profile so that the packet 
 OpenVPN's 52 bytes fit the path; the lab profiles use 1360. A UDP application that
 cannot lose a datagram needs such an MTU with every protocol.
 
-## An ignored IKEv2 connect
+## An IKE SPI that starts with a zero byte
 
-Twice in about 35 connects made within two seconds of a change to `/ip ipsec
-profile`, RouterOS did not answer a new IKEv2 flow at all. The client sent its first
-message four times in 14 s, a capture shows, and the router logged nothing. The next
-connect, from another port, was answered at once. Whether the router or the lab's
-network dropped the messages is not known. `connect` makes a single attempt for
-L2TP, so an application should use `connect_rebinding`, which retries, or try again.
+RouterOS 7.24.8 silently drops an IKE request on UDP port 4500 whose initiator SPI starts
+with a zero byte. The four zero bytes of the non-ESP marker come right before the SPI
+there. The client picked random SPIs, so one connect in 256 on average got no answer. L2TP
+timed out after about 14 s, and IKEv2 connected on its second attempt after about 14 s.
+
+Captures on both routers on 2026-12-31 show it: of 1478 IKEv2 exchanges, the four without an
+answer were the four whose SPI started with zero, and VPN-LAB had received all of them. The
+same recorded first message, sent again with other SPIs, gave:
+
+| Server | First SPI byte 0 | Zero in another byte, or none |
+| --- | --- | --- |
+| RouterOS 7.24.8, port 4500, IKEv2 | 0 of 12 answered | 42 of 42 answered |
+| RouterOS 7.24.8, port 4500, IKEv1 | 0 of 12 answered | 42 of 42 answered |
+| RouterOS 7.24.8, port 500, IKEv2 | 12 of 12 answered | 42 of 42 answered |
+| RouterOS 6.49.18, strongSwan 6.0.1 (two servers), Libreswan 5.2, port 4500, IKEv2 | all answered | all answered |
+
+The client no longer picks such an SPI, or IKEv1 cookie, for a connect or a rekey. After the
+change 2754 connects in a row all worked, the slowest in 0.2 s.
+
+This probably also explains two connects that got no answer on 2026-12-22, soon after a
+change to `/ip ipsec profile`. Their SPIs were not recorded.
 
 ## A login refused after a crash
 

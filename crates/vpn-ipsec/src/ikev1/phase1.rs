@@ -20,7 +20,7 @@ use super::dh::{Group, Share};
 use super::wire::{self, Header, Malformed, Proposal, Raw, Transform, exchange, payload};
 use crate::cbc_hmac::{self, BLOCK_LEN};
 use crate::config::IkePresharedKey;
-use crate::handshake::random;
+use crate::handshake::{ike_spi, random};
 use crate::keys::{Prf, Secret};
 use crate::l2tp_policy::Nat;
 use crate::verifier::GatewayId;
@@ -489,12 +489,7 @@ fn id_body(id: &Identification) -> Vec<u8> {
 impl MainMode {
     /// Offers our suites; [`request`](Self::request) is the first message.
     pub(super) fn new(parties: Parties, rng: &dyn SecureRandom) -> Result<Self, VpnError> {
-        let cookie_i = loop {
-            let cookie = random::<8>(rng)?;
-            if cookie != [0; 8] {
-                break cookie;
-            }
-        };
+        let cookie_i = ike_spi(rng)?;
         let sa_body = wire::encode_sa(&offer(parties.lifetimes.isakmp));
         let mut mode = Self {
             parties,
