@@ -21,6 +21,8 @@ OpenVPN and IKEv2 tunnels can now carry IPv6 beside IPv4. For OpenVPN this happe
 - OpenVPN, IKEv2 and Fortinet drop an outbound packet whose source is not the tunnel's own address, as SSTP, L2TP and AnyConnect already did. The library's own TCP and UDP sockets never send one.
 - IKEv2: a CHILD SA rekey whose traffic selectors no longer carry one of the tunnel's addresses is refused, from either side, and the tunnel stays on the SA it has. It was accepted before, and the traffic that the new SA left out was lost without a word.
 - A malformed `ifconfig-ipv6`, `route-ipv6` or `dhcp-option DNS6` from an OpenVPN server refuses the connect, as malformed IPv4 options do. They were ignored before.
+- OpenVPN: a server that pushes another IPv6 address, network or DNS server after a reconnect ends the session with "negotiated tunnel configuration changed", as a changed IPv4 address does. Set `SessionOptions::accept_new_tunnel_config`, or `accept_new_address` in a profile, to go on with the new ones.
+- `Capabilities::ipv6` is now true for OpenVPN and IKEv2. It says that the protocol supports IPv6; `TunnelConfig::addresses` shows whether a session has it.
 
 ### Fixed
 

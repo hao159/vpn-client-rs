@@ -84,6 +84,13 @@ This is the starting packet for a human security reviewer of the current beta, 0
 - An EAP login name without a domain, sent as an opaque `ID_KEY_ID`: `eap_id` in `crates/vpn-ipsec/src/config.rs`.
 - SSTP: an orderly PPP close by the server in `crates/vpn-sstp/src/link/engine.rs`, and which HTTP answers before the login count as passing in `https.rs`.
 
+### K. Changes since 0.2.0-beta.3 (added 2027-01-01)
+
+- The packet filters that every engine shares, now for both address families and with a check of the source address: `inbound_allowed` and `outbound_allowed` in `crates/vpn-core/src/packet.rs`.
+- OpenVPN: pushed IPv6 addresses, routes and DNS servers in `crates/vpn-openvpn/src/push.rs`, and how the session uses them in `engine.rs`.
+- IKEv2: the request for IPv6, the answer and the traffic selectors in `crates/vpn-ipsec/src/handshake.rs`, the inner version check in `esp.rs`, and the refusal of a CHILD SA rekey that loses an address in `engine.rs` and `driver.rs`.
+- Our IKE SPI and IKEv1 cookie never start with a zero byte: `ike_spi` in `handshake.rs`.
+
 ## Testing behind this review
 
 - **Fuzzing:** 38 cargo-fuzz targets, one per parser plus the netstack ingress path. The first 22 each ran for 30 minutes on 2026-12-09 with no crash, timeout or out-of-memory input. Results per target are in `plans/reports/261209-fuzz-campaign.md`. The five targets added or extended for production OpenVPN and IPsec (`openvpn_control_auth`, `openvpn_static_key`, `ike_create_child_sa`, `ovpn_import`, `profile_toml`) ran 30 minutes each on 2026-12-11, also with no finding; see `plans/reports/security-review-261211-m7.md`. Before 0.1.0, the nine targets added for SSTP, CSTP, L2TP, PPP EAP-TLS and transport-mode ESP, plus `esp_open`, `ike_auth_reply` and `profile_toml`, ran 30 minutes each on 2026-12-16/17 with no finding; see `plans/reports/261217-0116-fuzz-campaign-0-1-0.md`. CI replays the committed corpora on every pull request and fuzzes each target for 10 minutes weekly (`.github/workflows/fuzz.yml`). `ikev1_message` (2026-12-21) and `ppp_chap` (2026-12-22) have had no 30-minute run.
